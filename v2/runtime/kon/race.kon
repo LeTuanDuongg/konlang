@@ -1,0 +1,1485 @@
+// The data race detector of `kon test --race` and `kon build --race` on Windows (extra roadmap X6.3,
+// docs/v3/language/RACE_DETECTOR.md). Made into runtime/race.o, which only --race builds link, before the runtime
+// archive: this file's allocator then takes the place of alloc.kon's.
+//
+// race_v2.kon puts a call here before every load and store of memory that another function could see, and around every
+// atomic operation. The runtime's own sources (threads.kon, scoped_channel.kon, task_scope.kon, sync.kon) are built a
+// second time with their Windows calls going to the functions `kon_race_NAME` below; so are the calls of the program and
+// of its C sources. Clang's own instrumentation of C calls the `__tsan_` functions at the end.
+//
+// Two accesses race when they touch the same byte, one of them writes, not both are atomic, and nothing orders them.
+// Order is kept as vector clocks: each thread counts its epochs, and knows for each other thread up to which epoch
+// everything has happened before now. A lock, a channel, a started thread and a joined one hand that knowledge on.
+//
+// Each 8 bytes of the program's memory have a record of the last accesses, 112 bytes:
+//   4 cells of 24: the epoch (32 bits), the thread (16), the bytes (8) and what it was (8); its site; its call node
+//   96: bit 0 a spin lock, the rest the size of the allocation that begins here
+//   104: the clock of the lock, atomic or handle at this address
+import "win32.kon" as w
+
+extern "C" func _beginthreadex(security: *u8, stack: u32, start: Func<*u8, u32>, argument: *u8, flags: u32, id: *u32): u64
+extern "C" func _endthreadex(code: u32)
+extern "C" func ExitThread(code: u32)
+extern "C" func CreateThread(security: *u8, stack: u64, start: Func<*u8, u32>, argument: *u8, flags: u32, id: *u32): u64
+extern "C" func WaitForSingleObjectEx(handle: u64, milliseconds: u32, alertable: i32): u32
+extern "C" func WaitForMultipleObjects(count: u32, handles: *u8, all: i32, milliseconds: u32): u32
+extern "C" func GetThreadId(handle: u64): u32
+extern "C" func SetEvent(event: u64): i32
+extern "C" func ReleaseMutex(mutex: u64): i32
+extern "C" func ReleaseSemaphore(semaphore: u64, count: i32, before: *i32): i32
+extern "C" func EnterCriticalSection(section: *u8)
+extern "C" func TryEnterCriticalSection(section: *u8): i32
+extern "C" func LeaveCriticalSection(section: *u8)
+extern "C" func SleepConditionVariableSRW(condition: *u8, lock: *u8, milliseconds: u32, flags: u32): i32
+extern "C" func SleepConditionVariableCS(condition: *u8, section: *u8, milliseconds: u32): i32
+extern "C" func CreateThreadpoolWork(callback: Func<*u8, *u8, *u8, unit>, context: *u8, environment: *u8): u64
+extern "C" func SubmitThreadpoolWork(work: u64)
+extern "C" func WaitForThreadpoolWorkCallbacks(work: u64, cancel: i32)
+extern "C" func PostQueuedCompletionStatus(port: u64, bytes: u32, key: u64, overlapped: *u8): i32
+extern "C" func GetQueuedCompletionStatus(port: u64, bytes: *u32, key: *u64, overlapped: *u8, milliseconds: u32): i32
+extern "C" func GetCurrentThreadStackLimits(low: *u64, high: *u64)
+extern "C" func SwitchToThread(): i32
+extern "C" func GetTickCount64(): u64
+extern "C" func RtlCaptureContext(registers: *u8)
+extern "C" func ExitProcess(code: u32)
+extern "C" func exit(code: i32)
+extern "C" func _exit(code: i32)
+extern "C" func kon_v2_parallel_for_shared_index(body: Func<*u8, u64, *u8, unit>, data: *u8, count: u64, stride: u64,
+    workers: u64, shared: *u8): i32
+@call_pointer
+extern "C" func call_index(f: u64, element: *u8, at: u64)
+@call_pointer
+extern "C" func call_shared_index(f: u64, element: *u8, at: u64, shared: *u8)
+@call_pointer
+extern "C" func call_start(f: u64, argument: *u8): u32
+@call_pointer
+extern "C" func call_body(f: u64, element: *u8)
+@call_pointer
+extern "C" func call_shared(f: u64, element: *u8, shared: *u8)
+@call_pointer
+extern "C" func call_work(f: u64, instance: *u8, context: *u8, work: *u8)
+
+// ---------- the process ----------
+const G_READY: u64 = 0
+const G_BLOCKS: u64 = 8
+const G_BLOCK_LOCK: u64 = 16
+const G_THREAD_LOCK: u64 = 24
+const G_WIDTH: u64 = 32
+const G_NODES: u64 = 40
+const G_NODE_COUNT: u64 = 48
+const G_NODE_TABLE: u64 = 56
+const G_RACES: u64 = 64
+const G_REPORT_LOCK: u64 = 72
+const G_CLOCK_LOCK: u64 = 80
+const G_FREE_CLOCKS: u64 = 88
+const G_SEED: u64 = 96
+const G_FREED_LOCK: u64 = 104
+const G_FREED: u64 = 112
+const G_FREED_AT: u64 = 120
+const G_C_CODE: u64 = 128
+const G_IDLE_HEAD: u64 = 136
+const G_IDLE_COUNT: u64 = 144
+const G_SLEPT: u64 = 152
+const G_BEGAN: u64 = 160
+// The pairs of sites already reported (256 of 8 bytes), then each thread's state and last epoch (512 of 16), then the
+// numbers of threads that ended, in a ring (512 of 8).
+const G_PAIRS: u64 = 256
+const G_THREADS: u64 = 2304
+const G_IDLE: u64 = 10496
+@static_bytes(14592)
+extern "C" func process_block(): *u8
+func process(): *u8 {
+    unsafe { return process_block() }
+}
+
+// The most threads that can run at the same time.
+const THREADS: u64 = 512
+const CLOCK_BYTES: u64 = 2048
+const MAX_REPORTS: u64 = 256
+
+// ---------- a thread ----------
+const S_ID: u64 = 0
+const S_EPOCH: u64 = 8
+// Its own accesses from this epoch on are of the piece of work it is doing now. Earlier ones count as seen only when
+// its clock says so: the elements of a parallelFor are one after the other on a thread, but nothing orders them.
+const S_OWN: u64 = 16
+const S_NODE: u64 = 24
+const S_OVER: u64 = 32
+const S_KEY: u64 = 40
+const S_BLOCK: u64 = 48
+const S_RANDOM: u64 = 56
+const S_STACK_LOW: u64 = 64
+const S_STACK_HIGH: u64 = 72
+// The lowest address of its stack that C code used since this was last cleared.
+const S_USED: u64 = 80
+const S_PENDING: u64 = 88
+const S_FENCE: u64 = 96
+const S_CLOCK: u64 = 128
+const S_PENDING_CLOCK: u64 = 2176
+const S_FENCE_CLOCK: u64 = 4224
+const S_SIZE: u64 = 6272
+
+// Its state's address 0, and a place for a number Windows hands back 8.
+@thread_bytes(16)
+extern "C" func thread_block(): *u8
+
+// ---------- the records ----------
+const RECORD: u64 = 112
+const CELL: u64 = 24
+const CELLS: u64 = 4
+const LOCK: u64 = 96
+const CLOCK: u64 = 104
+// A block of records is for 32 KiB of memory, and takes 7 times 64 KiB.
+const BLOCK_BITS: u64 = 15
+const BLOCK_RECORDS: u64 = 4096
+const BLOCK_BYTES: u64 = 458752
+const TABLE: u64 = 1048576
+
+const WRITE: u64 = 1
+const ATOMIC: u64 = 2
+const FREED: u64 = 4
+
+// Clocks of things that are not at an address of the program have keys no address has.
+const KEY_HANDLE: u64 = 1152921504606846976
+const KEY_THREAD: u64 = 2305843009213693952
+const KEY_READERS: u64 = 3458764513820540928
+
+const NODES: u64 = 1048576
+const NODE_DEPTH: u64 = 200
+// Sites that are not in the program: where a thread, an element of a parallelFor or a pool callback begins.
+const AT_THREAD: u64 = 1
+const AT_ELEMENT: u64 = 2
+const AT_C: u64 = 3
+
+func give_up(what: str) {
+    let text = w.heap(what.byteLength + 16)
+    var at = w.put_text(text, 0, "race: ")
+    at = w.put_text(text, at, what)
+    at = w.put_text(text, at, "\n")
+    write_error(text, at)
+    unsafe { w.abort() }
+}
+func write_error(text: *u8, bytes: u64) {
+    unsafe {
+        let flushed = w.fflush(w.null8())
+        let told = w.WriteFile(w.GetStdHandle(4294967284), text, bytes as u32, w.as_u32(w.at8(thread_block(), 8)), w.null8())
+    }
+}
+
+func pages(bytes: u64): *u8 {
+    var made = w.null8()
+    unsafe { made = w.VirtualAlloc(w.null8(), bytes, 12288, 4) }
+    if w.is_null8(made) { give_up("no memory left for the record of accesses") }
+    return made
+}
+
+func cas(address: u64, expected: u64, desired: u64): u64 {
+    unsafe { return w.kon_atomic_cas64(address, expected, desired) }
+}
+func swap(address: u64, value: u64): u64 {
+    unsafe { return w.kon_atomic_swap64(address, value) }
+}
+func rest(tries: u64) {
+    if tries > 64 { unsafe { let switched = SwitchToThread() } }
+}
+func hold(lock: u64) {
+    var tries: u64 = 0
+    while cas(lock, 0, 1) != 0 {
+        tries += 1
+        rest(tries)
+    }
+}
+func let_go(lock: u64) { let was = swap(lock, 0) }
+func global(at: u64): u64 { return w.address8(process()) + at }
+func load(address: u64): u64 { return w.get64(w.pointer8(address), 0) }
+func store(address: u64, value: u64) { w.put64(w.pointer8(address), 0, value) }
+
+func ready() {
+    if load(global(G_READY)) == 2 { return }
+    if cas(global(G_READY), 0, 1) == 0 {
+        store(global(G_BLOCKS), w.address8(pages(TABLE * 16)))
+        store(global(G_NODES), w.address8(pages(NODES * 16)))
+        store(global(G_NODE_TABLE), w.address8(pages(NODES * 16)))
+        // Node 0 is "nowhere".
+        store(global(G_NODE_COUNT), 1)
+        store(global(G_WIDTH), 1)
+        store(global(G_SEED), seed())
+        store(global(G_BEGAN), ticks())
+        let done = swap(global(G_READY), 2)
+        return
+    }
+    var tries: u64 = 0
+    while load(global(G_READY)) != 2 {
+        tries += 1
+        rest(tries)
+    }
+}
+// KON_RACE_SEED, which `kon test --race --runs N` sets: other seeds make threads give way at other places.
+func seed(): u64 {
+    let name = w.wide_text(w.pointer8(w.address8(text_of("KON_RACE_SEED"))))
+    let value = w.heap16(32)
+    var length: u32 = 0
+    unsafe { length = w.GetEnvironmentVariableW(name, value, 32) }
+    var number: u64 = 0
+    if length > 0 && length < 20 {
+        for i in 0..(length as u64) {
+            let digit = w.get16(value, i) as u64
+            if digit >= 48 && digit <= 57 { number = number * 10 + digit - 48 }
+        }
+    }
+    w.unheap16(name)
+    w.unheap16(value)
+    return number
+}
+func text_of(text: str): *u8 {
+    let out = w.heap(text.byteLength + 1)
+    let end = w.put_text(out, 0, text)
+    return out
+}
+
+// ---------- threads ----------
+
+func here(): *u8 {
+    var state: u64 = 0
+    unsafe { state = w.get64(thread_block(), 0) }
+    if state != 0 { return w.pointer8(state) }
+    return adopt()
+}
+
+// A thread nothing here started: main's, or one a system library made. What every thread did so far counts as seen.
+func adopt(): *u8 {
+    ready()
+    let s = new_state(0)
+    for i in 0..load(global(G_WIDTH)) {
+        let other = load(global(G_THREADS + i * 16))
+        if other == 0 || i == w.get64(s, S_ID) { continue }
+        set_clock(s, S_CLOCK, i, w.get64(w.pointer8(other), S_EPOCH))
+    }
+    return s
+}
+
+@wraps
+func new_state(node: u64): *u8 {
+    let s = w.heap(S_SIZE)
+    if w.is_null8(s) { give_up("no memory left for the record of accesses") }
+    let lock = global(G_THREAD_LOCK)
+    hold(lock)
+    var id = load(global(G_WIDTH))
+    let idle = load(global(G_IDLE_COUNT))
+    // A number is used again as late as possible: its old epochs stay below the new ones, but a thread that knows a new
+    // one also counts the old ones as seen.
+    if idle > 32 || id > THREADS && idle > 0 {
+        let head = load(global(G_IDLE_HEAD))
+        id = load(global(G_IDLE + head % THREADS * 8))
+        store(global(G_IDLE_HEAD), head + 1)
+        store(global(G_IDLE_COUNT), idle - 1)
+    } else if id < THREADS { store(global(G_WIDTH), id + 1) } else { give_up("more than 511 threads at the same time") }
+    let entry = global(G_THREADS + id * 16)
+    let epoch = load(entry + 8) + 1
+    w.put64(s, S_ID, id)
+    w.put64(s, S_EPOCH, epoch)
+    w.put64(s, S_OWN, epoch)
+    w.put64(s, S_NODE, node)
+    w.put64(s, S_KEY, 18446744073709551615)
+    w.put64(s, S_RANDOM, (load(global(G_SEED)) * 1099511628211 + id) * 11400714819323198485 | 1)
+    store(entry, w.address8(s))
+    let_go(lock)
+    unsafe {
+        GetCurrentThreadStackLimits(w.as_u64(w.at8(s, S_STACK_LOW)), w.as_u64(w.at8(s, S_STACK_HIGH)))
+        w.put64(thread_block(), 0, w.address8(s))
+    }
+    w.put64(s, S_USED, w.get64(s, S_STACK_HIGH))
+    // Another thread may have had this stack.
+    clear(s, w.get64(s, S_STACK_LOW), w.get64(s, S_STACK_HIGH) - w.get64(s, S_STACK_LOW))
+    return s
+}
+
+func end_state(s: *u8) {
+    let lock = global(G_THREAD_LOCK)
+    hold(lock)
+    let id = w.get64(s, S_ID)
+    let entry = global(G_THREADS + id * 16)
+    store(entry, 0)
+    store(entry + 8, w.get64(s, S_EPOCH))
+    let count = load(global(G_IDLE_COUNT))
+    store(global(G_IDLE + (load(global(G_IDLE_HEAD)) + count) % THREADS * 8), id)
+    store(global(G_IDLE_COUNT), count + 1)
+    unsafe { w.put64(thread_block(), 0, 0) }
+    let_go(lock)
+    w.unheap(s)
+}
+
+// ---------- clocks ----------
+
+func clock_of(p: *u8, base: u64, id: u64): u64 { return w.get32(p, base + id * 4) as u64 }
+func set_clock(p: *u8, base: u64, id: u64, value: u64) { w.put32(p, base + id * 4, value as u32) }
+
+// `to` learns all that `from` knows.
+func learn(to: *u8, to_base: u64, from_: *u8, from_base: u64) {
+    for i in 0..load(global(G_WIDTH)) {
+        let told = w.get32(from_, from_base + i * 4)
+        if told > w.get32(to, to_base + i * 4) { w.put32(to, to_base + i * 4, told) }
+    }
+}
+// What the thread knows now, itself included, goes to `to`, over or beside what is there. Its next epoch begins, so what
+// it does from here on is not covered.
+func tell(s: *u8, to: *u8, base: u64, beside: bool) {
+    let id = w.get64(s, S_ID)
+    for i in 0..load(global(G_WIDTH)) {
+        var known = w.get32(s, S_CLOCK + i * 4)
+        if i == id { known = w.get64(s, S_EPOCH) as u32 }
+        if beside && w.get32(to, base + i * 4) > known { continue }
+        w.put32(to, base + i * 4, known)
+    }
+}
+func next_epoch(s: *u8) { w.put64(s, S_EPOCH, w.get64(s, S_EPOCH) + 1) }
+
+func new_clock(): *u8 {
+    let lock = global(G_CLOCK_LOCK)
+    hold(lock)
+    let free = load(global(G_FREE_CLOCKS))
+    if free != 0 { store(global(G_FREE_CLOCKS), load(free)) }
+    let_go(lock)
+    if free != 0 {
+        w.fill(w.pointer8(free), 8, 0)
+        for i in 0..CLOCK_BYTES / 8 { w.put64(w.pointer8(free), i * 8, 0) }
+        return w.pointer8(free)
+    }
+    let made = w.heap(CLOCK_BYTES)
+    if w.is_null8(made) { give_up("no memory left for the record of accesses") }
+    return made
+}
+func drop_clock(clock: u64) {
+    let lock = global(G_CLOCK_LOCK)
+    hold(lock)
+    store(clock, load(global(G_FREE_CLOCKS)))
+    store(global(G_FREE_CLOCKS), clock)
+    let_go(lock)
+}
+
+// ---------- records ----------
+
+@wraps
+func block_of(s: *u8, address: u64, make: bool): u64 {
+    let key = address >> BLOCK_BITS
+    if w.get64(s, S_KEY) == key { return w.get64(s, S_BLOCK) }
+    let table = load(global(G_BLOCKS))
+    var slot = key * 11400714819323198485 >> 44
+    while true {
+        let found = load(table + slot * 16)
+        if found == key + 1 {
+            let block = load(table + slot * 16 + 8)
+            w.put64(s, S_KEY, key)
+            w.put64(s, S_BLOCK, block)
+            return block
+        }
+        if found == 0 { break }
+        slot = (slot + 1) & (TABLE - 1)
+    }
+    if !make { return 0 }
+    let lock = global(G_BLOCK_LOCK)
+    hold(lock)
+    // Another thread may have made it, or taken the slot, meanwhile.
+    while load(table + slot * 16) != 0 && load(table + slot * 16) != key + 1 { slot = (slot + 1) & (TABLE - 1) }
+    if load(table + slot * 16) == 0 {
+        store(table + slot * 16 + 8, w.address8(pages(BLOCK_BYTES)))
+        let was = swap(table + slot * 16, key + 1)
+    }
+    let_go(lock)
+    return block_of(s, address, true)
+}
+// The record of the 8 bytes around `address`; 0 when there is none and `make` is false.
+func record_of(s: *u8, address: u64, make: bool): u64 {
+    let block = block_of(s, address, make)
+    if block == 0 { return 0 }
+    return block + ((address >> 3) & (BLOCK_RECORDS - 1)) * RECORD
+}
+func lock_record(record: u64) {
+    var tries: u64 = 0
+    while true {
+        let now = load(record + LOCK)
+        if now & 1 == 0 && cas(record + LOCK, now, now | 1) == now { return }
+        tries += 1
+        rest(tries)
+    }
+}
+func unlock_record(record: u64) {
+    let was = swap(record + LOCK, load(record + LOCK) & 18446744073709551614)
+}
+
+// Whether what thread `id` did in `epoch` happened before now.
+func seen(s: *u8, id: u64, epoch: u64): bool {
+    if id == w.get64(s, S_ID) && epoch >= w.get64(s, S_OWN) { return true }
+    return epoch <= clock_of(s, S_CLOCK, id)
+}
+
+func cell_epoch(word: u64): u64 { return word & 4294967295 }
+func cell_thread(word: u64): u64 { return (word >> 32) & 65535 }
+func cell_bytes(word: u64): u64 { return (word >> 48) & 255 }
+func cell_kind(word: u64): u64 { return word >> 56 }
+
+// The access of `bytes` (a bit for each) in the 8 bytes `record` stands for. The record is locked by the caller.
+func note(s: *u8, record: u64, address: u64, bytes: u64, kind: u64, site: u64) {
+    let word = w.get64(s, S_EPOCH) & 4294967295 | w.get64(s, S_ID) << 32 | bytes << 48 | kind << 56
+    var slot = CELLS
+    var known = false
+    for i in 0..CELLS {
+        let cell = record + i * CELL
+        let old = load(cell)
+        if old == 0 {
+            if slot == CELLS { slot = i }
+            continue
+        }
+        if cell_bytes(old) & bytes == 0 { continue }
+        let before = cell_kind(old)
+        if seen(s, cell_thread(old), cell_epoch(old)) {
+            // The new access stands for the old one: whatever races with the old one later races with the new one too.
+            let covers = cell_bytes(old) & bytes == cell_bytes(old) && (kind & WRITE != 0 || before & WRITE == 0) &&
+                (kind & ATOMIC == 0 || before & ATOMIC != 0)
+            if covers {
+                if slot == CELLS || load(record + slot * CELL) == 0 { slot = i } else { store(cell, 0) }
+            } else if old == word { known = true }
+            continue
+        }
+        if (kind | before) & WRITE == 0 || kind & before & ATOMIC != 0 { continue }
+        report(s, address, bytes, kind, site, cell)
+    }
+    if known { return }
+    if slot == CELLS { slot = random(s) % CELLS }
+    let cell = record + slot * CELL
+    store(cell, word)
+    store(cell + 8, site)
+    store(cell + 16, w.get64(s, S_NODE))
+}
+
+func random(s: *u8): u64 {
+    var x = w.get64(s, S_RANDOM)
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    w.put64(s, S_RANDOM, x)
+    return x >> 11
+}
+
+// `size` bytes at `address`.
+func touch(s: *u8, address: u64, size: u64, kind: u64, site: u64) {
+    if address < 65536 { return }
+    var at = address
+    let end = address + size
+    while at < end {
+        let first = at & 7
+        var last = first + end - at
+        if last > 8 { last = 8 }
+        let bytes = ((1 as u64) << last) - ((1 as u64) << first)
+        let record = record_of(s, at, true)
+        // The same access again in the same epoch, as in a loop, adds nothing. A read of the word is whole.
+        let word = w.get64(s, S_EPOCH) & 4294967295 | w.get64(s, S_ID) << 32 | bytes << 48 | kind << 56
+        if load(record) != word && load(record + CELL) != word && load(record + CELL * 2) != word && load(record + CELL * 3) != word {
+            lock_record(record)
+            note(s, record, at - first, bytes, kind, site)
+            unlock_record(record)
+        }
+        at += last - first
+    }
+}
+
+// New memory: nothing that happened to the bytes before counts, and no lock is here.
+func clear(s: *u8, address: u64, size: u64) {
+    var at = address & 18446744073709551608
+    let end = address + size
+    while at < end {
+        let record = record_of(s, at, false)
+        if record == 0 {
+            at = ((at >> BLOCK_BITS) + 1) << BLOCK_BITS
+            continue
+        }
+        wipe(record)
+        at += 8
+    }
+}
+func wipe(record: u64) {
+    if load(record) | load(record + CELL) | load(record + CELL * 2) | load(record + CELL * 3) | load(record + CLOCK) |
+        load(record + LOCK) >> 1 == 0 { return }
+    lock_record(record)
+    for i in 0..CELLS { store(record + i * CELL, 0) }
+    let clock = load(record + CLOCK)
+    store(record + CLOCK, 0)
+    let was = swap(record + LOCK, 0)
+    if clock != 0 { drop_clock(clock) }
+}
+
+// ---------- order ----------
+
+func ticks(): u64 {
+    unsafe { return GetTickCount64() }
+}
+// With a seed, now and then another thread goes first. On a busy machine each time can cost 16 ms or more, so all of them
+// together take at most an eighth of the time.
+func give_way(s: *u8) {
+    if load(global(G_SEED)) == 0 { return }
+    let dice = random(s) % 1024
+    if dice >= 16 { return }
+    let before = ticks()
+    if load(global(G_SLEPT)) > (before - load(global(G_BEGAN))) / 8 { return }
+    unsafe {
+        if dice < 4 { w.Sleep(1) } else { let switched = SwitchToThread() }
+        let total = w.kon_atomic_add64(global(G_SLEPT), ticks() - before)
+    }
+}
+// What happened before the last release at `key` happened before now.
+func acquire(key: u64) {
+    let s = here()
+    let record = record_of(s, key, true)
+    lock_record(record)
+    let clock = load(record + CLOCK)
+    if clock != 0 { learn(s, S_CLOCK, w.pointer8(clock), 0) }
+    unlock_record(record)
+    give_way(s)
+}
+func release(key: u64, beside: bool) {
+    let s = here()
+    give_way(s)
+    let record = record_of(s, key, true)
+    lock_record(record)
+    if load(record + CLOCK) == 0 { store(record + CLOCK, w.address8(new_clock())) }
+    tell(s, w.pointer8(load(record + CLOCK)), 0, beside)
+    unlock_record(record)
+    next_epoch(s)
+}
+func forget(key: u64) {
+    let record = record_of(here(), key, false)
+    if record != 0 { wipe(record) }
+}
+// Handles are multiples of 4; each gets 8 bytes of keys.
+func handle_key(handle: u64): u64 { return KEY_HANDLE + (handle & 281474976710655) * 8 }
+func thread_key(id: u32): u64 { return KEY_THREAD + (id as u64) * 8 }
+func readers_key(lock: *u8): u64 { return KEY_READERS + w.address8(lock) }
+
+// ---------- calls ----------
+
+// A node is a call site under the node of its caller: a thread's node is its whole stack of calls. Site 0, the caller's
+// node 8 (32 bits), its depth 12 (32 bits).
+func node_at(node: u64): u64 { return load(global(G_NODES)) + node * 16 }
+func parent_of(node: u64): u64 { return w.get32(w.pointer8(node_at(node)), 8) as u64 }
+func depth_of(node: u64): u64 { return w.get32(w.pointer8(node_at(node)), 12) as u64 }
+// 0 when there is no room for another.
+@wraps
+func child(parent: u64, site: u64): u64 {
+    let table = load(global(G_NODE_TABLE))
+    var slot = (site * 1099511628211 ^ parent * 11400714819323198485) * 11400714819323198485 >> 44
+    var number: u64 = 0
+    var tries: u64 = 0
+    while true {
+        let found = load(table + slot * 16)
+        if found == 0 {
+            if number == 0 {
+                if depth_of(parent) >= NODE_DEPTH || load(global(G_NODE_COUNT)) >= NODES / 2 { return 0 }
+                unsafe { number = w.kon_atomic_add64(global(G_NODE_COUNT), 1) }
+                if number >= NODES { return 0 }
+                store(node_at(number), site)
+                w.put32(w.pointer8(node_at(number)), 8, parent as u32)
+                w.put32(w.pointer8(node_at(number)), 12, (depth_of(parent) + 1) as u32)
+            }
+            if cas(table + slot * 16, 0, number) == 0 { return number }
+            continue
+        }
+        if load(node_at(found)) == site && parent_of(found) == parent { return found }
+        slot = (slot + 1) & (NODES - 1)
+        tries += 1
+        if tries > 4096 { return 0 }
+    }
+    return 0
+}
+func enter(s: *u8, site: u64) {
+    if w.get64(s, S_OVER) == 0 {
+        let node = child(w.get64(s, S_NODE), site)
+        if node != 0 {
+            w.put64(s, S_NODE, node)
+            return
+        }
+    }
+    w.put64(s, S_OVER, w.get64(s, S_OVER) + 1)
+}
+func leave(s: *u8) {
+    let over = w.get64(s, S_OVER)
+    if over != 0 { w.put64(s, S_OVER, over - 1) } else { w.put64(s, S_NODE, parent_of(w.get64(s, S_NODE))) }
+}
+
+// ---------- reports ----------
+
+// A text being made: its bytes, and how many at `at`.
+struct Page {
+    text: *u8
+    at: u64
+}
+func say(page: edit Page, text: str) {
+    if page.at + text.byteLength < 16000 { page.at = w.put_text(page.text, page.at, text) }
+}
+func say_bytes(page: edit Page, address: u64, length: u64) {
+    if page.at + length > 16000 { return }
+    w.copy(w.at8(page.text, page.at), w.pointer8(address), length)
+    page.at += length
+}
+func say_number(page: edit Page, value: u64) {
+    var digits: u64 = 1
+    var power: u64 = 1
+    while value / power >= 10 {
+        power = power * 10
+        digits += 1
+    }
+    if page.at + digits > 16000 { return }
+    while power > 0 {
+        w.put8(page.text, page.at, (value / power % 10 + 48) as u8)
+        page.at += 1
+        power = power / 10
+    }
+}
+// ` at FILE:LINE in FUNCTION`. A site: a function's descriptor (name, its length, file, its length) and a line.
+func say_site(page: edit Page, site: u64) {
+    if site <= AT_C || load(site) == 0 { return }
+    let about = load(site)
+    say(edit page, " at ")
+    say_bytes(edit page, load(about + 16), load(about + 24))
+    say(edit page, ":")
+    say_number(edit page, load(site + 8))
+    say(edit page, " in ")
+    say_bytes(edit page, load(about), load(about + 8))
+}
+func site_of(node: u64): u64 {
+    if node == 0 { return 0 }
+    return load(node_at(node))
+}
+// The calls that led to `node`, the innermost first.
+func say_calls(page: edit Page, node: u64) {
+    var at = node
+    var lines: u64 = 0
+    while at != 0 && lines < 12 {
+        let site = site_of(at)
+        at = parent_of(at)
+        // C functions have no sites: the call from Kon that led to them says where.
+        if site == AT_C { continue }
+        if site == AT_THREAD || site == AT_ELEMENT {
+            if site == AT_THREAD { say(edit page, "    in a thread of its own, started") }
+            else { say(edit page, "    for one element of the loop") }
+            if site_of(at) > AT_C {
+                say_site(edit page, site_of(at))
+                at = parent_of(at)
+            } else if site_of(at) == AT_C { say(edit page, " in C code") }
+        } else {
+            say(edit page, "    called")
+            say_site(edit page, site)
+        }
+        say(edit page, "\n")
+        lines += 1
+    }
+}
+func say_access(page: edit Page, kind: u64, bytes: u64, site: u64, node: u64) {
+    var count: u64 = 0
+    for i in 0..(8 as u64) { count += (bytes >> i) & 1 }
+    if kind & FREED != 0 { say(edit page, "memory freed") } else {
+        if kind & ATOMIC != 0 { say(edit page, "atomic ") }
+        if kind & WRITE != 0 { say(edit page, "write of ") } else { say(edit page, "read of ") }
+        say_number(edit page, count)
+        if count == 1 { say(edit page, " byte") } else { say(edit page, " bytes") }
+    }
+    say_place(edit page, site, node)
+}
+// Where something was done: its own site when it has one, and the calls above it.
+func say_place(page: edit Page, site: u64, node: u64) {
+    var above = node
+    if site > AT_C && load(site) != 0 { say_site(edit page, site) }
+    else if site_of(node) == AT_C { say(edit page, " in C code") }
+    else if site_of(node) > AT_C {
+        // Code the compiler made, for a list or a drop: the statement that uses it.
+        say_site(edit page, site_of(node))
+        above = parent_of(node)
+    }
+    say(edit page, "\n")
+    say_calls(edit page, above)
+}
+// The allocation the address is in: its start, or 0.
+func block_around(s: *u8, address: u64): u64 {
+    var at = address & 18446744073709551608
+    for i in 0..(1048576 as u64) {
+        let record = record_of(s, at, false)
+        if record == 0 { return 0 }
+        let size = load(record + LOCK) >> 1
+        if size != 0 {
+            if address < at + size { return at }
+            return 0
+        }
+        at -= 8
+    }
+    return 0
+}
+@wraps
+func pair_known(a: u64, b: u64): bool {
+    // 0 is an empty place.
+    let pair = (a * 1099511628211 ^ a >> 7) + (b * 1099511628211 ^ b >> 7) | 1
+    let count = load(global(G_RACES))
+    for i in 0..count {
+        if i == MAX_REPORTS { return true }
+        if load(global(G_PAIRS + i * 8)) == pair { return true }
+    }
+    if count < MAX_REPORTS { store(global(G_PAIRS + count * 8), pair) }
+    return false
+}
+func place(site: u64, node: u64): u64 {
+    if site > AT_C && load(site) != 0 { return site }
+    return node | 1
+}
+
+// The record of `address` is locked by this thread, and so stays as it is.
+func report(s: *u8, address: u64, bytes: u64, kind: u64, site: u64, cell: u64) {
+    let lock = global(G_REPORT_LOCK)
+    hold(lock)
+    let other_site = load(cell + 8)
+    let other_node = load(cell + 16)
+    if pair_known(place(site, w.get64(s, S_NODE)), place(other_site, other_node)) {
+        let_go(lock)
+        return
+    }
+    let count = load(global(G_RACES)) + 1
+    store(global(G_RACES), count)
+    if count > 20 {
+        let_go(lock)
+        return
+    }
+    let old = load(cell)
+    var page = Page { text: w.heap(16384), at: 0 }
+    say(edit page, "race: two accesses of the same memory, and nothing orders them\n  this ")
+    say_access(edit page, kind, bytes, site, w.get64(s, S_NODE))
+    say(edit page, "  an earlier ")
+    say_access(edit page, cell_kind(old), cell_bytes(old), other_site, other_node)
+    var first: u64 = 0
+    while (bytes & cell_bytes(old)) >> first & 1 == 0 { first += 1 }
+    let byte = address + first
+    let block = block_around(s, byte)
+    if block != 0 {
+        say(edit page, "  the memory: byte ")
+        say_number(edit page, byte - block)
+        say(edit page, " of ")
+        say_number(edit page, load(record_of(s, block, false) + LOCK) >> 1)
+        say(edit page, ", allocated")
+        say_place(edit page, 0, load(block - 8))
+    } else {
+        for i in 0..load(global(G_WIDTH)) {
+            let state = load(global(G_THREADS + i * 16))
+            if state == 0 { continue }
+            if byte >= w.get64(w.pointer8(state), S_STACK_LOW) && byte < w.get64(w.pointer8(state), S_STACK_HIGH) {
+                say(edit page, "  the memory: a local variable\n")
+                break
+            }
+        }
+    }
+    if count == 20 { say(edit page, "race: only the first 20 are shown\n") }
+    write_error(page.text, page.at)
+    w.unheap(page.text)
+    let_go(lock)
+}
+
+// ---------- what race_v2.kon calls ----------
+
+export func kon_race_start() { let s = here() }
+// The program's exit status: 66 when it would be 0 and there were races.
+export func kon_race_finish(status: i32): i32 {
+    if status == 0 && load(global(G_RACES)) != 0 { return 66 }
+    return status
+}
+export func kon_race_read(address: *u8, size: u64, site: *u8) { touch(here(), w.address8(address), size, 0, w.address8(site)) }
+export func kon_race_write(address: *u8, size: u64, site: *u8) { touch(here(), w.address8(address), size, WRITE, w.address8(site)) }
+// A variable of the function that others may reach begins to exist.
+export func kon_race_local(address: *u8, size: u64) { clear(here(), w.address8(address), size) }
+export func kon_race_call(site: *u8) { enter(here(), w.address8(site)) }
+export func kon_race_back() { leave(here()) }
+
+const LOAD: u64 = 0
+const STORE: u64 = 1
+const CHANGE: u64 = 2
+const COMPARE: u64 = 3
+
+// The operation itself is between these two, on a locked record, so the clock always belongs to the value.
+export func kon_race_atomic_begin(address: *u8) {
+    let s = here()
+    give_way(s)
+    lock_record(record_of(s, w.address8(address), true))
+}
+export func kon_race_atomic_end(address: *u8, size: u64, operation: u64, order: u64, changed: u64, site: *u8) {
+    after_atomic(here(), w.address8(address), size, operation, order, changed != 0, w.address8(site))
+}
+// `order`: 0 relaxed, 1 acquire, 2 release, 3 both. A compare that found another value only read.
+func after_atomic(s: *u8, address: u64, size: u64, operation: u64, order: u64, changed: bool, site: u64) {
+    let record = record_of(s, address, true)
+    let wrote = operation == STORE || operation == CHANGE || operation == COMPARE && changed
+    var kind = ATOMIC
+    if wrote { kind = ATOMIC | WRITE }
+    let first = address & 7
+    var last = first + size
+    if last > 8 { last = 8 }
+    note(s, record, address - first, ((1 as u64) << last) - ((1 as u64) << first), kind, site)
+    if operation != STORE && load(record + CLOCK) != 0 {
+        if order & 1 != 0 { learn(s, S_CLOCK, w.pointer8(load(record + CLOCK)), 0) } else {
+            // An acquire fence later on makes this count.
+            learn(s, S_PENDING_CLOCK, w.pointer8(load(record + CLOCK)), 0)
+            w.put64(s, S_PENDING, 1)
+        }
+    }
+    var told = false
+    if wrote {
+        let released = order & 2 != 0
+        if operation == STORE && !released && load(record + CLOCK) != 0 {
+            // A plain store ends what an earlier release began.
+            drop_clock(load(record + CLOCK))
+            store(record + CLOCK, 0)
+        }
+        if released || w.get64(s, S_FENCE) != 0 {
+            if load(record + CLOCK) == 0 { store(record + CLOCK, w.address8(new_clock())) }
+            let clock = w.pointer8(load(record + CLOCK))
+            if released { tell(s, clock, 0, operation != STORE) } else { learn(clock, 0, s, S_FENCE_CLOCK) }
+            told = released
+        }
+    }
+    unlock_record(record)
+    if told { next_epoch(s) }
+}
+export func kon_race_fence(order: u64) {
+    let s = here()
+    if order & 1 != 0 && w.get64(s, S_PENDING) != 0 { learn(s, S_CLOCK, s, S_PENDING_CLOCK) }
+    if order & 2 != 0 {
+        tell(s, s, S_FENCE_CLOCK, true)
+        w.put64(s, S_FENCE, 1)
+        next_epoch(s)
+    }
+}
+
+// ---------- memory ----------
+//
+// A block: its size 0 and the node that asked for it 8, then the program's bytes. A freed block is kept for a while, so
+// an access that nothing orders after the freeing is seen.
+const KEPT: u64 = 4096
+const LIMIT: u64 = 9223372036854775743
+
+export func kon_v2_alloc(bytes: u64): *u8 {
+    if bytes > LIMIT { return w.null8() }
+    let s = here()
+    var block = w.null8()
+    unsafe { block = w.HeapAlloc(w.GetProcessHeap(), 0, bytes + 16) }
+    if w.is_null8(block) { return block }
+    w.put64(block, 0, bytes)
+    w.put64(block, 8, w.get64(s, S_NODE))
+    let address = w.address8(block) + 16
+    clear(s, address, bytes)
+    if bytes != 0 {
+        let record = record_of(s, address, true)
+        lock_record(record)
+        let was = swap(record + LOCK, bytes << 1)
+    }
+    return w.pointer8(address)
+}
+export func kon_v2_free(pointer: *u8) {
+    if w.is_null8(pointer) { return }
+    let s = here()
+    let address = w.address8(pointer)
+    let bytes = load(address - 16)
+    // Only what was used has records.
+    var at = address
+    while at < address + bytes {
+        let record = record_of(s, at, false)
+        if record == 0 {
+            at = ((at >> BLOCK_BITS) + 1) << BLOCK_BITS
+            continue
+        }
+        if load(record) | load(record + CELL) | load(record + CELL * 2) | load(record + CELL * 3) != 0 {
+            touch(s, at, 8, WRITE | FREED, 0)
+        }
+        at += 8
+    }
+    let lock = global(G_FREED_LOCK)
+    hold(lock)
+    if load(global(G_FREED)) == 0 { store(global(G_FREED), w.address8(pages(KEPT * 8))) }
+    let count = load(global(G_FREED_AT))
+    let slot = load(global(G_FREED)) + count % KEPT * 8
+    let oldest = load(slot)
+    store(slot, address)
+    store(global(G_FREED_AT), count + 1)
+    let_go(lock)
+    // Large blocks do not wait: they would keep too much.
+    if bytes > 65536 {
+        let kept = cas(slot, address, 0)
+        if kept == address { give_back(s, address) }
+    }
+    if oldest != 0 { give_back(s, oldest) }
+}
+func give_back(s: *u8, address: u64) {
+    clear(s, address, load(address - 16))
+    unsafe { let freed = w.HeapFree(w.GetProcessHeap(), 0, w.pointer8(address - 16)) }
+}
+export func kon_v2_realloc(pointer: *u8, bytes: u64): *u8 {
+    let made = kon_v2_alloc(bytes)
+    if w.is_null8(pointer) || w.is_null8(made) { return made }
+    var had = load(w.address8(pointer) - 16)
+    if had > bytes { had = bytes }
+    w.copy(made, pointer, had)
+    kon_v2_free(pointer)
+    return made
+}
+// The C library's allocator, for C sources.
+export func kon_race_malloc(bytes: u64): *u8 { return kon_v2_alloc(bytes) }
+export func kon_race_free(pointer: *u8) { kon_v2_free(pointer) }
+export func kon_race_realloc(pointer: *u8, bytes: u64): *u8 { return kon_v2_realloc(pointer, bytes) }
+export func kon_race_calloc(count: u64, size: u64): *u8 {
+    if size != 0 && count > LIMIT / size { return w.null8() }
+    let made = kon_v2_alloc(count * size)
+    if !w.is_null8(made) { w.fill(made, count * size, 0) }
+    return made
+}
+
+// ---------- threads and tasks ----------
+
+// A thread to start: its function 0, its argument 8, the node that started it 16, and what that one knew 32.
+func birth(start: u64, argument: *u8): *u8 {
+    let s = here()
+    give_way(s)
+    let birth = w.heap(32 + CLOCK_BYTES)
+    if w.is_null8(birth) { give_up("no memory left for the record of accesses") }
+    w.put64(birth, 0, start)
+    w.put64(birth, 8, w.address8(argument))
+    w.put64(birth, 16, child(w.get64(s, S_NODE), AT_THREAD))
+    tell(s, birth, 32, false)
+    next_epoch(s)
+    return birth
+}
+func born(birth: *u8): u32 {
+    let s = new_state(w.get64(birth, 16))
+    learn(s, S_CLOCK, birth, 32)
+    forget(thread_key(this_id()))
+    let start = w.get64(birth, 0)
+    let argument = w.pointer8(w.get64(birth, 8))
+    w.unheap(birth)
+    var code: u32 = 0
+    unsafe { code = call_start(start, argument) }
+    thread_done()
+    return code
+}
+func this_id(): u32 {
+    unsafe { return w.GetCurrentThreadId() }
+}
+func thread_done() {
+    release(thread_key(this_id()), false)
+    end_state(here())
+}
+export func kon_race__beginthreadex(security: *u8, stack: u32, start: *u8, argument: *u8, flags: u32, id: *u32): u64 {
+    let given = birth(w.address8(start), argument)
+    var handle: u64 = 0
+    unsafe { handle = _beginthreadex(security, stack, born, given, flags, id) }
+    if handle == 0 { w.unheap(given) }
+    return handle
+}
+export func kon_race_CreateThread(security: *u8, stack: u64, start: *u8, argument: *u8, flags: u32, id: *u32): u64 {
+    let given = birth(w.address8(start), argument)
+    var handle: u64 = 0
+    unsafe { handle = CreateThread(security, stack, born, given, flags, id) }
+    if handle == 0 { w.unheap(given) }
+    return handle
+}
+export func kon_race__endthreadex(code: u32) {
+    thread_done()
+    unsafe { _endthreadex(code) }
+}
+export func kon_race_ExitThread(code: u32) {
+    thread_done()
+    unsafe { ExitThread(code) }
+}
+
+func waited_for(handle: u64) {
+    var id: u32 = 0
+    unsafe { id = GetThreadId(handle) }
+    if id != 0 { acquire(thread_key(id)) } else { acquire(handle_key(handle)) }
+}
+export func kon_race_WaitForSingleObject(handle: u64, milliseconds: u32): u32 {
+    return kon_race_WaitForSingleObjectEx(handle, milliseconds, 0)
+}
+export func kon_race_WaitForSingleObjectEx(handle: u64, milliseconds: u32, alertable: i32): u32 {
+    var result: u32 = 0
+    unsafe { result = WaitForSingleObjectEx(handle, milliseconds, alertable) }
+    if result == 0 || result == 128 { waited_for(handle) }
+    return result
+}
+// Which handles of several were ready is not looked at: all count.
+export func kon_race_WaitForMultipleObjects(count: u32, handles: *u8, all: i32, milliseconds: u32): u32 {
+    var result: u32 = 0
+    unsafe { result = WaitForMultipleObjects(count, handles, all, milliseconds) }
+    if result < 192 { for i in 0..(count as u64) { waited_for(w.get64(handles, i * 8)) } }
+    return result
+}
+export func kon_race_SetEvent(event: u64): i32 {
+    release(handle_key(event), true)
+    unsafe { return SetEvent(event) }
+}
+export func kon_race_ReleaseMutex(mutex: u64): i32 {
+    release(handle_key(mutex), true)
+    unsafe { return ReleaseMutex(mutex) }
+}
+export func kon_race_ReleaseSemaphore(semaphore: u64, count: i32, before: *i32): i32 {
+    release(handle_key(semaphore), true)
+    unsafe { return ReleaseSemaphore(semaphore, count, before) }
+}
+export func kon_race_PostQueuedCompletionStatus(port: u64, bytes: u32, key: u64, overlapped: *u8): i32 {
+    release(handle_key(port), true)
+    unsafe { return PostQueuedCompletionStatus(port, bytes, key, overlapped) }
+}
+export func kon_race_GetQueuedCompletionStatus(port: u64, bytes: *u32, key: *u64, overlapped: *u8, milliseconds: u32): i32 {
+    var result: i32 = 0
+    unsafe { result = GetQueuedCompletionStatus(port, bytes, key, overlapped, milliseconds) }
+    if result != 0 { acquire(handle_key(port)) }
+    return result
+}
+
+// ---------- locks ----------
+//
+// A lock held for reading orders the reader after the last writer, not after other readers, so a write under a read lock
+// is found. The readers' knowledge is kept apart, for the next writer.
+
+export func kon_race_AcquireSRWLockExclusive(lock: *u8) {
+    give_way(here())
+    unsafe { w.AcquireSRWLockExclusive(lock) }
+    acquire(w.address8(lock))
+    acquire(readers_key(lock))
+}
+export func kon_race_TryAcquireSRWLockExclusive(lock: *u8): u8 {
+    var taken: u8 = 0
+    unsafe { taken = w.TryAcquireSRWLockExclusive(lock) }
+    if taken != 0 {
+        acquire(w.address8(lock))
+        acquire(readers_key(lock))
+    }
+    return taken
+}
+export func kon_race_ReleaseSRWLockExclusive(lock: *u8) {
+    release(w.address8(lock), false)
+    unsafe { w.ReleaseSRWLockExclusive(lock) }
+}
+export func kon_race_AcquireSRWLockShared(lock: *u8) {
+    give_way(here())
+    unsafe { w.AcquireSRWLockShared(lock) }
+    acquire(w.address8(lock))
+}
+export func kon_race_TryAcquireSRWLockShared(lock: *u8): u8 {
+    var taken: u8 = 0
+    unsafe { taken = w.TryAcquireSRWLockShared(lock) }
+    if taken != 0 { acquire(w.address8(lock)) }
+    return taken
+}
+export func kon_race_ReleaseSRWLockShared(lock: *u8) {
+    release(readers_key(lock), true)
+    unsafe { w.ReleaseSRWLockShared(lock) }
+}
+export func kon_race_EnterCriticalSection(section: *u8) {
+    give_way(here())
+    unsafe { EnterCriticalSection(section) }
+    acquire(w.address8(section))
+}
+export func kon_race_TryEnterCriticalSection(section: *u8): i32 {
+    var taken: i32 = 0
+    unsafe { taken = TryEnterCriticalSection(section) }
+    if taken != 0 { acquire(w.address8(section)) }
+    return taken
+}
+export func kon_race_LeaveCriticalSection(section: *u8) {
+    release(w.address8(section), false)
+    unsafe { LeaveCriticalSection(section) }
+}
+// Waiting lets go of the lock and takes it again. The waking call orders nothing: what it announces is under the lock.
+export func kon_race_SleepConditionVariableSRW(condition: *u8, lock: *u8, milliseconds: u32, flags: u32): i32 {
+    let shared = flags & 1 != 0
+    if shared { release(readers_key(lock), true) } else { release(w.address8(lock), false) }
+    var woken: i32 = 0
+    unsafe { woken = SleepConditionVariableSRW(condition, lock, milliseconds, flags) }
+    var why: u32 = 0
+    unsafe { why = w.GetLastError() }
+    acquire(w.address8(lock))
+    if !shared { acquire(readers_key(lock)) }
+    unsafe { w.SetLastError(why) }
+    return woken
+}
+export func kon_race_SleepConditionVariableCS(condition: *u8, section: *u8, milliseconds: u32): i32 {
+    release(w.address8(section), false)
+    var woken: i32 = 0
+    unsafe { woken = SleepConditionVariableCS(condition, section, milliseconds) }
+    var why: u32 = 0
+    unsafe { why = w.GetLastError() }
+    acquire(w.address8(section))
+    unsafe { w.SetLastError(why) }
+    return woken
+}
+
+// ---------- pieces of work on threads that do many ----------
+//
+// Work: the function 0 (or 0 when it is at 8, with the shared value 16), the node 24, a lock 32, 1 at 40 when the
+// function also takes the element's index, what was known when it was handed out 64, and what its pieces knew at their ends 64 + CLOCK_BYTES.
+const WORK_START: u64 = 64
+const WORK_END: u64 = 2112
+const WORK_SIZE: u64 = 4160
+
+func new_work(plain: u64, shared: u64, value: *u8): *u8 {
+    let work = w.heap(WORK_SIZE)
+    if w.is_null8(work) { give_up("no memory left for the record of accesses") }
+    w.put64(work, 0, plain)
+    w.put64(work, 8, shared)
+    w.put64(work, 16, w.address8(value))
+    w.put64(work, 24, child(w.get64(here(), S_NODE), AT_ELEMENT))
+    return work
+}
+// The thread begins a piece as if it had just been started, knowing only what `work` says. What it was before comes back
+// at the end.
+func begin_piece(s: *u8, work: *u8): *u8 {
+    let kept = w.heap(32 + CLOCK_BYTES)
+    if w.is_null8(kept) { give_up("no memory left for the record of accesses") }
+    w.put64(kept, 0, w.get64(s, S_OWN))
+    w.put64(kept, 8, w.get64(s, S_NODE))
+    w.put64(kept, 16, w.get64(s, S_OVER))
+    let width = load(global(G_WIDTH))
+    for i in 0..width {
+        w.put32(kept, 32 + i * 4, w.get32(s, S_CLOCK + i * 4))
+        w.put32(s, S_CLOCK + i * 4, w.get32(work, WORK_START + i * 4))
+    }
+    w.put64(kept, 24, width)
+    next_epoch(s)
+    w.put64(s, S_OWN, w.get64(s, S_EPOCH))
+    w.put64(s, S_NODE, w.get64(work, 24))
+    w.put64(s, S_OVER, 0)
+    // C functions of the last piece had their variables where this piece's will be.
+    let used = w.get64(s, S_USED)
+    if used < w.get64(s, S_STACK_HIGH) {
+        // The stack pointer, from this thread's registers.
+        let registers = w.heap(1248)
+        let aligned = w.pointer8((w.address8(registers) + 15) & 18446744073709551600)
+        unsafe { RtlCaptureContext(aligned) }
+        let top = w.get64(aligned, 152)
+        w.unheap(registers)
+        if used < top { clear(s, used, top - used) }
+        w.put64(s, S_USED, w.get64(s, S_STACK_HIGH))
+    }
+    return kept
+}
+func end_piece(s: *u8, work: *u8, kept: *u8) {
+    hold(w.address8(work) + 32)
+    tell(s, work, WORK_END, true)
+    let_go(w.address8(work) + 32)
+    next_epoch(s)
+    w.put64(s, S_OWN, w.get64(kept, 0))
+    w.put64(s, S_NODE, w.get64(kept, 8))
+    w.put64(s, S_OVER, w.get64(kept, 16))
+    for i in 0..load(global(G_WIDTH)) {
+        var before: u32 = 0
+        if i < w.get64(kept, 24) { before = w.get32(kept, 32 + i * 4) }
+        w.put32(s, S_CLOCK + i * 4, before)
+    }
+    w.unheap(kept)
+}
+func one_element(element: *u8, at: u64, work: *u8) {
+    let s = here()
+    let kept = begin_piece(s, work)
+    let indexed = w.get64(work, 40) != 0
+    unsafe {
+        if indexed && w.get64(work, 0) != 0 { call_index(w.get64(work, 0), element, at) }
+        else if indexed { call_shared_index(w.get64(work, 8), element, at, w.pointer8(w.get64(work, 16))) }
+        else if w.get64(work, 0) != 0 { call_body(w.get64(work, 0), element) }
+        else { call_shared(w.get64(work, 8), element, w.pointer8(w.get64(work, 16))) }
+    }
+    end_piece(s, work, kept)
+}
+func each(work: *u8, data: *u8, count: u64, stride: u64, workers: u64): i32 {
+    let s = here()
+    tell(s, work, WORK_START, false)
+    next_epoch(s)
+    var done: i32 = 0
+    unsafe { done = kon_v2_parallel_for_shared_index(one_element, data, count, stride, workers, work) }
+    learn(s, S_CLOCK, work, WORK_END)
+    w.unheap(work)
+    return done
+}
+// Every element counts as a thread of its own, so two elements that touch the same memory are found even when the same
+// thread happens to do both.
+export func kon_race_kon_v2_parallel_for(body: *u8, data: *u8, count: u64, stride: u64, workers: u64): i32 {
+    return each(new_work(w.address8(body), 0, w.null8()), data, count, stride, workers)
+}
+export func kon_race_kon_v2_parallel_for_shared(body: *u8, data: *u8, count: u64, stride: u64, workers: u64,
+    shared: *u8): i32 {
+    return each(new_work(0, w.address8(body), shared), data, count, stride, workers)
+}
+export func kon_race_kon_v2_parallel_for_index(body: *u8, data: *u8, count: u64, stride: u64, workers: u64): i32 {
+    let work = new_work(w.address8(body), 0, w.null8())
+    w.put64(work, 40, 1)
+    return each(work, data, count, stride, workers)
+}
+export func kon_race_kon_v2_parallel_for_shared_index(body: *u8, data: *u8, count: u64, stride: u64, workers: u64,
+    shared: *u8): i32 {
+    let work = new_work(0, w.address8(body), shared)
+    w.put64(work, 40, 1)
+    return each(work, data, count, stride, workers)
+}
+
+// The system's thread pool. The work of a handle is in the first cell of its key's record.
+func pool_piece(instance: *u8, work: *u8, handle: *u8) {
+    let s = here()
+    hold(w.address8(work) + 32)
+    let kept = begin_piece(s, work)
+    let_go(w.address8(work) + 32)
+    unsafe { call_work(w.get64(work, 0), instance, w.pointer8(w.get64(work, 16)), handle) }
+    end_piece(s, work, kept)
+}
+export func kon_race_CreateThreadpoolWork(callback: *u8, context: *u8, environment: *u8): u64 {
+    let work = new_work(w.address8(callback), 0, context)
+    var handle: u64 = 0
+    unsafe { handle = CreateThreadpoolWork(pool_piece, work, environment) }
+    if handle != 0 { store(record_of(here(), handle_key(handle), true), w.address8(work)) }
+    return handle
+}
+export func kon_race_SubmitThreadpoolWork(handle: u64) {
+    let s = here()
+    let work = w.pointer8(load(record_of(s, handle_key(handle), true)))
+    hold(w.address8(work) + 32)
+    tell(s, work, WORK_START, true)
+    let_go(w.address8(work) + 32)
+    next_epoch(s)
+    unsafe { SubmitThreadpoolWork(handle) }
+}
+export func kon_race_WaitForThreadpoolWorkCallbacks(handle: u64, cancel: i32) {
+    unsafe { WaitForThreadpoolWorkCallbacks(handle, cancel) }
+    let s = here()
+    let work = w.pointer8(load(record_of(s, handle_key(handle), true)))
+    hold(w.address8(work) + 32)
+    learn(s, S_CLOCK, work, WORK_END)
+    let_go(w.address8(work) + 32)
+}
+
+// ---------- the end of the program ----------
+
+export func kon_race_exit(code: i32) {
+    unsafe { exit(kon_race_finish(code)) }
+}
+export func kon_race__exit(code: i32) {
+    unsafe { _exit(kon_race_finish(code)) }
+}
+export func kon_race_ExitProcess(code: u32) {
+    unsafe { ExitProcess(kon_race_finish(code as i32) as u32) }
+}
+
+// ---------- what clang's instrumentation of C calls ----------
+
+func c_touch(address: *u8, size: u64, kind: u64) {
+    let s = here()
+    let at = w.address8(address)
+    if at < w.get64(s, S_USED) && at >= w.get64(s, S_STACK_LOW) { w.put64(s, S_USED, at) }
+    touch(s, at, size, kind, 0)
+}
+export func __tsan_init() { store(global(G_C_CODE), 1) }
+export func __tsan_func_entry(caller: *u8) { enter(here(), AT_C) }
+export func __tsan_func_exit() { leave(here()) }
+export func __tsan_read1(at: *u8) { c_touch(at, 1, 0) }
+export func __tsan_read2(at: *u8) { c_touch(at, 2, 0) }
+export func __tsan_read4(at: *u8) { c_touch(at, 4, 0) }
+export func __tsan_read8(at: *u8) { c_touch(at, 8, 0) }
+export func __tsan_read16(at: *u8) { c_touch(at, 16, 0) }
+export func __tsan_write1(at: *u8) { c_touch(at, 1, WRITE) }
+export func __tsan_write2(at: *u8) { c_touch(at, 2, WRITE) }
+export func __tsan_write4(at: *u8) { c_touch(at, 4, WRITE) }
+export func __tsan_write8(at: *u8) { c_touch(at, 8, WRITE) }
+export func __tsan_write16(at: *u8) { c_touch(at, 16, WRITE) }
+export func __tsan_unaligned_read2(at: *u8) { c_touch(at, 2, 0) }
+export func __tsan_unaligned_read4(at: *u8) { c_touch(at, 4, 0) }
+export func __tsan_unaligned_read8(at: *u8) { c_touch(at, 8, 0) }
+export func __tsan_unaligned_read16(at: *u8) { c_touch(at, 16, 0) }
+export func __tsan_unaligned_write2(at: *u8) { c_touch(at, 2, WRITE) }
+export func __tsan_unaligned_write4(at: *u8) { c_touch(at, 4, WRITE) }
+export func __tsan_unaligned_write8(at: *u8) { c_touch(at, 8, WRITE) }
+export func __tsan_unaligned_write16(at: *u8) { c_touch(at, 16, WRITE) }
+export func __tsan_vptr_update(at: *u8, value: *u8) { c_touch(at, 8, WRITE) }
+export func __tsan_vptr_read(at: *u8) { c_touch(at, 8, 0) }
+export func __tsan_read_range(at: *u8, size: u64) { c_touch(at, size, 0) }
+export func __tsan_write_range(at: *u8, size: u64) { c_touch(at, size, WRITE) }
+export func __tsan_memcpy(target: *u8, source: *u8, size: u64): *u8 {
+    c_touch(source, size, 0)
+    c_touch(target, size, WRITE)
+    w.copy(target, source, size)
+    return target
+}
+export func __tsan_memmove(target: *u8, source: *u8, size: u64): *u8 {
+    c_touch(source, size, 0)
+    c_touch(target, size, WRITE)
+    if w.address8(target) <= w.address8(source) { w.copy(target, source, size) } else {
+        var i = size
+        while i > 0 {
+            i -= 1
+            w.put8(target, i, w.get8(source, i))
+        }
+    }
+    return target
+}
+export func __tsan_memset(target: *u8, value: i32, size: u64): *u8 {
+    c_touch(target, size, WRITE)
+    w.fill(target, size, (value & 255) as u8)
+    return target
+}
+
+// C's atomics, of 1, 2, 4 and 8 bytes: each is a compare and exchange of the 8 aligned bytes around it. C's orders are
+// 0 relaxed, 1 consume, 2 acquire, 3 release, 4 both, 5 sequential.
+func own_order(order: i32): u64 {
+    if order == 0 { return 0 }
+    if order < 3 { return 1 }
+    if order == 3 { return 2 }
+    return 3
+}
+func bits_of(size: u64): u64 {
+    if size == 8 { return 18446744073709551615 }
+    return ((1 as u64) << (size * 8)) - 1
+}
+const SET: u64 = 0
+const ADD: u64 = 1
+const SUBTRACT: u64 = 2
+const AND: u64 = 3
+const OR: u64 = 4
+const XOR: u64 = 5
+const NAND: u64 = 6
+const COMPARED: u64 = 7
+const KEEP: u64 = 8
+// What was there. With COMPARED, `value` is stored when `expected` was there.
+func c_atomic(pointer: *u8, size: u64, how: u64, value: u64, expected: u64, order: i32): u64 {
+    let s = here()
+    give_way(s)
+    let address = w.address8(pointer)
+    let mask = bits_of(size)
+    let word = address & 18446744073709551608
+    let shift = (address & 7) * 8
+    lock_record(record_of(s, address, true))
+    var was: u64 = 0
+    var changed = false
+    while true {
+        let whole = load(word)
+        was = (whole >> shift) & mask
+        var next = was
+        if how == SET { next = value }
+        else if how == ADD { next = was + value }
+        else if how == SUBTRACT { next = was - value }
+        else if how == AND { next = was & value }
+        else if how == OR { next = was | value }
+        else if how == XOR { next = was ^ value }
+        else if how == NAND { next = (was & value) ^ 18446744073709551615 }
+        else if how == COMPARED && was == expected & mask { next = value }
+        changed = how != KEEP && (how != COMPARED || was == expected & mask)
+        next = next & mask
+        if cas(word, whole, whole & ((mask << shift) ^ 18446744073709551615) | next << shift) == whole { break }
+    }
+    var operation = CHANGE
+    if how == KEEP { operation = LOAD }
+    if how == COMPARED { operation = COMPARE }
+    after_atomic(s, address, size, operation, own_order(order), changed, 0)
+    return was
+}
+func c_store(pointer: *u8, size: u64, value: u64, order: i32) {
+    let s = here()
+    give_way(s)
+    let address = w.address8(pointer)
+    lock_record(record_of(s, address, true))
+    unsafe {
+        if size == 1 { *(pointer) = value as u8 }
+        else if size == 2 { *(pointer as *u16) = value as u16 }
+        else if size == 4 { *(pointer as *u32) = value as u32 }
+        else { let was = swap(address, value) }
+    }
+    after_atomic(s, address, size, STORE, own_order(order), true, 0)
+}
+// 1 when it was exchanged; otherwise what was there goes to `expected`.
+func c_exchange(pointer: *u8, size: u64, expected: *u8, value: u64, order: i32): i32 {
+    var wanted: u64 = 0
+    unsafe {
+        if size == 1 { wanted = *(expected) as u64 }
+        else if size == 2 { wanted = *(expected as *u16) as u64 }
+        else if size == 4 { wanted = *(expected as *u32) as u64 }
+        else { wanted = *(expected as *u64) }
+    }
+    let was = c_atomic(pointer, size, COMPARED, value, wanted, order)
+    if was == wanted { return 1 }
+    unsafe {
+        if size == 1 { *(expected) = was as u8 }
+        else if size == 2 { *(expected as *u16) = was as u16 }
+        else if size == 4 { *(expected as *u32) = was as u32 }
+        else { *(expected as *u64) = was }
+    }
+    return 0
+}
+export func __tsan_atomic_thread_fence(order: i32) { kon_race_fence(own_order(order)) }
+export func __tsan_atomic_signal_fence(order: i32) { }
+export func __tsan_atomic8_load(at: *u8, order: i32): u8 { return c_atomic(at, 1, KEEP, 0, 0, order) as u8 }
+export func __tsan_atomic8_store(at: *u8, value: u8, order: i32) { c_store(at, 1, value as u64, order) }
+export func __tsan_atomic8_exchange(at: *u8, value: u8, order: i32): u8 { return c_atomic(at, 1, SET, value as u64, 0, order) as u8 }
+export func __tsan_atomic8_fetch_add(at: *u8, value: u8, order: i32): u8 { return c_atomic(at, 1, ADD, value as u64, 0, order) as u8 }
+export func __tsan_atomic8_fetch_sub(at: *u8, value: u8, order: i32): u8 { return c_atomic(at, 1, SUBTRACT, value as u64, 0, order) as u8 }
+export func __tsan_atomic8_fetch_and(at: *u8, value: u8, order: i32): u8 { return c_atomic(at, 1, AND, value as u64, 0, order) as u8 }
+export func __tsan_atomic8_fetch_or(at: *u8, value: u8, order: i32): u8 { return c_atomic(at, 1, OR, value as u64, 0, order) as u8 }
+export func __tsan_atomic8_fetch_xor(at: *u8, value: u8, order: i32): u8 { return c_atomic(at, 1, XOR, value as u64, 0, order) as u8 }
+export func __tsan_atomic8_fetch_nand(at: *u8, value: u8, order: i32): u8 { return c_atomic(at, 1, NAND, value as u64, 0, order) as u8 }
+export func __tsan_atomic8_compare_exchange_val(at: *u8, expected: u8, value: u8, order: i32, failed: i32): u8 {
+    return c_atomic(at, 1, COMPARED, value as u64, expected as u64, order) as u8
+}
+export func __tsan_atomic8_compare_exchange_strong(at: *u8, expected: *u8, value: u8, order: i32, failed: i32): i32 {
+    return c_exchange(at, 1, expected, value as u64, order)
+}
+export func __tsan_atomic8_compare_exchange_weak(at: *u8, expected: *u8, value: u8, order: i32, failed: i32): i32 {
+    return c_exchange(at, 1, expected, value as u64, order)
+}
+export func __tsan_atomic16_load(at: *u8, order: i32): u16 { return c_atomic(at, 2, KEEP, 0, 0, order) as u16 }
+export func __tsan_atomic16_store(at: *u8, value: u16, order: i32) { c_store(at, 2, value as u64, order) }
+export func __tsan_atomic16_exchange(at: *u8, value: u16, order: i32): u16 { return c_atomic(at, 2, SET, value as u64, 0, order) as u16 }
+export func __tsan_atomic16_fetch_add(at: *u8, value: u16, order: i32): u16 { return c_atomic(at, 2, ADD, value as u64, 0, order) as u16 }
+export func __tsan_atomic16_fetch_sub(at: *u8, value: u16, order: i32): u16 { return c_atomic(at, 2, SUBTRACT, value as u64, 0, order) as u16 }
+export func __tsan_atomic16_fetch_and(at: *u8, value: u16, order: i32): u16 { return c_atomic(at, 2, AND, value as u64, 0, order) as u16 }
+export func __tsan_atomic16_fetch_or(at: *u8, value: u16, order: i32): u16 { return c_atomic(at, 2, OR, value as u64, 0, order) as u16 }
+export func __tsan_atomic16_fetch_xor(at: *u8, value: u16, order: i32): u16 { return c_atomic(at, 2, XOR, value as u64, 0, order) as u16 }
+export func __tsan_atomic16_fetch_nand(at: *u8, value: u16, order: i32): u16 { return c_atomic(at, 2, NAND, value as u64, 0, order) as u16 }
+export func __tsan_atomic16_compare_exchange_val(at: *u8, expected: u16, value: u16, order: i32, failed: i32): u16 {
+    return c_atomic(at, 2, COMPARED, value as u64, expected as u64, order) as u16
+}
+export func __tsan_atomic16_compare_exchange_strong(at: *u8, expected: *u8, value: u16, order: i32, failed: i32): i32 {
+    return c_exchange(at, 2, expected, value as u64, order)
+}
+export func __tsan_atomic16_compare_exchange_weak(at: *u8, expected: *u8, value: u16, order: i32, failed: i32): i32 {
+    return c_exchange(at, 2, expected, value as u64, order)
+}
+export func __tsan_atomic32_load(at: *u8, order: i32): u32 { return c_atomic(at, 4, KEEP, 0, 0, order) as u32 }
+export func __tsan_atomic32_store(at: *u8, value: u32, order: i32) { c_store(at, 4, value as u64, order) }
+export func __tsan_atomic32_exchange(at: *u8, value: u32, order: i32): u32 { return c_atomic(at, 4, SET, value as u64, 0, order) as u32 }
+export func __tsan_atomic32_fetch_add(at: *u8, value: u32, order: i32): u32 { return c_atomic(at, 4, ADD, value as u64, 0, order) as u32 }
+export func __tsan_atomic32_fetch_sub(at: *u8, value: u32, order: i32): u32 { return c_atomic(at, 4, SUBTRACT, value as u64, 0, order) as u32 }
+export func __tsan_atomic32_fetch_and(at: *u8, value: u32, order: i32): u32 { return c_atomic(at, 4, AND, value as u64, 0, order) as u32 }
+export func __tsan_atomic32_fetch_or(at: *u8, value: u32, order: i32): u32 { return c_atomic(at, 4, OR, value as u64, 0, order) as u32 }
+export func __tsan_atomic32_fetch_xor(at: *u8, value: u32, order: i32): u32 { return c_atomic(at, 4, XOR, value as u64, 0, order) as u32 }
+export func __tsan_atomic32_fetch_nand(at: *u8, value: u32, order: i32): u32 { return c_atomic(at, 4, NAND, value as u64, 0, order) as u32 }
+export func __tsan_atomic32_compare_exchange_val(at: *u8, expected: u32, value: u32, order: i32, failed: i32): u32 {
+    return c_atomic(at, 4, COMPARED, value as u64, expected as u64, order) as u32
+}
+export func __tsan_atomic32_compare_exchange_strong(at: *u8, expected: *u8, value: u32, order: i32, failed: i32): i32 {
+    return c_exchange(at, 4, expected, value as u64, order)
+}
+export func __tsan_atomic32_compare_exchange_weak(at: *u8, expected: *u8, value: u32, order: i32, failed: i32): i32 {
+    return c_exchange(at, 4, expected, value as u64, order)
+}
+export func __tsan_atomic64_load(at: *u8, order: i32): u64 { return c_atomic(at, 8, KEEP, 0, 0, order) }
+export func __tsan_atomic64_store(at: *u8, value: u64, order: i32) { c_store(at, 8, value, order) }
+export func __tsan_atomic64_exchange(at: *u8, value: u64, order: i32): u64 { return c_atomic(at, 8, SET, value, 0, order) }
+export func __tsan_atomic64_fetch_add(at: *u8, value: u64, order: i32): u64 { return c_atomic(at, 8, ADD, value, 0, order) }
+export func __tsan_atomic64_fetch_sub(at: *u8, value: u64, order: i32): u64 { return c_atomic(at, 8, SUBTRACT, value, 0, order) }
+export func __tsan_atomic64_fetch_and(at: *u8, value: u64, order: i32): u64 { return c_atomic(at, 8, AND, value, 0, order) }
+export func __tsan_atomic64_fetch_or(at: *u8, value: u64, order: i32): u64 { return c_atomic(at, 8, OR, value, 0, order) }
+export func __tsan_atomic64_fetch_xor(at: *u8, value: u64, order: i32): u64 { return c_atomic(at, 8, XOR, value, 0, order) }
+export func __tsan_atomic64_fetch_nand(at: *u8, value: u64, order: i32): u64 { return c_atomic(at, 8, NAND, value, 0, order) }
+export func __tsan_atomic64_compare_exchange_val(at: *u8, expected: u64, value: u64, order: i32, failed: i32): u64 {
+    return c_atomic(at, 8, COMPARED, value, expected, order)
+}
+export func __tsan_atomic64_compare_exchange_strong(at: *u8, expected: *u8, value: u64, order: i32, failed: i32): i32 {
+    return c_exchange(at, 8, expected, value, order)
+}
+export func __tsan_atomic64_compare_exchange_weak(at: *u8, expected: *u8, value: u64, order: i32, failed: i32): i32 {
+    return c_exchange(at, 8, expected, value, order)
+}

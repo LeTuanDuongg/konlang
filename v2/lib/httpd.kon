@@ -1,0 +1,703 @@
+// A web server in one thread: HTTP/1.1, HTTP/2 and HTTP/3 on one port over net.kon, requests read by http.kon, h2.kon and h3.kon. It keeps a connection open for the next request, takes requests one after the other from a connection that sends
+// several at once, and drops one that is too slow or too large. `open` is without TLS, for this machine alone or behind a proxy that adds it; `openSafe` speaks TLS 1.3 (tls13.kon), and HTTP/3 to those
+// who come by UDP; a browser learns from the first answer that it may.
+//
+//     var site = httpd.open("127.0.0.1", 8080).unwrap()
+//     while true {
+//         for ask in httpd.poll(edit site, 100) {
+//             let answer = if ask.request.target == "/" { httpd.words(200, "hello") } else { httpd.file(view folder, view ask.request.target) }
+//             httpd.reply(edit site, ask.client, take answer)
+//         }
+//     }
+import "crypto.kon" as crypto
+import "folder.kon" as folders
+import "h2.kon" as h2
+import "h3.kon" as h3
+import "http.kon" as http
+import "net.kon" as net
+import "quic.kon" as quic
+import "sys.kon" as sys
+import "text.kon" as text
+import "tls13.kon" as tls13
+
+/// What a request may take; change them before the first `poll`.
+pub struct Limits derive(Copy) {
+    /// Bytes of the request line and headers.
+    pub head: u64
+    /// Bytes of the body.
+    pub body: u64
+    pub clients: u64
+    /// Milliseconds a connection may be quiet, and a request may take to arrive.
+    pub idle: i64
+}
+pub func limits(): Limits { return Limits { head: 16384, body: 1048576, clients: 256, idle: 30000 } }
+
+/// A request that is all here, and whose answer is awaited.
+pub struct Ask {
+    /// Whom the answer goes to: a connection, and in HTTP/2 and HTTP/3 the stream of it.
+    pub client: u64
+    pub request: http.HttpRequest
+}
+
+struct Client {
+    id: u64
+    stream: net.TcpStream
+    inbox: List<u8>
+    outbox: List<u8>
+    sent: u64
+    /// When it last sent or took something, and when the request now arriving began; 0 when none is.
+    last: i64
+    begun: i64
+    /// A request of its was given out and not yet answered.
+    asked: bool
+    /// Whether it is closed once the answer has gone, and whether only the head of the answer is wanted.
+    closing: bool
+    headOnly: bool
+    gone: bool
+    /// The connection when it speaks HTTP/2, none or one, and its streams that await an answer.
+    second: List<h2.Conn>
+    /// The connection when it is safe, none or one.
+    safe: List<tls13.Conn>
+    open: List<u64>
+}
+
+/// A client over HTTP/3, and where it is.
+struct Quick {
+    id: u64
+    conn: h3.Conn
+    address: String
+    port: u16
+    since: i64
+}
+
+pub struct Site {
+    listener: net.TcpListener
+    clients: List<Client>
+    nextId: u64
+    pub limits: Limits
+    /// Who the server is, when it is safe, and the chance its connections begin with.
+    who: List<tls13.Identity>
+    chance: List<u8>
+    /// Where datagrams come in, none or one, and those who speak over them.
+    door: List<net.UdpSocket>
+    quicks: List<Quick>
+}
+
+/// Listens on `address`: 127.0.0.1 for this machine only, 0.0.0.0 for all. Port 0 lets the system pick one.
+pub func open(address: view str, port: u16): Option<Site> {
+    var listener = net.listen(address, port) ?: return none
+    if !listener.setNonBlocking(true) { return none }
+    return some(Site {
+            listener: take listener,
+            clients: list[],
+            nextId: 1,
+            limits: limits(),
+            who: list[],
+            chance: list[],
+            door: list[],
+            quicks: list[]
+    })
+}
+
+/// The same over TLS 1.3, with HTTP/2 and HTTP/3 for who knows them, as browsers do. `chance` is 32 bytes nobody can guess, drawn anew each time the program begins, as from v2/crypto/random.kon. None when it is
+/// shorter, or the server cannot listen.
+pub func openSafe(address: view str, port: u16, who: tls13.Identity, chance: view List<u8>): Option<Site> {
+    if chance.length < 32 { return none }
+    var site = open(address, port) ?: return none
+    site.who.add(take who)
+    // The time as well, should the same chance ever come twice.
+    var seed = text.toBytes("{sys.unixMillis()} {sys.monotonicMillis()} ")
+    seed.addAll(chance.slice(0, chance.length))
+    site.chance = crypto.sha256(view seed)
+    // Without the datagrams the server is as good, only without HTTP/3.
+    let here = whichPort(view site)
+    match net.bindUdp(address, here) {
+        some(found) => {
+            var door = take found
+            if door.setNonBlocking(true) { site.door.add(take door) }
+        }
+        none => { }
+    }
+    return some(take site)
+}
+
+func safely(s: view Site): List<tls13.Conn> {
+    if s.who.length == 0 { return list[] }
+    let protocols: List<String> = list[String("h2"), String("http/1.1")]
+    let mine = crypto.hmacSha256(view s.chance, text.toBytes("{s.nextId}"))
+    return list[tls13.server(view s.who[0], view protocols, view mine)]
+}
+
+/// The port it listens on.
+pub func port(s: view Site): u16 { return whichPort(s) }
+func whichPort(s: view Site): u16 {
+    let at = s.listener.localAddress() ?: return 0
+    return at.port
+}
+
+pub func clientCount(s: view Site): u64 { return s.clients.length + s.quicks.length }
+
+/// Does what can be done now, waiting up to `millis` for something to happen, and gives the requests that are all here. Each must be answered with `reply`; until then nothing more is read from
+/// its connection. What is wrong in a request is answered here: 400, 413, 431, 408.
+pub func poll(s: edit Site, millis: i32): List<Ask> {
+    var asks: List<Ask> = list[]
+    // Requests that came in one piece with the last are here already.
+    for at in 0..s.clients.length { take_(edit s.clients[at], s.limits, edit asks) }
+    var w = net.watch()
+    w.listener(view s.listener)
+    for c in s.clients { w.stream(view c.stream, c.sent < c.outbox.length) }
+    for door in s.door { w.datagrams(view door) }
+    var wait = if asks.length > 0 { 0 } else { millis }
+    if s.quicks.length > 0 && wait != 0 {
+        // What was lost must be sent again in time.
+        let begun = sys.monotonicMillis()
+        for q in s.quicks {
+            let left = h3.due(view q.conn) - begun
+            if left < 0 { wait = 0 } else if wait < 0 || left < wait as i64 { wait = left as i32 }
+        }
+    }
+    w.wait(wait)
+    var ready: List<i32> = list[]
+    for i in 0..s.clients.length + 1 { ready.add(w.ready(i as i32)) }
+    let now = sys.monotonicMillis()
+    if s.door.length > 0 { datagrams(s, now, edit asks) }
+    for at in 0..s.clients.length {
+        let r = ready[at + 1]
+        if (r & 5) != 0 && !s.clients[at].asked && !s.clients[at].closing { fill(edit s.clients[at], s.limits, now) }
+        take_(edit s.clients[at], s.limits, edit asks)
+        flush(edit s.clients[at], now)
+        let quiet = now - s.clients[at].last
+        if !s.clients[at].asked && s.clients[at].open.length == 0 && s.limits.idle > 0 {
+            if s.clients[at].begun != 0 && now - s.clients[at].begun > s.limits.idle && !s.clients[at].closing {
+                refuse(edit s.clients[at], 408, "the request did not arrive in time")
+                flush(edit s.clients[at], now)
+            } else if quiet > s.limits.idle { s.clients[at].gone = true }
+        }
+    }
+    var at = s.clients.length
+    while at > 0 {
+        at -= 1
+        let done = s.clients[at].closing && !s.clients[at].asked && s.clients[at].sent >= s.clients[at].outbox.length
+        if s.clients[at].gone || done {
+            var one = s.clients.remove(at)
+            let closed = one.stream.close()
+        }
+    }
+    if (ready[0] & 1) != 0 {
+        while s.clients.length < s.limits.clients {
+            var stream = s.listener.accept() ?: break
+            if !stream.setNonBlocking(true) { continue }
+            s.clients.add(
+                Client {
+                    id: s.nextId,
+                    stream: take stream,
+                    inbox: list[],
+                    outbox: list[],
+                    sent: 0,
+                    last: now,
+                    begun: 0,
+                    asked: false,
+                    closing: false,
+                    headOnly: false,
+                    gone: false,
+                    second: list[],
+                    safe: safely(
+                        view s
+                    ),
+                    open: list[]
+                }
+            )
+            s.nextId += 1
+        }
+    }
+    return take asks
+}
+
+/// Takes the datagrams that came, and sends those that are due.
+func datagrams(s: edit Site, now: i64, asks: edit List<Ask>) {
+    var turns = 0
+    while turns < 1000 {
+        turns += 1
+        let d = s.door[0].receive() ?: break
+        let to = quic.sentTo(view d.bytes) ?: continue
+        var at = s.quicks.length
+        for i, q in s.quicks { if h3.takes(view q.conn, view to) { at = i } }
+        if at == s.quicks.length {
+            if some(words) = quic.otherVersion(view d.bytes) {
+                let from = d.senderAddress()
+                let sent = s.door[0].sendTo(view words, from.sliceBytes(0, from.byteLength), d.senderPort())
+                continue
+            }
+            if !quic.begins(view d.bytes) || s.quicks.length >= s.limits.clients { continue }
+            var limits = h2.limits()
+            limits.head = s.limits.head
+            limits.body = s.limits.body
+            if limits.held < s.limits.body { limits.held = s.limits.body }
+            var way = quic.limits()
+            if s.limits.idle > 0 { way.idle = s.limits.idle }
+            let mine = crypto.hmacSha256(view s.chance, text.toBytes("quic {s.nextId}"))
+            s.quicks.add(
+                Quick {
+                    id: s.nextId,
+                    conn: h3.server(view s.who[0], view mine, limits, way, view to, now),
+                    address: d.senderAddress(),
+                    port: d.senderPort(),
+                    since: now
+                }
+            )
+            s.nextId += 1
+        }
+        // One who comes from another place in the middle is not followed.
+        if s.quicks[at].address != d.senderAddress() || s.quicks[at].port != d.senderPort() { continue }
+        let id = s.quicks[at].id
+        var events = h3.receive(edit s.quicks[at].conn, view d.bytes, now)
+        while events.length > 0 {
+            var event = events.remove(0)
+            // A stream of nought is one too, so it is told one higher.
+            if event.kind == h2.MESSAGE { asks.add(Ask { client: id | ((event.stream as u64 + 1) << 32), request: take event.request }) }
+        }
+    }
+    var at = s.quicks.length
+    while at > 0 {
+        at -= 1
+        push(s, at, now)
+        // One who does not come to an end with the greeting holds a place for nothing.
+        let slow = !h3.ready(view s.quicks[at].conn) && now - s.quicks[at].since > 10000
+        if h3.over(view s.quicks[at].conn, now) || slow { let gone = s.quicks.remove(at) }
+    }
+}
+func push(s: edit Site, at: u64, now: i64) {
+    for d in h3.output(edit s.quicks[at].conn, now) {
+        let sent = s.door[0].sendTo(view d, s.quicks[at].address.sliceBytes(0, s.quicks[at].address.byteLength), s.quicks[at].port)
+    }
+}
+
+func fill(c: edit Client, limits: Limits, now: i64) {
+    var turns = 0
+    // What is read at once is bounded, so that one who sends without end does not hold up the others.
+    while turns < 16 && c.inbox.length <= limits.head + limits.body {
+        turns += 1
+        var raw: List<u8> = list[]
+        let got = if c.safe.length > 0 { c.stream.read(edit raw) } else { c.stream.read(edit c.inbox) }
+        if got == -2 { return }
+        if got <= 0 {
+            c.gone = true
+            return
+        }
+        c.last = now
+        if c.begun == 0 { c.begun = now }
+        if c.safe.length == 0 { continue }
+        tls13.receive(edit c.safe[0], view raw)
+        let words = tls13.input(edit c.safe[0])
+        c.inbox.addAll(words.slice(0, words.length))
+        drain(c)
+        // Greeted, and nothing asked yet: the time of a request has not begun.
+        if tls13.ready(view c.safe[0]) && c.inbox.length == 0 && !tls13.waiting(view c.safe[0]) { c.begun = 0 }
+        if tls13.ended(view c.safe[0]) || tls13.over(view c.safe[0]) {
+            if !c.asked && c.open.length == 0 { c.closing = true }
+            return
+        }
+    }
+}
+
+/// What TLS has to send goes out.
+func drain(c: edit Client) {
+    let out = tls13.output(edit c.safe[0])
+    c.outbox.addAll(out.slice(0, out.length))
+}
+/// Words for the client, through TLS when it is safe; with `last` nothing follows them.
+func utter(c: edit Client, bytes: view List<u8>, last: bool) {
+    if c.safe.length == 0 {
+        c.outbox.addAll(bytes.slice(0, bytes.length))
+        return
+    }
+    let went = tls13.send(edit c.safe[0], bytes)
+    if last { tls13.close(edit c.safe[0]) }
+    drain(c)
+}
+
+/// How many bytes the first request of `raw` takes, when it is all there: none while more is to come. Err with the status to refuse it with.
+func wholeLength(raw: view List<u8>, limits: Limits): Result<Option<u64>, u16> {
+    var head: u64 = 0
+    var i: u64 = 0
+    while i + 3 < raw.length {
+        if raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 {
+            head = i + 4
+            break
+        }
+        i += 1
+    }
+    if head == 0 { return if raw.length > limits.head { err(431 as u16) } else { ok(none) } }
+    if head > limits.head { return err(431) }
+    var length: u64 = 0
+    var chunked = false
+    var at: u64 = 0
+    while at + 2 < head {
+        var end = at
+        while !(raw[end] == 13 && raw[end + 1] == 10) { end += 1 }
+        if named(raw, at, end, "content-length:") {
+            var j = at + 15
+            while j < end && (raw[j] == 32 || raw[j] == 9) { j += 1 }
+            var digits: u64 = 0
+            length = 0
+            while j < end && 48 <= raw[j] <= 57 {
+                length = length * 10 + (raw[j] - 48) as u64
+                if length > limits.body { return err(413) }
+                digits += 1
+                j += 1
+            }
+            if digits == 0 { return err(400) }
+        }
+        if named(raw, at, end, "transfer-encoding:") { chunked = true }
+        at = end + 2
+    }
+    if !chunked { return ok(if raw.length >= head + length { some(head + length) } else { none }) }
+    // Pieces, each with its size in front, to the one of size 0.
+    var from = head
+    var whole: u64 = 0
+    while true {
+        var size: u64 = 0
+        var j = from
+        while j < raw.length && raw[j] != 13 {
+            let b = raw[j]
+            let digit: u64 = if 48 <= b <= 57 { (b - 48) as u64 } else if 97 <= b <= 102 { (b - 87) as u64 } else if 65 <= b <= 70 {
+                (b - 55) as u64
+            } else {
+                16
+            }
+            if digit == 16 { return err(400) }
+            size = size * 16 + digit
+            if size > limits.body { return err(413) }
+            j += 1
+        }
+        if j + 1 >= raw.length { return ok(none) }
+        if j == from || raw[j + 1] != 10 { return err(400) }
+        whole += size
+        if whole > limits.body { return err(413) }
+        let next = j + 2 + size + 2
+        if next > raw.length { return ok(none) }
+        if raw[next - 2] != 13 || raw[next - 1] != 10 { return err(400) }
+        if size == 0 { return ok(some(next)) }
+        from = next
+    }
+    return ok(none)
+}
+
+/// Whether the line from `at` to `end` begins with `name`, which is in small letters; big letters in the line count as small.
+func named(raw: view List<u8>, at: u64, end: u64, name: view str): bool {
+    if end - at < name.byteLength { return false }
+    for i in 0..name.byteLength {
+        var b = raw[at + i]
+        if 65 <= b <= 90 { b += 32 }
+        if b != name.byte(i) { return false }
+    }
+    return true
+}
+
+/// Gives out the next request of a client that awaits no answer.
+func take_(c: edit Client, limits: Limits, asks: edit List<Ask>) {
+    if c.asked || c.closing || c.gone || c.inbox.length == 0 { return }
+    if c.second.length > 0 || (c.inbox.length >= 4 && c.inbox[0] == 80 && c.inbox[1] == 82 && c.inbox[2] == 73 && c.inbox[3] == 32) {
+        streams(edit c, limits, edit asks)
+        return
+    }
+    match wholeLength(view c.inbox, limits) {
+        err(status) => {
+            refuse(edit c, status, if status == 431 { "the headers are too long" } else if status == 413 { "the body is too long" } else {
+                    "the request is not understood"
+            })
+        }
+        ok(found) => {
+            let size = found ?: return
+            var one: List<u8> = list[]
+            one.addAll(c.inbox.slice(0, size))
+            var rest: List<u8> = list[]
+            rest.addAll(c.inbox.slice(size, c.inbox.length))
+            c.inbox = take rest
+            c.begun = if c.inbox.length > 0 { c.last } else { 0 }
+            let parsed = http.parseRequest(view one, limits.body)
+            match take parsed {
+                err(why) => { refuse(edit c, 400, "the request is not understood") }
+                ok(request) => {
+                    // Before 1.1 a connection closed unless both said otherwise; here it simply closes.
+                    let old = one.length > 0 && isOld(view one)
+                    let wants = request.getHeader("connection")
+                    c.closing = old || match wants {
+                        some(v) => { named(text.toBytes(view v), 0, v.byteLength, "close") }
+                        none => { false }
+                    }
+                    c.headOnly = request.method == "HEAD"
+                    c.asked = true
+                    asks.add(Ask { client: c.id, request: take request })
+                }
+            }
+        }
+    }
+}
+
+/// The same for a connection that began with the words of HTTP/2: many requests may await their answers at once.
+func streams(c: edit Client, limits: Limits, asks: edit List<Ask>) {
+    if c.second.length == 0 {
+        var second = h2.limits()
+        second.head = limits.head
+        second.body = limits.body
+        c.second.add(h2.server(second))
+    }
+    c.begun = 0
+    var events = h2.receive(edit c.second[0], view c.inbox)
+    c.inbox.clear()
+    while events.length > 0 {
+        var event = events.remove(0)
+        let stream = event.stream as u64
+        if event.kind == h2.MESSAGE {
+            c.open.add(stream)
+            asks.add(Ask { client: stream << 32 | c.id, request: take event.request })
+        } else if event.kind == h2.RESET { forget(c, stream) }
+    }
+    collect(c)
+}
+
+func forget(c: edit Client, stream: u64): bool {
+    for i in 0..c.open.length {
+        if c.open[i] == stream {
+            let gone = c.open.remove(i)
+            return true
+        }
+    }
+    return false
+}
+
+/// What the HTTP/2 side has to send joins what goes out.
+func collect(c: edit Client) {
+    let out = h2.output(edit c.second[0])
+    let last = h2.ended(view c.second[0])
+    utter(c, view out, last)
+    if last {
+        c.closing = true
+        c.open.clear()
+    }
+}
+
+/// Whether the request line ends in HTTP/1.0.
+func isOld(raw: view List<u8>): bool {
+    var end: u64 = 0
+    while end + 1 < raw.length && raw[end] != 13 { end += 1 }
+    return end > 0 && raw[end - 1] == 48
+}
+
+func refuse(c: edit Client, status: u16, why: view str) {
+    c.closing = true
+    c.begun = 0
+    c.inbox.clear()
+    let answer = words(status, why)
+    queue(edit c, view answer)
+}
+
+func queue(c: edit Client, answer: view http.HttpResponse) {
+    var whole = http.HttpResponse { status: answer.status, reason: answer.reason.clone(), headers: list[], body: answer.body.clone() }
+    for h in answer.headers { whole.headers.add(http.HttpHeader { name: h.name.clone(), value: h.value.clone() }) }
+    if c.closing { whole.headers.add(http.HttpHeader { name: String("Connection"), value: String("close") }) }
+    // Content-Length is added by the writer; for HEAD it is told, and the body is left off.
+    match http.formatResponse(view whole) {
+        ok(bytes) => {
+            let keep = if c.headOnly { bytes.length - answer.body.length } else { bytes.length }
+            var some_: List<u8> = list[]
+            some_.addAll(bytes.slice(0, keep))
+            let last = c.closing
+            utter(c, view some_, last)
+        }
+        err(why) => { c.gone = true }
+    }
+}
+
+/// Answers the request of `client`. False when it is gone, or none of its awaits an answer. The server adds Content-Length and, when the connection ends with it, Connection: close.
+pub func reply(s: edit Site, client: u64, answer: http.HttpResponse): bool {
+    let stream = client >> 32
+    for at in 0..s.quicks.length {
+        if stream == 0 || s.quicks[at].id != client & 4294967295 { continue }
+        let went = h3.respond(edit s.quicks[at].conn, (stream - 1) as u32, view answer)
+        push(s, at, sys.monotonicMillis())
+        return went
+    }
+    // Who came by TLS is told that HTTP/3 is spoken here.
+    var told = take answer
+    if s.door.length > 0 { told.headers.add(http.HttpHeader { name: String("Alt-Svc"), value: "h3=\":{port(view s)}\"; ma=86400" }) }
+    for at in 0..s.clients.length {
+        if stream != 0 && s.clients[at].id == client & 4294967295 {
+            if !forget(edit s.clients[at], stream) || s.clients[at].closing { return false }
+            let went = h2.respond(edit s.clients[at].second[0], stream as u32, view told)
+            collect(edit s.clients[at])
+            let now = sys.monotonicMillis()
+            s.clients[at].last = now
+            flush(edit s.clients[at], now)
+            return went
+        }
+        if s.clients[at].id != client || !s.clients[at].asked { continue }
+        queue(edit s.clients[at], view told)
+        s.clients[at].asked = false
+        s.clients[at].headOnly = false
+        let now = sys.monotonicMillis()
+        s.clients[at].last = now
+        if s.clients[at].begun != 0 { s.clients[at].begun = now }
+        flush(edit s.clients[at], now)
+        return true
+    }
+    return false
+}
+
+func flush(c: edit Client, now: i64) {
+    while !c.gone && c.sent < c.outbox.length {
+        let went = c.stream.writeSome(c.outbox.slice(c.sent, c.outbox.length))
+        if went == -2 { return }
+        if went <= 0 {
+            c.gone = true
+            return
+        }
+        c.sent += went as u64
+        c.last = now
+    }
+    if c.sent > 0 && c.sent >= c.outbox.length {
+        c.outbox.clear()
+        c.sent = 0
+    }
+}
+
+pub func close(s: edit Site) {
+    while some(found) = s.clients.pop() {
+        var one = take found
+        let closed = one.stream.close()
+    }
+    let now = sys.monotonicMillis()
+    for at in 0..s.quicks.length {
+        h3.close(edit s.quicks[at].conn)
+        push(s, at, now)
+    }
+    s.quicks.clear()
+    while some(door) = s.door.pop() {
+        var one = take door
+        let shut = one.close()
+    }
+    let closed = s.listener.close()
+}
+
+// ---------- answers ----------
+
+func reasonOf(status: u16): String {
+    return String(match status {
+            200 => { "OK" }
+            201 => { "Created" }
+            204 => { "No Content" }
+            301 => { "Moved Permanently" }
+            302 => { "Found" }
+            304 => { "Not Modified" }
+            400 => { "Bad Request" }
+            403 => { "Forbidden" }
+            404 => { "Not Found" }
+            405 => { "Method Not Allowed" }
+            408 => { "Request Timeout" }
+            413 => { "Content Too Large" }
+            431 => { "Request Header Fields Too Large" }
+            500 => { "Internal Server Error" }
+            _ => { "" }
+    })
+}
+
+/// An answer of `kind` (a Content-Type) with `body`.
+pub func answer(status: u16, kind: view str, body: List<u8>): http.HttpResponse {
+    var headers: List<http.HttpHeader> = list[]
+    headers.add(http.HttpHeader { name: String("Content-Type"), value: String(kind) })
+    headers.add(http.HttpHeader { name: String("X-Content-Type-Options"), value: String("nosniff") })
+    return http.HttpResponse { status: status, reason: reasonOf(status), headers: take headers, body: take body }
+}
+/// Plain words.
+pub func words(status: u16, body: view str): http.HttpResponse {
+    let owned = String(body)
+    return answer(status, "text/plain; charset=utf-8", text.toBytes(view owned))
+}
+/// A page.
+pub func page(status: u16, body: view str): http.HttpResponse {
+    let owned = String(body)
+    return answer(status, "text/html; charset=utf-8", text.toBytes(view owned))
+}
+
+// ---------- files ----------
+
+/// The kind a file is by the ending of its name.
+pub func kindOf(path: view String): String {
+    var dot: u64 = path.byteLength
+    for i in 0..path.byteLength {
+        let b = path.byte(i)
+        if b == 46 { dot = i }
+        if b == 47 { dot = path.byteLength }
+    }
+    var ending: List<u8> = list[]
+    if dot < path.byteLength {
+        for i in dot + 1..path.byteLength {
+            var b = path.byte(i)
+            if 65 <= b <= 90 { b += 32 }
+            ending.add(b)
+        }
+    }
+    let e = text.fromBytes(view ending) ?: String("")
+    return String(if e == "html" || e == "htm" { "text/html; charset=utf-8" }
+        else if e == "css" { "text/css; charset=utf-8" }
+        else if e == "js" || e == "mjs" { "text/javascript; charset=utf-8" }
+        else if e == "json" { "application/json" }
+        else if e == "webmanifest" { "application/manifest+json" }
+        else if e == "txt" || e == "md" { "text/plain; charset=utf-8" }
+        else if e == "svg" { "image/svg+xml" }
+        else if e == "png" { "image/png" }
+        else if e == "jpg" || e == "jpeg" { "image/jpeg" }
+        else if e == "gif" { "image/gif" }
+        else if e == "webp" { "image/webp" }
+        else if e == "ico" { "image/x-icon" }
+        else if e == "wasm" { "application/wasm" }
+        else if e == "wav" { "audio/wav" }
+        else if e == "ogg" { "audio/ogg" }
+        else if e == "mp4" { "video/mp4" }
+        else if e == "pdf" { "application/pdf" }
+        else { "application/octet-stream" })
+}
+
+func hex(b: u8): u8 { return if 48 <= b <= 57 { b - 48 } else if 97 <= b <= 102 { b - 87 } else if 65 <= b <= 70 { b - 55 } else { 16 } }
+
+/// The file within the folder that the target of a request asks for, as a path from the folder: the query cut off, %XX read, `index.html` for a folder asked with a slash at its end. None when
+/// the target could name anything outside the folder.
+pub func within(target: view String): Option<String> {
+    if target.byteLength == 0 || target.byte(0) != 47 { return none }
+    var path: List<u8> = list[]
+    var i: u64 = 1
+    while i < target.byteLength {
+        var b = target.byte(i)
+        if b == 63 || b == 35 { break }
+        if b == 37 {
+            if i + 2 >= target.byteLength { return none }
+            let high = hex(target.byte(i + 1))
+            let low = hex(target.byte(i + 2))
+            if high == 16 || low == 16 { return none }
+            b = high * 16 + low
+            i += 2
+            // A slash that was written as %2F is part of a name, which no file has.
+            if b == 47 { return none }
+        }
+        path.add(b)
+        i += 1
+    }
+    var name = text.fromBytes(view path) ?: return none
+    if path.length == 0 || path[path.length - 1] == 47 { name.append("index.html") }
+    return if folders.leadsInside(name) { some(take name) } else { none }
+}
+
+/// The file of `folder` that the target of a request names, as an answer: 403 for a target that reaches out of the folder, 404 for no such file.
+pub func file(folder: view String, target: view String): http.HttpResponse {
+    let inside = within(target) ?: return words(403, "not allowed")
+    let full = "{folder}/{inside}"
+    var data: List<u8> = list[]
+    let name = text.toBytes(view full)
+    if !sys.readFileAt(view name, edit data) { return words(404, "not found") }
+    let kind = kindOf(view inside)
+    var made = words(200, "")
+    made.headers[0].value = take kind
+    made.body = take data
+    return take made
+}

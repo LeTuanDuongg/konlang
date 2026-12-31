@@ -1,0 +1,747 @@
+// The KonEngine live host: runs a game library and keeps it live. It builds GAME_FOLDER/game.kon into
+// target/konengine/games/NAME/game.dll, runs it through the hot-reload library, and while it runs watches the .kon
+// files of the game's folder, every file the game imports, wherever it is, and the renderer's shaders:
+//   - a saved .kon file is built again beside the running game (sys.startCommand: the frames do not wait) and the new
+//     library is swapped in between two frames, the state kept in place, or carried over through the game's
+//     save/load when the state's shape changed;
+//   - a build that fails leaves the running game going at full speed; the compiler's message goes to the game's
+//     banner (live_channel.kon -> app.kon) and to the console; the next good save swaps in again;
+//   - a saved shader is read again;
+//   - now and then, and when it is closed, what the game's save gives is kept as a moment that one can go back to (live_moments.kon);
+//   - each change of its code is written down with a picture from before and after (live_changes.kon);
+//   - its `@tweak` numbers are turned as Kon Hub asks (live_knobs.kon).
+// The game library must have pub func init/step/render/save/load/onReload (app.kon helps). Every status change and
+// timing goes through the live channel (live_channel.dll beside the host), which the game's F1 inspector shows. A game
+// that draws with the engine's OpenGL device also needs device.dll there; one with a kon.rtx beside its game.kon opens
+// its own window and does not; number 15 of the channel tells it to keep that window hidden and to stay silent.
+// v2/engine/build_live.kon makes all three.
+import "live_changes.kon" as changes
+import "live_core.kon" as core
+import "live_knobs.kon" as knobs
+import "live_moments.kon" as moments
+import "live_senses.kon" as senses
+import "live_session.kon" as session
+import "live_window.kon" as window
+import "moments.kon" as kept
+import "senses/pace.kon" as pace
+import "../lib/hot_reload.kon" as hot
+import "../lib/live_guard.kon" as guard
+import "../lib/replay.kon" as replay
+import "../lib/math3d.kon" as m
+import "../lib/sys.kon" as sys
+import "../compiler/tree_key_v2.kon" as trees
+import "../tools/graph/extract.kon" as graph
+import "../tools/common/bytes.kon" as bytes
+
+extern "C" func kon_live_set_status(status: i32, text: ViewSlice<u8>)
+extern "C" func kon_live_set_number(which: i32, value: f64)
+extern "C" func kon_live_number(which: i32): f64
+extern "C" func GetCurrentDirectoryA(size: u32, buffer: *u8): u32
+extern "C" func timeBeginPeriod(period: u32): u32
+extern "C" func _flushall(): i32
+extern "C" func GetActiveWindow(): u64
+extern "C" func GetForegroundWindow(): u64
+extern "C" func GetAsyncKeyState(key: i32): i16
+
+const BUILDING: i32 = 1
+const FAILED: i32 = 2
+const SWAPPED: i32 = 3
+const MIGRATED: i32 = 4
+const REFUSED: i32 = 5
+const FOUND: i32 = 6
+
+pub struct Options {
+    /// The game's folder, from the top of the repository: "v2/games/forest".
+    pub folder: List<u8>
+    /// A window that is not shown (tests).
+    pub hidden: bool
+    /// Leave after so many seconds; 0 runs until the window closes or OUT/stop appears.
+    pub seconds: f64
+    /// Seconds between two moments that are kept; 0: as usual, and none for a hidden window.
+    pub moments: u64
+    /// Run so many frames of 1/60 s without a player or watching, save and load once halfway, and leave (0: live).
+    pub rehearse: u64
+    /// kon mcp drives the game through this folder instead of a player (live_session.kon); implies hidden.
+    pub session: List<u8>
+    /// With --session: the game library kon mcp built, so no build runs here.
+    pub dll: List<u8>
+    /// With --session: how the game is seen, number 15 of the channel: 0 in a window a person watches, 1 in a hidden one, 2 in none.
+    pub seen: u64
+}
+
+struct Live {
+    out: List<u8>
+    dll: String
+    log: List<u8>
+    stop: List<u8>
+    shot: List<u8>
+    /// Kon Hub leaves this file when it wants to know what is in the scene (studio/workshop.kon).
+    look: List<u8>
+    script: List<u8>
+    /// The folder the host runs in (the repository), to shorten paths in messages.
+    root: List<u8>
+}
+
+func here(): List<u8> {
+    var buffer: List<u8> = List<u8>.filled(1024, 0)
+    var got: u32 = 0
+    unsafe { got = GetCurrentDirectoryA(1024, buffer.data()) }
+    var out: List<u8> = list[]
+    if got == 0 || got >= 1024 { return out }
+    for i in 0..(got as u64) { out.add(buffer[i]) }
+    return out
+}
+
+func text(bytes: view List<u8>): String {
+    var copy: List<u8> = list[]
+    for i in 0..bytes.length { copy.add(bytes[i]) }
+    let made = String.fromBytes(take copy)
+    if made.isNone() { return String("?") }
+    return (take made).unwrap()
+}
+
+func joined(a: view List<u8>, b: view str): List<u8> {
+    var out: List<u8> = list[]
+    for i in 0..a.length { out.add(a[i]) }
+    for i in 0..b.byteLength { out.add(b.byte(i)) }
+    return out
+}
+
+func say(status: i32, words: view List<u8>) {
+    unsafe { kon_live_set_status(status, words.slice(0, words.length)) }
+}
+
+func sayText(status: i32, words: view str) {
+    let b = core.bytes(words)
+    say(status, view b)
+}
+
+// Only arm after seeing F5 up in our foreground window. Returning to the
+// game with the key held must not discard a running session.
+func restartPressed(armed: edit bool): bool {
+    var focused = false
+    var down = false
+    unsafe {
+        let window = GetActiveWindow()
+        focused = window != 0 && window == GetForegroundWindow()
+        if focused { down = GetAsyncKeyState(116) < 0 }
+    }
+    return f5Edge(edit armed, focused, down)
+}
+
+func f5Edge(armed: edit bool, focused: bool, down: bool): bool {
+    let pressed = armed && focused && down
+    armed = focused && !down
+    return pressed
+}
+
+// KonLive has no recorded inputs to replay when starting from init.
+func noInput(tick: u64, frame: view replay.InputFrame) {}
+
+func restartGame(): bool {
+    var sessionGuard = guard.off(0.0)
+    return guard.restart(edit sessionGuard, 0, noInput) == guard.Loaded.InPlace
+}
+
+// Keep only names, calls and syntax keys across builds. In particular, do
+// not retain the parser's trees or read unchanged engine modules every swap.
+struct InitCall {
+    path: List<u8>
+    name: List<u8>
+}
+struct InitFunction {
+    name: List<u8>
+    key: u64
+    calls: List<InitCall>
+    visited: bool
+}
+struct InitFile {
+    path: List<u8>
+    stamp: u64
+    functions: List<InitFunction>
+    current: bool
+}
+
+func initFile(path: view List<u8>, source: view List<u8>, stamp: u64): InitFile {
+    let keys = trees.functions(source.slice(0, source.length))
+    let file = graph.kon(source)
+    var functions: List<InitFunction> = list[]
+    var indices = List<u64>.filled(file.symbols.length, 0)
+    for i in 0..file.symbols.length {
+        let symbol = view file.symbols[i]
+        if symbol.owner.length != 0 || !bytes.isText(symbol.kind, "func") { continue }
+        let at = trees.function_at(view keys, symbol.body)
+        if at == keys.length { continue }
+        functions.add(InitFunction { name: bytes.copy(symbol.name), key: keys[at].hash, calls: list[], visited: false })
+        indices[i] = functions.length
+    }
+    for ref in file.refs {
+        if ref.caller == 0 || ref.kind == 2 { continue }
+        let i = indices[ref.caller - 1]
+        if i == 0 { continue }
+        var target: List<u8> = list[]
+        if ref.through.length > 0 {
+            if !bytes.startsWith(ref.through, "Q:") { continue }
+            let alias = bytes.cut(ref.through, 2, ref.through.length)
+            for entry in file.imports {
+                if bytes.same(entry.alias, view alias) && bytes.endsWith(entry.target, ".kon") && !bytes.startsWith(entry.target, "std/") {
+                    target = core.besideFile(path, entry.target)
+                    break
+                }
+            }
+            if target.length == 0 { continue }
+        }
+        functions[i - 1].calls.add(InitCall { path: take target, name: bytes.copy(ref.name) })
+    }
+    return InitFile { path: bytes.copy(path), stamp: stamp, functions: take functions, current: true }
+}
+
+func initModule(files: edit List<InitFile>, path: view List<u8>): u64 {
+    var index = files.length
+    for i in 0..files.length {
+        if bytes.same(view files[i].path, path) {
+            index = i
+            if files[i].current { return i + 1 }
+            break
+        }
+    }
+    let stamp = core.stampOf(path)
+    if stamp == 0 { return 0 }
+    if index < files.length && files[index].stamp == stamp {
+        files[index].current = true
+        return index + 1
+    }
+    var source: List<u8> = list[]
+    if !sys.readFileAt(path, edit source) || core.stampOf(path) != stamp { return 0 }
+    let parsed = initFile(path, view source, stamp)
+    if index == files.length { files.add(take parsed) } else { files[index] = take parsed }
+    return index + 1
+}
+
+// Breadth first in call order. Visiting a function once covers recursive
+// calls and a shared helper reached through several import aliases.
+func initKeys(files: edit List<InitFile>, path: view List<u8>): List<u64> {
+    var work = list[InitCall { path: bytes.copy(path), name: core.bytes("init") }]
+    var result: List<u64> = list[]
+    var next: u64 = 0
+    while next < work.length {
+        let index = initModule(edit files, view work[next].path)
+        if index == 0 { return list[] }
+        let file = edit files[index - 1]
+        for i in 0..file.functions.length {
+            let item = edit file.functions[i]
+            if item.visited || !bytes.same(view item.name, view work[next].name) { continue }
+            item.visited = true
+            result.add(item.key)
+            for call in item.calls {
+                let target = if call.path.length == 0 { bytes.copy(file.path) } else { bytes.copy(call.path) }
+                work.add(InitCall { path: take target, name: bytes.copy(call.name) })
+            }
+        }
+        next += 1
+    }
+    return result
+}
+
+// A later save in any imported file must not be attributed to this DLL.
+func builtKeys(files: edit List<InitFile>, code: edit core.Watch, path: view List<u8>, stamp: u64): List<u64> {
+    if stamp == 0 || core.look(edit code) != stamp { return list[] }
+    for i in 0..files.length {
+        files[i].current = false
+        for j in 0..files[i].functions.length { files[i].functions[j].visited = false }
+    }
+    let result = initKeys(edit files, path)
+    // A long session can switch graphs repeatedly. Retain only the modules
+    // reached on the latest walk, not every file ever opened.
+    var used: List<InitFile> = list[]
+    while some(entry) = files.pop() {
+        if entry.current { used.add(take entry) }
+    }
+    files = take used
+    if core.look(edit code) != stamp { return list[] }
+    return result
+}
+
+func initChanged(before: view List<u64>, after: view List<u64>): bool {
+    if before.length == 0 || after.length == 0 { return false }
+    if before.length != after.length { return true }
+    for i in 0..before.length { if before[i] != after[i] { return true } }
+    return false
+}
+
+const RESTART_HINT: str = "init changed. F5 restarts with the new values and discards current progress."
+
+func reloadNotice(shown: view String, kind: hot.ReloadOutcome, took: i64, running: edit List<u64>, incoming: List<u64>): bool {
+    let restart = initChanged(view running, view incoming)
+    // A save during compilation makes this version uncertain. Keep the
+    // last known keys until the queued build arrives.
+    if incoming.length > 0 { running = take incoming }
+    if restart { print("{shown}: {RESTART_HINT}") }
+    if kind == hot.ReloadOutcome.Migrated {
+        print("{shown}: new state shape, state carried over ({took} ms)")
+        return migrationNotes(shown, restart)
+    }
+    print("{shown}: new build swapped in, state kept ({took} ms)")
+    if restart { sayText(FOUND, RESTART_HINT) } else { sayText(SWAPPED, "") }
+    return restart
+}
+
+func migrationNotes(shown: view String, restart: bool): bool {
+    var lines: List<u8> = list[]
+    if restart {
+        bytes.add(edit lines, RESTART_HINT)
+        lines.add(10)
+    }
+    for change in guard.changes() {
+        print("{shown}:   {change}")
+        for i in 0..change.byteLength { lines.add(change.byte(i)) }
+        lines.add(10)
+    }
+    say(MIGRATED, view lines)
+    return lines.length > 0
+}
+
+func setNumber(which: i32, value: f64) { unsafe { kon_live_set_number(which, value) } }
+func numberOf(which: i32): f64 { unsafe { return kon_live_number(which) } }
+
+/// What the game and the host printed goes out now, not when 4096 bytes are full. A trap does it by itself.
+func printNow() { unsafe { let done = _flushall() } }
+
+/// Starts the build without waiting: a slot for sys.commandDone, or -1.
+func startBuild(live: view Live): i32 {
+    sys.commandBegin()
+    let words: List<str> = list["cmd", "/c"]
+    for i in 0..words.length {
+        let word = core.bytes(words[i])
+        sys.commandArgument(view word)
+    }
+    sys.commandArgument(view live.script)
+    setNumber(3, numberOf(3) + 1.0)
+    return sys.startCommand()
+}
+
+func readLog(live: view Live): List<u8> {
+    var log: List<u8> = list[]
+    if !sys.readFileAt(view live.log, edit log) { log.clear() }
+    return log
+}
+
+/// Whether the log says the output was busy (the hot-reload library held the old file for a moment).
+func busy(live: view Live): bool {
+    let log = readLog(live)
+    return core.contains(view log, "K2-OUTPUT")
+}
+
+/// The compiler's message: printed whole, its telling lines to the banner.
+func failed(live: view Live) {
+    let log = readLog(live)
+    let said = text(view log)
+    print("not built, the running game goes on:\n{said}")
+    let shown = core.excerpt(view log, 6)
+    let short = core.tidy(view shown, view live.root)
+    say(FAILED, view short)
+}
+
+/// The first build, waited for: there is no game to run before it.
+func buildNow(live: view Live): bool {
+    for attempt in 0..(3 as u64) {
+        let slot = startBuild(live)
+        if slot < 0 { return false }
+        var code = sys.commandDone(slot)
+        while code == -1 {
+            sys.sleepMillis(20)
+            code = sys.commandDone(slot)
+        }
+        if code == 0 { return true }
+        if !busy(live) { break }
+    }
+    failed(live)
+    return false
+}
+
+func flag(name: view List<u8>, wanted: str): bool {
+    if name.length != wanted.byteLength { return false }
+    for i in 0..name.length { if name[i] != wanted.byte(i) { return false } }
+    return true
+}
+
+func whole(word: view List<u8>): u64 {
+    var n: u64 = 0
+    for i in 0..word.length { if word[i] >= 48 && word[i] <= 57 { n = n * 10 + ((word[i] - 48) as u64) } }
+    return n
+}
+
+/// GAME_FOLDER [--hidden] [--seconds N] [--moments SECONDS] [--rehearse FRAMES] [--session DIR --dll GAME.dll [--seen 0|1|2]], from the process's arguments.
+pub func options(): Option<Options> {
+    var o = Options { folder: list[], hidden: false, seconds: 0.0, moments: 0, rehearse: 0, session: list[], dll: list[], seen: 1 }
+    var i: i32 = 1
+    var word: List<u8> = list[]
+    while sys.argument(i, edit word) {
+        if flag(view word, "--hidden") {
+            o.hidden = true
+        } else if flag(view word, "--seconds") || flag(view word, "--rehearse") {
+            let rehearse = flag(view word, "--rehearse")
+            var value: List<u8> = list[]
+            i += 1
+            if !sys.argument(i, edit value) { return none }
+            if rehearse { o.rehearse = whole(view value) } else { o.seconds = whole(view value) as f64 }
+        } else if flag(view word, "--moments") {
+            var value: List<u8> = list[]
+            i += 1
+            if !sys.argument(i, edit value) { return none }
+            o.moments = whole(view value)
+        } else if flag(view word, "--seen") {
+            var value: List<u8> = list[]
+            i += 1
+            if !sys.argument(i, edit value) || whole(view value) > 2 { return none }
+            o.seen = whole(view value)
+        } else if flag(view word, "--session") || flag(view word, "--dll") {
+            let isSession = flag(view word, "--session")
+            var value: List<u8> = list[]
+            i += 1
+            if !sys.argument(i, edit value) { return none }
+            if isSession { o.session = take value } else { o.dll = take value }
+        } else {
+            o.folder.clear()
+            for k in 0..word.length { o.folder.add(word[k]) }
+        }
+        word.clear()
+        i += 1
+    }
+    if o.folder.length == 0 { return none }
+    if o.session.length > 0 && o.dll.length == 0 { return none }
+    return some(take o)
+}
+
+/// Runs the game in `o.folder` live; the process's exit code.
+pub func run(o: view Options): i32 {
+    let gameFile = joined(view o.folder, "/game.kon")
+    if !sys.existsAt(view gameFile) {
+        let f = text(view o.folder)
+        print("no game.kon in {f}")
+        return 1
+    }
+    if o.session.length > 0 { return runSession(o) }
+    let name = core.lastPart(view o.folder)
+    var out = core.bytes("target/konengine/games/")
+    for i in 0..name.length { out.add(name[i]) }
+    let made = sys.makeDirectory("target/konengine")
+    let madeGames = sys.makeDirectory("target/konengine/games")
+    let madeOut = sys.makeDirectoryAt(view out)
+    let script = joined(view out, "/build.cmd")
+    let dllBytes = joined(view out, "/game.dll")
+    let live = Live { out: core.backslashed(view out), dll: text(view dllBytes), log: joined(view out, "/build.log"),
+        stop: joined(view out, "/stop"), shot: joined(view out, "/shot"), look: joined(view out, "/look"), script: core.backslashed(view script), root: here() }
+    let removed = sys.removeFileAt(view live.stop)
+    let body = core.buildScript(view o.folder, view out)
+    if !sys.writeFileAt(view script, view body) {
+        print("cannot write the build script")
+        return 3
+    }
+    let shown = text(view name)
+    // A test keeps nothing, unless it says so.
+    let keeps = o.rehearse == 0 && (o.moments > 0 || !o.hidden)
+    let place = text(view out)
+    var seeing = if keeps { changes.begin(place, text(view o.folder)) } else { changes.none_() }
+    let begun = sys.monotonicMillis()
+    // With code that does not build, the last library that did goes on.
+    var code = core.watch()
+    core.addFolder(edit code, view o.folder)
+    core.follow(edit code, view gameFile)
+    core.addTail(edit code, ".kon")
+    core.addTail(edit code, "live.profile")
+    let firstStamp = core.look(edit code)
+    let goodStart = buildNow(view live)
+    if !goodStart {
+        changes.broken(edit seeing)
+        if !sys.existsAt(view dllBytes) { return 3 }
+    }
+    let firstBuild = sys.monotonicMillis() - begun
+    print("{shown}: built in {firstBuild} ms")
+    setNumber(0, firstBuild as f64)
+    // Sleeps of a millisecond, for a hidden window's frame pace below.
+    let hidden = o.hidden || o.rehearse > 0
+    if hidden { unsafe { let period = timeBeginPeriod(1) } }
+    setNumber(14, 0.0)
+    var shownIn = window.none_()
+    if !core.hasOwnWindow(view o.folder) {
+        let opened = window.open(1280, 720, !hidden)
+        if opened.isNone() { return 2 }
+        shownIn = (take opened).unwrap()
+        let title = joined(view name, " - KonEngine live (F1 inspector)")
+        shownIn.setTitle(view title)
+    }
+    if o.rehearse > 0 { setNumber(5, 1.0) } else { setNumber(5, 0.0) }
+    if hidden { setNumber(15, 1.0) } else { setNumber(15, 0.0) }
+    // Heard and watched while it is played; a rehearsal is not.
+    var listening = if o.rehearse > 0 { senses.none_() } else { senses.begin(view out, view o.folder, o.hidden) }
+    let dll: view str = live.dll.sliceBytes(0, live.dll.byteLength)
+    var keeping = if keeps { moments.begin(text(view out), if o.moments > 0 { o.moments as i64 * 1000 } else { moments.EVERY }) } else { moments.none_() }
+    if hot.start(dll).isErr() {
+        print("{shown}: game.dll is not a hot-reload game library, or it was made for another live host than this one; v2/engine/build_live.kon makes the host anew")
+        return 4
+    }
+    if goodStart { let new = changes.runs(edit seeing, place, true) }
+    var turning = if keeps { knobs.begin(place) } else { knobs.none_() }
+    var result: i32 = 0
+    if o.rehearse > 0 { result = rehearse(o.rehearse, view shownIn) } else {
+        result = watchAndRun(o, view live, view shown, view shownIn, edit listening, edit keeping, edit seeing,
+            edit turning, place, edit code, if goodStart { firstStamp } else { 0 })
+    }
+    let last = moments.keep(edit keeping, kept.CLOSED)
+    shownIn.freeMouse()
+    hot.close()
+    shownIn.close()
+    return result
+}
+
+/// kon mcp's session: the library it built, a hidden paced window (the game's own, or the engine's), commands from the
+/// session folder.
+func runSession(o: view Options): i32 {
+    unsafe { let period = timeBeginPeriod(1) }
+    setNumber(14, 0.0)
+    var shownIn = window.none_()
+    if !core.hasOwnWindow(view o.folder) {
+        let opened = window.open(1280, 720, o.seen == 0)
+        if opened.isNone() {
+            print("kon mcp session: no GPU drawing available")
+            return 2
+        }
+        shownIn = (take opened).unwrap()
+        let title = core.bytes("KonEngine - kon mcp session")
+        shownIn.setTitle(view title)
+    }
+    session.listen(view o.session)
+    setNumber(5, 0.0)
+    setNumber(15, if o.seen == 0 { -1.0 } else { o.seen as f64 })
+    let dll = text(view o.dll)
+    let dllPath: view str = dll.sliceBytes(0, dll.byteLength)
+    if hot.start(dllPath).isErr() {
+        print("kon mcp session: {dll} is not a hot-reload game library")
+        shownIn.close()
+        return 4
+    }
+    let code = session.serve(view o.session, view o.dll, view shownIn, core.hasOwnWindow(view o.folder))
+    hot.close()
+    shownIn.close()
+    return code
+}
+
+func figures(t: view core.Times): String {
+    let count = t.count
+    let mean = core.mean(t)
+    let p99 = core.p99(t)
+    let worst = core.worst(t)
+    return "{count} frames, mean {mean} ms, p99 {p99} ms, worst {worst} ms"
+}
+
+/// Without a player: fixed steps, one forced save/load halfway, figures printed.
+func rehearse(frames: u64, shownIn: view window.Window): i32 {
+    var times = core.times()
+    for n in 0..frames {
+        let at = sys.monotonicMillis()
+        if n == frames / 2 {
+            if hot.migrate().isErr() {
+                print("rehearsal: save/load round trip refused")
+                return 5
+            }
+            print("rehearsal: state saved and loaded again")
+        }
+        if n + 1 == frames { setNumber(7, 1.0) }
+        hot.step(1.0 / 60.0)
+        hot.render()
+        let spent = sys.monotonicMillis() - at
+        core.took(edit times, spent)
+        // Paced as in a hidden live window (see watchAndRun), so the driver's queue does not fill and stall.
+        if spent < 4 { sys.sleepMillis((4 - spent) as i32) }
+        printNow()
+        if shownIn.closed() { break }
+    }
+    let all = figures(view times)
+    print("rehearsal: {all}")
+    return 0
+}
+
+func watchAndRun(o: view Options, live: view Live, shown: view String, shownIn: view window.Window, listening: edit senses.Listening, keeping: edit moments.Keeping, seeing: edit changes.Seeing, turning: edit knobs.Turning, place: view String, code: edit core.Watch, firstStamp: u64): i32 {
+    let gameFile = joined(view o.folder, "/game.kon")
+    var files: List<InitFile> = list[]
+    var running = builtKeys(edit files, edit code, view gameFile, firstStamp)
+    var buildStamp: u64 = 0
+    var shaders = core.watch()
+    let sceneFolder = core.bytes("v2/engine/scene")
+    core.addFolder(edit shaders, view sceneFolder)
+    core.addTail(edit shaders, ".glsl")
+    core.addTail(edit shaders, ".vert")
+    core.addTail(edit shaders, ".frag")
+    var codeStamp = if firstStamp != 0 { firstStamp } else { core.look(edit code) }
+    var shaderStamp = core.look(edit shaders)
+    var last = sys.monotonicMillis()
+    let started = last
+    var lastWatch = last
+    let bell = core.bell()
+    var soon = true
+    // A build running beside the game (its slot, or -1), when it began, and whether more changes came meanwhile.
+    var building: i32 = -1
+    var begun = last
+    var again = false
+    var slowest: i64 = 0
+    var times = core.times()
+    var buildTimes = core.times()
+    var firstAfterSwap = false
+    var gamePart: i64 = 0
+    var lastNews = last
+    var notesUntil: i64 = 0
+    var allocations = hot.allocations()
+    // The compiler's words stay in the window until a build is right again.
+    var broken = false
+    var armed = false
+    while !shownIn.closed() {
+        let swapAt = sys.monotonicMillis()
+        if some(result) = hot.reloadLive() {
+            firstAfterSwap = true
+            let took = sys.monotonicMillis() - swapAt
+            setNumber(1, took as f64)
+            if result.isOk() {
+                setNumber(2, numberOf(2) + 1.0)
+                broken = false
+                if changes.runs(edit seeing, place, false) { print("{shown}: a change is written down") }
+                let kind = (take result).unwrap()
+                let incoming = builtKeys(edit files, edit code, view gameFile, buildStamp)
+                if reloadNotice(shown, kind, took, edit running, take incoming) { notesUntil = sys.monotonicMillis() + 6000 }
+            } else {
+                let why = (take result).unwrapError()
+                print("{shown}: new build refused ({why}), the old one goes on")
+                let words = "the hot-reload library refused the new game.dll: {why}"
+                sayText(REFUSED, words.sliceBytes(0, words.byteLength))
+                broken = true
+                changes.broken(edit seeing)
+            }
+            last = sys.monotonicMillis()
+        }
+        let now = sys.monotonicMillis()
+        let swapPart = now - swapAt
+        knobs.turn(edit turning)
+        if now - lastWatch >= 250 {
+            lastWatch = now
+            // Once more after the last change: a file may have been open for writing at the first look.
+            let rang = core.rang(view bell, view code)
+            if rang || soon {
+                soon = rang
+                let nextCode = core.look(edit code)
+                if nextCode != codeStamp {
+                    codeStamp = nextCode
+                    again = true
+                }
+                let nextShaders = core.look(edit shaders)
+                if nextShaders != shaderStamp {
+                    shaderStamp = nextShaders
+                    shownIn.readShaders()
+                }
+            }
+            if sys.existsAt(view live.stop) { break }
+            if sys.existsAt(view live.shot) {
+                let gone = sys.removeFileAt(view live.shot)
+                setNumber(7, 1.0)
+            }
+            // What a picture was asked for comes first: there is one place for both.
+            if numberOf(7) == 0.0 && sys.existsAt(view live.look) {
+                let gone = sys.removeFileAt(view live.look)
+                setNumber(7, 2.0)
+            }
+            changes.turn(edit seeing, building >= 0)
+            if some(line) = moments.turn(edit keeping) {
+                print("{shown}: back: {line}")
+                // What the game was given is no time that went by.
+                last = sys.monotonicMillis()
+            }
+            if o.seconds > 0.0 && ((now - started) as f64) >= o.seconds * 1000.0 { break }
+        }
+        if now - lastNews >= 700 {
+            lastNews = now
+            for line in senses.news(edit listening) {
+                print("{shown}: {line}")
+                if building < 0 && !broken && now >= notesUntil { sayText(FOUND, line.sliceBytes(0, line.byteLength)) }
+            }
+        }
+        // Poll the previous DLL at the top of the loop before assigning a
+        // new source stamp, even when a second save has queued another build.
+        if again && building < 0 {
+            again = false
+            changes.asks(edit seeing)
+            buildStamp = core.look(edit code)
+            building = startBuild(live)
+            begun = sys.monotonicMillis()
+            slowest = 0
+            sayText(BUILDING, "")
+        }
+        let watched = sys.monotonicMillis()
+        let watchPart = watched - now
+        // When the build ends, the hot-reload library sees the new game.dll by itself on the next turn.
+        if building >= 0 {
+            let status = sys.commandDone(building)
+            if status != -1 {
+                building = -1
+                if status == 0 {
+                    let took = sys.monotonicMillis() - begun
+                    setNumber(0, took as f64)
+                    setNumber(4, slowest as f64)
+                    print("{shown}: built in {took} ms beside the game; slowest frame meanwhile {slowest} ms")
+                } else if busy(live) {
+                    again = true
+                } else {
+                    failed(live)
+                    broken = true
+                    changes.broken(edit seeing)
+                    print("{shown}: slowest frame while it built {slowest} ms")
+                }
+            }
+        }
+        let frame = sys.monotonicMillis()
+        let buildPart = frame - watched
+        if building >= 0 && frame - last > slowest { slowest = frame - last }
+        if building >= 0 { core.took(edit buildTimes, frame - last) }
+        core.took(edit times, frame - last)
+        let made = hot.allocations()
+        senses.frame(edit listening, pace.Frame { at: ((last - started) as f64) / 1000.0, ms: (frame - last) as f64, allocations: made - allocations, models: numberOf(11) as u64, pages: numberOf(9) as u64, swaps: numberOf(2) as u64, building: if building >= 0 { 1 } else { 0 }, pictures: 0 })
+        allocations = made
+        // A slow turn of the loop is told apart: the swap, watching, the build's poll, the game's step and its picture.
+        if frame - last > 100 {
+            let whole = frame - last
+            print("{shown}: slow frame {whole} ms (swap {swapPart}, watch {watchPart}, build poll {buildPart}, game {gamePart})")
+        }
+        if !o.hidden && restartPressed(edit armed) {
+            if restartGame() {
+                print("{shown}: F5, started again from init")
+                if !broken && building < 0 { sayText(FOUND, "F5: started again from init") }
+            } else {
+                print("{shown}: F5 failed, kept the running state")
+                if !broken && building < 0 { sayText(FOUND, "F5 failed: kept the running state") }
+            }
+        }
+        // Two things that games build on: the next step begins as soon as the last one has returned, and none is told of more than a
+        // tenth of a second. A game that wants fewer turns sleeps in its own step.
+        hot.step(m.minF(((frame - last) as f64) / 1000.0, 0.1))
+        last = frame
+        hot.render()
+        gamePart = sys.monotonicMillis() - frame
+        // A window that is not shown has no screen to wait for: keep it near 250 frames a second, as a shown one
+        // waits for the screen, so the driver's queue does not fill and stall.
+        if o.hidden {
+            let spent = sys.monotonicMillis() - frame
+            if spent < 4 { sys.sleepMillis((4 - spent) as i32) }
+        }
+        if firstAfterSwap {
+            firstAfterSwap = false
+            let took = sys.monotonicMillis() - frame
+            print("{shown}: first frame after the swap {took} ms")
+        }
+        printNow()
+    }
+    let all = figures(view times)
+    print("{shown}: {all}")
+    if buildTimes.count > 0 {
+        let during = figures(view buildTimes)
+        print("{shown}: while building: {during}")
+    }
+    return 0
+}

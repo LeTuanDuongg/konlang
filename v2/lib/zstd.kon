@@ -1,0 +1,1284 @@
+// Zstandard (RFC 8878): what `zstd`, the web and many file formats pack, read and written.
+//
+//     import zstd
+//
+//     let packed = zstd.pack(view data, 3)                           // 1 is quickest, 9 makes it smallest
+//
+//     let whole = try zstd.unpack(view packed, 100_000_000)          // all of it, at most so many bytes
+//
+//     var reader = zstd.reader(8_388_608)                            // piece by piece, with at most so much of the past in memory
+//     while at < piece.length { at += try reader.read(piece.slice(at, piece.length), edit out) }
+//     if !reader.done() { ... }                                      // the data stopped before its end
+//
+// Several frames behind each other are read as one, and frames that are to be skipped are skipped. A frame that was packed with a
+// dictionary needs it: `dictionary(bytes)`, then `unpackWith` or `readerWith`. Damaged and cut data is an error, never a stop, and costs no
+// more memory than the limit. Packing takes no dictionary yet, and the formats before version 0.8 (2016) are not read.
+//
+// Written anew from the format's own document. Where that is silent (a tree 12 bits deep is taken, a window over 2^31 is not) it does as the
+// original, facebook/zstd, with which v2/absorb/zstd compares it; its notice is in THIRD_PARTY_NOTICES.md. Like the original it does not refuse a damaged frame for
+// reaching further back than its own window while those bytes are still there.
+import "bytes.kon" as bytes
+import "xxhash.kon" as xxhash
+import "zstd_pack.kon" as packing
+
+pub enum ZstdError derive(Copy, Show, Order) {
+    /// It does not begin as a frame.
+    NotZstd
+    /// The data stops too early.
+    Truncated
+    Corrupt
+    /// It could be read, but is not what was packed.
+    BadChecksum
+    /// The frame asks for more of its past than the reader may keep.
+    WindowTooLarge
+    /// More comes out than was allowed.
+    TooLarge
+    /// Packed with a dictionary that was not given.
+    WrongDictionary
+    BadDictionary
+}
+
+/// What a frame says about itself.
+pub struct Frame derive(Copy) {
+    /// How many bytes come out, when it says so.
+    pub size: Option<u64>
+    /// How far back it may reach: what a `reader` has to keep in memory.
+    pub window: u64
+    /// The number of the dictionary it needs, 0 for none or not said.
+    pub dictionary: u32
+    pub checksum: bool
+    /// Not packed data but a note between frames, `size` bytes long.
+    pub skipped: bool
+    // Of the header.
+    length: u64
+}
+
+const MAGIC: u32 = 4247762216
+const DICTIONARY_MAGIC: u32 = 3962610743
+// Room behind what is written: copies go by whole words.
+const SPARE: u64 = 64
+// Bits are read backwards in words of eight bytes, so a stream begins at least so far from the start of its slice.
+const BEFORE: u64 = 16
+
+// What a state stands for: the bits behind the state before are added to `base`, `extra` of them, and those of the next state to `next`.
+struct Row implements Copy {
+    base: u32
+    next: u16
+    // The bits of both.
+    all_: u8
+    extra: u8
+}
+const NoRow: Row = Row { base: 0, next: 0, all_: 0, extra: 0 }
+// The three kinds one behind the other, ROWS for each, by the numbers LENGTHS, OFFSETS and MATCHES.
+struct Codes {
+    rows: List<Row>
+    bits: [u64; 3]
+}
+const ROWS: u64 = 512
+func noCodes(): Codes { return Codes { rows: List<Row>.filled(3 * ROWS, NoRow), bits: [0, 0, 0] } }
+
+// A row for each start of a code: the symbol from bit 8, below it the length of the code.
+struct Tree {
+    rows: List<u16>
+    // For many literals, made when they come: one or two literals from bit 16, eight times their number from bit 8, the bits of both below.
+    pairs: List<u32>
+    paired: bool
+    // 11, or 12 for a tree of that depth.
+    bits: u64
+}
+
+// What one block leaves to the next, and room to work in.
+struct Past {
+    codes: Codes
+    tree: Tree
+    // Whether there are such tables to use again.
+    coded: bool
+    known: bool
+    recent: [u64; 3]
+    literals: List<u8>
+    counts: List<i32>
+    symbols: List<u8>
+    // The bytes before the first of the frame.
+    dictionary: List<u8>
+}
+func newPast(): Past {
+    return Past { codes: noCodes(), tree: Tree { rows: List<u16>.filled(4096, 0), pairs: list[], paired: false, bits: 11 }, coded: false, known: false,
+        recent: [1, 4, 8], literals: list[], counts: List<i32>.filled(256, 0), symbols: List<u8>.filled(512, 0), dictionary: list[] }
+}
+
+const LENGTH_BASE: [u32; 20] = [16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
+const MATCH_BASE: [u32; 21] = [35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539]
+
+// The three kinds of codes, and WEIGHTS, whose values are the codes themselves.
+const LENGTHS: u8 = 0
+const OFFSETS: u8 = 1
+const MATCHES: u8 = 2
+const WEIGHTS: u8 = 3
+
+func lastCode(kind: u8): u64 { return if kind == LENGTHS { 35 } else if kind == OFFSETS { 31 } else if kind == MATCHES { 52 } else { 255 } }
+func mostBits(kind: u8): u64 { return if kind == OFFSETS { 8 } else if kind == WEIGHTS { 6 } else { 9 } }
+// What a code stands for: the least value, and from bit 32 on how many bits are added to it.
+func meaning(kind: u8, code: u64): u64 {
+    if kind == OFFSETS { return 1 << code | code << 32 }
+    if kind == LENGTHS && code >= 16 { return LENGTH_BASE[code - 16] as u64 | (packing.LENGTH_BITS[code - 16] as u64) << 32 }
+    if kind == MATCHES { return if code >= 32 { MATCH_BASE[code - 32] as u64 | (packing.MATCH_BITS[code - 32] as u64) << 32 } else { code + 3 } }
+    return code
+}
+// The place of the highest bit of a value from 1 to 65535.
+func highest(value: u64): u64 {
+    // A float's power of two, without a jump: which bit it is changes from call to call.
+    return ((value as i64 as f64).bits() >> 52) - 1023
+}
+func fill(out: edit EditSlice<u8>, from: u64, end: u64, value: u8) { for i in from..end { out[i] = value } }
+
+// Sixteen bits from bit `at` on, zeros behind the end.
+func forward(data: ViewSlice<u8>, end: u64, at: u64): u64 {
+    var out: u64 = 0
+    let first = at >> 3
+    if first + 4 <= end { return (bytes.u32At(data, first) >> (at & 7) as u32) as u64 & 65535 }
+    for i in 0..(3 as u64) { if first + i < end { out = out | (data[first + i] as u64) << (i * 8) } }
+    return out >> (at & 7) & 65535
+}
+// How often each code comes, into `counts` (-1: less than once). Gives how many codes there are, and with them from bit 16 on the bits of a state and
+// from bit 32 on where the description ends.
+func readCounts(data: ViewSlice<u8>, from: u64, end: u64, counts: edit List<i32>, kind: u8): Result<u64, ZstdError> {
+    if from >= end { return err(ZstdError.Corrupt) }
+    let bits = (data[from] & 15) as u64 + 5
+    if bits > mostBits(kind) { return err(ZstdError.Corrupt) }
+    var at = from * 8 + 4
+    var left = (1 << bits) + 1
+    var half: u64 = 1 << bits
+    var wide = bits + 1
+    var code: u64 = 0
+    let last = lastCode(kind)
+    while left > 1 && code <= last {
+        let seen = forward(data, end, at)
+        // The small values that need one bit less.
+        let short = 2 * half - 1 - left
+        var value = seen & (half - 1)
+        if value < short { at += wide - 1 } else {
+            value = seen & (2 * half - 1)
+            if value >= half { value -= short }
+            at += wide
+        }
+        counts[code] = value as i32 - 1
+        code += 1
+        left -= if value == 0 { 1 } else { value - 1 }
+        while left < half && half > 1 {
+            half = half >> 1
+            wide -= 1
+        }
+        if value != 1 { continue }
+        while true {
+            let more = forward(data, end, at) & 3
+            at += 2
+            for i in 0..more { if code + i <= last { counts[code + i] = 0 } }
+            code += more
+            if more != 3 || code > last { break }
+        }
+    }
+    let stop = (at + 7) >> 3
+    if left != 1 || code > last + 1 || stop > end { return err(ZstdError.Corrupt) }
+    return ok(code | bits << 16 | stop << 32)
+}
+// The table of the first `many` of `counts`, from `at0` on.
+func makeCodes(to: edit List<Row>, at0: u64, counts: edit List<i32>, symbols: edit List<u8>, many: u64, bits: u64, kind: u8) {
+    let size: u64 = 1 << bits
+    var high = size
+    for code in 0..many {
+        if counts[code] != -1 { continue }
+        high -= 1
+        symbols[high] = code as u8
+    }
+    let step = (size >> 1) + (size >> 3) + 3
+    var at: u64 = 0
+    for code in 0..many {
+        let times = counts[code]
+        var i: i32 = 0
+        while i < times {
+            symbols[at] = code as u8
+            at = (at + step) & (size - 1)
+            while at >= high { at = (at + step) & (size - 1) }
+            i += 1
+        }
+        if times == -1 { counts[code] = 1 }
+    }
+    // Which code stands in which state is as good as random, so what depends on the code is worked out once for each.
+    // A code that comes n times has the numbers from n to 2n - 1 in turn. The first of them take `long` bits, and those from `turn` on,
+    // a power of two, one less: that is `long` * 65536 + turn - 1 - number, moved right by 16.
+    var meant: [u64; 256] = [0; 256]
+    var next: [u64; 256] = [0; 256]
+    var bound: [u64; 256] = [0; 256]
+    for code in 0..many {
+        if counts[code] <= 0 { continue }
+        let first = counts[code] as u64
+        let long = bits - highest(first)
+        meant[code & 255] = meaning(kind, code)
+        next[code & 255] = first
+        bound[code & 255] = (long << 16) + (2 << (bits - long)) - 1
+    }
+    let known = symbols.slice(0, size)
+    var rows = to.editSlice(at0, at0 + size)
+    for state in 0..size {
+        let code = known[state] as u64
+        let number = next[code]
+        next[code] = number + 1
+        let taken = (bound[code] - number) >> 16
+        let means = meant[code]
+        let extra = means >> 32
+        rows[state] = Row { base: means as u32, next: ((number << taken) - size) as u16, all_: (extra + taken) as u8, extra: extra as u8 }
+    }
+}
+func usual(to: edit Codes, p: edit List<i32>, symbols: edit List<u8>, kind: u8) {
+    if kind == LENGTHS {
+        for i in 0..(36 as u64) { p[i] = packing.LENGTH_USUAL[i] }
+        makeCodes(edit to.rows, ROWS * LENGTHS as u64, edit p, edit symbols, 36, 6, kind)
+    } else if kind == MATCHES {
+        for i in 0..(53 as u64) { p[i] = packing.MATCH_USUAL[i] }
+        makeCodes(edit to.rows, ROWS * MATCHES as u64, edit p, edit symbols, 53, 6, kind)
+    } else {
+        for i in 0..(29 as u64) { p[i] = packing.OFFSET_USUAL[i] }
+        makeCodes(edit to.rows, ROWS * OFFSETS as u64, edit p, edit symbols, 29, 5, kind)
+    }
+    to.bits[kind as u64] = if kind == OFFSETS { 5 } else { 6 }
+}
+// The codes of one kind as a block describes them in `mode`; gives where the description ends.
+func describe(to: edit Codes, counts: edit List<i32>, symbols: edit List<u8>, data: ViewSlice<u8>, from: u64, end: u64, mode: u64, kind: u8, before: bool): Result<u64, ZstdError> {
+    if mode == 0 {
+        usual(edit to, edit counts, edit symbols, kind)
+        return ok(from)
+    }
+    if mode == 1 {
+        if from >= end || data[from] as u64 > lastCode(kind) { return err(ZstdError.Corrupt) }
+        let only = meaning(kind, data[from] as u64)
+        to.rows[ROWS * kind as u64] = Row { base: only as u32, next: 0, all_: (only >> 32) as u8, extra: (only >> 32) as u8 }
+        to.bits[kind as u64] = 0
+        return ok(from + 1)
+    }
+    if mode == 3 { return if before { ok(from) } else { err(ZstdError.Corrupt) } }
+    let read = try readCounts(data, from, end, edit counts, kind)
+    to.bits[kind as u64] = read >> 16 & 65535
+    makeCodes(edit to.rows, ROWS * kind as u64, edit counts, edit symbols, read & 65535, read >> 16 & 65535, kind)
+    return ok(read >> 32)
+}
+
+// Where the bits of a backward stream begin, counted from the start of `data`: below the highest bit that is set.
+func startOf(data: ViewSlice<u8>, from: u64, end: u64): Result<u64, ZstdError> {
+    if from >= end || data[end - 1] == 0 { return err(ZstdError.Corrupt) }
+    return ok(end * 8 - 8 + highest(data[end - 1] as u64))
+}
+// The 57 bits or more below bit `at`, the next one highest.
+func below(data: ViewSlice<u8>, at: u64): u64 {
+    let end = (at + 7) >> 3
+    return bytes.u64At(data, end - 8) << (end * 8 - at)
+}
+func top(word: u64, bits: u64): u64 { return word >> 1 >> (63 - bits & 63) }
+
+// The lengths of the codes of literals; gives where their description ends.
+func readTree(p: edit Past, data: ViewSlice<u8>, from: u64, end: u64): Result<u64, ZstdError> {
+    if from >= end { return err(ZstdError.Corrupt) }
+    let first = data[from] as u64
+    var weights: [u8; 256] = [0; 256]
+    var many: u64 = 0
+    var stop: u64 = 0
+    if first >= 128 {
+        many = first - 127
+        stop = from + 1 + (many + 1) / 2
+        if stop > end { return err(ZstdError.Corrupt) }
+        for i in 0..many {
+            let two = data[from + 1 + i / 2]
+            weights[i] = if i & 1 == 0 { two >> 4 } else { two & 15 }
+        }
+    } else {
+        stop = from + 1 + first
+        if stop > end { return err(ZstdError.Corrupt) }
+        let read = try readCounts(data, from + 1, stop, edit p.counts, WEIGHTS)
+        let deep_ = read >> 16 & 65535
+        var rows = List<Row>.filled(64, NoRow)
+        makeCodes(edit rows, 0, edit p.counts, edit p.symbols, read & 65535, deep_, WEIGHTS)
+        let least = (read >> 32) * 8
+        var at = try startOf(data, read >> 32, stop)
+        if at < least + 2 * deep_ { return err(ZstdError.Corrupt) }
+        var state = top(below(data, at), deep_)
+        at -= deep_
+        var other = top(below(data, at), deep_)
+        at -= deep_
+        // The two states take turns until one of them finds no bits any more.
+        while true {
+            if many > 253 { return err(ZstdError.Corrupt) }
+            let row = rows[state]
+            weights[many] = row.base as u8
+            many += 1
+            let taken = row.all_ as u64
+            if at < least + taken {
+                weights[many] = rows[other].base as u8
+                many += 1
+                break
+            }
+            state = other
+            other = row.next as u64 + top(below(data, at), taken)
+            at -= taken
+        }
+    }
+    // The last weight is what is missing to a power of two.
+    var ranks: [u64; 14] = [0; 14]
+    var sum: u64 = 0
+    for i in 0..many {
+        let weight = weights[i] as u64
+        if weight > 12 { return err(ZstdError.Corrupt) }
+        ranks[weight] += 1
+        if weight > 0 { sum += 1 << (weight - 1) }
+    }
+    if sum == 0 { return err(ZstdError.Corrupt) }
+    let deep = highest(sum) + 1
+    let rest = (1 << deep) - sum
+    if deep > 12 || rest & (rest - 1) != 0 { return err(ZstdError.Corrupt) }
+    let last = highest(rest) + 1
+    weights[many] = last as u8
+    ranks[last] += 1
+    many += 1
+    if ranks[1] < 2 || ranks[1] & 1 != 0 { return err(ZstdError.Corrupt) }
+    let bits = if deep > 11 { deep } else { 11 }
+    var starts: [u64; 14] = [0; 14]
+    var next: u64 = 0
+    for weight in 1..(13 as u64) {
+        starts[weight] = next
+        next += ranks[weight] << (weight - 1 + bits - deep)
+    }
+    for i in 0..many {
+        let weight = weights[i] as u64
+        if weight == 0 { continue }
+        let row = (i << 8 | deep + 1 - weight) as u16
+        let start = starts[weight]
+        let behind = start + (1 << (weight - 1 + bits - deep))
+        for at in start..behind { p.tree.rows[at] = row }
+        starts[weight] = behind
+    }
+    p.tree.bits = bits
+    p.tree.paired = false
+    return ok(stop)
+}
+
+// `count` literals of one stream one after the other: the end of a stream, and trees that are deeper than usual.
+func slowly(rows: ViewSlice<u16>, bits: u64, data: ViewSlice<u8>, least: u64, from: u64, out: edit EditSlice<u8>, to: u64, count: u64): bool {
+    var at = from
+    for i in to..to + count {
+        let row = rows[top(below(data, at), bits)] as u64
+        out[i] = (row >> 8) as u8
+        if at < least + (row & 255) { return false }
+        at -= row & 255
+    }
+    return at == least
+}
+func five(rows: ViewSlice<u16>, word: u64): [u64; 2] {
+    // Five literals, the first one lowest, and from bit 40 on nothing; then the word without their bits.
+    var rest = word
+    var out: u64 = 0
+    var used: u64 = 0
+    let a = rows[rest >> 53] as u64
+    rest = rest << (a & 63)
+    let b = rows[rest >> 53] as u64
+    rest = rest << (b & 63)
+    let c = rows[rest >> 53] as u64
+    rest = rest << (c & 63)
+    let d = rows[rest >> 53] as u64
+    rest = rest << (d & 63)
+    let e = rows[rest >> 53] as u64
+    out = a >> 8 | b & 65280 | (c & 65280) << 8 | (d & 65280) << 16 | (e & 65280) << 24
+    used = (a + b + c + d + e) & 255
+    return [out, used]
+}
+func makePairs(tree: edit Tree) {
+    if tree.pairs.length == 0 { tree.pairs = List<u32>.filled(2048, 0) }
+    let rows = tree.rows.slice(0, 2048)
+    var pairs = tree.pairs.editSlice(0, 2048)
+    var at: u64 = 0
+    // All rows of one first literal: the second one's rows then lie evenly, `step` from each other.
+    while at < 2048 {
+        let one = rows[at] as u32
+        let length = one & 255
+        let symbol = (one >> 8) << 16
+        let step = 1 << (length & 15) as u64
+        let end = at + (2048 >> (length & 15) as u64)
+        var other: u64 = 0
+        for i in at..end {
+            let second = rows[other & 2047] as u32
+            let both = length + (second & 255)
+            pairs[i] = symbol | if both <= 11 { (second >> 8) << 24 | 4096 | both } else { 2048 | length }
+            other += step
+        }
+        at = end
+    }
+    tree.paired = true
+}
+// Four times one or two literals, and the sum of the low halves of their rows.
+func eight(rows: ViewSlice<u32>, word: u64): [u64; 2] {
+    let a = rows[word >> 53] as u64
+    var rest = word << (a & 63)
+    let b = rows[rest >> 53] as u64
+    rest = rest << (b & 63)
+    let c = rows[rest >> 53] as u64
+    rest = rest << (c & 63)
+    let d = rows[rest >> 53] as u64
+    let ab = (a & 65535) + (b & 65535)
+    let abc = ab + (c & 65535)
+    return [a >> 16 | (b >> 16) << (a >> 8 & 31) | (c >> 16) << (ab >> 8) | (d >> 16) << (abc >> 8), abc + (d & 65535)]
+}
+struct Stream derive(Copy) {
+    at: u64
+    to: u64
+}
+// One stream as far as it can be read by pairs.
+func alone(rows: ViewSlice<u32>, data: ViewSlice<u8>, least: u64, out: edit EditSlice<u8>, s: Stream, end: u64): Stream {
+    var at = s.at
+    var to = s.to
+    while end - to >= 8 && at >= least + 44 {
+        let got = eight(rows, below(data, at))
+        bytes.setU64At(edit out, to, got[0])
+        at -= got[1] & 255
+        to += got[1] >> 11
+    }
+    return Stream { at: at, to: to }
+}
+// The literals of a block that are packed with the tree, in one stream or four.
+func unpackLiterals(p: edit Past, data: ViewSlice<u8>, from: u64, end: u64, size: u64, streams: u64): Result<unit, ZstdError> {
+    let bits = p.tree.bits
+    // Making the pairs takes as long as they save with 12,000 literals.
+    if size >= 12288 && bits == 11 && !p.tree.paired { makePairs(edit p.tree) }
+    let rows = p.tree.rows.slice(0, 4096)
+    let pairs = p.tree.pairs.slice(0, p.tree.pairs.length)
+    var out = p.literals.editSlice(0, p.literals.length)
+    if streams == 1 {
+        var at = try startOf(data, from, end)
+        let least = from * 8
+        var to: u64 = 0
+        if p.tree.paired {
+            let s = alone(pairs, data, least, edit out, Stream { at: at, to: 0 }, size)
+            at = s.at
+            to = s.to
+        } else if bits == 11 {
+            while size - to >= 8 && at >= least + 64 {
+                let got = five(rows, below(data, at))
+                bytes.setU64At(edit out, to, got[0])
+                at -= got[1]
+                to += 5
+            }
+        }
+        return if slowly(rows, bits, data, least, at, edit out, to, size - to) { ok(()) } else { err(ZstdError.Corrupt) }
+    }
+    if end - from < 10 { return err(ZstdError.Corrupt) }
+    let share = (size + 3) / 4
+    if share * 3 > size { return err(ZstdError.Corrupt) }
+    let from0 = from + 6
+    let from1 = from0 + bytes.u16At(data, from) as u64
+    let from2 = from1 + bytes.u16At(data, from + 2) as u64
+    let from3 = from2 + bytes.u16At(data, from + 4) as u64
+    if from3 >= end { return err(ZstdError.Corrupt) }
+    var at0 = try startOf(data, from0, from1)
+    var at1 = try startOf(data, from1, from2)
+    var at2 = try startOf(data, from2, from3)
+    var at3 = try startOf(data, from3, end)
+    if p.tree.paired {
+        var to0: u64 = 0
+        var to1 = share
+        var to2 = 2 * share
+        var to3 = 3 * share
+        while true {
+            var rounds = size
+            for left in [at0 - from0 * 8, at1 - from1 * 8, at2 - from2 * 8, at3 - from3 * 8] { if left / 44 < rounds { rounds = left / 44 } }
+            for left in [share - to0, 2 * share - to1, 3 * share - to2, size - to3] { if left / 8 < rounds { rounds = left / 8 } }
+            if rounds == 0 { break }
+            for i in 0..rounds {
+                let a = eight(pairs, below(data, at0))
+                let b = eight(pairs, below(data, at1))
+                let c = eight(pairs, below(data, at2))
+                let d = eight(pairs, below(data, at3))
+                bytes.setU64At(edit out, to0, a[0])
+                bytes.setU64At(edit out, to1, b[0])
+                bytes.setU64At(edit out, to2, c[0])
+                bytes.setU64At(edit out, to3, d[0])
+                at0 -= a[1] & 255
+                at1 -= b[1] & 255
+                at2 -= c[1] & 255
+                at3 -= d[1] & 255
+                to0 += a[1] >> 11
+                to1 += b[1] >> 11
+                to2 += c[1] >> 11
+                to3 += d[1] >> 11
+            }
+        }
+        let a = alone(pairs, data, from0 * 8, edit out, Stream { at: at0, to: to0 }, share)
+        let b = alone(pairs, data, from1 * 8, edit out, Stream { at: at1, to: to1 }, 2 * share)
+        let c = alone(pairs, data, from2 * 8, edit out, Stream { at: at2, to: to2 }, 3 * share)
+        let d = alone(pairs, data, from3 * 8, edit out, Stream { at: at3, to: to3 }, size)
+        let good = slowly(rows, 11, data, from0 * 8, a.at, edit out, a.to, share - a.to) && slowly(rows, 11, data, from1 * 8, b.at, edit out, b.to, 2 * share - b.to) &&
+            slowly(rows, 11, data, from2 * 8, c.at, edit out, c.to, 3 * share - c.to) && slowly(rows, 11, data, from3 * 8, d.at, edit out, d.to, size - d.to)
+        return if good { ok(()) } else { err(ZstdError.Corrupt) }
+    }
+    var done: u64 = 0
+    let last = size - 3 * share
+    while bits == 11 && last > done + 8 {
+        // So many rounds are safe for every stream, though each writes three bytes too many.
+        var rounds = (last - done - 3) / 5
+        for left in [at0 - from0 * 8, at1 - from1 * 8, at2 - from2 * 8, at3 - from3 * 8] { if left / 55 < rounds { rounds = left / 55 } }
+        if rounds == 0 { break }
+        for i in 0..rounds {
+            let a = five(rows, below(data, at0))
+            let b = five(rows, below(data, at1))
+            let c = five(rows, below(data, at2))
+            let d = five(rows, below(data, at3))
+            at0 -= a[1]
+            at1 -= b[1]
+            at2 -= c[1]
+            at3 -= d[1]
+            bytes.setU64At(edit out, done, a[0])
+            bytes.setU64At(edit out, share + done, b[0])
+            bytes.setU64At(edit out, 2 * share + done, c[0])
+            bytes.setU64At(edit out, 3 * share + done, d[0])
+            done += 5
+        }
+    }
+    let good = slowly(rows, bits, data, from0 * 8, at0, edit out, done, share - done) && slowly(rows, bits, data, from1 * 8, at1, edit out, share + done, share - done) &&
+        slowly(rows, bits, data, from2 * 8, at2, edit out, 2 * share + done, share - done) && slowly(rows, bits, data, from3 * 8, at3, edit out, 3 * share + done, last - done)
+    return if good { ok(()) } else { err(ZstdError.Corrupt) }
+}
+
+// Copies by whole words: up to 15 bytes behind the last may change.
+func copy(out: edit EditSlice<u8>, to: u64, data: ViewSlice<u8>, from: u64, count: u64) {
+    var i: u64 = 0
+    while i < count {
+        bytes.copyU64x2(edit out, to + i, data, from + i)
+        i += 16
+    }
+}
+
+// The same with nothing read or changed behind the last.
+func moveBytes(out: edit EditSlice<u8>, to: u64, data: ViewSlice<u8>, from: u64, count: u64) {
+    let whole = count - count % 16
+    copy(edit out, to, data, from, whole)
+    for i in whole..count { out[to + i] = data[from + i] }
+}
+
+// Where a block of the output begins, how much it may be, and how far back it may reach.
+struct Room derive(Copy) {
+    to: u64
+    // Where the frame begins, or what is still there of it.
+    base: u64
+    most: u64
+    // Whether the dictionary lies before `base`.
+    first: bool
+}
+
+// One packed block, `data` from `from` to `end`. Gives how many bytes came out. `out` has `SPARE` bytes more than the block may give.
+func block(p: edit Past, data: ViewSlice<u8>, from: u64, end: u64, room: edit List<u8>, r: Room): Result<u64, ZstdError> {
+    if end - from < 2 { return err(ZstdError.Corrupt) }
+    // The literals.
+    let kind = data[from] & 3
+    let form = data[from] >> 2 & 3
+    var at = from
+    var size: u64 = 0
+    // Where they lie: in `data` or in p.literals.
+    var given = false
+    var literal: u64 = 0
+    if kind < 2 {
+        size = (data[from] >> 3) as u64
+        at += 1
+        if form == 1 || form == 3 {
+            if end - from < 3 { return err(ZstdError.Corrupt) }
+            size = (data[from] >> 4) as u64 | (data[from + 1] as u64) << 4
+            at += 1
+            if form == 3 {
+                size = size | (data[from + 2] as u64) << 12
+                at += 1
+            }
+        }
+        if size > r.most { return err(ZstdError.Corrupt) }
+        if kind == 0 {
+            if size > end - at { return err(ZstdError.Corrupt) }
+            given = data.length - at >= size + SPARE
+            literal = at
+            if !given {
+                var all = p.literals.editSlice(0, p.literals.length)
+                moveBytes(edit all, 0, data, at, size)
+                literal = 0
+            }
+            at += size
+        } else {
+            if at >= end { return err(ZstdError.Corrupt) }
+            var all = p.literals.editSlice(0, p.literals.length)
+            fill(edit all, 0, size, data[at])
+            at += 1
+        }
+    } else {
+        if end - from < 5 { return err(ZstdError.Corrupt) }
+        let header = bytes.u32At(data, from) as u64 | (data[from + 4] as u64) << 32
+        var packed: u64 = 0
+        if form < 2 {
+            size = header >> 4 & 1023
+            packed = header >> 14 & 1023
+            at += 3
+        } else if form == 2 {
+            size = header >> 4 & 16383
+            packed = header >> 18 & 16383
+            at += 4
+        } else {
+            size = header >> 4 & 262143
+            packed = header >> 22 & 262143
+            at += 5
+        }
+        if size > r.most || packed > end - at || form != 0 && size < 6 || kind == 3 && !p.known { return err(ZstdError.Corrupt) }
+        let stop = at + packed
+        if kind == 2 {
+            at = try readTree(edit p, data, at, stop)
+            p.known = true
+        }
+        try unpackLiterals(edit p, data, at, stop, size, if form == 0 { 1 } else { 4 })
+        at = stop
+    }
+    // The sequences.
+    if at >= end { return err(ZstdError.Corrupt) }
+    var many = data[at] as u64
+    at += 1
+    if many > 127 {
+        if many == 255 {
+            if end - at < 2 { return err(ZstdError.Corrupt) }
+            many = bytes.u16At(data, at) as u64 + 32512
+            at += 2
+        } else {
+            if at >= end { return err(ZstdError.Corrupt) }
+            many = (many - 128) << 8 | data[at] as u64
+            at += 1
+        }
+    }
+    var done = Done { to: r.to, literal: literal }
+    if many == 0 { if at != end { return err(ZstdError.Corrupt) } } else {
+        if at >= end || data[at] & 3 != 0 { return err(ZstdError.Corrupt) }
+        let modes = data[at] as u64
+        at = try describe(edit p.codes, edit p.counts, edit p.symbols, data, at + 1, end, modes >> 6, LENGTHS, p.coded)
+        at = try describe(edit p.codes, edit p.counts, edit p.symbols, data, at, end, modes >> 4 & 3, OFFSETS, p.coded)
+        at = try describe(edit p.codes, edit p.counts, edit p.symbols, data, at, end, modes >> 2 & 3, MATCHES, p.coded)
+        p.coded = true
+        let literals = if given { data } else { p.literals.slice(0, p.literals.length) }
+        let played = play(p.codes, p.dictionary, p.recent, data, at, end, many, literals, literal, literal + size, edit room, r)
+        if played.isErr() { return err((take played).unwrapError()) }
+        let behind = (take played).unwrap()
+        p.recent = behind.recent
+        done = behind.done
+    }
+    let rest = literal + size - done.literal
+    if rest > r.to + r.most - done.to { return err(ZstdError.Corrupt) }
+    var out = room.editSlice(0, room.length)
+    copy(edit out, done.to, if given { data } else { p.literals.slice(0, p.literals.length) }, done.literal, rest)
+    return ok(done.to + rest - r.to)
+}
+// How many bits of a number stay when all above the lowest n are cut off.
+const Lowest: [u64; 32] = [
+    0x00000000, 0x00000001, 0x00000003, 0x00000007, 0x0000000f, 0x0000001f, 0x0000003f, 0x0000007f,
+    0x000000ff, 0x000001ff, 0x000003ff, 0x000007ff, 0x00000fff, 0x00001fff, 0x00003fff, 0x00007fff,
+    0x0000ffff, 0x0001ffff, 0x0003ffff, 0x0007ffff, 0x000fffff, 0x001fffff, 0x003fffff, 0x007fffff,
+    0x00ffffff, 0x01ffffff, 0x03ffffff, 0x07ffffff, 0x0fffffff, 0x1fffffff, 0x3fffffff, 0x7fffffff
+]
+struct Done derive(Copy) {
+    to: u64
+    literal: u64
+}
+struct Played derive(Copy) {
+    done: Done
+    recent: [u64; 3]
+}
+// The same step where it reaches back over the beginning, into the dictionary, and on into the frame itself. Whether it was one.
+func fromDictionary(out: edit EditSlice<u8>, at: u64, literals: ViewSlice<u8>, literal: u64, plain: u64, back: u64, count: u64, dictionary: view List<u8>, first: bool): bool {
+    if !first || plain > literals.length - 16 - literal || plain + count > out.length - SPARE - at { return false }
+    moveBytes(edit out, at, literals, literal, plain)
+    let to = at + plain
+    if back <= to || back - to > dictionary.length { return false }
+    let before = back - to
+    let part = if before < count { before } else { count }
+    for i in 0..part { out[to + i] = dictionary[dictionary.length - before + i] }
+    if count > part { bytes.repeatAt(edit out, to + part, back, count - part) }
+    return true
+}
+// `many` times: some literals, then a part of what came before.
+func play(codes: view Codes, dictionary: view List<u8>, past: [u64; 3], data: ViewSlice<u8>, from: u64, end: u64, many: u64,
+    literals: ViewSlice<u8>, first: u64, lastLiteral: u64, room: edit List<u8>, r: Room): Result<Played, ZstdError> {
+    let rows = codes.rows.slice(0, 3 * ROWS)
+    let full = r.to + r.most
+    // Only the frame, so that a step that fits reaches back into nothing else, and gives no more than the block may.
+    var out = room.editSlice(r.base, full + SPARE)
+    let own = literals.slice(0, lastLiteral + 16)
+    let least = from * 8
+    var at = try startOf(data, from, end)
+    let usedL = codes.bits[LENGTHS as u64]
+    let usedO = codes.bits[OFFSETS as u64]
+    let usedM = codes.bits[MATCHES as u64]
+    if at < least + usedL + usedO + usedM { return err(ZstdError.Corrupt) }
+    var word = below(data, at)
+    var length = top(word, usedL)
+    var offset = top(word << usedL, usedO)
+    var matched = top(word << (usedL + usedO), usedM)
+    at -= usedL + usedO + usedM
+    word = below(data, at)
+    var recent0 = past[0]
+    var recent1 = past[1]
+    var recent2 = past[2]
+    var literal = first
+    var to = r.to - r.base
+    var left = many
+    while true {
+        // Each field is read where it is needed: the fewer numbers wait at once, the fewer go through memory.
+        let l = length & 511
+        let o = ROWS + (offset & 511)
+        let m = 2 * ROWS + (matched & 511)
+        let sum = rows[l].all_ as u64 + rows[o].all_ as u64 + rows[m].all_ as u64
+        left -= 1
+        let bitsO = rows[o].extra as u64
+        let value = rows[o].base as u64 + top(word, bitsO)
+        let bitsM = rows[m].extra as u64
+        word = word << bitsO
+        let count = rows[m].base as u64 + top(word, bitsM)
+        let bitsL = rows[l].extra as u64
+        var plain = rows[l].base as u64
+        let nextO = rows[o].all_ as u64 - bitsO
+        let nextM = rows[m].all_ as u64 - bitsM
+        let nextL = rows[l].all_ as u64 - bitsL
+        if sum <= 57 && left > 0 {
+            // All of it is in the word. The next states are its last bits, so they wait for that sum alone, not for one number after the other.
+            plain += top(word << bitsM, bitsL)
+            let last = top(word, sum - bitsO)
+            at -= sum
+            offset = rows[o].next as u64 + (last & Lowest[nextO & 31])
+            matched = rows[m].next as u64 + (last >> nextO & Lowest[nextM & 31])
+            length = rows[l].next as u64 + (last >> (nextO + nextM) & Lowest[nextL & 31])
+        } else {
+            // 57 bits are sure: an offset and a match take up to 47, and with the literals 63.
+            at -= bitsO + bitsM
+            word = below(data, at)
+            plain += top(word, bitsL)
+            at -= bitsL
+            if left > 0 {
+                word = word << bitsL
+                length = rows[l].next as u64 + top(word, nextL)
+                matched = rows[m].next as u64 + top(word << nextL, nextM)
+                offset = rows[o].next as u64 + top(word << (nextL + nextM), nextO)
+                at -= nextL + nextM + nextO
+            }
+        }
+        if at < least { return err(ZstdError.Corrupt) }
+        word = below(data, at)
+
+        var back = recent0
+        if value > 3 {
+            back = value - 3
+            recent2 = recent1
+            recent1 = recent0
+            recent0 = back
+        } else {
+            let which = if plain == 0 { value + 1 } else { value }
+            if which != 1 {
+                back = if which == 2 { recent1 } else if which == 3 { recent2 } else { recent0 - 1 }
+                if back == 0 { return err(ZstdError.Corrupt) }
+                if which != 2 { recent2 = recent1 }
+                recent1 = recent0
+                recent0 = back
+            }
+        }
+        if !bytes.stepAt(edit out, to, own, literal, plain, back, count) && !fromDictionary(edit out, to, own, literal, plain, back, count, dictionary, r.first) { return err(ZstdError.Corrupt) }
+        literal += plain
+        to += plain + count
+        if left == 0 { break }
+    }
+    if at != least { return err(ZstdError.Corrupt) }
+    return ok(Played { done: Done { to: r.base + to, literal: literal }, recent: [recent0, recent1, recent2] })
+}
+
+// How long the header is that begins at `from`; 0 when more bytes than those up to `end` are needed to tell.
+func headerLength(data: ViewSlice<u8>, from: u64, end: u64): Result<u64, ZstdError> {
+    var i: u64 = 0
+    var skipped = false
+    while i < 4 && from + i < end {
+        let value = data[from + i] as u32
+        let usual = (MAGIC >> (i as u32 * 8)) & 255
+        let other: u32 = if i == 0 { 80 } else { (407710288 as u32 >> (i as u32 * 8)) & 255 }
+        if i == 0 { skipped = value & 240 == other }
+        if value != (if skipped { other } else { usual }) && !(skipped && i == 0) { return err(ZstdError.NotZstd) }
+        i += 1
+    }
+    if end - from < 5 { return ok(0) }
+    if skipped { return ok(8) }
+    let flags = data[from + 4]
+    if flags & 8 != 0 { return err(ZstdError.Corrupt) }
+    let single = flags & 32 != 0
+    let id: [u64; 4] = [0, 1, 2, 4]
+    let size: [u64; 4] = [if single { 1 } else { 0 }, 2, 4, 8]
+    return ok(5 + (if single { 0 } else { 1 }) + id[(flags & 3) as u64] + size[(flags >> 6) as u64])
+}
+/// What the frame says that `data` begins with. A few bytes are enough, 18 always.
+pub func frame(data: ViewSlice<u8>): Result<Frame, ZstdError> { return frameAt(data, 0, data.length) }
+func frameAt(data: ViewSlice<u8>, from: u64, end: u64): Result<Frame, ZstdError> {
+    let length = try headerLength(data, from, end)
+    if length == 0 || end - from < length { return err(ZstdError.Truncated) }
+    if data[from] as u32 != MAGIC & 255 {
+        return ok(Frame { size: some(bytes.u32At(data, from + 4) as u64), window: 0, dictionary: 0, checksum: false, skipped: true, length: 8 })
+    }
+    let flags = data[from + 4]
+    var at = from + 5
+    var window: u64 = 0
+    if flags & 32 == 0 {
+        let log = (data[at] >> 3) as u64 + 10
+        if log > 31 { return err(ZstdError.WindowTooLarge) }
+        window = (1 << log) + ((1 << log) >> 3) * (data[at] & 7) as u64
+        at += 1
+    }
+    var id: u32 = 0
+    let kind = flags & 3
+    if kind == 1 { id = data[at] as u32 } else if kind == 2 { id = bytes.u16At(data, at) as u32 } else if kind == 3 { id = bytes.u32At(data, at) }
+    let rest = from + length - at - (if kind == 3 { 4 } else { kind as u64 })
+    let there = from + length - rest
+    var size: Option<u64> = none
+    if rest == 1 { size = some(data[there] as u64) } else if rest == 2 { size = some(bytes.u16At(data, there) as u64 + 256) } else if rest == 4 { size = some(bytes.u32At(data, there) as u64) } else if rest == 8 { size = some(bytes.u64At(data, there)) }
+    if flags & 32 != 0 { window = size ?: 0 }
+    return ok(Frame { size: size, window: window, dictionary: id, checksum: flags & 4 != 0, skipped: false, length: length })
+}
+func blockMost(f: Frame): u64 {
+    var most = if f.window < packing.BLOCK { f.window } else { packing.BLOCK }
+    // No block gives more than the whole frame.
+    if some(size) = f.size { if size < most { most = size } }
+    return most
+}
+
+/// What was given to a packer as the past of every frame.
+pub struct Dictionary {
+    past: Past
+    /// 0 for one that is only bytes.
+    pub id: u32
+}
+/// A dictionary as `zstd --train` writes it, or any 8 bytes or more.
+pub func dictionary(data: ViewSlice<u8>): Result<Dictionary, ZstdError> {
+    if data.length < 8 { return err(ZstdError.BadDictionary) }
+    var p = newPast()
+    if bytes.u32At(data, 0) != DICTIONARY_MAGIC {
+        p.dictionary.addAll(data)
+        return ok(Dictionary { past: take p, id: 0 })
+    }
+    var held = List<u8>.filled(BEFORE, 0)
+    held.addAll(data)
+    let whole = held.slice(0, held.length)
+    let end = whole.length
+    var at = BEFORE + 8
+    let tree = readTree(edit p, whole, at, end)
+    if tree.isErr() { return err(ZstdError.BadDictionary) }
+    at = (take tree).unwrap()
+    let offsets = describe(edit p.codes, edit p.counts, edit p.symbols, whole, at, end, 2, OFFSETS, false)
+    if offsets.isErr() { return err(ZstdError.BadDictionary) }
+    let matches = describe(edit p.codes, edit p.counts, edit p.symbols, whole, (take offsets).unwrap(), end, 2, MATCHES, false)
+    if matches.isErr() { return err(ZstdError.BadDictionary) }
+    let lengths = describe(edit p.codes, edit p.counts, edit p.symbols, whole, (take matches).unwrap(), end, 2, LENGTHS, false)
+    if lengths.isErr() { return err(ZstdError.BadDictionary) }
+    at = (take lengths).unwrap()
+    if end - at < 12 { return err(ZstdError.BadDictionary) }
+    for i in 0..(3 as u64) {
+        p.recent[i] = bytes.u32At(whole, at + i * 4) as u64
+        if p.recent[i] == 0 || p.recent[i] > end - at - 12 { return err(ZstdError.BadDictionary) }
+    }
+    p.dictionary.addAll(held.slice(at + 12, end))
+    p.coded = true
+    p.known = true
+    return ok(Dictionary { past: take p, id: bytes.u32At(data, 4) })
+}
+// No dictionary has no tables, and with `coded` and `known` false nobody reads them.
+func nothing(): Dictionary {
+    return Dictionary { id: 0, past: Past { codes: Codes { rows: list[], bits: [0, 0, 0] },
+        tree: Tree { rows: list[], pairs: list[], paired: false, bits: 11 }, coded: false, known: false, recent: [1, 4, 8], literals: list[], counts: list[], symbols: list[], dictionary: list[] } }
+}
+// The past of a frame that begins.
+func begin(p: edit Past, d: view Dictionary, f: Frame): Result<unit, ZstdError> {
+    // Only what a block has put there is read of it.
+    let most = blockMost(f) + SPARE
+    if p.literals.length < most { p.literals = bytes.stretched(list[], most) }
+    p.coded = false
+    p.known = false
+    p.recent = [1, 4, 8]
+    if d.past.dictionary.length > 0 {
+        if f.dictionary != 0 && f.dictionary != d.id { return err(ZstdError.WrongDictionary) }
+        if p.dictionary.length == 0 { p.dictionary.addAll(d.past.dictionary.slice(0, d.past.dictionary.length)) }
+        p.recent = d.past.recent
+        p.coded = d.past.coded
+        p.known = d.past.known
+        if p.coded {
+            p.codes.bits = d.past.codes.bits
+            for i in 0..3 * ROWS { p.codes.rows[i] = d.past.codes.rows[i] }
+            p.tree.bits = d.past.tree.bits
+            for i in 0..(4096 as u64) { p.tree.rows[i] = d.past.tree.rows[i] }
+            p.tree.paired = false
+        }
+        return ok(())
+    }
+    return if f.dictionary != 0 { err(ZstdError.WrongDictionary) } else { ok(()) }
+}
+
+func grow(room: edit List<u8>, wanted: u64) {
+    if room.length >= wanted { return }
+    room.reserve(wanted - room.length)
+    let zeros = List<u8>.filled(65536, 0)
+    while room.length < wanted { room.addAll(zeros.slice(0, if wanted - room.length < 65536 { wanted - room.length } else { 65536 })) }
+}
+// A block as it lies in `data`, its header read already: 0 as it is, 1 one byte many times, 2 packed.
+func anyBlock(p: edit Past, data: ViewSlice<u8>, from: u64, size: u64, kind: u64, room: edit List<u8>, r: Room): Result<u64, ZstdError> {
+    if size > r.most { return err(ZstdError.Corrupt) }
+    if kind == 2 { return block(edit p, data, from, from + size, edit room, r) }
+    var out = room.editSlice(0, room.length)
+    if kind == 1 { fill(edit out, r.to, r.to + size, data[from]) } else {
+        moveBytes(edit out, r.to, data, from, size)
+    }
+    return ok(size)
+}
+
+/// All that `data` holds, `most` bytes at the most.
+pub func unpack(data: view List<u8>, most: u64): Result<List<u8>, ZstdError> { return whole(data.slice(0, data.length), nothing(), most) }
+/// The same for frames that were packed with this dictionary.
+pub func unpackWith(data: view List<u8>, known: view Dictionary, most: u64): Result<List<u8>, ZstdError> { return whole(data.slice(0, data.length), known, most) }
+
+func whole(data: ViewSlice<u8>, known: view Dictionary, most: u64): Result<List<u8>, ZstdError> {
+    var room: List<u8> = list[]
+    var p = newPast()
+    var to: u64 = 0
+    var at: u64 = 0
+    if data.length == 0 { return err(ZstdError.Truncated) }
+    while at < data.length {
+        let f = try frameAt(data, at, data.length)
+        at += f.length
+        if f.skipped {
+            let size = f.size ?: 0
+            if size > data.length - at { return err(ZstdError.Truncated) }
+            at += size
+            continue
+        }
+        try begin(edit p, known, f)
+        let biggest = blockMost(f)
+        if some(size) = f.size {
+            if size > most - to { return err(ZstdError.TooLarge) }
+            // What the frame says is believed as far as its length makes it likely.
+            let likely = if size / 256 < data.length - at { size } else { (data.length - at) * 256 }
+            // Nothing reads a byte of it before it is written: a match reaches back at most to where the frame begins.
+            room = bytes.stretched(take room, to + likely + biggest + SPARE)
+        }
+        let base = to
+        var sum = xxhash.newXxh64(0)
+        var last = false
+        while !last {
+            if data.length - at < 3 { return err(ZstdError.Truncated) }
+            let header = bytes.u16At(data, at) as u64 | (data[at + 2] as u64) << 16
+            at += 3
+            last = header & 1 != 0
+            let kind = header >> 1 & 3
+            let size = header >> 3
+            if kind == 3 { return err(ZstdError.Corrupt) }
+            let there = if kind == 1 { 1 as u64 } else { size }
+            if there > data.length - at { return err(if size > biggest { ZstdError.Corrupt } else { ZstdError.Truncated }) }
+            if room.length < to + biggest + SPARE { room = bytes.stretched(take room, to * 2 + biggest + SPARE) }
+            let r = Room { to: to, base: base, most: biggest, first: true }
+            var count: u64 = 0
+            if at < BEFORE && kind == 2 {
+                // What a damaged file could make us read before the block.
+                var held = bytes.stretched(list[], BEFORE + size)
+                var to_ = held.editSlice(0, BEFORE + size)
+                fill(edit to_, 0, BEFORE, 0)
+                moveBytes(edit to_, BEFORE, data, at, size)
+                count = try anyBlock(edit p, held.slice(0, held.length), BEFORE, size, kind, edit room, r)
+            } else { count = try anyBlock(edit p, data, at, size, kind, edit room, r) }
+            at += there
+            if count > most - to { return err(ZstdError.TooLarge) }
+            if f.checksum { sum.add(room.slice(to, to + count)) }
+            to += count
+        }
+        if some(size) = f.size { if size != to - base { return err(ZstdError.Corrupt) } }
+        if f.checksum {
+            if data.length - at < 4 { return err(ZstdError.Truncated) }
+            if bytes.u32At(data, at) != (sum.digest() & 4294967295) as u32 { return err(ZstdError.BadChecksum) }
+            at += 4
+        }
+    }
+    return ok(bytes.cut(take room, to))
+}
+
+enum Stage derive(Copy, Equal) {
+    Header
+    Skipped
+    Block
+    Body
+    Sum
+    Broken
+}
+
+/// Reads data that comes in pieces of any size.
+pub struct Reader {
+    known: Dictionary
+    most: u64
+    past: Past
+    stage: Stage
+    fault: ZstdError
+    // What of the next part has come so far, behind BEFORE bytes and with SPARE behind it, and how much that part is.
+    held: List<u8>
+    have: u64
+    wanted: u64
+    // Of a frame that is skipped.
+    left: u64
+    now: Frame
+    last: bool
+    kind: u64
+    size: u64
+    // The past of the output, up to `to`.
+    room: List<u8>
+    to: u64
+    total: u64
+    first: bool
+    sum: xxhash.Xxh64
+
+    /// Takes some of `data`, puts what comes out of it behind `out`, 128 KB at the most, and says how many bytes it took: call it again with the
+    /// rest. It takes less than all only when something came out.
+    pub func read(edit self, data: ViewSlice<u8>, out: edit List<u8>): Result<u64, ZstdError> {
+        if self.stage == Stage.Broken { return err(self.fault) }
+        let done = self.taken(data, edit out)
+        if done.isErr() {
+            self.fault = (take done).unwrapError()
+            self.stage = Stage.Broken
+            return err(self.fault)
+        }
+        return done
+    }
+    /// Whether the data may end here: behind a whole frame.
+    pub func done(view self): bool { return self.stage == Stage.Header && self.have == 0 && self.now.length > 0 }
+
+    func taken(edit self, data: ViewSlice<u8>, out: edit List<u8>): Result<u64, ZstdError> {
+        var at: u64 = 0
+        let before = out.length
+        while true {
+            if self.stage == Stage.Skipped {
+                let part = if self.left < data.length - at { self.left } else { data.length - at }
+                at += part
+                self.left -= part
+                if self.left > 0 { return ok(at) }
+                self.next(Stage.Header, 5)
+            }
+            // A block that is here whole is read where it lies.
+            if self.stage == Stage.Body && self.have == 0 && at >= BEFORE && data.length - at >= self.wanted {
+                let from = at
+                at += self.wanted
+                let place = self.place()
+                let count = try anyBlock(edit self.past, data, from, self.size, self.kind, edit self.room, place)
+                try self.made(count, edit out)
+            } else {
+                let missing = self.wanted - self.have
+                let part = if missing < data.length - at { missing } else { data.length - at }
+                self.keep(data, at, part)
+                at += part
+                if part < missing {
+                    // What cannot be the beginning of a frame is said at once.
+                    if self.stage == Stage.Header && self.have > 0 { let known = try headerLength(self.held.slice(0, self.held.length), BEFORE, BEFORE + self.have) }
+                    return ok(at)
+                }
+                if self.stage == Stage.Body {
+                    let place = self.place()
+                    let count = try anyBlock(edit self.past, self.held.slice(0, self.held.length), BEFORE, self.size, self.kind, edit self.room, place)
+                    try self.made(count, edit out)
+                } else { try self.part() }
+            }
+            if out.length > before { return ok(at) }
+        }
+        return ok(at)
+    }
+    func keep(edit self, data: ViewSlice<u8>, from: u64, count: u64) {
+        grow(edit self.held, BEFORE + self.wanted + SPARE)
+        var to = self.held.editSlice(0, self.held.length)
+        moveBytes(edit to, BEFORE + self.have, data, from, count)
+        self.have += count
+    }
+    func next(edit self, stage: Stage, wanted: u64) {
+        self.stage = stage
+        self.wanted = wanted
+        self.have = 0
+    }
+    // Everything of the next part is in `held`.
+    func part(edit self): Result<unit, ZstdError> {
+        let end = BEFORE + self.have
+        if self.stage == Stage.Header {
+            let length = try headerLength(self.held.slice(0, end), BEFORE, end)
+            if self.wanted < length {
+                self.wanted = length
+                return ok(())
+            }
+            let f = try frameAt(self.held.slice(0, end), BEFORE, end)
+            self.now = f
+            if f.skipped {
+                self.left = f.size ?: 0
+                self.next(Stage.Skipped, 0)
+                return ok(())
+            }
+            if f.window > self.most { return err(ZstdError.WindowTooLarge) }
+            try begin(edit self.past, self.known, f)
+            self.to = 0
+            self.total = 0
+            self.first = true
+            self.sum = xxhash.newXxh64(0)
+            self.next(Stage.Block, 3)
+            return ok(())
+        }
+        if self.stage == Stage.Block {
+            let header = bytes.u16At(self.held, BEFORE) as u64 | (self.held[BEFORE + 2] as u64) << 16
+            self.last = header & 1 != 0
+            self.kind = header >> 1 & 3
+            self.size = header >> 3
+            let biggest = blockMost(self.now)
+            if self.kind == 3 || self.size > biggest { return err(ZstdError.Corrupt) }
+            self.makeRoom(biggest)
+            self.next(Stage.Body, if self.kind == 1 { 1 as u64 } else { self.size })
+            return ok(())
+        }
+        if bytes.u32At(self.held, BEFORE) != (self.sum.digest() & 4294967295) as u32 { return err(ZstdError.BadChecksum) }
+        self.next(Stage.Header, 5)
+        return ok(())
+    }
+    func place(view self): Room { return Room { to: self.to, base: 0, most: blockMost(self.now), first: self.first } }
+    // A block gave `count` bytes.
+    func made(edit self, count: u64, out: edit List<u8>): Result<unit, ZstdError> {
+        self.total += count
+        if some(size) = self.now.size { if self.total > size || self.last && self.total != size { return err(ZstdError.Corrupt) } }
+        if self.now.checksum { self.sum.add(self.room.slice(self.to, self.to + count)) }
+        out.addAll(self.room.slice(self.to, self.to + count))
+        self.to += count
+        if !self.last { self.next(Stage.Block, 3) } else if self.now.checksum { self.next(Stage.Sum, 4) } else { self.next(Stage.Header, 5) }
+        return ok(())
+    }
+    // Room for one more block: more of it as long as the frame grows, then the last `window` bytes move to its beginning.
+    func makeRoom(edit self, biggest: u64) {
+        let wanted = self.to + biggest + SPARE
+        if wanted <= self.room.length { return }
+        let window = self.now.window
+        var full = window + window / 2 + 2 * packing.BLOCK + SPARE
+        if some(size) = self.now.size { if size < full && size + biggest + SPARE < full { full = size + biggest + SPARE } }
+        if wanted <= full {
+            let double = wanted * 2
+            grow(edit self.room, if double < full { double } else { full })
+            return
+        }
+        let from = self.to - window
+        for i in 0..window { self.room[i] = self.room[from + i] }
+        self.to = window
+        self.first = false
+    }
+}
+/// For frames that reach at most `window` bytes back; `zstd` packs with up to 8 MB (8_388_608) unless told otherwise. The reader keeps half as much
+/// again and 400 KB in memory.
+pub func reader(window: u64): Reader { return newReader(nothing(), window) }
+pub func readerWith(known: Dictionary, window: u64): Reader { return newReader(take known, window) }
+func newReader(known: Dictionary, window: u64): Reader {
+    return Reader { known: take known, most: window, past: newPast(), stage: Stage.Header, fault: ZstdError.Truncated, held: List<u8>.filled(BEFORE + SPARE, 0), have: 0, wanted: 5, left: 0,
+        now: Frame { size: none, window: 0, dictionary: 0, checksum: false, skipped: false, length: 0 }, last: false, kind: 0, size: 0, room: list[], to: 0, total: 0, first: true,
+        sum: xxhash.newXxh64(0) }
+}
+
+// ---- Packing ----
+
+/// `data` as one frame with a checksum, which `unpack`, `zstd` and every other reader of the format takes. Level 1 is quickest, 9 makes it
+/// smallest and takes longest, 3 is a good middle. The same data and level give the same bytes on every machine.
+/// ```kon
+/// import "zstd.kon" as zstd
+/// func main(): i32 {
+///     let data = List<u8>.filled(1000, 7)
+///     let packed = zstd.pack(data, 3)
+///     return if packed.length < 40 && zstd.unpack(packed, 1000).unwrap().length == 1000 { 0 } else { 1 }
+/// }
+/// ```
+pub func pack(data: view List<u8>, level: u8): List<u8> {
+    let all = data.slice(0, data.length)
+    if data.length > 1 << 31 {
+        var out: List<u8> = list[]
+        var w = writer(level)
+        w.add(all, edit out)
+        w.finish(edit out)
+        return take out
+    }
+    var p = packing.packer(level, some(data.length))
+    p.header(some(data.length))
+    var at: u64 = 0
+    while true {
+        let end = if data.length - at > packing.BLOCK { at + packing.BLOCK } else { data.length }
+        p.block(all, at, end, end == data.length)
+        at = end
+        if at == data.length { break }
+    }
+    var out = p.taken()
+    var sum = xxhash.newXxh64(0)
+    sum.add(all)
+    addSum(sum.digest(), edit out)
+    return take out
+}
+func addSum(sum: u64, out: edit List<u8>) { for i in 0..(4 as u64) { out.add((sum >> (i * 8) & 255) as u8) } }
+
+/// Packs data that comes piece by piece, with only a window of it in memory.
+/// ```kon
+/// import "zstd.kon" as zstd
+/// func main(): i32 {
+///     let piece = List<u8>.filled(5000, 7)
+///     var out: List<u8> = list[]
+///     var w = zstd.writer(3)
+///     for i in 0..100 { w.add(piece.slice(0, 5000), edit out) }
+///     w.finish(edit out)
+///     return if zstd.unpack(out, 500000).unwrap().length == 500000 { 0 } else { 1 }
+/// }
+/// ```
+pub func writer(level: u8): Writer {
+    var p = packing.packer(level, none)
+    p.header(none)
+    let window = p.window()
+    return Writer { p: take p, room: list[], window: window, from: 0, sum: xxhash.newXxh64(0) }
+}
+pub struct Writer {
+    p: packing.Packer
+    // At most two windows of what was packed, from `from` on what was not.
+    room: List<u8>
+    window: u64
+    from: u64
+    sum: xxhash.Xxh64
+
+    /// Packs `data`, as far as it fills blocks, and puts what is ready behind `out`.
+    pub func add(edit self, data: ViewSlice<u8>, out: edit List<u8>) {
+        self.sum.add(data)
+        var at: u64 = 0
+        while at < data.length {
+            // A block goes out when something comes behind it: until then it could be the last.
+            if self.room.length - self.from == packing.BLOCK { self.send(false, edit out) }
+            let space = packing.BLOCK - (self.room.length - self.from)
+            let end = if data.length - at < space { data.length } else { at + space }
+            self.room.addAll(data.slice(at, end))
+            at = end
+        }
+    }
+    /// Sends what came so far, so that a reader has all of it. Often called it packs worse.
+    pub func flush(edit self, out: edit List<u8>) { if self.room.length > self.from { self.send(false, edit out) } }
+    /// Ends the frame. The next data begins a new one.
+    pub func finish(edit self, out: edit List<u8>) {
+        self.send(true, edit out)
+        addSum(self.sum.digest(), edit out)
+        self.sum = xxhash.newXxh64(0)
+        self.room.clear()
+        self.from = 0
+        self.p.again()
+    }
+    func send(edit self, last: bool, out: edit List<u8>) {
+        let end = self.room.length
+        self.p.block(self.room.slice(0, end), self.from, end, last)
+        self.p.sent(edit out)
+        self.from = end
+        if end >= 2 * self.window {
+            // The older window goes.
+            let rest = end - self.window
+            var kept: List<u8> = list[]
+            kept.reserve(2 * self.window + packing.BLOCK)
+            kept.addAll(self.room.slice(self.window, end))
+            self.room = take kept
+            self.p.forget(self.window)
+            self.from = rest
+        }
+    }
+}

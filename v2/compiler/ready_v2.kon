@@ -1,0 +1,287 @@
+// Pass `ready` of --kon-opt: what is ready first is added first.
+//
+// `a = a + b + m` in a hash waits for `b`, which was made just before, and then takes one more step for `m`, which has been
+// there for long. As (a + m) + b only the last addition waits. The same holds for a loop's total: `total + x + y` hands two
+// additions from round to round, (x + y) + total one. A processor does the rest beside other work.
+//
+// The additions stay as many as they were, one after the other: a tree of them would be over sooner still, but needs more
+// registers and reads less from memory on the way. The same goes for products, `&`, `|` and `^` of whole numbers and of vectors.
+// Never for floats, whose sums depend on the order.
+//
+// terms_v2.kon checks that each result still has the same terms.
+import "rows_v2.kon" as rows
+import "spill_v2.kon" as spill
+import "ssa_lanes_v2.kon" as lanes
+import "ssa_v2.kon" as s
+
+// How much later than all else what comes from the round before is ready.
+const ROUND: u64 = 1000
+const LONGEST: u64 = 32
+
+/// Which operation this is when its terms may come in any order, however they are put together; 0 when they may not.
+pub func free(item: s.Ins): u64 {
+    if item.op == s.Add || item.op == s.Mul || item.op >= s.And && item.op <= s.Xor { return if item.ty == 4 || item.ty == 5 { item.op } else { 0 } }
+    if item.op != s.Lanes || item.imm & 255 != lanes.Packed { return 0 }
+    let what = item.imm >> 8
+    // paddb, paddw, paddd, paddq, pand, por, pxor
+    return if what == 252 || what == 253 || what == 254 || what == 212 || what == 219 || what == 235 || what == 239 { item.imm } else { 0 }
+}
+// Roughly how many cycles an instruction takes.
+func takes(item: s.Ins): u64 {
+    if item.op == s.Load { return 5 }
+    if item.op == s.Mul || item.op == s.Mulh { return 4 }
+    if s.divides(item.op) || item.op == s.Fdiv || item.op == s.Fsqrt || item.op == s.Call { return 15 }
+    if item.op >= s.Fadd && item.op <= s.Fmul || item.op >= s.Sitofp && item.op <= s.Fptoui { return 4 }
+    if item.op == s.Phi || item.op == s.Result || item.op == s.Offset || item.op == s.Zext || item.op == s.Trunc || item.op == s.Bits { return 0 }
+    if item.op == s.Lanes {
+        let kind = item.imm & 255
+        if kind == lanes.Single || kind == lanes.ToFloat || kind == lanes.ToInt || kind == lanes.Sha { return 4 }
+    }
+    return 1
+}
+struct Term implements Copy {
+    id: u64
+    // Ready after so many cycles.
+    when: u64
+    // It is there from here on (`spot`); 0 when it is no value of a block.
+    made: u64
+}
+// An old step, whose place a new one can take.
+struct Place implements Copy {
+    id: u64
+    at: u64
+}
+struct New implements Copy {
+    id: u64
+    next: u64
+}
+struct Work {
+    uses: List<u64>
+    // Its value is a term of the one that uses it, and of nothing else.
+    inner: List<bool>
+    // The block it is made in, plus one, and there its place and when it is ready.
+    home: List<u64>
+    place: List<u64>
+    when: List<u64>
+    // It goes round in a loop, and is not a counter.
+    round: List<bool>
+    // The innermost loop of each block, by a number of its own.
+    loop_of: List<u64>
+    gone: List<bool>
+    // The new steps in front of each old one.
+    first: List<u64>
+    new: List<New>
+}
+func later(x: u64, y: u64): u64 { return if x > y { x } else { y } }
+// Whether `of` may be a step on the way to `id`: x + 5 stays, it goes well with an address.
+func step_of(g: view s.Graph, id: u64, of: u64): bool {
+    let kind = free(g.ins[id])
+    let x = g.ins[of]
+    if kind == 0 || free(x) != kind || x.ty != g.ins[id].ty { return false }
+    for term in [g.ins[id].a, g.ins[id].b, x.a, x.b] { if g.ins[s.meant(g, term)].op == s.Number { return false } }
+    return true
+}
+// When `of` is ready for block `b`: at once when it was made outside of the loop. A block often ends for nothing but the question
+// whether an index is right, which the processor does not wait for.
+func when_in(w: view Work, b: u64, of: u64): u64 {
+    if w.round[of] || w.home[of] != 0 && w.loop_of[w.home[of] - 1] == w.loop_of[b] { return w.when[of] }
+    return 0
+}
+func ready(g: view s.Graph, w: view Work, b: u64, id: u64): u64 {
+    var last: u64 = 0
+    for of in rows.each_use(g, id) { last = later(last, when_in(w, b, of)) }
+    return last + takes(g.ins[id])
+}
+// Where a value is made. What reaches one place lies on one way to it, on which the numbers go up.
+func spot(g: view s.Graph, w: view Work, id: u64): u64 {
+    if w.home[id] == 0 { return 0 }
+    return (g.blocks[w.home[id] - 1].place + 1) << 32 | w.place[id]
+}
+// The terms of `id` from left to right, for block `b`.
+func terms(g: view s.Graph, w: view Work, b: u64, id: u64, out: edit List<Term>) {
+    let item = g.ins[id]
+    for of in [s.meant(g, item.a), s.meant(g, item.b)] {
+        if w.inner[of] { terms(g, w, b, of, edit out) } else { out.add(Term { id: of, when: when_in(w, b, of), made: spot(g, w, of) }) }
+    }
+}
+func in_order(list_: edit List<Term>) {
+    for i in 1..list_.length {
+        let one = list_[i]
+        var at = i
+        while at > 0 && list_[at - 1].when > one.when {
+            list_[at] = list_[at - 1]
+            at -= 1
+        }
+        list_[at] = one
+    }
+}
+// The old steps on the way to `id`, which are gone now, and `id` itself, from the first place to the last.
+func old_steps(g: view s.Graph, w: edit Work, id: u64): List<Place> {
+    var out: List<Place> = list[]
+    var work: List<u64> = list[id]
+    while work.length > 0 {
+        let of = work.pop().unwrap()
+        if of != id {
+            if !w.inner[of] { continue }
+            w.gone[of] = true
+        }
+        let one = Place { id: of, at: spot(g, view w, of) }
+        var at = out.length
+        out.add(one)
+        while at > 0 && out[at - 1].at > one.at {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = one
+        work.add(s.meant(g, g.ins[of].a))
+        work.add(s.meant(g, g.ins[of].b))
+    }
+    return take out
+}
+// Whether the phi `id` of block `b` hands a value from round to round that is more than a counter.
+func goes_round(g: view s.Graph, b: u64, id: u64): bool {
+    let item = g.ins[id]
+    var round = false
+    for k in 0..item.count / 2 {
+        if !s.over(g, b, g.args[item.first + k * 2]) { continue }
+        let next = g.ins[s.meant(g, g.args[item.first + k * 2 + 1])]
+        if next.op != s.Add || s.meant(g, next.a) != id || g.ins[s.meant(g, next.b)].op != s.Number { round = true }
+    }
+    return round
+}
+// Whether it is better read where it is needed: from memory, or shifted, as a part of the operation.
+func beside(g: view s.Graph, w: view Work, id: u64): bool {
+    let op = g.ins[id].op
+    return w.uses[id] > 1 || op == s.Load || op == s.Shl || op == s.Number
+}
+// Everything of the graph that does not change while the steps are put in order.
+func looked_at(g: view s.Graph): Work {
+    let count = g.ins.length
+    var w = Work { uses: List<u64>.filled(count, 0), inner: List<bool>.filled(count, false), home: List<u64>.filled(count, 0), place: List<u64>.filled(count, 0), when: List<u64>.filled(count, 0),
+        round: List<bool>.filled(count, false), loop_of: list[], gone: List<bool>.filled(count, false), first: List<u64>.filled(count, 0), new: list[New { id: 0, next: 0 }] }
+    let l = spill.loops(g)
+    for one in l.inner { w.loop_of.add(one) }
+    // A question about a sum is answered by the sum itself, as long as both have the same two terms.
+    var asked = List<bool>.filled(count, false)
+    for b in g.order {
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            w.home[id] = b + 1
+            w.place[id] = k
+            for of in rows.each_use(g, id) { w.uses[of] = w.uses[of] + 1 }
+            let item = g.ins[id]
+            if item.op == s.Phi && goes_round(g, b, id) {
+                w.round[id] = true
+                w.when[id] = ROUND
+            }
+            if item.op == s.Over {
+                asked[s.meant(g, item.a)] = true
+                if item.b != 0 { asked[s.meant(g, item.b)] = true }
+            }
+        }
+    }
+    for b in g.order {
+        for id in g.blocks[b].items {
+            let item = g.ins[id]
+            if free(item) == 0 || asked[s.meant(g, item.a)] && asked[s.meant(g, item.b)] { continue }
+            for of in [s.meant(g, item.a), s.meant(g, item.b)] {
+                if w.uses[of] != 1 || w.home[of] == 0 || w.loop_of[w.home[of] - 1] != w.loop_of[b] || !step_of(g, id, of) { continue }
+                w.inner[of] = !asked[s.meant(g, g.ins[of].a)] || !asked[s.meant(g, g.ins[of].b)]
+            }
+        }
+    }
+    return take w
+}
+// A loop of one block: what it hands on is ready as late as it was made.
+func round_and_round(g: view s.Graph, w: edit Work, b: u64) {
+    for id in g.blocks[b].items { if g.ins[id].op == s.Phi { w.when[id] = 0 } else { w.when[id] = ready(g, view w, b, id) } }
+    var handed: List<u64> = list[]
+    for id in g.blocks[b].items {
+        let item = g.ins[id]
+        if item.op != s.Phi { break }
+        var late: u64 = 0
+        for k in 0..item.count / 2 {
+            let of = s.meant(g, g.args[item.first + k * 2 + 1])
+            if g.args[item.first + k * 2] == b && w.home[of] == b + 1 { late = w.when[of] }
+        }
+        handed.add(if w.round[id] { late + ROUND } else { 0 })
+    }
+    for k in 0..handed.length { w.when[g.blocks[b].items[k]] = handed[k] }
+}
+// The steps to `id` in the order in which their terms are ready; false when that is no sooner.
+func put_in_order(g: edit s.Graph, w: edit Work, b: u64, id: u64, fault: bool): bool {
+    let item = g.ins[id]
+    var all_: List<Term> = list[]
+    terms(view g, view w, b, id, edit all_)
+    if all_.length > LONGEST { return false }
+    in_order(edit all_)
+    var over = all_[0].when
+    for k in 1..all_.length { over = later(over, all_[k].when) + takes(item) }
+    if over >= w.when[id] { return false }
+    let places = old_steps(view g, edit w, id)
+    var sum = all_[1].id
+    var other = all_[0].id
+    if beside(view g, view w, sum) && !beside(view g, view w, other) {
+        sum = other
+        other = all_[1].id
+    }
+    var made = later(all_[0].made, all_[1].made)
+    var at: u64 = 0
+    for k in 2..all_.length {
+        // The first of the places left where all its terms are there, so that none of them has to wait longer.
+        while places[at].at <= made { at += 1 }
+        let old = places[at].id
+        if at + 1 < places.length { at += 1 }
+        let step = s.make(edit g, w.home[old] - 1, item.op, item.ty, sum, other, item.imm)
+        let last = g.blocks[w.home[old] - 1].items.pop()
+        w.new.add(New { id: step, next: 0 })
+        if w.first[old] == 0 { w.first[old] = w.new.length - 1 } else {
+            var end = w.first[old]
+            while w.new[end].next != 0 { end = w.new[end].next }
+            w.new[end].next = w.new.length - 1
+        }
+        sum = step
+        other = all_[k].id
+        made = later(made, all_[k].made)
+    }
+    if fault { other = all_[0].id }
+    g.ins[id] = s.Ins { a: sum, b: other, ..item }
+    w.when[id] = over
+    return true
+}
+/// `fault` (KON_OPT_FAULT=82) takes the first term in the place of the last.
+pub func readied(g: edit s.Graph, fault: bool): bool {
+    var some_ = false
+    for b in g.order { for id in g.blocks[b].items { if free(g.ins[id]) != 0 && (step_of(view g, id, s.meant(view g, g.ins[id].a)) || step_of(view g, id, s.meant(view g, g.ins[id].b))) { some_ = true } } }
+    if !some_ { return false }
+    s.arrange(edit g)
+    var w = looked_at(view g)
+    var changed = false
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        if g.blocks[b].yes == b || g.blocks[b].no == b { round_and_round(view g, edit w, b) }
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            if w.round[id] { continue }
+            w.when[id] = ready(view g, view w, b, id)
+            let item = g.ins[id]
+            if free(item) == 0 || w.inner[id] || !w.inner[s.meant(view g, item.a)] && !w.inner[s.meant(view g, item.b)] { continue }
+            if put_in_order(edit g, edit w, b, id, fault) { changed = true }
+        }
+    }
+    if !changed { return false }
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        var items: List<u64> = list[]
+        for id in g.blocks[b].items {
+            var at = w.first[id]
+            while at != 0 {
+                items.add(w.new[at].id)
+                at = w.new[at].next
+            }
+            if !w.gone[id] { items.add(id) }
+        }
+        g.blocks[b].items = take items
+    }
+    return true
+}

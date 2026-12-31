@@ -1,0 +1,329 @@
+// KonRender-NG M3: screen-space reflections. For smooth pixels, follow the reflected ray over the picture in even steps of
+// pixels. Where it goes from before what is drawn to behind it, halving finds the place: a surface it met, or only the edge of
+// something in front, behind which it goes on. The hit's lit colour, or the sky along the ray when it leaves the screen or finds
+// nothing, is added by Schlick's Fresnel, less on rough surfaces and at the screen's edges. With an environment map the lighting has
+// already added the sky's reflection, so a hit replaces it and a miss adds nothing. Off: a copy.
+// `rich` false leaves out the environment map and the extended materials: the two entry points ssr_comp.kon and
+// ssr_rich_comp.kon are shade() with the constant false and true, so frames without those features run the smaller shader.
+// With rays by plain computing (plain_shared.kon) there are two passes: plain_rays_comp.kon is mirrored(), a ray or two for each pixel,
+// ssr_plain_comp.kon is shade_plain(), which evens them out and adds them.
+import "../../../gpu/shader.kon" as s
+import "../pbr.kon" as p
+import "../env_shared.kon" as es
+import "../rt_shared.kon" as rs
+import "ddgi.kon" as dd
+import "plain.kon" as pr
+
+const ROUGHEST: f32 = 0.6
+
+// The pixel at (u, v) of the picture, whose far edges belong to the last one.
+func column(cam: p.Camera, u: f32): i32 { return s.clamp(s.floor(u * cam.screen.x), 0.0 as f32, cam.screen.x - (1.0 as f32)) as i32 }
+func row(cam: p.Camera, v: f32): i32 { return s.clamp(s.floor(v * cam.screen.y), 0.0 as f32, cam.screen.y - (1.0 as f32)) as i32 }
+func drawn(depth: s.DepthTexture, cam: p.Camera, u: f32, v: f32): f32 { return s.texelDepth(depth, column(cam, u), row(cam, v)) }
+
+// The mirrored ray of a pixel: its surface, the ray's start and direction; mirrors false: nothing to see in it.
+pub struct Ray implements Copy {
+    pub mirrors: bool
+    pub n: s.Vec3
+    pub toward: s.Vec3
+    pub rough: f32
+    pub start: s.Vec3
+    pub dir: s.Vec3
+}
+
+func ray_of(id: s.UVec3, depth: s.DepthTexture, normal: s.TextureF, cam: p.Camera, pc: p.SsrPush): Ray {
+    let x = id.x as i32
+    let y = id.y as i32
+    let d = s.texelDepth(depth, x, y)
+    let nb = s.texelF(normal, x, y, 0)
+    let pos = p.world_at(cam, ((x as f32) + 0.5) * cam.screen.z, ((y as f32) + 0.5) * cam.screen.w, d)
+    let n = p.oct_decode(s.vec2(nb.x, nb.y))
+    let toward = s.normalize3(s.sub3(pos, s.xyz(cam.eye)))
+    // It starts a little off the surface, more so far away, where a pixel is wide.
+    let start = s.add3(pos, s.scale3(n, 0.005 + p.view_depth(cam, pos) * 0.002))
+    return Ray { mirrors: (pc.flags & 1) != 0 && d < 1.0 && nb.z <= ROUGHEST, n: n, toward: toward, rough: nb.z, start: start, dir: p.reflect3(toward, n) }
+}
+
+// Where a ray met what the screen shows; share: how sure, 0 not at all, less near the screen's edges.
+struct Seen implements Copy {
+    u: f32
+    v: f32
+    share: f32
+}
+
+func follow(ray: Ray, depth: s.DepthTexture, normal: s.TextureF, cam: p.Camera, pc: p.SsrPush): Seen {
+    let one = 1.0 as f32
+    let zero = 0.0 as f32
+    let q = ray.start
+    let r = ray.dir
+    // The ray ends in front of the camera: depth goes on along it as it begins.
+    let nearest = 0.1 as f32
+    let away = p.view_depth(cam, q)
+    let deeper = p.view_depth(cam, s.add3(q, r)) - away
+    var long = pc.distance
+    if away + deeper * long < nearest { long = s.max((away - nearest) / (zero - deeper), zero) }
+    let c0 = s.transform(cam.view_proj, s.extend(q, one))
+    let c1 = s.transform(cam.view_proj, s.extend(s.add3(q, s.scale3(r, long)), one))
+    // On the picture both the place and the depth go evenly from one end to the other.
+    let half = 0.5 as f32
+    let from_ = s.vec3(c0.x / c0.w * half + half, c0.y / c0.w * half + half, c0.z / c0.w)
+    let to = s.vec3(c1.x / c1.w * half + half, c1.y / c1.w * half + half, c1.z / c1.w)
+    let way = s.sub3(to, from_)
+    // As far as the edge of the picture.
+    var end = one
+    let least = 0.000001 as f32
+    if way.x > least { end = s.min(end, (one - from_.x) / way.x) }
+    if way.x < zero - least { end = s.min(end, from_.x / (zero - way.x)) }
+    if way.y > least { end = s.min(end, (one - from_.y) / way.y) }
+    if way.y < zero - least { end = s.min(end, from_.y / (zero - way.y)) }
+    let pixels = s.max(s.abs(way.x) * cam.screen.x, s.abs(way.y) * cam.screen.y) * end
+    // No step is shorter than a pixel.
+    let steps = s.clamp(s.floor(pixels), one, pc.steps as f32)
+    let step = end / steps
+    var found = false
+    var hit_u = zero
+    var hit_v = zero
+    var at = zero
+    var before = zero
+    // Whether the ray was in front of what is drawn there.
+    var in_front = true
+    var i: u32 = 0
+    while (i as f32) < steps && !found && pixels >= one {
+        at = at + step
+        let gap = from_.z + way.z * at - drawn(depth, cam, from_.x + way.x * at, from_.y + way.y * at)
+        if gap <= zero { in_front = true }
+        else if in_front {
+            in_front = false
+            var lo = before
+            var hi = at
+            var k: u32 = 0
+            while k < 6 {
+                let mid = (lo + hi) * half
+                if from_.z + way.z * mid > drawn(depth, cam, from_.x + way.x * mid, from_.y + way.y * mid) { hi = mid } else { lo = mid }
+                k += 1
+            }
+            hit_u = from_.x + way.x * hi
+            hit_v = from_.y + way.y * hi
+            let behind_it = p.view_depth(cam, p.world_at(cam, hit_u, hit_v, from_.z + way.z * hi))
+            let there = p.view_depth(cam, p.world_at(cam, hit_u, hit_v, drawn(depth, cam, hit_u, hit_v)))
+            let met = s.texelF(normal, column(cam, hit_u), row(cam, hit_v), 0)
+            // Met from its front, and not an edge the ray went behind.
+            found = behind_it - there < pc.thickness * (0.1 as f32) + there * (0.01 as f32) && s.dot3(p.oct_decode(s.vec2(met.x, met.y)), r) < (0.05 as f32)
+        }
+        before = at
+        i += 1
+    }
+    if !found { return Seen { u: hit_u, v: hit_v, share: zero } }
+    return Seen { u: hit_u, v: hit_v, share: s.clamp(s.min(s.min(hit_u, one - hit_u), s.min(hit_v, one - hit_v)) * (10.0 as f32), zero, one) }
+}
+
+// `base` with the light `reflected` that comes along the ray, weighed by what the surface mirrors.
+func joined(ray: Ray, base: s.Vec4, a: s.Vec4, reflected: s.Vec3): s.Vec4 {
+    let one = 1.0 as f32
+    let zero = 0.0 as f32
+    let dielectric = 0.04 as f32
+    let f0 = s.vec3(s.mix(dielectric, a.x, a.w), s.mix(dielectric, a.y, a.w), s.mix(dielectric, a.z, a.w))
+    let nv = s.clamp(zero - s.dot3(ray.n, ray.toward), zero, one)
+    let m = one - nv
+    let w5 = m * m * m * m * m
+    let smooth_fade = one - ray.rough / ROUGHEST
+    let k = smooth_fade * smooth_fade * (0.75 as f32)
+    let fr = s.vec3((f0.x + (one - f0.x) * w5) * k, (f0.y + (one - f0.y) * w5) * k, (f0.z + (one - f0.z) * w5) * k)
+    let sum = s.add3(s.xyz(base), s.mul3(reflected, fr))
+    return s.vec4(s.max(sum.x, zero), s.max(sum.y, zero), s.max(sum.z, zero), one)
+}
+
+pub func shade(rich: bool, id: s.UVec3, hdr: s.TextureF, depth: s.DepthTexture, normal: s.TextureF, albedo: s.TextureF, cam: p.Camera, env_map: s.TextureF,
+    env: es.Env, pc: p.SsrPush): s.Vec4 {
+    let x = id.x as i32
+    let y = id.y as i32
+    let base = s.texelF(hdr, x, y, 0)
+    let ray = ray_of(id, depth, normal, cam, pc)
+    if !ray.mirrors { return base }
+    let seen = follow(ray, depth, normal, cam, pc)
+    let mapped = rich && env.mode.x > 0.5
+    if mapped && seen.share <= 0.0 { return base }
+    let behind = es.radiance(rich, env_map, env, cam, ray.dir, es.rough_lod(env, ray.rough))
+    var reflected = behind
+    if seen.share > 0.0 { reflected = p.mix3(behind, s.xyz(s.texelF(hdr, column(cam, seen.u), row(cam, seen.v), 0)), seen.share) }
+    if mapped { reflected = s.sub3(reflected, behind) }
+    return joined(ray, base, s.texelF(albedo, x, y, 0), reflected)
+}
+
+// Rays about the mirrored one for a rough surface.
+const SPREAD: u32 = 2
+// The roughest surface that asks rays; towards it the probes of bounced light take over.
+const WIDEST: f32 = 0.7
+/// Flag of p.SsrPush: gloss_shared.kon keeps the light from frame to frame; then every roughness asks rays, spread as the surface spreads them.
+pub const KEPT: u32 = 8
+
+// The part of a surface's facets that others hide from a side at `c` to the normal, over the part they leave (Smith).
+func hides(a: f32, c: f32): f32 { return (s.sqrt(1.0 + a * a * (1.0 - c * c) / s.max(c * c, 0.0001)) - 1.0) * 0.5 }
+
+// A ray from the facets that the eye sees (Dupuy and Benyoub), and in w how much of its light arrives, of 1 for what the surface sends on the whole.
+func spread_ray(n: s.Vec3, toward: s.Vec3, rough: f32, u1: f32, u2: f32): s.Vec4 {
+    let a = s.max(rough * rough, 0.0001)
+    let t = rs.tangent_of(n)
+    let side = p.cross3(n, t)
+    let v = s.vec3(-s.dot3(toward, t), -s.dot3(toward, side), s.max(-s.dot3(toward, n), 0.01))
+    let wide = s.normalize3(s.vec3(v.x * a, v.y * a, v.z))
+    let z = (1.0 - u1) * (1.0 + wide.z) - wide.z
+    let r = s.sqrt(s.clamp(1.0 - z * z, 0.0, 1.0))
+    let h = s.normalize3(s.vec3((r * s.cos(u2 * 6.2831853) + wide.x) * a, (r * s.sin(u2 * 6.2831853) + wide.y) * a, s.max(z + wide.z, 0.0001)))
+    let l = s.sub3(s.scale3(h, 2.0 * s.dot3(v, h)), v)
+    if l.z <= 0.0 { return s.vec4(0.0, 0.0, 0.0, 0.0) }
+    let out = hides(a, v.z)
+    let ab = es.env_brdf(rough, v.z)
+    return s.extend(rs.to_world(n, l), (1.0 + out) / (1.0 + out + hides(a, l.z)) / s.max(ab.x + ab.y, 0.05))
+}
+
+// The ray of a pixel for plain computing, for its clearcoat or for the surface beneath; `tint`: how much of the ray's light it mirrors. Where that
+// is little no ray is asked for: the surroundings do. `share`: how much what is found counts, less and less towards there, or a line would show
+// where the rays begin; `sharp`: how much of it a ray finds, the rest being too widely spread for one.
+pub struct Asked implements Copy {
+    pub ray: Ray
+    pub tint: s.Vec3
+    pub share: f32
+    pub sharp: f32
+}
+
+pub func asked(id: s.UVec3, depth: s.DepthTexture, normal: s.TextureF, albedo: s.TextureF, materials: ViewSlice<f32>, cam: p.Camera, pc: p.SsrPush, coat: bool): Asked {
+    let x = id.x as i32
+    let y = id.y as i32
+    var ray = ray_of(id, depth, normal, cam, pc)
+    ray.mirrors = false
+    var out = Asked { ray: ray, tint: s.vec3(0.0, 0.0, 0.0), share: 0.0, sharp: 0.0 }
+    let d = s.texelDepth(depth, x, y)
+    if (pc.flags & 1) == 0 || d >= 1.0 { return out }
+    let nb = s.texelF(normal, x, y, 0)
+    if coat && nb.w < 0.5 { return out }
+    let sf = p.surface_if(true, materials, p.surface(cam, x, y, d, s.texelF(albedo, x, y, 0), nb, s.vec4(0.0, 0.0, 0.0, 1.0)), nb.w)
+    let nv = s.clamp(s.dot3(sf.n, sf.v), 0.0, 1.0)
+    var c = 0.0 as f32
+    if sf.coat > 0.0 { c = p.coat_fresnel(sf, nv) }
+    if coat {
+        ray.rough = sf.coat_rough
+        out.tint = s.vec3(c, c, c)
+    } else {
+        let ab = es.env_brdf(ray.rough, nv)
+        out.tint = s.scale3(s.vec3(sf.f0.x * ab.x + ab.y, sf.f0.y * ab.x + ab.y, sf.f0.z * ab.x + ab.y), 1.0 - c)
+    }
+    // (A coat is as thin as one likes: it comes in from nothing.)
+    let least = if coat { 0.01 as f32 } else { 0.02 + ray.rough * 0.2 }
+    let most = s.max(out.tint.x, s.max(out.tint.y, out.tint.z))
+    out.share = s.clamp(most / least - 1.0, 0.0, 1.0)
+    out.sharp = if (pc.flags & KEPT) != 0 && !coat { 1.0 } else { s.clamp((WIDEST - ray.rough) * 5.0, 0.0, 1.0) }
+    ray.mirrors = out.share > 0.0 && out.sharp > 0.0
+    out.ray = ray
+    return out
+}
+
+// The light that the pixel's surface mirrors, and its clearcoat, and in w how far it came (0: it mirrors nothing).
+pub struct Mirrored implements Copy {
+    pub beneath: s.Vec4
+    pub coat: s.Vec4
+}
+
+// (Both in one loop whose end the driver cannot foresee: two copies of what a ray asks took it twice as long to compile.)
+pub func mirrored(id: s.UVec3, hdr: s.TextureF, depth: s.DepthTexture, normal: s.TextureF, albedo: s.TextureF, materials: ViewSlice<f32>, cam: p.Camera, shadow: s.DepthTexture, lights: ViewSlice<f32>,
+    records: ViewSlice<f32>, indices: ViewSlice<u32>, vertices: ViewSlice<f32>, nodes: ViewSlice<f32>, triangles: ViewSlice<f32>, placed: ViewSlice<f32>,
+    surfaces: s.TextureF, env_map: s.TextureF, env: es.Env, grid: ViewSlice<f32>, volume: ViewSlice<f32>, pc: p.SsrPush): Mirrored {
+    let none_ = s.vec4(0.0, 0.0, 0.0, 0.0)
+    var out = Mirrored { beneath: none_, coat: none_ }
+    let layers: u32 = if pc.width > 0 { 2 } else { 1 }
+    var layer: u32 = 0
+    while layer < layers {
+        let coat = layer == 1
+        layer += 1
+        let ask = asked(id, depth, normal, albedo, materials, cam, pc, coat)
+        let ray = ask.ray
+        if !ray.mirrors { continue }
+        let far = p.view_depth(cam, ray.start)
+        // What these rays do not meet (what moves by itself, the terrain) the screen may show, and nearer.
+        var seen = Seen { u: 0.0, v: 0.0, share: 0.0 }
+        var before = pr.REACH
+        if (pc.flags & 2) != 0 {
+            seen = follow(ray, depth, normal, cam, pc)
+            if seen.share > 0.0 { before = s.length3(s.sub3(p.world_at(cam, seen.u, seen.v, drawn(depth, cam, seen.u, seen.v)), ray.start)) - 0.1 }
+        }
+        let place = pr.place_in_lobe(id, cam)
+        let kept = (pc.flags & KEPT) != 0 && !coat && ray.rough >= pr.SMOOTH
+        var count = SPREAD
+        // (One will do where little is mirrored.)
+        if ray.rough < pr.SMOOTH || ask.tint.x < 0.3 { count = 1 }
+        let part = 1.0 / (count as f32)
+        var light = s.vec3(0.0, 0.0, 0.0)
+        // How far it came, each ray as much as it brought.
+        var way = 0.0 as f32
+        var brought = 0.0 as f32
+        var i: u32 = 0
+        while i < count {
+            var dir = ray.dir
+            var arrives = 1.0 as f32
+            if kept {
+                let one = spread_ray(ray.n, ray.toward, ray.rough, ((i as f32) + place.y) * part, s.fract(place.x + (i as f32) * 0.618034))
+                i += 1
+                if one.w <= 0.0 { continue }
+                dir = s.xyz(one)
+                arrives = one.w
+            } else if count > 1 {
+                // (Not from the lobe's far rim: one bright ray there is a speck.)
+                let n = rs.ggx_half(ray.n, ray.rough, ((i as f32) + place.y) * part * 0.92, s.fract(place.x + (i as f32) * 0.618034))
+                let bent = p.reflect3(ray.toward, n)
+                if s.dot3(bent, ray.n) > 0.0 { dir = bent }
+            }
+            if !kept { i += 1 }
+            var one = pr.arriving(ray.start, dir, far, ray.rough, before, pr.open_air(), hdr, false, depth, cam, shadow, lights, records, indices, vertices, nodes, triangles, placed, surfaces, env_map, env, grid, volume, pc.lamps).light
+            if one.w < 0.0 && seen.share > 0.0 { one = s.extend(p.mix3(s.xyz(one), s.xyz(s.texelF(hdr, column(cam, seen.u), row(cam, seen.v), 0)), seen.share), before) }
+            light = s.add3(light, s.scale3(s.xyz(one), part * arrives))
+            let much = 0.01 + p.luminance(s.xyz(one))
+            way += (if one.w < 0.0 { pr.REACH } else { s.max(one.w, 0.01) }) * much
+            brought += much
+        }
+        way = if brought > 0.0 { way / brought } else { 0.01 }
+        if coat { out.coat = s.extend(light, way) } else { out.beneath = s.extend(light, way) }
+    }
+    return out
+}
+
+// `settled`: what gloss_shared.kon has for the surface beneath a clearcoat, w 0 when it has none.
+pub func shade_plain(id: s.UVec3, hdr: s.TextureF, depth: s.DepthTexture, normal: s.TextureF, albedo: s.TextureF, came: s.TextureF, coats: s.TextureF, open: s.DepthTexture, materials: ViewSlice<f32>,
+    cam: p.Camera, env_map: s.TextureF, env: es.Env, grid: ViewSlice<f32>, volume: ViewSlice<f32>, settled: s.Vec4, pc: p.SsrPush): s.Vec4 {
+    let x = id.x as i32
+    let y = id.y as i32
+    var sum = s.xyz(s.texelF(hdr, x, y, 0))
+    var darker = 1.0 as f32
+    if (pc.flags & 4) != 0 { darker = s.texelDepth(open, x, y) }
+    var layer: u32 = 0
+    while layer < 2 {
+        let coat = layer == 1
+        layer += 1
+        let ask = asked(id, depth, normal, albedo, materials, cam, pc, coat)
+        if ask.share <= 0.0 { continue }
+        let ray = ask.ray
+        var light = s.vec3(0.0, 0.0, 0.0)
+        if ask.sharp < 1.0 {
+            // What comes from about there: from the probes, or from the surroundings.
+            light = s.scale3(es.radiance(true, env_map, env, cam, ray.dir, es.rough_lod(env, ray.rough)), darker)
+            if env.sh0.w > 0.0 { light = s.scale3(dd.about(light, ray.start, ray.dir, s.scale3(ray.toward, -1.0), grid, volume), darker) }
+        }
+        if ask.sharp > 0.0 {
+            var found = s.vec3(0.0, 0.0, 0.0)
+            if !coat && settled.w > 0.0 { found = s.xyz(settled)
+            } else if ray.rough < pr.SMOOTH {
+                if coat { found = s.xyz(pr.whole(x, y, coats, normal, cam)) } else { found = s.xyz(pr.whole(x, y, came, normal, cam)) }
+            } else {
+                // Pixels about this one whose rays belong to the same lobe: the farther the light came, the more of them.
+                let lobe = ray.rough * ray.rough
+                let far = p.view_depth(cam, ray.start)
+                if coat { found = pr.evened(x, y, coats, normal, depth, cam, pc.every, ray.start, ray.n, ray.rough, lobe * 1.5 + 0.01, lobe * pr.spread_about(x, y, coats, cam, pc.every, far) * 0.6)
+                } else { found = pr.evened(x, y, came, normal, depth, cam, pc.every, ray.start, ray.n, ray.rough, lobe * 1.5 + 0.01, lobe * pr.spread_about(x, y, came, cam, pc.every, far) * 0.6) }
+            }
+            light = p.mix3(light, found, ask.sharp)
+        }
+        // In place of what the lighting pass took from the surroundings.
+        if env.mode.x > 0.5 { light = s.sub3(light, s.scale3(es.radiance(true, env_map, env, cam, ray.dir, es.rough_lod(env, ray.rough)), darker)) }
+        sum = s.add3(sum, s.scale3(s.mul3(light, ask.tint), ask.share))
+    }
+    return s.vec4(s.max(sum.x, 0.0), s.max(sum.y, 0.0), s.max(sum.z, 0.0), 1.0)
+}

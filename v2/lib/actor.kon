@@ -1,0 +1,396 @@
+// Actors on the supervisor (extra roadmap X3.6, docs/v3/language/ACTORS.md): a state that only its own message handler
+// changes, a bounded mailbox of typed messages, and a restart when it fails.
+//
+//     enum Note { Deposit(u64)
+//         Close }
+//     struct Account implements actor.Behavior<Note> {
+//         gold: u64
+//         func receive(edit self, note: Note, here: view actor.Here<Note>): sup.Outcome { ... }
+//         func restart(edit self) { self.gold = 0 }
+//     }
+//     func turn(slot: edit sup.Slot<actor.Actor<Account, Note>>, group: view sup.Group<actor.Office<Note>>) {
+//         sup.step(edit slot, view group)
+//     }
+//     ...
+//     var slots = sup.slots(actor.actors<Account, Note>(take accounts))
+//     let group = actor.office<Note>(slots.length, 64)                     // 64 messages in each mailbox
+//     let sent = group.input().send(actor.at(0), Note.Deposit(5))    // err(message) when the mailbox is full
+//     while group.input().waiting() > 0 && sup.alive(view slots) > 0 {
+//         parallelFor(edit slots, cores, turn, view group)
+//         let report = sup.settle(edit slots, policy, now)
+//     }
+//
+// What holds, on any number of threads:
+//   - one message at a time: `receive` has the state to itself, so it needs no lock and cannot race;
+//   - messages from one actor to another arrive in the order they were sent, each at most once;
+//   - `send` never waits: a full or closed mailbox gives the message back, which is the backpressure;
+//   - an actor that returns `Failed` loses the message it was handling, keeps the rest of its mailbox, and is restarted
+//     by the supervisor's policy; the other actors go on. One that failed too often is given up and its mailbox closed.
+// The order in which messages from different actors arrive is not fixed.
+import "message_chart.kon" as messages
+import "supervisor.kon" as sup
+import "sync.kon" as sync
+
+// Where an actor is reached: its place in the list given to `actors`.
+pub opaque struct Address implements Copy {
+    index: u64
+
+    pub func number(view self): u64 { return self.index }
+}
+pub func at(index: u64): Address { return Address { index: index } }
+
+pub interface Behavior<M> {
+    // Handles one message. `Running` waits for the next one, `Done` closes the mailbox, `Failed` asks for a restart.
+    func receive(edit self, message: M, here: view Here<M>): sup.Outcome
+    // Back to a clean starting state after a failure.
+    func restart(edit self)
+}
+
+// First in, first out: `back` takes the new ones, `front` holds the oldest ones, the oldest last.
+struct Queue<T> {
+    front: List<T>
+    back: List<T>
+
+    func count(view self): u64 { return self.front.length + self.back.length }
+
+    func push(edit self, value: T) { self.back.add(take value) }
+
+    func pop(edit self): Option<T> {
+        if self.front.length == 0 {
+            while some(value) = self.back.pop() { self.front.add(take value) }
+        }
+        return self.front.pop()
+    }
+}
+func queue<T>(): Queue<T> { return Queue<T> { front: list[], back: list[] } }
+
+struct Letter<M> {
+    to: u64
+    message: M
+}
+
+struct Box<M> {
+    mail: Queue<M>
+    open: bool
+    // While orders are explored (explore.kon): what this actor has sent and is not delivered yet, and how many
+    // undelivered letters of all actors are for this one.
+    outgoing: Queue<Letter<M>>
+    coming: u64
+    // Messages ever accepted.
+    taken: u64
+    // Done, and not closed yet.
+    ending: bool
+}
+
+// The mailboxes of a group of actors.
+pub opaque struct Office<M> {
+    boxes: List<Mutex<Box<M>>>
+    capacity: u64
+    held: bool
+    waiting: sync.AtomicI64
+    refused: sync.AtomicU64
+    // Only a watched office notes what is sent with `tell` and `post` in its chart.
+    watched: bool
+    names: List<String>
+    chart: messages.Chart
+
+    // Puts `message` in the mailbox at `to`, or gives it back when that is full, closed or unknown. From outside the
+    // actors; an actor uses `here.send`.
+    pub func send(view self, to: Address, message: M): Result<unit, M> {
+        return deliver(view self, to.index, take message)
+    }
+
+    // Messages sent and not handled yet. Zero means that no actor has anything to do.
+    pub func waiting(view self): u64 { return self.waiting.load(MemoryOrder.Acquire) as u64 }
+    // How many times `send` gave a message back.
+    pub func refused(view self): u64 { return self.refused.load(MemoryOrder.Acquire) }
+    pub func size(view self): u64 { return self.boxes.length }
+    // Who sent what to whom, for an office made by `watchedOffice`; empty for any other.
+    pub func chart(view self): view messages.Chart from self { return view self.chart }
+}
+
+func nameOf<M>(office: view Office<M>, index: u64): String {
+    if index < office.names.length { return String(office.names[index]) }
+    return "actor {index}"
+}
+
+// `here.send(to, message)`, and noted in the chart of an office made by `watchedOffice`, with `message.toText()` over the
+// arrow. In any other office it is just `send`.
+pub func tell<M>(here: view Here<M>, to: Address, message: M): Result<unit, M> where M: Send + Show {
+    if here.office.held { return hold(here.office, here.index, to.index, take message) }
+    if !here.office.watched { return deliver(here.office, to.index, take message) }
+    let name = nameOf(here.office, here.index)
+    return noted(here.office, name.sliceBytes(0, name.byteLength), to.index, take message)
+}
+// The same for `office.send(to, message)`: a message from outside the actors.
+pub func post<M>(office: view Office<M>, to: Address, message: M): Result<unit, M> where M: Send + Show {
+    if !office.watched { return deliver(office, to.index, take message) }
+    return noted(office, "outside", to.index, take message)
+}
+// Noted before it is delivered, so that an answer always stands below what it answers.
+func noted<M>(office: view Office<M>, from: view str, to: u64, message: M): Result<unit, M> where M: Send + Show {
+    let text = message.toText()
+    let receiver = nameOf(office, to)
+    let mark = office.chart.arrow(from, receiver.sliceBytes(0, receiver.byteLength), text.sliceBytes(0, text.byteLength))
+    let sent = deliver(office, to, take message)
+    if sent.isErr() { office.chart.lost(mark) }
+    return take sent
+}
+
+func deliver<M>(office: view Office<M>, to: u64, message: M): Result<unit, M> {
+    if to < office.boxes.length {
+        var guard = office.boxes[to].lock()
+        var box = guard.getMut()
+        if box.open && box.mail.count() < office.capacity {
+            office.waiting.fetchAdd(1, MemoryOrder.SeqCst)
+            box.mail.push(take message)
+            box.taken += 1
+            return ok(())
+        }
+    }
+    office.refused.fetchAdd(1, MemoryOrder.Relaxed)
+    return err(take message)
+}
+
+// What a handler may do besides changing its own state. Only this module makes one, for the message being handled.
+pub opaque struct Here<M> {
+    index: u64
+    ending: bool
+    office: view Office<M>
+
+    // This actor's own address, to be put in a message that wants an answer.
+    pub func address(view self): Address { return Address { index: self.index } }
+
+    // The group is draining: the mailbox takes nothing new from outside, and this actor is done when it is empty.
+    pub func stopping(view self): bool { return self.ending }
+
+    // Puts `message` in the mailbox at `to`, or gives it back when that is full, closed or unknown.
+    pub func send(view self, to: Address, message: M): Result<unit, M> {
+        if self.office.held { return hold(self.office, self.index, to.index, take message) }
+        return deliver(self.office, to.index, take message)
+    }
+}
+
+// One supervised actor: a state T that handles messages M.
+pub opaque struct Actor<T, M> implements sup.Child<Office<M>> where T: Behavior<M> {
+    state: T
+    handled: u64
+
+    pub func state(view self): view T from self { return view self.state }
+    // Messages handled since the start, failed ones included.
+    pub func handled(view self): u64 { return self.handled }
+
+    func step(edit self, me: sup.Here, group: view sup.Group<Office<M>>): sup.Outcome {
+        let office = group.input()
+        // A step takes what was there when it began, so an actor that writes to itself cannot keep the others waiting.
+        var left = queued(office, me.child())
+        while left > 0 {
+            left -= 1
+            let outcome = one(edit self, me.child(), office, group.stopping())
+            if outcome != sup.Outcome.Running { return outcome }
+        }
+        if group.stopping() && queued(office, me.child()) == 0 {
+            close(office, me.child())
+            return sup.Outcome.Done
+        }
+        return sup.Outcome.Running
+    }
+
+    func restart(edit self) { self.state.restart() }
+
+    // Given up or stopped: nobody will read this mailbox again, so its messages no longer count as waiting.
+    func dropped(edit self, me: sup.Here, group: view sup.Group<Office<M>>) { close(group.input(), me.child()) }
+}
+
+// A supervised actor for each state, in order: `at(i)` is the i-th.
+pub func actors<T, M>(states: List<T>): List<Actor<T, M>> where T: Behavior<M> {
+    var last = reversed(take states)
+    var out: List<Actor<T, M>> = list[]
+    out.reserve(last.length)
+    while some(state) = last.pop() { out.add(Actor<T, M> { state: take state, handled: 0 }) }
+    return take out
+}
+
+// The states back, in order, once the group is done.
+pub func states<T, M>(actors: List<Actor<T, M>>): List<T> where T: Behavior<M> {
+    var last = reversed(take actors)
+    var out: List<T> = list[]
+    out.reserve(last.length)
+    while some(one) = last.pop() { out.add(take one.state) }
+    return take out
+}
+
+func reversed<T>(var items: List<T>): List<T> {
+    var out: List<T> = list[]
+    out.reserve(items.length)
+    while some(item) = items.pop() { out.add(take item) }
+    return take out
+}
+
+// The group for `actors` actors whose mailboxes hold up to `mailbox` messages each (at least 1).
+pub func office<M>(actors: u64, mailbox: u64): sup.Group<Office<M>> { return sup.group(open<M>(actors, mailbox, false), 0, 1) }
+
+// An office whose chart notes every message sent with `tell` or `post`. `names` are the actors' names, in order. The
+// chart keeps the first 1000 messages.
+pub func watchedOffice<M>(actors: u64, mailbox: u64, names: List<String>): sup.Group<Office<M>> {
+    var office = open<M>(actors, mailbox, false)
+    var columns: List<String> = list[]
+    for name in names { columns.add(String(name)) }
+    office.chart = messages.chart(take columns)
+    office.names = take names
+    office.watched = true
+    return sup.group(take office, 0, 1)
+}
+
+func open<M>(actors: u64, mailbox: u64, held: bool): Office<M> {
+    let capacity: u64 = if mailbox == 0 { 1 } else { mailbox }
+    var boxes: List<Mutex<Box<M>>> = list[]
+    for i in 0..actors { boxes.add(Mutex(Box<M> { mail: queue<M>(), open: true, outgoing: queue<Letter<M>>(), coming: 0, taken: 0, ending: false })) }
+    return Office<M> { boxes: take boxes, capacity: capacity, held: held, waiting: sync.atomicI64(0), refused: sync.atomicU64(0), watched: false, names: list[], chart: messages.chartOf(list[], 0) }
+}
+
+func queued<M>(office: view Office<M>, index: u64): u64 {
+    let guard = office.boxes[index].lock()
+    let box = guard.get()
+    return box.mail.count()
+}
+
+func next<M>(office: view Office<M>, index: u64): Option<M> {
+    var guard = office.boxes[index].lock()
+    var box = guard.getMut()
+    return box.mail.pop()
+}
+
+// Takes nothing any more, and forgets what is left.
+func close<M>(office: view Office<M>, index: u64) {
+    var guard = office.boxes[index].lock()
+    var box = guard.getMut()
+    box.open = false
+    office.waiting.fetchAdd(0 - (box.mail.count() as i64), MemoryOrder.SeqCst)
+    box.mail = queue<M>()
+}
+
+// On threads the mailbox closes a moment after the handler returned, and others may write to it until then. While orders
+// are explored, that moment is picked too.
+func end<M>(office: view Office<M>, index: u64) {
+    if !office.held {
+        close(office, index)
+        return
+    }
+    var guard = office.boxes[index].lock()
+    var box = guard.getMut()
+    box.ending = true
+}
+
+// One message of actor `index`, if there is one. The lock is free while the actor works.
+func one<T, M>(actor: edit Actor<T, M>, index: u64, office: view Office<M>, ending: bool): sup.Outcome where T: Behavior<M> {
+    let message = next(office, index) ?: return sup.Outcome.Running
+    actor.handled += 1
+    let here = Here<M> { index: index, ending: ending, office: office }
+    let outcome = actor.state.receive(take message, view here)
+    // After the handler's own sends were counted, so `waiting` is zero only when nothing is left to do.
+    office.waiting.fetchAdd(-1, MemoryOrder.SeqCst)
+    if outcome == sup.Outcome.Done { end(office, index) }
+    return outcome
+}
+
+// The rest is for explore.kon, which runs the actors on one thread and decides when each send reaches its mailbox.
+// Until then the message waits with its sender.
+
+pub func rehearsal<M>(actors: u64, mailbox: u64): Office<M> { return open<M>(actors, mailbox, true) }
+
+// The sender is told at once whether there is room, so the messages under way to that mailbox count as in it. If they are
+// what makes it full, they are delivered now: some thread had put them there before this send was refused.
+func hold<M>(office: view Office<M>, from: u64, to: u64, message: M): Result<unit, M> {
+    if to < office.boxes.length {
+        if room(office, to) {
+            var guard = office.boxes[from].lock()
+            var box = guard.getMut()
+            box.outgoing.push(Letter<M> { to: to, message: take message })
+            office.waiting.fetchAdd(1, MemoryOrder.SeqCst)
+            return ok(())
+        }
+        for i in 0..office.boxes.length {
+            while handOver(office, i) {}
+        }
+    }
+    office.refused.fetchAdd(1, MemoryOrder.Relaxed)
+    return err(take message)
+}
+
+func room<M>(office: view Office<M>, to: u64): bool {
+    var guard = office.boxes[to].lock()
+    var box = guard.getMut()
+    if !box.open || box.mail.count() + box.coming >= office.capacity { return false }
+    box.coming += 1
+    box.taken += 1
+    return true
+}
+
+// Where the oldest undelivered send of actor `from` goes; none when there is none.
+pub func headedFor<M>(office: view Office<M>, from: u64): Option<u64> {
+    var guard = office.boxes[from].lock()
+    var box = guard.getMut()
+    return first(edit box.outgoing)
+}
+
+func first<M>(letters: edit Queue<Letter<M>>): Option<u64> {
+    if letters.front.length == 0 {
+        while some(letter) = letters.back.pop() { letters.front.add(take letter) }
+    }
+    if letters.front.length == 0 { return none }
+    return some(letters.front[letters.front.length - 1].to)
+}
+
+func letter<M>(office: view Office<M>, from: u64): Option<Letter<M>> {
+    var guard = office.boxes[from].lock()
+    var box = guard.getMut()
+    return box.outgoing.pop()
+}
+
+// Delivers the oldest undelivered send of actor `from`; false when there is none.
+pub func handOver<M>(office: view Office<M>, from: u64): bool {
+    let sent = letter(office, from) ?: return false
+    let to = sent.to
+    var guard = office.boxes[to].lock()
+    var box = guard.getMut()
+    box.coming -= 1
+    // The actor may have finished meanwhile: then the message is lost with the rest of its mailbox.
+    if box.open { box.mail.push(take sent.message) } else { office.waiting.fetchAdd(-1, MemoryOrder.SeqCst) }
+    return true
+}
+
+// Lets actor `index` handle one message; false when its mailbox is empty.
+pub func handleOne<T, M>(actor: edit Actor<T, M>, index: u64, office: view Office<M>): bool where T: Behavior<M> {
+    if !hasMail(office, index) { return false }
+    // The supervisor's restart, without its wait: an order has no clock.
+    if one(edit actor, index, office, false) == sup.Outcome.Failed { actor.state.restart() }
+    return true
+}
+
+// Whether the moment at which a message is handled can matter to others: a mailbox was offered more than it holds, or an
+// actor has finished. If not, only the order of the messages can.
+pub func tight<M>(office: view Office<M>): bool {
+    for mailbox in office.boxes {
+        let guard = mailbox.lock()
+        let box = guard.get()
+        if !box.open || box.ending || box.taken > office.capacity { return true }
+    }
+    return office.refused() > 0
+}
+
+// Whether actor `index` can handle a message now.
+pub func hasMail<M>(office: view Office<M>, index: u64): bool { return !isEnding(office, index) && queued(office, index) > 0 }
+
+// Whether actor `index` has finished and its mailbox is still open. `closeNow` closes it.
+pub func isEnding<M>(office: view Office<M>, index: u64): bool {
+    let guard = office.boxes[index].lock()
+    let box = guard.get()
+    return box.ending
+}
+pub func closeNow<M>(office: view Office<M>, index: u64) {
+    close(office, index)
+    var guard = office.boxes[index].lock()
+    var box = guard.getMut()
+    box.ending = false
+}

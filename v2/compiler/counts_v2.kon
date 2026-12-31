@@ -1,0 +1,401 @@
+// Optimizing with what a real run showed (extra roadmap X1.12, spec 26.98, docs/v3/language/RUN_COUNTS.md). Like dce_v2.kon
+// and race_v2.kon this works on the module's LLVM text, so nothing before it knows about it, and a build without it is
+// the same byte for byte.
+//
+// A counting build (`--kon-opt --pgo-gen`) counts, in each of the program's functions, how often it is called and, for
+// each `br i1`, how often it is reached and how often it goes to its first label. runtime/kon/counts.kon writes the
+// counts to a file when the program exits. One that listens with std/profiler.kon also hands them over while it runs
+// (`kon profile live PORT --counts FILE`).
+//
+// A build that uses them (`--kon-opt --pgo-use=FILE`) writes them into the text as comments the optimizer's reader takes
+// up (ssa_read_v2.kon), each number plus one: `;runs N` at the start of a function, how often it ran, and `;often N`
+// before a branch, how many of 65536 times it goes to its first label. They say how often, never what is so: no pass may leave out a check or a way because of them (weigh_v2.kon).
+//
+// A function is known by its stable name (stable_names_v2.kon) and by a hash of its own syntax tree (tree_key_v2.kon). Of a
+// function whose tree is another one, or whose text has another number of branches, the counts are not used. Functions the
+// compiler makes itself (drops, list growth) have no tree: they are known by the name of their type.
+//
+// The file: 8 bytes `KONCNT01`, the number of functions and of counts, then for each function its name, tree and number
+// of branches, then the counts, all as u64, little-endian. A function has 1 + 2 * branches of them.
+import "../ir/model_v2.kon" as ir
+import "stable_names_v2.kon" as stable
+import "tree_key_v2.kon" as tree_key
+import "fast_dev_v2.kon" as fd
+import "cli_host_v2.kon" as host
+
+const MAGIC: u64 = 3544425601853968203  // KONCNT01
+const FIRST: u64 = 24
+const RECORD: u64 = 24
+
+// By declaration of the module the hash of its tree, 0 without one, and the stable names.
+pub struct Keys {
+    trees: List<u64>
+    names: stable.Names
+}
+
+// A source file is read again for its trees; one that is not there (or no longer is what was compiled) has none, or
+// others than the profile's.
+pub func keys(m: view ir.Module): Keys {
+    var trees = List<u64>.filled(m.declarations.length, 0)
+    var by_source: List<List<u64>> = list[]
+    for i in 0..m.sources.length { by_source.add(list[]) }
+    for i in 0..m.functions.length {
+        let d = m.functions[i].declaration
+        if d == 0 || d > m.declarations.length { continue }
+        let span = m.declarations[d - 1].span
+        if span == 0 || span > m.spans.length { continue }
+        let source = m.spans[span - 1].source
+        if source > 0 && source <= m.sources.length { by_source[source - 1].add(d - 1) }
+    }
+    for i in 0..m.sources.length {
+        if by_source[i].length == 0 { continue }
+        let uri = m.sources[i].uri
+        if uri == 0 || uri > m.names.length { continue }
+        let name = m.names[uri - 1]
+        var path: List<u8> = list[]
+        for k in 0..name.count { path.add(m.bytes[name.start + k]) }
+        let spelled = String.fromBytes(take path)
+        if spelled.isNone() { continue }
+        let file = (take spelled).unwrap()
+        let read = host.read_bytes_view(file.sliceBytes(0, file.byteLength))
+        if read.isErr() { continue }
+        let bytes = (take read).unwrap()
+        let functions = tree_key.functions(bytes.slice(0, bytes.length))
+        for k in 0..by_source[i].length {
+            let d = by_source[i][k]
+            let at = tree_key.function_at(view functions, m.spans[m.declarations[d].span - 1].start)
+            if at < functions.length { trees[d] = functions[at].hash }
+        }
+    }
+    return Keys { trees: take trees, names: stable.names_of(m, true) }
+}
+
+func begins(t: view str, at: u64, word: str): bool {
+    if at + word.byteLength > t.byteLength { return false }
+    for i in 0..word.byteLength { if t.byte(at + i) != word.byte(i) { return false } }
+    return true
+}
+func after_line(t: view str, at: u64): u64 {
+    var end = at
+    while end < t.byteLength && t.byte(end) != 10 { end += 1 }
+    if end < t.byteLength { return end + 1 }
+    return end
+}
+@wraps
+func mixed(h: u64, x: u64): u64 {
+    var a = (h ^ x) * 11400714819323198485
+    a = a ^ (a >> 29)
+    a = a * 13787848793156543929
+    return a ^ (a >> 32)
+}
+
+// A function that has counts: `known` is false for main, the reporter of traps, and what stands for one instruction.
+struct Known implements Copy {
+    known: bool
+    name: u64
+    tree: u64
+}
+// The name at `at` (its `@`) on a `define` line. Kon functions are `@fN` or `@fN.sret` by declaration; what is made for a
+// type is `@dropN`, `@listgrowN` and so on by type.
+func identify(t: view str, k: view Keys, at: u64): Known {
+    var end = at + 1
+    var hash: u64 = 1469598103934665603
+    while end < t.byteLength && t.byte(end) >= 97 && t.byte(end) <= 122 {
+        hash = mixed(hash, t.byte(end) as u64)
+        end += 1
+    }
+    var number: u64 = 0
+    let digits = end
+    while end < t.byteLength && t.byte(end) >= 48 && t.byte(end) <= 57 && number < 100000000000 {
+        number = number * 10 + ((t.byte(end) - 48) as u64)
+        end += 1
+    }
+    let none_ = Known { known: false, name: 0, tree: 0 }
+    if digits == at + 1 || end == digits || number == 0 { return none_ }
+    // The body of a `@cached` function is known apart from the function that looks its results up.
+    if begins(t, end, ".plain") {
+        hash = mixed(hash, 2)
+        end += 6
+    }
+    let own = begins(t, end, ".sret(")
+    if !own && !begins(t, end, "(") { return none_ }
+    // `@fN` beside `@fN.sret` hands its result through a pointer.
+    if own { hash = mixed(hash, 1) }
+    if digits == at + 2 && t.byte(at + 1) == 102 {
+        if number > k.names.decl_values.length { return none_ }
+        return Known { known: true, name: mixed(hash, k.names.decl_values[number - 1]), tree: k.trees[number - 1] }
+    }
+    let made = begins(t, at, "@drop") || begins(t, at, "@list")
+    if own || !made || number > k.names.type_values.length { return none_ }
+    return Known { known: true, name: mixed(hash, k.names.type_values[number - 1]), tree: 0 }
+}
+
+// One place in the text: a function (after the first label of its body) or a branch of the function before it.
+struct Place implements Copy {
+    at: u64
+    // Of a function: what it is known by, and its branches.
+    function: bool
+    name: u64
+    tree: u64
+    branches: u64
+}
+// Every function that has counts and its branches, in the order of the text.
+func places(t: view str, k: view Keys): List<Place> {
+    var out: List<Place> = list[]
+    var line: u64 = 0
+    // The function the line is in, plus one.
+    var inside: u64 = 0
+    while line < t.byteLength {
+        let next = after_line(t, line)
+        if begins(t, line, "define ") {
+            inside = 0
+            var at = line
+            while at < next && t.byte(at) != 64 { at += 1 }
+            if at < next && !fd.is_high_product(t, next) {
+                let found = identify(t, k, at)
+                if found.known {
+                    let label = after_line(t, next)
+                    var body = next
+                    if t.byte(next) != 32 && label >= 2 && t.byte(label - 2) == 58 { body = label }
+                    out.add(Place { at: body, function: true, name: found.name, tree: found.tree, branches: 0 })
+                    inside = out.length
+                }
+            }
+        } else if inside != 0 && begins(t, line, "  br i1 ") {
+            out.add(Place { at: line, function: false, name: 0, tree: 0, branches: 0 })
+            var f = out[inside - 1]
+            f.branches += 1
+            out[inside - 1] = f
+        } else if begins(t, line, "}}") { inside = 0 }
+        line = next
+    }
+    return take out
+}
+
+func put_number(out: edit String, value: u64) {
+    let digits = host.format_u64(value)
+    out.append(digits.sliceBytes(0, digits.byteLength))
+}
+// Adds `by` to a count.
+func add_count(out: edit String, cell: u64, by: view str) {
+    var name = String("%kon.c")
+    put_number(edit name, cell)
+    let n = name.sliceBytes(0, name.byteLength)
+    let place = "  {n}p = getelementptr i8, ptr @kon.counts, i64 "
+    out.append(place.sliceBytes(0, place.byteLength))
+    put_number(edit out, cell * 8)
+    let rest = "\n  {n}v = load i64, ptr {n}p\n  {n}n = add i64 {n}v, {by}\n  store i64 {n}n, ptr {n}p\n"
+    out.append(rest.sliceBytes(0, rest.byteLength))
+}
+func put_word(out: edit String, first: edit bool, value: u64) {
+    if !first { out.append(", ") }
+    first = false
+    out.append("i64 ")
+    put_number(edit out, value)
+}
+
+// Whether the line declares the function `name`, whose name the text may spell in hexadecimal: `@"\6B\6F..."`.
+func declares(t: view str, line: u64, name: str): bool {
+    var at = line
+    while at < t.byteLength && t.byte(at) != 64 && t.byte(at) != 10 { at += 1 }
+    if at >= t.byteLength || t.byte(at) != 64 { return false }
+    if begins(t, at + 1, name) { return begins(t, at + 1 + name.byteLength, "(") }
+    let digits = "0123456789ABCDEF"
+    at += 2
+    for i in 0..name.byteLength {
+        let c = name.byte(i) as u64
+        if at + 3 > t.byteLength || t.byte(at) != 92 || t.byte(at + 1) != digits.byte(c / 16) || t.byte(at + 2) != digits.byte(c % 16) { return false }
+        at += 3
+    }
+    return begins(t, at, "\"(")
+}
+// The text with its counts; `file` is where the program writes them when KON_PROFILE_OUT names nothing. None when it has
+// no main to begin with.
+pub func counted(t: view str, k: view Keys, file: view str): Option<String> {
+    let found = places(t, k)
+    var out = String("")
+    var copied: u64 = 0
+    var cells: u64 = 0
+    var functions: u64 = 0
+    for i in 0..found.length {
+        let place = found[i]
+        out.append(t.sliceBytes(copied, place.at))
+        copied = place.at
+        if place.function {
+            functions += 1
+            add_count(edit out, cells, "1")
+            cells += 1
+            continue
+        }
+        // `  br i1 ASKED, label ...`
+        var end = place.at + 8
+        while t.byte(end) != 44 { end += 1 }
+        var wide = String("%kon.c")
+        put_number(edit wide, cells)
+        wide.append("w")
+        let name = wide.sliceBytes(0, wide.byteLength)
+        add_count(edit out, cells, "1")
+        let widened = "  {name} = zext i1 "
+        out.append(widened.sliceBytes(0, widened.byteLength))
+        out.append(t.sliceBytes(place.at + 8, end))
+        out.append(" to i64\n")
+        add_count(edit out, cells + 1, name)
+        cells += 2
+    }
+    out.append(t.sliceBytes(copied, t.byteLength))
+    let head_words = 3 + functions * 3
+    let entry = "define i32 @main() {{\n"
+    var at: u64 = 0
+    while at < out.byteLength && !begins(out.sliceBytes(0, out.byteLength), at, entry) { at = after_line(out.sliceBytes(0, out.byteLength), at) }
+    if at >= out.byteLength || functions == 0 { return none }
+    var whole = String(out.sliceBytes(0, at + entry.byteLength))
+    whole.append("  call void @kon_v2_counts_start(ptr @kon.counts.head, i64 ")
+    put_number(edit whole, head_words * 8)
+    whole.append(", ptr @kon.counts, i64 ")
+    put_number(edit whole, cells * 8)
+    whole.append(", ptr @kon.counts.file)\n")
+    var live = false
+    var line: u64 = 0
+    while line < t.byteLength && !live {
+        live = begins(t, line, "declare ") && declares(t, line, "kon_live_profile_start")
+        line = after_line(t, line)
+    }
+    if live {
+        whole.append("  call void @kon_live_profile_counts(ptr @kon.counts.head, i64 ")
+        put_number(edit whole, head_words * 8)
+        whole.append(", ptr @kon.counts, i64 ")
+        put_number(edit whole, cells * 8)
+        whole.append(")\n")
+    }
+    whole.append(out.sliceBytes(at + entry.byteLength, out.byteLength))
+    if live { whole.append("\ndeclare void @kon_live_profile_counts(ptr, i64, ptr, i64)") }
+    whole.append("\ndeclare void @kon_v2_counts_start(ptr, i64, ptr, i64, ptr)\n@kon.counts = internal global [")
+    put_number(edit whole, cells * 8)
+    whole.append(" x i8] zeroinitializer, align 8\n@kon.counts.file = internal constant [")
+    put_number(edit whole, file.byteLength + 1)
+    whole.append(" x i8] c\"")
+    for i in 0..file.byteLength {
+        let c = file.byte(i) as u64
+        let digits = "0123456789ABCDEF"
+        whole.append("\\")
+        whole.append(digits.sliceBytes(c / 16, c / 16 + 1))
+        whole.append(digits.sliceBytes(c % 16, c % 16 + 1))
+    }
+    whole.append("\\00\"\n@kon.counts.head = internal constant [")
+    put_number(edit whole, head_words)
+    whole.append(" x i64] [")
+    var first = true
+    put_word(edit whole, edit first, MAGIC)
+    put_word(edit whole, edit first, functions)
+    put_word(edit whole, edit first, cells)
+    for i in 0..found.length {
+        if !found[i].function { continue }
+        put_word(edit whole, edit first, found[i].name)
+        put_word(edit whole, edit first, found[i].tree)
+        put_word(edit whole, edit first, found[i].branches)
+    }
+    whole.append("], align 8\n")
+    return some(take whole)
+}
+
+// ---------- using them ----------
+
+pub struct Weighed {
+    text: String
+    // Functions of the program that can have counts, those that have theirs, and those whose tree or branches are others
+    // than when the profile was made. The rest are not in the profile.
+    functions: u64
+    used: u64
+    changed: u64
+    // What is wrong with the file, or empty.
+    problem: String
+}
+func word_at(b: view List<u8>, at: u64): u64 {
+    var out: u64 = 0
+    for i in 0..(8 as u64) { out = out << 8 | (b[at + 7 - i] as u64) }
+    return out
+}
+const MOST: u64 = 1099511627776
+// Of 65536 times, how many are yes: none and all of them only when it never was otherwise.
+func share(yes: u64, reached: u64): u64 {
+    // Threads that count at once may lose some.
+    if yes >= reached { return 65536 }
+    var part = yes
+    var whole = reached
+    while whole > MOST {
+        part = part / 2
+        whole = whole / 2
+    }
+    let out = part * 65536 / whole
+    if out == 0 && yes > 0 { return 1 }
+    if out > 65535 { return 65535 }
+    return out
+}
+func refused(problem: str): Weighed { return Weighed { text: String(""), functions: 0, used: 0, changed: 0, problem: String(problem) } }
+
+// The text with the counts of the profile `b` as comments.
+pub func weighed(t: view str, k: view Keys, b: view List<u8>): Weighed {
+    if b.length < FIRST || word_at(b, 0) != MAGIC { return refused("it is no profile of a counting build") }
+    let functions = word_at(b, 8)
+    let cells = word_at(b, 16)
+    if functions > b.length / RECORD || cells > b.length / 8 || b.length != FIRST + functions * RECORD + cells * 8 { return refused("it is cut off or damaged") }
+    let counts = FIRST + functions * RECORD
+    // Where each function's counts begin, and a table from its name to its number plus one.
+    var begin: List<u64> = list[]
+    var size: u64 = 16
+    while size < functions * 2 + 16 { size = size * 2 }
+    var slots = List<u64>.filled(size, 0)
+    var at: u64 = 0
+    for i in 0..functions {
+        let branches = word_at(b, FIRST + i * RECORD + 16)
+        begin.add(at)
+        if branches > cells || at + 1 + branches * 2 > cells { return refused("it is cut off or damaged") }
+        at += 1 + branches * 2
+        var slot = mixed(0, word_at(b, FIRST + i * RECORD)) & (size - 1)
+        while slots[slot] != 0 { slot = (slot + 1) & (size - 1) }
+        slots[slot] = i + 1
+    }
+    if at != cells { return refused("it is cut off or damaged") }
+    let found = places(t, k)
+    var made = Weighed { text: String(""), functions: 0, used: 0, changed: 0, problem: String("") }
+    var copied: u64 = 0
+    // The counts of the branch that comes next, or 0 (a function's first is never a branch's).
+    var next: u64 = 0
+    for i in 0..found.length {
+        let place = found[i]
+        if place.function {
+            made.functions += 1
+            next = 0
+            var slot = mixed(0, place.name) & (size - 1)
+            while slots[slot] != 0 && word_at(b, FIRST + (slots[slot] - 1) * RECORD) != place.name { slot = (slot + 1) & (size - 1) }
+            if slots[slot] == 0 { continue }
+            let f = slots[slot] - 1
+            if word_at(b, FIRST + f * RECORD + 8) != place.tree || word_at(b, FIRST + f * RECORD + 16) != place.branches {
+                made.changed += 1
+                continue
+            }
+            made.used += 1
+            made.text.append(t.sliceBytes(copied, place.at))
+            copied = place.at
+            made.text.append(";runs ")
+            var runs = word_at(b, counts + begin[f] * 8)
+            if runs > MOST { runs = MOST }
+            put_number(edit made.text, runs + 1)
+            made.text.append("\n")
+            next = begin[f] + 1
+            continue
+        }
+        if next == 0 { continue }
+        let reached = word_at(b, counts + next * 8)
+        let yes = word_at(b, counts + next * 8 + 8)
+        next += 2
+        if reached == 0 { continue }
+        made.text.append(t.sliceBytes(copied, place.at))
+        copied = place.at
+        made.text.append(";often ")
+        put_number(edit made.text, share(yes, reached) + 1)
+        made.text.append("\n")
+    }
+    made.text.append(t.sliceBytes(copied, t.byteLength))
+    return take made
+}

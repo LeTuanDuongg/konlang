@@ -1,0 +1,513 @@
+// Pure Kon CPU Software 3D Rasterizer: Z-buffer, MVP projection, perspective-correct
+// UV texture sampling, directional Lambert shading, and triangle rasterizer over image.kon + mesh.kon.
+// Written in canonical V2 with zero C dependencies.
+
+import "math3d.kon" as m
+import "mesh.kon" as ms
+import "image.kon" as im
+
+pub struct Framebuffer {
+    pub color: im.Image
+    pub depth: List<f64>
+
+    pub func clear(edit self, r: u8, g: u8, b: u8, a: u8) {
+        self.color.fill(r, g, b, a)
+        for i in 0..self.depth.length { self.depth[i] = 1e30 }
+    }
+
+    pub func getDepth(view self, x: u32, y: u32): f64 {
+        // Off-screen coordinates have the same depth as a cleared pixel.
+        if x >= self.color.width || y >= self.color.height { return 1e30 }
+        return self.depth[(y as u64) * (self.color.width as u64) + (x as u64)]
+    }
+}
+
+/// Creates an RGBA framebuffer and a matching depth buffer.
+/// ```kon
+/// import "soft3d.kon" as soft
+/// func main(): i32 {
+///     var fb = soft.framebufferNew(8 as u32, 4 as u32)
+///     fb.clear(0 as u8, 0 as u8, 0 as u8, 255 as u8)
+///     if fb.depth.length != 32 || fb.getDepth(0 as u32, 0 as u32) != 1e30 { return 1 }
+///     return 0
+/// }
+/// ```
+pub func framebufferNew(width: u32, height: u32): Framebuffer {
+    return Framebuffer {
+        color: im.imageNew(width, height),
+        depth: List<f64>.filled((width as u64) * (height as u64), 1e30)
+    }
+}
+
+struct ClipVert derive(Copy) {
+    sx: f64
+    sy: f64
+    ndcZ: f64
+    invW: f64
+    uOverW: f64
+    vOverW: f64
+    nx: f64
+    ny: f64
+    nz: f64
+}
+
+func edgeFn(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64): f64 {
+    return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
+}
+
+func projectVert(v: ms.Vertex, mvp: view m.Mat4, model: view m.Mat4, w: f64, h: f64): Option<
+    ClipVert> {
+    let cw = mvp.m[3] * v.x + mvp.m[7] * v.y + mvp.m[11] * v.z + mvp.m[15]
+    if cw <= 1e-4 {
+        return none
+    }
+    let invW = 1.0 / cw
+    let cz = mvp.m[2] * v.x + mvp.m[6] * v.y + mvp.m[10] * v.z + mvp.m[14]
+    let ndcZ = cz * invW
+    if !(ndcZ >= -1.0 && ndcZ <= 1.0) {
+        return none
+    }
+    let cx = mvp.m[0] * v.x + mvp.m[4] * v.y + mvp.m[8] * v.z + mvp.m[12]
+    let cy = mvp.m[1] * v.x + mvp.m[5] * v.y + mvp.m[9] * v.z + mvp.m[13]
+    let ndcX = cx * invW
+    let ndcY = cy * invW
+    let sx = (ndcX * 0.5 + 0.5) * w
+    let sy = (0.5 - ndcY * 0.5) * h
+    let wnx = model.m[0] * v.nx + model.m[4] * v.ny + model.m[8] * v.nz
+    let wny = model.m[1] * v.nx + model.m[5] * v.ny + model.m[9] * v.nz
+    let wnz = model.m[2] * v.nx + model.m[6] * v.ny + model.m[10] * v.nz
+    let wnVec = m.vec3(wnx, wny, wnz)
+    let wn = wnVec.normalized()
+    return some(ClipVert {
+            sx: sx,
+            sy: sy,
+            ndcZ: ndcZ,
+            invW: invW,
+            uOverW: v.u * invW,
+            vOverW: v.v * invW,
+            nx: wn.x,
+            ny: wn.y,
+            nz: wn.z
+    })
+}
+
+func sampleTexture(tex: view im.Image, u: f64, v: f64, cr: edit u8, cg: edit u8, cb: edit u8) {
+    if tex.width == 0 || tex.height == 0 {
+        cr = 255
+        cg = 255
+        cb = 255
+        return
+    }
+    var fu = u
+    if !(0.0 <= fu < 1.0) { fu = u - m.floorF(u) }
+    var fv = v
+    if !(0.0 <= fv < 1.0) { fv = v - m.floorF(v) }
+    var tx = (fu * (tex.width as f64)) as u32
+    var ty = (fv * (tex.height as f64)) as u32
+    if tx >= tex.width { tx = tex.width - 1 }
+    if ty >= tex.height { ty = tex.height - 1 }
+    let at = ((ty as u64) * (tex.width as u64) + (tx as u64)) * 4
+    cr = tex.pixels[at]
+    cg = tex.pixels[at + 1]
+    cb = tex.pixels[at + 2]
+}
+
+// One barycentric weight along a pixel row. Each rounded operation preserves
+// order in px, so a weight never changes direction within a row.
+struct EdgeRow derive(Copy) {
+    ox: f64
+    dy: f64
+    k: f64
+    inv: f64
+
+    func at(view self, px: i64): f64 {
+        return (((px as f64) + 0.5 - self.ox) * self.dy - self.k) * self.inv
+    }
+
+    // Drops pixels that this edge rejects. The estimate only proposes a bound:
+    // a negative weight just outside it proves the rest of that side.
+    func narrow(view self, first: edit i64, last: edit i64) {
+        let slope = self.dy * self.inv
+        if slope == 0.0 || first > last { return }
+        let estimate = self.ox + self.k / self.dy - 0.5
+        if slope > 0.0 {
+            if !(estimate > (first as f64)) { return }
+            var at = last + 1
+            if estimate < (last as f64) { at = estimate as i64 }
+            if at > first && self.at(at - 1) < 0.0 { first = at }
+            return
+        }
+        if !(estimate < (last as f64)) { return }
+        var at = first - 1
+        if estimate > (first as f64) { at = (estimate as i64) + 1 }
+        if at < last && self.at(at + 1) < 0.0 { last = at }
+    }
+}
+
+func edgeRow(a: ClipVert, b: ClipVert, cy: f64, inv: f64): EdgeRow {
+    return EdgeRow { ox: a.sx, dy: b.sy - a.sy, k: (cy - a.sy) * (b.sx - a.sx), inv: inv }
+}
+
+func lambert(normal: m.Vec3, lightDir: m.Vec3, ambient: f64): f64 {
+    let unitN = normal.normalized()
+    var diff = unitN.dot(lightDir)
+    if diff < 0.0 {
+        diff = 0.0
+    }
+    return m.clampF(ambient + (1.0 - ambient) * diff, 0.0, 1.0)
+}
+
+func rasterizeTri(
+    fb: edit Framebuffer,
+    a: ClipVert,
+    b: ClipVert,
+    c: ClipVert,
+    tex: view im.Image,
+    lightDir: m.Vec3,
+    ambient: f64
+) {
+    let area = edgeFn(a.sx, a.sy, b.sx, b.sy, c.sx, c.sy)
+    // Skip near-degenerate triangles. Both windings are drawn.
+    if m.absF(area) < 0.05 {
+        return
+    }
+    let invArea = 1.0 / area
+    let width = fb.color.width as u64
+
+    var minX = m.floorF(m.minF(a.sx, m.minF(b.sx, c.sx))) as i64
+    var minY = m.floorF(m.minF(a.sy, m.minF(b.sy, c.sy))) as i64
+    var maxX = m.ceilF(m.maxF(a.sx, m.maxF(b.sx, c.sx))) as i64
+    var maxY = m.ceilF(m.maxF(a.sy, m.maxF(b.sy, c.sy))) as i64
+
+    if minX < 0 {
+        minX = 0
+    }
+    if minY < 0 {
+        minY = 0
+    }
+    if maxX >= (fb.color.width as i64) {
+        maxX = (fb.color.width as i64) - 1
+    }
+    if maxY >= (fb.color.height as i64) {
+        maxY = (fb.color.height as i64) - 1
+    }
+    if minX > maxX || minY > maxY {
+        return
+    }
+    let totalPixels = width * (fb.color.height as u64)
+    if fb.depth.length < totalPixels || fb.color.pixels.length < totalPixels * 4 {
+        return
+    }
+    // Bounds cost three divisions per row, so short rows test every pixel.
+    let wide = maxX - minX >= 8
+
+    // Interpolating three equal normals gives that normal, so a flat face has
+    // one shade. Splitting flat vs smooth loops lets LLVM keep `shade` in a
+    // register and drop the per-pixel branch.
+    let flat = a.nx == b.nx && b.nx == c.nx && a.ny == b.ny && b.ny == c.ny && a.nz == b.nz && b.nz == c.nz
+    let hasTex = tex.width > (0 as u32) && tex.height > (0 as u32)
+    let texW = tex.width as f64
+    let texH = tex.height as f64
+    let texWU64 = tex.width as u64
+    if hasTex && tex.pixels.length < texWU64 * (tex.height as u64) * 4 {
+        return
+    }
+    let dy0 = c.sy - b.sy
+    let dx0 = c.sx - b.sx
+    let dy1 = a.sy - c.sy
+    let dx1 = a.sx - c.sx
+    let dy2 = b.sy - a.sy
+    let dx2 = b.sx - a.sx
+
+    if flat {
+        let shade = lambert(m.vec3(a.nx, a.ny, a.nz), lightDir, ambient)
+        var py = minY
+        while py <= maxY {
+            let cy = (py as f64) + 0.5
+            let k0 = (cy - b.sy) * dx0
+            let k1 = (cy - c.sy) * dx1
+            let k2 = (cy - a.sy) * dx2
+            var px = minX
+            var last = maxX
+            if wide {
+                let e0 = EdgeRow { ox: b.sx, dy: dy0, k: k0, inv: invArea }
+                let e1 = EdgeRow { ox: c.sx, dy: dy1, k: k1, inv: invArea }
+                let e2 = EdgeRow { ox: a.sx, dy: dy2, k: k2, inv: invArea }
+                e0.narrow(edit px, edit last)
+                e1.narrow(edit px, edit last)
+                e2.narrow(edit px, edit last)
+            }
+            let row = (py as u64) * width
+            while px <= last {
+                let cx = (px as f64) + 0.5
+                let w0 = ((cx - b.sx) * dy0 - k0) * invArea
+                if w0 >= 0.0 {
+                    let w1 = ((cx - c.sx) * dy1 - k1) * invArea
+                    if w1 >= 0.0 {
+                        let w2 = ((cx - a.sx) * dy2 - k2) * invArea
+                        if w2 >= 0.0 {
+                            let z = w0 * a.ndcZ + w1 * b.ndcZ + w2 * c.ndcZ
+                            let zIdx = row + (px as u64)
+                            if z < fb.depth[zIdx] {
+                                fb.depth[zIdx] = z
+                                var tr: u8 = 255 as u8
+                                var tg: u8 = 255 as u8
+                                var tb: u8 = 255 as u8
+                                if hasTex {
+                                    let invW = w0 * a.invW + w1 * b.invW + w2 * c.invW
+                                    var u = 0.0
+                                    var v = 0.0
+                                    if invW > 1e-9 {
+                                        u = (w0 * a.uOverW + w1 * b.uOverW + w2 * c.uOverW) / invW
+                                        v = (w0 * a.vOverW + w1 * b.vOverW + w2 * c.vOverW) / invW
+                                    }
+                                    var fu = u
+                                    if !(fu >= 0.0 && fu < 1.0) { fu = u - m.floorF(u) }
+                                    var fv = v
+                                    if !(fv >= 0.0 && fv < 1.0) { fv = v - m.floorF(v) }
+                                    var tx = (fu * texW) as u32
+                                    var ty = (fv * texH) as u32
+                                    if tx >= tex.width { tx = tex.width - (1 as u32) }
+                                    if ty >= tex.height { ty = tex.height - (1 as u32) }
+                                    let tAt = ((ty as u64) * texWU64 + (tx as u64)) * 4
+                                    tr = tex.pixels[tAt]
+                                    tg = tex.pixels[tAt + 1]
+                                    tb = tex.pixels[tAt + 2]
+                                }
+                                let at = zIdx * 4
+                                fb.color.pixels[at] = ((tr as f64) * shade) as u8
+                                fb.color.pixels[at + 1] = ((tg as f64) * shade) as u8
+                                fb.color.pixels[at + 2] = ((tb as f64) * shade) as u8
+                                fb.color.pixels[at + 3] = 255 as u8
+                            }
+                        }
+                    }
+                }
+                px += 1
+            }
+            py += 1
+        }
+        return
+    }
+
+    let ambClamped = m.clampF(ambient, 0.0, 1.0)
+    var py = minY
+    while py <= maxY {
+        let cy = (py as f64) + 0.5
+        let k0 = (cy - b.sy) * dx0
+        let k1 = (cy - c.sy) * dx1
+        let k2 = (cy - a.sy) * dx2
+        var px = minX
+        var last = maxX
+        if wide {
+            let e0 = EdgeRow { ox: b.sx, dy: dy0, k: k0, inv: invArea }
+            let e1 = EdgeRow { ox: c.sx, dy: dy1, k: k1, inv: invArea }
+            let e2 = EdgeRow { ox: a.sx, dy: dy2, k: k2, inv: invArea }
+            e0.narrow(edit px, edit last)
+            e1.narrow(edit px, edit last)
+            e2.narrow(edit px, edit last)
+        }
+        let row = (py as u64) * width
+        while px <= last {
+            let cx = (px as f64) + 0.5
+            let w0 = ((cx - b.sx) * dy0 - k0) * invArea
+            if w0 >= 0.0 {
+                let w1 = ((cx - c.sx) * dy1 - k1) * invArea
+                if w1 >= 0.0 {
+                    let w2 = ((cx - a.sx) * dy2 - k2) * invArea
+                    if w2 >= 0.0 {
+                        let z = w0 * a.ndcZ + w1 * b.ndcZ + w2 * c.ndcZ
+                        let zIdx = row + (px as u64)
+                        if z < fb.depth[zIdx] {
+                            fb.depth[zIdx] = z
+                            let nx = w0 * a.nx + w1 * b.nx + w2 * c.nx
+                            let ny = w0 * a.ny + w1 * b.ny + w2 * c.ny
+                            let nz = w0 * a.nz + w1 * b.nz + w2 * c.nz
+                            var shade = ambClamped
+                            let rawDot = nx * lightDir.x + ny * lightDir.y + nz * lightDir.z
+                            if rawDot > 0.0 {
+                                let lenSq = nx * nx + ny * ny + nz * nz
+                                if lenSq >= 1e-24 {
+                                    let invLen = 1.0 / m.sqrtF(lenSq)
+                                    let diff = (nx * invLen) * lightDir.x + (ny * invLen) * lightDir.y + (nz * invLen) * lightDir.z
+                                    if diff > 0.0 {
+                                        shade = m.clampF(ambient + (1.0 - ambient) * diff, 0.0, 1.0)
+                                    }
+                                }
+                            }
+                            var tr: u8 = 255 as u8
+                            var tg: u8 = 255 as u8
+                            var tb: u8 = 255 as u8
+                            if hasTex {
+                                let invW = w0 * a.invW + w1 * b.invW + w2 * c.invW
+                                var u = 0.0
+                                var v = 0.0
+                                if invW > 1e-9 {
+                                    u = (w0 * a.uOverW + w1 * b.uOverW + w2 * c.uOverW) / invW
+                                    v = (w0 * a.vOverW + w1 * b.vOverW + w2 * c.vOverW) / invW
+                                }
+                                var fu = u
+                                if !(fu >= 0.0 && fu < 1.0) { fu = u - m.floorF(u) }
+                                var fv = v
+                                if !(fv >= 0.0 && fv < 1.0) { fv = v - m.floorF(v) }
+                                var tx = (fu * texW) as u32
+                                var ty = (fv * texH) as u32
+                                if tx >= tex.width { tx = tex.width - (1 as u32) }
+                                if ty >= tex.height { ty = tex.height - (1 as u32) }
+                                let tAt = ((ty as u64) * texWU64 + (tx as u64)) * 4
+                                tr = tex.pixels[tAt]
+                                tg = tex.pixels[tAt + 1]
+                                tb = tex.pixels[tAt + 2]
+                            }
+                            let at = zIdx * 4
+                            fb.color.pixels[at] = ((tr as f64) * shade) as u8
+                            fb.color.pixels[at + 1] = ((tg as f64) * shade) as u8
+                            fb.color.pixels[at + 2] = ((tb as f64) * shade) as u8
+                            fb.color.pixels[at + 3] = 255 as u8
+                        }
+                    }
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+func drawMeshCached(
+    fb: edit Framebuffer,
+    mesh: view ms.Mesh,
+    mvp: view m.Mat4,
+    model: view m.Mat4,
+    tex: view im.Image,
+    uLight: m.Vec3,
+    ambient: f64,
+    fw: f64,
+    fh: f64
+) {
+    let emptyTag: u64 = 0xffffffffffffffff
+    let tagRow: [u64; 16] = [
+        emptyTag, emptyTag, emptyTag, emptyTag, emptyTag, emptyTag, emptyTag, emptyTag,
+        emptyTag, emptyTag, emptyTag, emptyTag, emptyTag, emptyTag, emptyTag, emptyTag
+    ]
+    var cacheTag: [[u64; 16]; 16] = [
+        tagRow, tagRow, tagRow, tagRow, tagRow, tagRow, tagRow, tagRow,
+        tagRow, tagRow, tagRow, tagRow, tagRow, tagRow, tagRow, tagRow
+    ]
+    let zc = ClipVert { sx: 0.0, sy: 0.0, ndcZ: 0.0, invW: 0.0, uOverW: 0.0, vOverW: 0.0, nx: 0.0, ny: 0.0, nz: 0.0 }
+    let vRow: [ClipVert; 16] = [
+        zc, zc, zc, zc, zc, zc, zc, zc,
+        zc, zc, zc, zc, zc, zc, zc, zc
+    ]
+    var cacheVert: [[ClipVert; 16]; 16] = [
+        vRow, vRow, vRow, vRow, vRow, vRow, vRow, vRow,
+        vRow, vRow, vRow, vRow, vRow, vRow, vRow, vRow
+    ]
+
+    var t: u64 = 0
+    while t + 2 < mesh.indices.length {
+        let i0 = mesh.indices[t] as u64
+        let i1 = mesh.indices[t + 1] as u64
+        let i2 = mesh.indices[t + 2] as u64
+        if i0 < mesh.vertices.length && i1 < mesh.vertices.length && i2 < mesh.vertices.length {
+            let h0 = (i0 >> 4) & 15
+            let l0 = i0 & 15
+            var tag0 = cacheTag[h0][l0]
+            if (tag0 >> 1) != i0 {
+                let p = projectVert(mesh.vertices[i0], mvp, model, fw, fh)
+                if p.isSome() {
+                    cacheVert[h0][l0] = p.unwrap()
+                    tag0 = (i0 << 1) | 1
+                } else {
+                    tag0 = i0 << 1
+                }
+                cacheTag[h0][l0] = tag0
+            }
+            if (tag0 & 1) != 0 {
+                let c0 = cacheVert[h0][l0]
+                let h1 = (i1 >> 4) & 15
+                let l1 = i1 & 15
+                var tag1 = cacheTag[h1][l1]
+                if (tag1 >> 1) != i1 {
+                    let p = projectVert(mesh.vertices[i1], mvp, model, fw, fh)
+                    if p.isSome() {
+                        cacheVert[h1][l1] = p.unwrap()
+                        tag1 = (i1 << 1) | 1
+                    } else {
+                        tag1 = i1 << 1
+                    }
+                    cacheTag[h1][l1] = tag1
+                }
+                if (tag1 & 1) != 0 {
+                    let c1 = cacheVert[h1][l1]
+                    let h2 = (i2 >> 4) & 15
+                    let l2 = i2 & 15
+                    var tag2 = cacheTag[h2][l2]
+                    if (tag2 >> 1) != i2 {
+                        let p = projectVert(mesh.vertices[i2], mvp, model, fw, fh)
+                        if p.isSome() {
+                            cacheVert[h2][l2] = p.unwrap()
+                            tag2 = (i2 << 1) | 1
+                        } else {
+                            tag2 = i2 << 1
+                        }
+                        cacheTag[h2][l2] = tag2
+                    }
+                    if (tag2 & 1) != 0 {
+                        rasterizeTri(edit fb, c0, c1, cacheVert[h2][l2], tex, uLight, ambient)
+                    }
+                }
+            }
+        }
+        t += 3
+    }
+}
+
+pub func drawMesh(
+    fb: edit Framebuffer,
+    mesh: view ms.Mesh,
+    model: m.Mat4,
+    viewProj: m.Mat4,
+    tex: view im.Image,
+    lightDir: m.Vec3,
+    ambient: f64
+) {
+    let mvp = viewProj.mul(model)
+    let uLight = lightDir.normalized()
+    let fw = fb.color.width as f64
+    let fh = fb.color.height as f64
+
+    if mesh.indices.length > 72 {
+        drawMeshCached(edit fb, mesh, view mvp, view model, tex, uLight, ambient, fw, fh)
+        return
+    }
+
+    // Quads are usually stored as a, b, c, a, c, d. Keep the last triangle so
+    // the second half projects one vertex instead of three.
+    var last0: u64 = 0xffffffffffffffff
+    var last2: u64 = 0xffffffffffffffff
+    var v0: Option<ClipVert> = none
+    var v2: Option<ClipVert> = none
+
+    var t: u64 = 0
+    while t + 2 < mesh.indices.length {
+        let i0 = mesh.indices[t] as u64
+        let i1 = mesh.indices[t + 1] as u64
+        let i2 = mesh.indices[t + 2] as u64
+        if i0 < mesh.vertices.length && i1 < mesh.vertices.length && i2 < mesh.vertices.length {
+            var p0 = v0
+            if i0 != last0 { p0 = projectVert(mesh.vertices[i0], view mvp, view model, fw, fh) }
+            var p1 = v2
+            if i1 != last2 { p1 = projectVert(mesh.vertices[i1], view mvp, view model, fw, fh) }
+            let p2 = projectVert(mesh.vertices[i2], view mvp, view model, fw, fh)
+            v0 = p0
+            v2 = p2
+            last0 = i0
+            last2 = i2
+            if p0.isSome() && p1.isSome() && p2.isSome() {
+                rasterizeTri(edit fb, p0.unwrap(), p1.unwrap(), p2.unwrap(), tex, uLight, ambient)
+            }
+        }
+        t += 3
+    }
+}

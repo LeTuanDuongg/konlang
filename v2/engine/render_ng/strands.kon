@@ -1,0 +1,462 @@
+//! KonRender: hair and fur on any skin (strand_shared.kon tells how a hair grows, strand_light.kon how it takes light).
+//!
+//!     var salon = st.salon()
+//!     st.grow(edit salon, edit scene, head_item, list[], st.long(brown, 0.45), st.over(middle, radius))     // before the renderer is made
+//!     st.attach(gpu, edit r, edit salon)                                                                  // once it is
+//!     st.step(edit salon, edit r, dt)                                                                     // each frame, after gltf_bridge.update
+//!
+//! `where_` says for each corner of the skin how long hair grows there, 0 to 1 (model_loose.kon finds a figure's parts; an empty list: everywhere). `wear` in the
+//! place of `grow` lets it grow on a figure from a file, and go with its bones.
+import "../../gpu/shader.kon" as s
+import "../../gpu/vk_compute.kon" as vk
+import "../../lib/math3d.kon" as m
+import "cloths.kon" as air
+import "gltf_bridge.kon" as gb
+import "grain_shared.kon" as gr
+import "math.kon" as mt
+import "pbr.kon" as p
+import "renderer.kon" as rn
+import "rhi.kon" as rhi
+import "skin_shared.kon" as sk
+import "strand_shared.kon" as sh
+
+/// A sort of hair. Lengths are of the skin's own units.
+pub struct Kind implements Copy {
+    pub count: u32
+    /// Joints of each: few for fur, 17 for long hair, sh.JOINTS for curls.
+    pub joints: u32
+    pub length: f32
+    pub width: f32
+    /// 0 lies flat on the skin, 1 stands.
+    pub stands: f32
+    /// How much its own weight bends it, 0 to 1.
+    pub heavy: f32
+    /// How much shorter some are than others, 0 to 1.
+    pub uneven: f32
+    pub comb: s.Vec3
+    /// How strongly it is combed to both sides (+x and -x of the skin), away from a parting.
+    pub parted: f32
+    /// How wide its curls are, and how many there are along it.
+    pub curl: f32
+    pub turns: f32
+    /// How disorderly it stands, and how much it gathers in locks, both 0 to 1.
+    pub wild: f32
+    pub locks: f32
+    pub root: s.Vec3
+    pub tip: s.Vec3
+    /// How much one hair's colour differs from another's.
+    pub mixed: f32
+    pub rough: f32
+    /// How firmly it goes back to where it grew: 1 does not move.
+    pub stiff: f64
+}
+pub func long(color: s.Vec3, length: f32): Kind {
+    return Kind { count: 24000, joints: 17, length: length, width: 0.0011, stands: 0.14, heavy: 0.95, uneven: 0.25, comb: s.vec3(0.0, 0.0, 0.0), parted: 1.2, curl: 0.004, turns: 1.6, wild: 0.14,
+        locks: 0.40, root: s.scale3(color, 0.75), tip: s.scale3(color, 1.25), mixed: 0.18, rough: 0.30, stiff: 0.03 }
+}
+pub func fur(color: s.Vec3, length: f32): Kind {
+    return Kind { count: 60000, joints: 5, length: length, width: length * 0.028, stands: 0.55, heavy: 0.06, uneven: 0.45, comb: s.vec3(0.0, -0.35, -0.85), parted: 0.0, curl: 0.0, turns: 0.0, wild: 0.45, locks: 0.6,
+        root: s.scale3(color, 0.55), tip: s.scale3(color, 1.15), mixed: 0.22, rough: 0.42, stiff: 0.35 }
+}
+
+/// What hair lies upon: a ball about a skull, in the skin's own units.
+pub func over(middle: s.Vec3, radius: f32): s.Vec4 { return s.extend(middle, radius) }
+pub func nothing(): s.Vec4 { return s.vec4(0.0, 0.0, 0.0, 0.0) }
+
+pub struct Growth {
+    pub kind: Kind
+    pub head: s.Vec4
+    /// The items of the skin, of its hair, and of the hair the sun sees.
+    pub on: u64
+    pub item: u64
+    pub sunny: u64
+    /// Three corners of the skin and two shares for each guide.
+    pub corners: List<u32>
+    pub shares: List<f32>
+    /// Of a figure: its corners as they were made, and where its joints begin.
+    rest: List<f32>
+    joint: i64
+    bone: u64
+    /// The guides' joints in the world, now and before, and where they grew.
+    pos: List<m.Vec3>
+    was: List<m.Vec3>
+    grew: List<s.Vec3>
+    first: bool
+    /// How many hairs are drawn now.
+    pub shown: u32
+    cell: sh.Push
+}
+pub struct Salon {
+    pub growths: List<Growth>
+    pub wind: m.Vec3
+    /// How uneven the wind is, 0 to 1.
+    pub gusty: f64
+    pub time: f64
+    /// How many of the hairs a level draws, 0 to 1, each as much wider; and how many pixels wide one is at least.
+    pub share: f32
+    pub least: f32
+    /// Balls no hair goes into, in the world: shoulders, a hand.
+    pub balls: List<s.Vec4>
+    pub roots: List<f32>
+    pub points: List<f32>
+}
+pub func salon(): Salon {
+    return Salon { growths: list[], wind: m.vec3(0.0, 0.0, 0.0), gusty: 0.5, time: 0.0, share: 1.0, least: 0.6, balls: list[], roots: list[], points: list[] }
+}
+
+const GUIDES: u64 = 192
+/// One in so many hairs throws a shadow.
+const SUNNY: u32 = 5
+
+func corner_at(v: view List<f32>, k: u32): s.Vec3 { return s.vec3(v[k as u64 * 6], v[k as u64 * 6 + 1], v[k as u64 * 6 + 2]) }
+func wide(q: s.Vec3): m.Vec3 { return m.vec3(q.x as f64, q.y as f64, q.z as f64) }
+func thin(q: m.Vec3): s.Vec3 { return s.vec3(q.x as f32, q.y as f32, q.z as f32) }
+
+/// Lets hair grow on item `on`. The number of the growth, or -1: there is no skin that `where_` lets it grow on.
+pub func grow(w: edit Salon, sc: edit rn.Scene, on: u64, where_: view List<f32>, kind: Kind, head: s.Vec4): i64 {
+    let (from, tris) = (sc.items[on].first as u64, sc.items[on].count as u64 / 3)
+    // `where_` begins with the item's own first corner.
+    var low: u32 = 4294967295
+    for i in from..from + tris * 3 { if sc.mesh.indices[i] < low { low = sc.mesh.indices[i] } }
+    return plant(edit w, edit sc, on, from, tris, low, where_, kind, head)
+}
+/// Lets hair grow on figure `who` of a cast, on all its parts, and go with its bones. `where_`: for each corner of its model. The number of the growth, or -1.
+pub func wear(w: edit Salon, sc: edit rn.Scene, cast: view gb.Cast, who: u64, where_: view List<f32>, kind: Kind, head: s.Vec4): i64 {
+    let one = view cast.actors[who]
+    var tris: u64 = 0
+    for k in 0..one.items { tris += sc.items[one.item + k].count as u64 / 3 }
+    let from = sc.items[one.item].first as u64
+    let made = plant(edit w, edit sc, one.item, from, tris, one.vertex, where_, kind, head)
+    if made >= 0 { follow(edit w, made as u64, cast, who) }
+    return made
+}
+func plant(w: edit Salon, sc: edit rn.Scene, on: u64, from: u64, tris: u64, low: u32, where_: view List<f32>, kind: Kind, head: s.Vec4): i64 {
+    var upto: List<f64> = list[]
+    var sum = 0.0
+    for t in 0..tris {
+        let (a, b, c) = (sc.mesh.indices[from + t * 3], sc.mesh.indices[from + t * 3 + 1], sc.mesh.indices[from + t * 3 + 2])
+        let (pa, pb, pc) = (corner_at(view sc.mesh.vertices, a), corner_at(view sc.mesh.vertices, b), corner_at(view sc.mesh.vertices, c))
+        var much = 1.0 as f32
+        if where_.length > 0 { much = (where_[(a - low) as u64] + where_[(b - low) as u64] + where_[(c - low) as u64]) / 3.0 }
+        sum += (s.length3(p.cross3(s.sub3(pb, pa), s.sub3(pc, pa))) * much) as f64
+        upto.add(sum)
+    }
+    if sum <= 0.0 || kind.count == 0 || kind.joints < 2 || kind.joints > sh.JOINTS { return -1 }
+    let first_root = (w.roots.length / sh.ROOT as u64) as u32
+    // Guides first: evenly over the skin.
+    var corners: List<u32> = list[]
+    var shares: List<f32> = list[]
+    var stand: List<s.Vec3> = list[]
+    for g in 0..GUIDES {
+        let one = root_at(view sc.mesh.vertices, view sc.mesh.indices, from, view upto, sum * (g as f64 + 0.5) / GUIDES as f64, 0.33, 0.33)
+        for k in 0..(3 as u64) { corners.add(one.corners[k]) }
+        shares.addAll(list[one.b1, one.b2])
+        stand.add(one.pos)
+    }
+    let count = kind.count as u64
+    // One hair in fifty leads a lock.
+    let leads = m.minF(count as f64, count as f64 / 50.0 + 1.0) as u64
+    var ahead: List<s.Vec3> = list[]
+    var walk: u64 = 7919
+    while count % walk == 0 { walk += 2 }
+    for i in 0..count {
+        // (In an order that has any first part of them spread evenly.)
+        let k = i * walk % count
+        let seed = p.hash01(k as u32, 11)
+        let one = root_at(view sc.mesh.vertices, view sc.mesh.indices, from, view upto, sum * (k as f64 + p.hash01(k as u32, 5) as f64) / count as f64, p.hash01(k as u32, 7), p.hash01(k as u32, 9))
+        var long = 1.0 as f32
+        if where_.length > 0 {
+            long = where_[(one.corners[0] - low) as u64] * (1.0 - one.b1 - one.b2) + where_[(one.corners[1] - low) as u64] * one.b1 + where_[(one.corners[2] - low) as u64] * one.b2
+        }
+        // The three guides nearest to it.
+        var near = [0 as u64, 0, 0]
+        var far = [1.0e30 as f32, 1.0e30, 1.0e30]
+        for g in 0..GUIDES {
+            let d = s.sub3(stand[g], one.pos)
+            let q = s.dot3(d, d)
+            if q < far[0] {
+                far = [q, far[0], far[1]]
+                near = [g, near[0], near[1]]
+            } else if q < far[1] {
+                far = [far[0], q, far[1]]
+                near = [near[0], g, near[1]]
+            } else if q < far[2] {
+                far[2] = q
+                near[2] = g
+            }
+        }
+        let (a, b, c) = (1.0 / (far[0] + 1.0e-7), 1.0 / (far[1] + 1.0e-7), 1.0 / (far[2] + 1.0e-7))
+        w.roots.addAll(list[one.corners[0] as f32, one.corners[1] as f32, one.corners[2] as f32, one.b1, one.b2, seed, long, near[0] as f32, near[1] as f32, near[2] as f32, b / (a + b + c), c / (a + b + c), 0.0])
+        if i < leads { ahead.add(one.pos) }
+        var lead: u64 = 0
+        var close = 1.0e30 as f32
+        for j in 0..ahead.length {
+            let d = s.sub3(ahead[j], one.pos)
+            let q = s.dot3(d, d)
+            if q < close {
+                close = q
+                lead = j
+            }
+        }
+        w.roots[w.roots.length - 1] = lead as f32
+    }
+    let skin = sc.items[on].draw
+    let guide = w.points.length as u32
+    for i in 0..GUIDES * (sh.JOINTS * sh.GUIDE) as u64 { w.points.add(0.0) }
+    let made = sc.items.length
+    var cell = sh.Push { target: 0, count: 0, known: 0, first: first_root, guide: guide, sunny: 0, joints: kind.joints, pad: 0, eye: nothing(), shape: s.vec4(kind.length, kind.stands, kind.heavy, kind.uneven),
+        comb: s.extend(kind.comb, kind.parted), curl: s.vec4(kind.curl, kind.turns, kind.wild, kind.locks), head: head, down: s.vec4(0.0, -1.0, 0.0, 0.0) }
+    for sort in list[gr.HAIR, gr.HAIR_SUN] {
+        let hairs = if sort == gr.HAIR { kind.count } else { kind.count / SUNNY + 1 }
+        let base = (sc.mesh.vertices.length / 6) as u32
+        let start = sc.mesh.indices.length as u32
+        if sort == gr.HAIR { cell.target = base } else { cell.pad = base }
+        for i in 0..hairs {
+            // (Until the card has written them they lie as far out as they may ever come: that is the box they are looked for in.)
+            let b = ((first_root + i) * sh.ROOT) as u64
+            let q = corner_at(view sc.mesh.vertices, w.roots[b] as u32)
+            for k in 0..kind.joints * 2 {
+                let turn = (i * 2 + k) as f32 * 2.399963
+                let high = p.hash01(i, k + 20) * 2.0 - 1.0
+                let flat = s.sqrt(1.0 - high * high)
+                sc.mesh.vertices.addAll(list[q.x + s.cos(turn) * flat * kind.length, q.y + high * kind.length, q.z + s.sin(turn) * flat * kind.length, 0.0, 1.0, 0.0])
+            }
+            for k in 0..kind.joints - 1 {
+                let a = base + (i * kind.joints + k) * 2
+                sc.mesh.indices.addAll(list[a, a + 1, a + 2, a + 2, a + 1, a + 3])
+            }
+        }
+        var draw = rn.material(kind.root, 0.0, kind.rough, s.vec3(0.0, 0.0, 0.0), 0.0)
+        draw.model = skin.model
+        draw.prev_model = skin.prev_model
+        draw.params.y = 0.35
+        rn.add_item(edit sc, start, draw)
+        let last = sc.items.length - 1
+        sc.items[last].two_sided = true
+        sc.items[last].moving = true
+        sc.items[last].grain = gr.Grain { kind: sort, size: 1.0, depth: 0.0, spread: kind.mixed, second: kind.tip, metal: 0.0 }
+    }
+    let joints = GUIDES * sh.JOINTS as u64
+    w.growths.add(Growth { kind: kind, head: head, on: on, item: made, sunny: made + 1, corners: take corners, shares: take shares, rest: list[], joint: -1, bone: 0, pos: List<m.Vec3>.filled(joints, m.vec3(0.0, 0.0, 0.0)),
+        was: List<m.Vec3>.filled(joints, m.vec3(0.0, 0.0, 0.0)), grew: List<s.Vec3>.filled(joints, s.vec3(0.0, 0.0, 0.0)), first: true, shown: 0, cell: cell })
+    return w.growths.length as i64 - 1
+}
+struct Place {
+    corners: [u32; 3]
+    b1: f32
+    b2: f32
+    pos: s.Vec3
+}
+/// The place on the skin with `at` of its area before it.
+func root_at(vertices: view List<f32>, indices: view List<u32>, from: u64, upto: view List<f64>, at: f64, u: f32, v: f32): Place {
+    var low: u64 = 0
+    var high = upto.length - 1
+    while low < high {
+        let half = (low + high) / 2
+        if upto[half] <= at { low = half + 1 } else { high = half }
+    }
+    let of = [indices[from + low * 3], indices[from + low * 3 + 1], indices[from + low * 3 + 2]]
+    let r = s.sqrt(u)
+    let (b1, b2) = (r * (1.0 - v), r * v)
+    let pos = s.add3(s.add3(s.scale3(corner_at(vertices, of[0]), 1.0 - b1 - b2), s.scale3(corner_at(vertices, of[1]), b1)), s.scale3(corner_at(vertices, of[2]), b2))
+    return Place { corners: of, b1: b1, b2: b2, pos: pos }
+}
+
+func follow(w: edit Salon, which: u64, cast: view gb.Cast, who: u64) {
+    let one = view cast.actors[who]
+    let model = view cast.models[one.model]
+    var rest: List<f32> = list[]
+    for c in w.growths[which].corners {
+        let b = (c - one.vertex) as u64 * sk.REST_FLOATS as u64
+        for k in 0..(sk.REST_FLOATS as u64) { rest.add(model.rest[b + k]) }
+    }
+    var best = 0.0 as f32
+    for k in 0..(4 as u64) { if rest[16 + k] > best {
+        best = rest[16 + k]
+        w.growths[which].bone = (rest[12 + k] + 0.5) as u64
+    } }
+    w.growths[which].rest = take rest
+    w.growths[which].joint = one.palette as i64
+}
+
+/// Gives the card the hair. 0, or 1 (memory) or 2 (a shader).
+pub func attach(gpu: view vk.Gpu, r: edit rn.Renderer, w: edit Salon): u32 {
+    if w.growths.length == 0 { return 0 }
+    unsafe { let idle = vk.vkQueueWaitIdle(gpu.queue) }
+    let stream = r.scene.mesh.vertices.length / 6 * sk.EXTRA_FLOATS as u64
+    if r.extra.buffer.size < stream * 4 {
+        rhi.free_buf(gpu, view r.extra)
+        r.extra = rhi.buf(gpu, stream * 4, 32 | 128)
+        if r.extra.mapped == 0 { return 1 }
+        rn.rebind_details(edit r, gpu)
+    }
+    rhi.free_buf(gpu, view r.hair_roots)
+    rhi.free_buf(gpu, view r.hair_guides)
+    r.hair_roots = rhi.buf(gpu, w.roots.length * 4, 32)
+    r.hair_guides = rhi.buf(gpu, w.points.length * 4, 32)
+    if r.hair_roots.mapped == 0 || r.hair_guides.mapped == 0 { return 1 }
+    rhi.write_f32s(view r.hair_roots, 0, view w.roots)
+    let target = rn.geometry_of(r)
+    let size = r.scene.mesh.vertices.length * 4
+    rhi.free_pipe(gpu, view r.hair_step.pipe)
+    rhi.free_set(gpu, view r.hair_step.set)
+    let skin = rhi.Slot { binding: 2, kind: rhi.KIND_STORAGE, buffer: target, range: size, image_view: 0, sampler: 0, layout: 0 }
+    let out = rhi.Slot { binding: 3, kind: rhi.KIND_STORAGE, buffer: target, range: size, image_view: 0, sampler: 0, layout: 0 }
+    r.hair_step = rn.compute_step(gpu, "hair_comp", list[rhi.storage_slot(0, view r.hair_roots), rhi.storage_slot(1, view r.hair_guides), skin, out, rhi.storage_slot(4, view r.extra)], sizeOf<sh.Push>() as u64)
+    if r.hair_step.pipe.pipeline == 0 { return 2 }
+    r.hair_cells.clear()
+    for i in 0..w.growths.length {
+        w.growths[i].first = true
+        w.growths[i].shown = 0
+        r.hair_cells.addAll(list[w.growths[i].cell, w.growths[i].cell])
+    }
+    step(edit w, edit r, 0.0)
+    return 0
+}
+
+/// Where the guides grow from now, in the skin's own space.
+func roots_of(one: view Growth, vertices: view List<f32>, palette: view List<f32>, g: u64): (s.Vec3, s.Vec3) {
+    let (b1, b2) = (one.shares[g * 2], one.shares[g * 2 + 1])
+    let share = [1.0 - b1 - b2, b1, b2]
+    var pos = s.vec3(0.0, 0.0, 0.0)
+    var n = pos
+    for k in 0..(3 as u64) {
+        if one.joint >= 0 {
+            let q = sk.skin(one.rest.slice(0, one.rest.length), palette.slice(0, palette.length), (g * 3 + k) as u32, one.joint as u32)
+            pos = s.add3(pos, s.scale3(q.pos, share[k]))
+            n = s.add3(n, s.scale3(q.normal, share[k]))
+        } else {
+            let c = one.corners[g * 3 + k]
+            pos = s.add3(pos, s.scale3(corner_at(vertices, c), share[k]))
+            n = s.add3(n, s.scale3(s.vec3(vertices[c as u64 * 6 + 3], vertices[c as u64 * 6 + 4], vertices[c as u64 * 6 + 5]), share[k]))
+        }
+    }
+    return (pos, s.normalize3(n))
+}
+/// The ball under the hair, where the bone has it now.
+func head_now(one: view Growth, palette: view List<f32>): s.Vec4 {
+    if one.joint < 0 || one.head.w <= 0.0 { return one.head }
+    let j = (one.joint as u64 + one.bone) * sk.JOINT_FLOATS as u64
+    let q = one.head
+    return s.vec4(palette[j] * q.x + palette[j + 1] * q.y + palette[j + 2] * q.z + palette[j + 3], palette[j + 4] * q.x + palette[j + 5] * q.y + palette[j + 6] * q.z + palette[j + 7],
+        palette[j + 8] * q.x + palette[j + 9] * q.y + palette[j + 10] * q.z + palette[j + 11], q.w)
+}
+
+/// Moves all hair on by `dt` seconds and tells the card. (0: only where it grows.)
+pub func step(w: edit Salon, r: edit rn.Renderer, dt: f64) {
+    if w.growths.length == 0 || r.hair_cells.length < w.growths.length * 2 { return }
+    let t = m.minF(dt, 0.05)
+    w.time += t
+    let blows = air.air(w.wind, w.gusty, w.time)
+    let pixel = 2.0 * mt.tan(r.fov * 0.5) / r.out_height as f32
+    for i in 0..w.growths.length {
+        let one = edit w.growths[i]
+        let draw = r.scene.items[one.on].draw
+        let back = mt.inverse(draw.model)
+        let scale = s.length3(s.xyz(draw.model.c0))
+        one.cell.head = head_now(view one, view r.palette)
+        one.cell.down = s.extend(s.normalize3(s.xyz(s.transform(back, s.vec4(0.0, -1.0, 0.0, 0.0)))), (one.kind.joints - 1) as f32)
+        carry(edit one, view r.scene.mesh.vertices, view r.palette, draw.model)
+        if t > 0.0 && !one.first { move_on(edit one, view w.balls, view blows, draw.model, scale, t) }
+        one.first = false
+        for k in 0..one.pos.length {
+            let q = mt.point(back, thin(one.pos[k]))
+            let b = one.cell.guide as u64 + k * sh.GUIDE as u64
+            w.points[b] = q.x
+            w.points[b + 1] = q.y
+            w.points[b + 2] = q.z
+            w.points[b + 4] = q.x - one.grew[k].x
+            w.points[b + 5] = q.y - one.grew[k].y
+            w.points[b + 6] = q.z - one.grew[k].z
+        }
+        // As many as its place in the picture needs.
+        let eye = r.cam_eye
+        let away = s.max(s.length3(s.sub3(mt.point(draw.model, s.scale3(s.add3(one.grew[0], one.grew[one.grew.length / 2]), 0.5)), eye)), 0.05)
+        let need = one.kind.width * scale / (away * pixel * w.least)
+        let share = s.clamp(s.min(need, 1.0) * s.clamp(w.share, 0.02, 1.0), 0.02, 1.0)
+        let count = s.max(one.kind.count as f32 * share, 1.0) as u32
+        one.cell.known = one.shown
+        one.cell.count = count
+        one.shown = count
+        one.cell.eye = s.extend(mt.point(back, eye), one.kind.width * one.kind.count as f32 / count as f32)
+        r.hair_cells[i * 2] = one.cell
+        r.scene.items[one.item].count = count * (one.kind.joints - 1) * 6
+        let sun = s.normalize3(s.xyz(s.transform(back, s.extend(s.xyz(r.sun), 0.0))))
+        var shade = one.cell
+        shade.target = one.cell.pad
+        shade.count = one.kind.count / SUNNY + 1
+        shade.known = shade.count
+        shade.sunny = 1
+        shade.eye = s.extend(sun, one.kind.width * SUNNY as f32 * 0.8)
+        r.hair_cells[i * 2 + 1] = shade
+        for k in list[one.item, one.sunny] {
+            r.scene.items[k].draw.model = draw.model
+            r.scene.items[k].draw.prev_model = draw.prev_model
+        }
+    }
+    rhi.write_f32s(view r.hair_guides, 0, view w.points)
+    r.skin_stamp += 1
+}
+
+/// Grows the guides anew, as the card grows its hairs.
+func carry(one: edit Growth, vertices: view List<f32>, palette: view List<f32>, model: s.Mat4) {
+    let y = sh.style(one.cell)
+    for g in 0..GUIDES {
+        let (pos, n) = roots_of(view one, vertices, palette, g)
+        let root = sh.Root { pos: pos, n: n, seed: 0.5, long: sh.varied(y, 0.5, 1.0) }
+        var at = sh.begin(y, root)
+        for k in 0..one.kind.joints {
+            if k > 0 { at = sh.on(y, root, at) }
+            let b = g * sh.JOINTS as u64 + k as u64
+            one.grew[b] = at.pos
+            if one.first || k == 0 {
+                one.pos[b] = wide(mt.point(model, at.pos))
+                if one.first { one.was[b] = one.pos[b] }
+            }
+        }
+    }
+}
+
+func move_on(one: edit Growth, balls: view List<s.Vec4>, blows: view air.Air, model: s.Mat4, scale: f32, dt: f64) {
+    let turns = (dt * 60.0 + 0.999) as u64
+    let each = dt / turns as f64
+    // What it does in a sixtieth of a second it does here in `each`.
+    let part = each * 60.0
+    let head = s.extend(mt.point(model, s.xyz(one.cell.head)), one.cell.head.w * scale * 1.03)
+    let blown = air.gust(blows, one.pos[0])
+    let last = one.kind.joints as u64
+    for turn in 0..turns { for g in 0..GUIDES {
+        let b = g * sh.JOINTS as u64
+        // (One lock is not blown as the next.)
+        let wind = blown.scale(0.75 + 0.5 * m.sinF(g as f64 * 12.9898 + blows.time * 5.0))
+        for k in 1..last {
+            let t = k as f64 / (last - 1) as f64
+            let home = wide(mt.point(model, one.grew[b + k]))
+            let was = one.pos[b + k]
+            let go = was.sub(one.was[b + k])
+            var q = was.add(go.scale(1.0 - 0.05 * part))
+            // The air takes it along.
+            q = q.add(wind.scale(each).sub(go).scale(m.minF(0.045 * t * part, 1.0)))
+            let firm = one.kind.stiff + (1.0 - one.kind.stiff) * m.maxF(1.0 - t * 4.0, 0.0) * 0.6
+            q = q.lerp(home, m.minF(firm * part, 1.0))
+            q = off(q, head)
+            for ball in balls { q = off(q, ball) }
+            // As far from the last joint as it grew.
+            let before = one.pos[b + k - 1]
+            let long = s.length3(s.sub3(one.grew[b + k], one.grew[b + k - 1])) as f64 * scale as f64
+            let d = q.sub(before)
+            let l = d.length()
+            if l > 1.0e-9 { q = before.add(d.scale(long / l)) }
+            one.was[b + k] = was
+            one.pos[b + k] = q
+        }
+    } }
+}
+func off(q: m.Vec3, ball: s.Vec4): m.Vec3 {
+    if ball.w <= 0.0 { return q }
+    let middle = m.vec3(ball.x as f64, ball.y as f64, ball.z as f64)
+    let d = q.sub(middle)
+    let l = d.length()
+    if l >= ball.w as f64 || l < 1.0e-9 { return q }
+    return middle.add(d.scale(ball.w as f64 / l))
+}

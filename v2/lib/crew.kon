@@ -1,0 +1,961 @@
+/// A crew of tasks that wait for each other's messages without holding a thread (extra roadmap X3.7, docs/v3/language/CREW.md).
+///
+/// ```kon
+/// import future
+/// import crew
+///
+/// async func cook(orders: crew.Line, plates: crew.Line): u64 with here: edit crew.Here<String> {
+///     var made: u64 = 0
+///     while true {
+///         let order: Option<String> = await crew.receive<String>(orders)
+///         if order.isNone() { break }
+///         let plate: String = (take order).unwrap()
+///         let sent: Result<unit, String> = await crew.send<String>(plates, take plate)
+///         if sent.isErr() { break }
+///         made += 1
+///     }
+///     await crew.close<String>(plates)
+///     return made
+/// }
+/// func work(seat: edit crew.Seat, all: view crew.Crew<cookFuture, u64, String>) { crew.work(edit seat, view all) }
+///
+/// func main(): i32 {
+///     var plan = crew.plan<String>()
+///     let orders = plan.line(4)
+///     let plates = plan.line(4)
+///     let all = crew.crew<cookFuture, u64, String>(take plan, list[cook(orders, plates)])
+///     if all.post(orders, String("soup")).isErr() { return 2 }
+///     all.shut(orders)
+///     var seats = crew.seats(2)
+///     parallelFor(edit seats, 2, work, view all)
+///     if all.state() == crew.State.Done { return 0 }
+///     return 1
+/// }
+/// ```
+///
+/// A task is a frame of an async function that is lent a `Here`; a line is a queue of messages with a room. `receive` waits for a
+/// message, or gives none when the line is closed and empty; `send` waits for room, or gives the message back when the line is
+/// closed. A task that waits is off its worker: the frame lies in the crew until a message, room or a close calls it. A worker
+/// without a task sleeps (`AtomicU64.waitWhile`) and is woken for the next one.
+///
+/// One `parallelFor` over the seats is a turn. It ends when no task can go on: all are done, or every one left waits for a
+/// message from outside or for each other. `waiting` says who waits where; `post`, `shut` and `take` serve the lines between
+/// turns, for what comes from I/O or the user, and then the next turn begins.
+///
+/// `receiveAny` waits for a message of several lines. A plan with `starts` makes a crew whose tasks start others: `start` gives a
+/// message, and the worker makes the new task of it (`interface Starts`).
+///
+/// Nothing here is `unsafe` or trusted: frames and messages are `Send` values that move, and the shared state is locks and atomics.
+import "std/future.kon" as future
+import "sync.kon" as sync
+import "ring.kon" as ring
+
+pub opaque struct Line implements Copy {
+    id: u64
+}
+
+// Who waits at a line: a task, and the place it got in the queue.
+struct Waiter implements Copy {
+    task: u64
+    ticket: u64
+}
+
+// Those who wait on one side of a line, in order: `queue` from `head` on. Tickets go up, and calling takes the lowest first, so a
+// waiter is still here when its ticket is not below `first`. One that leaves is marked, and `gone` counts the marks.
+struct Side {
+    queue: List<Waiter>
+    head: u64
+    gone: u64
+    first: u64
+    next: u64
+
+    func join(edit self, task: u64): u64 {
+        let ticket = self.next
+        self.next += 1
+        self.queue.add(Waiter { task: task, ticket: ticket })
+        return ticket
+    }
+    func holds(view self, ticket: u64): bool { return ticket != 0 && ticket >= self.first }
+    func count(view self): u64 { return self.queue.length - self.head - self.gone }
+    func call(edit self): Option<u64> {
+        while self.head < self.queue.length {
+            let waiter = self.queue[self.head]
+            self.head += 1
+            self.first = waiter.ticket + 1
+            if waiter.task == GONE {
+                self.gone -= 1
+                continue
+            }
+            self.tidy()
+            return some(waiter.task)
+        }
+        self.tidy()
+        return none
+    }
+    // Gives a place up. False when it was called already: then that call is somebody else's.
+    func leave(edit self, ticket: u64): bool {
+        if !self.holds(ticket) { return false }
+        var low = self.head
+        var high = self.queue.length
+        while low < high {
+            let middle = low + (high - low) / 2
+            if self.queue[middle].ticket < ticket { low = middle + 1 } else { high = middle }
+        }
+        self.queue[low] = Waiter { task: GONE, ticket: ticket }
+        self.gone += 1
+        self.tidy()
+        return true
+    }
+    // What was called or has left goes when it is more than half, so a waiter is moved once for each of those at most.
+    func tidy(edit self) {
+        let unused = self.head + self.gone
+        if unused == 0 || unused * 2 < self.queue.length { return }
+        var kept: u64 = 0
+        for i in self.head..self.queue.length {
+            let waiter = self.queue[i]
+            if waiter.task == GONE { continue }
+            self.queue[kept] = waiter
+            kept += 1
+        }
+        while self.queue.length > kept { self.queue.pop() }
+        self.head = 0
+        self.gone = 0
+    }
+}
+const GONE: u64 = 18446744073709551615
+func side(): Side { return Side { queue: list[], head: 0, gone: 0, first: 1, next: 1 } }
+
+// Messages in order: `front` holds the first ones backwards, `back` the rest.
+struct Box<M> {
+    front: List<M>
+    back: List<M>
+    room: u64
+    closed: bool
+    takers: Side
+    givers: Side
+
+    func count(view self): u64 { return self.front.length + self.back.length }
+    // Call before `front.pop()`: the first message is there then, if there is one.
+    func turn(edit self) {
+        if self.front.length > 0 { return }
+        while some(message) = self.back.pop() { self.front.add(take message) }
+    }
+    // The first of those who wait for room, when there is some, or for a message, when there is one.
+    func next(edit self, giving: bool): Option<u64> {
+        if giving {
+            if self.closed || self.count() < self.room { return self.givers.call() }
+        } else if self.closed || self.count() > 0 { return self.takers.call() }
+        return none
+    }
+}
+
+// A task's state. `CALLED` is a running task that was called meanwhile, so it looks again before it waits.
+const WAITS: u64 = 0
+const READY: u64 = 1
+const RUNS: u64 = 2
+const CALLED: u64 = 3
+const OVER: u64 = 4
+
+// Where a task that stops the crew goes.
+const NO_LINE: u64 = 4294967296
+// The line of the messages that become tasks, before the crew is known.
+const DOOR: u64 = 4294967297
+
+// What the frames share. It knows tasks by number and never sees a frame.
+struct Hub<M> {
+    boxes: List<Mutex<Box<M>>>
+    states: List<sync.AtomicU64>
+    // Where a task was called and has not looked yet, as a `way`.
+    calls: List<Mutex<List<u64>>>
+    // The tasks from here on are places for those that `start` makes. Their messages wait in the last line.
+    fixed: u64
+    // Tasks to poll. Each is in it once at most, so it never fills.
+    ready: ring.MpmcRing
+    // Tasks that are ready or run. Only such a task can call another one, so nothing more happens once it is 0.
+    busy: sync.AtomicU64
+    live: sync.AtomicU64
+    // Goes up when there is something to look at, for the workers that sleep.
+    bell: sync.AtomicU64
+    sleepers: sync.AtomicU64
+    stop: sync.AtomicBool
+    // For std/explore.kon: a task says which line it goes to next, and waits for its turn. Then each poll does one thing.
+    rehearsal: bool
+    aims: List<sync.AtomicU64>
+}
+
+func ring_bell<M>(hub: view Hub<M>, count: u64) {
+    hub.bell.fetchAdd(1, MemoryOrder.SeqCst)
+    if hub.sleepers.load(MemoryOrder.SeqCst) > 0 { hub.bell.wake(count) }
+}
+const EVERYBODY: u64 = 1000000
+
+func make_ready<M>(hub: view Hub<M>, task: u64) {
+    if hub.rehearsal { return }
+    // There is room: a task is in it once. But a worker that is just taking the task whose place comes next has to finish,
+    // which is a few instructions, and until then the ring says it is full.
+    while !hub.ready.push(task) { }
+    ring_bell(hub, 1)
+}
+
+// Waiting for a message of a line, or for room in it, as one number.
+func way(line: u64, giving: bool): u64 {
+    return if giving { line * 2 + 1 } else { line * 2 }
+}
+
+// Makes a task ready, or has it look again when it runs. False when it is over.
+func call<M>(hub: view Hub<M>, from_: u64, task: u64): bool {
+    if true {
+        var guard = hub.calls[task].lock()
+        var lines = guard.getMut()
+        lines.add(from_)
+    }
+    var seen = hub.states[task].load(MemoryOrder.SeqCst)
+    while seen != OVER {
+        var next = seen
+        if seen == WAITS { next = READY }
+        if seen == RUNS { next = CALLED }
+        // One that is ready or called already will look.
+        if next == seen { return true }
+        let was = hub.states[task].compareExchange(seen, next, MemoryOrder.SeqCst)
+        if was == seen {
+            if seen == WAITS {
+                hub.busy.fetchAdd(1, MemoryOrder.SeqCst)
+                make_ready(hub, task)
+            }
+            return true
+        }
+        seen = was
+    }
+    return false
+}
+
+// Whether somebody was told, or there is nobody to tell. False when the task was over: then the next one is due.
+func tell<M>(hub: view Hub<M>, line: u64, giving: bool, who: Option<u64>): bool {
+    let task = who ?: return true
+    return call(hub, way(line, giving), task)
+}
+
+// Calls the first of those who wait at a line, when there is something for them.
+func pass<M>(hub: view Hub<M>, line: u64, giving: bool) {
+    while true {
+        var who: Option<u64> = none
+        if true {
+            var guard = hub.boxes[line].lock()
+            var box = guard.getMut()
+            who = box.next(giving)
+        }
+        if tell(hub, line, giving, who) { return }
+    }
+}
+
+// The two things a task does at a line. `ticket` is its place among those who wait there, or 0; one with a place keeps it.
+enum Taken<M> {
+    Message(M)
+    Closed
+    Wait(u64)
+}
+// Taking or putting a message and choosing who is called for it are one step, under the lock: so what happens at a line
+// depends only on the order of these steps, which is what std/explore.kon tries.
+func take_one<M>(hub: view Hub<M>, line: u64, task: u64, ticket: u64): Taken<M> {
+    var got: Option<M> = none
+    var who: Option<u64> = none
+    if true {
+        var guard = hub.boxes[line].lock()
+        var box = guard.getMut()
+        box.turn()
+        got = box.front.pop()
+        if got.isSome() { box.takers.leave(ticket) }
+        else {
+            if box.closed { return Taken<M>.Closed }
+            if box.takers.holds(ticket) { return Taken<M>.Wait(ticket) }
+            return Taken<M>.Wait(box.takers.join(task))
+        }
+        who = box.next(true)
+    }
+    if !tell(hub, line, true, who) { pass(hub, line, true) }
+    return Taken<M>.Message((take got).unwrap())
+}
+
+enum Put<M> {
+    Done
+    Closed(M)
+    Wait(u64, M)
+}
+func put_one<M>(hub: view Hub<M>, line: u64, task: u64, ticket: u64, message: M): Put<M> {
+    var who: Option<u64> = none
+    if true {
+        var guard = hub.boxes[line].lock()
+        var box = guard.getMut()
+        if box.closed { return Put<M>.Closed(take message) }
+        if box.count() >= box.room {
+            if box.givers.holds(ticket) { return Put<M>.Wait(ticket, take message) }
+            return Put<M>.Wait(box.givers.join(task), take message)
+        }
+        box.back.add(take message)
+        box.givers.leave(ticket)
+        who = box.next(false)
+    }
+    if !tell(hub, line, false, who) { pass(hub, line, false) }
+    return Put<M>.Done
+}
+
+// Gives up a wait for a message. When the task was called already, the next one is called in its place.
+func leave_line<M>(hub: view Hub<M>, line: u64, ticket: u64): bool {
+    var guard = hub.boxes[line].lock()
+    var box = guard.getMut()
+    return box.takers.leave(ticket)
+}
+func give_up<M>(here: edit Here<M>, line: u64, ticket: u64) {
+    if !leave_line(here.hub, line, ticket) {
+        here.used(way(line, false), false)
+        pass(here.hub, line, false)
+    }
+}
+
+/// What a task is lent at each poll: `async func f(...): T with here: edit crew.Here<M>`.
+pub opaque struct Here<M> {
+    hub: view Hub<M>
+    me: u64
+    // The calls this poll was made for, as `way`s. What a task has no use for goes to the next one in the line.
+    calls: List<u64>
+    // The poll ended before it did what it was called for.
+    later: bool
+
+    /// This task's number: its place in the list the crew was made from. Tasks that others started have the numbers after those,
+    /// and one that is over leaves its number to the next.
+    pub func task(view self): u64 { return self.me }
+
+    func isCalled(view self, from_: u64): bool { return from_ in self.calls }
+    // The task looked there. One message answers one call; where there was none, no call is left to answer.
+    func used(edit self, from_: u64, every: bool) {
+        var i: u64 = 0
+        while i < self.calls.length {
+            if self.calls[i] != from_ {
+                i += 1
+                continue
+            }
+            self.calls.remove(i)
+            if !every { return }
+        }
+    }
+}
+
+func halt<M>(hub: view Hub<M>) {
+    hub.stop.store(true, MemoryOrder.SeqCst)
+    ring_bell(hub, EVERYBODY)
+}
+
+// Before a task does something at a line. True when it has to wait: in a rehearsal it first says where it goes.
+func aims<M>(here: edit Here<M>, line: u64, said: bool, cx: edit future.Context): bool {
+    // After `stop` nothing happens at any line, so where a stopped crew stands is where it was at some moment.
+    if here.hub.stop.load(MemoryOrder.SeqCst) { return true }
+    if !here.hub.rehearsal || said { return false }
+    here.later = true
+    here.hub.aims[here.me].store(line + 1, MemoryOrder.SeqCst)
+    future.yieldNow(edit cx)
+    return true
+}
+
+// Who waits goes to the same line when it is called.
+func aim_again<M>(here: view Here<M>, line: u64) { if here.hub.rehearsal { here.hub.aims[here.me].store(line + 1, MemoryOrder.SeqCst) } }
+
+// `take_one` for the task that is polled.
+func look_at<M>(here: edit Here<M>, line: u64, ticket: u64): Taken<M> {
+    let answer = take_one(here.hub, line, here.me, ticket)
+    match take answer {
+        Taken.Message(message) => {
+            here.used(way(line, false), false)
+            return Taken<M>.Message(take message)
+        }
+        Taken.Closed => {
+            here.used(way(line, false), true)
+            return Taken<M>.Closed
+        }
+        Taken.Wait(next) => {
+            here.used(way(line, false), true)
+            return Taken<M>.Wait(next)
+        }
+    }
+}
+
+/// The future of `receive`.
+pub opaque struct Take<M> {
+    line: u64
+    ticket: u64
+    said: bool
+
+    pub func poll(take self, cx: edit future.Context): future.Poll<Option<M>, Take<M>> with here: edit Here<M> {
+        if aims(edit here, self.line, self.said, edit cx) { return future.Poll<Option<M>, Take<M>>.Pending(Take<M> { line: self.line, ticket: self.ticket, said: true }) }
+        let answer = look_at(edit here, self.line, self.ticket)
+        match take answer {
+            Taken.Message(message) => { return future.Poll<Option<M>, Take<M>>.Ready(some(take message)) }
+            Taken.Closed => { return future.Poll<Option<M>, Take<M>>.Ready(none) }
+            Taken.Wait(ticket) => {
+                aim_again(view here, self.line)
+                return future.Poll<Option<M>, Take<M>>.Pending(Take<M> { line: self.line, ticket: ticket, said: true })
+            }
+        }
+    }
+}
+
+/// The future of `send`. It holds the message until there is room, so a task that is dropped while it waits drops it too.
+pub opaque struct Give<M> {
+    line: u64
+    ticket: u64
+    said: bool
+    message: M
+
+    pub func poll(take self, cx: edit future.Context): future.Poll<Result<unit, M>, Give<M>> with here: edit Here<M> {
+        var line = self.line
+        let ticket = self.ticket
+        if line == DOOR {
+            if here.hub.fixed == here.hub.states.length { return future.Poll<Result<unit, M>, Give<M>>.Ready(err(take self.message)) }
+            line = here.hub.boxes.length - 1
+        }
+        if aims(edit here, line, self.said, edit cx) { return future.Poll<Result<unit, M>, Give<M>>.Pending(Give<M> { line: line, ticket: ticket, said: true, message: take self.message }) }
+        let answer = put_one(here.hub, line, here.me, ticket, take self.message)
+        match take answer {
+            Put.Done => {
+                here.used(way(line, true), false)
+                return future.Poll<Result<unit, M>, Give<M>>.Ready(ok(()))
+            }
+            Put.Closed(back) => {
+                here.used(way(line, true), true)
+                return future.Poll<Result<unit, M>, Give<M>>.Ready(err(take back))
+            }
+            Put.Wait(next, back) => {
+                here.used(way(line, true), true)
+                aim_again(view here, line)
+                return future.Poll<Result<unit, M>, Give<M>>.Pending(Give<M> { line: line, ticket: next, said: true, message: take back })
+            }
+        }
+    }
+}
+
+/// The future of `close`.
+pub opaque struct Shut<M> {
+    line: u64
+    said: bool
+
+    pub func poll(take self, cx: edit future.Context): future.Poll<unit, Shut<M>> with here: edit Here<M> {
+        if aims(edit here, self.line, self.said, edit cx) { return future.Poll<unit, Shut<M>>.Pending(Shut<M> { line: self.line, said: true }) }
+        shut_line(here.hub, self.line)
+        return future.Poll<unit, Shut<M>>.Ready(())
+    }
+}
+
+func shut_line<M>(hub: view Hub<M>, line: u64) {
+    var waiting: u64 = 0
+    if true {
+        var guard = hub.boxes[line].lock()
+        var box = guard.getMut()
+        box.closed = true
+        waiting = box.takers.count() + box.givers.count()
+    }
+    // Nobody joins a closed line, so these are all.
+    for i in 0..waiting {
+        pass(hub, line, false)
+        pass(hub, line, true)
+    }
+}
+
+/// What `receiveAny` gives: the message, and which of its lines it came from, counted from 0.
+pub struct Came<M> {
+    from_: u64
+    message: M
+}
+// A line that is looked at: the task's place there, or 0, and whether nothing more comes.
+struct Spot implements Copy {
+    line: u64
+    ticket: u64
+    closed: bool
+}
+/// The future of `receiveAny`. It looks at one line after the other, each under its own lock, and gives its places up when it has a
+/// message.
+pub opaque struct First<M> {
+    spots: List<Spot>
+    // The line that is next, looking or giving up its place.
+    at: u64
+    said: bool
+    // The message, once there is one.
+    found: List<Came<M>>
+
+    pub func poll(take self, cx: edit future.Context): future.Poll<Option<Came<M>>, First<M>> with here: edit Here<M> {
+        var spots = take self.spots
+        var found = take self.found
+        var at = self.at
+        var said = self.said
+        while true {
+            let leaving = found.length > 0
+            while at < spots.length && (leaving && spots[at].ticket == 0 || !leaving && spots[at].closed) { at += 1 }
+            if at == spots.length {
+                if leaving { return future.Poll<Option<Came<M>>, First<M>>.Ready(found.pop()) }
+                at = 0
+                while at < spots.length && spots[at].closed { at += 1 }
+                if at == spots.length { return future.Poll<Option<Came<M>>, First<M>>.Ready(none) }
+                // In a rehearsal something may have come to a line since this task looked there; its place there is gone then.
+                var again = at
+                while again < spots.length && (spots[again].closed || !here.isCalled(way(spots[again].line, false))) { again += 1 }
+                if again < spots.length {
+                    at = again
+                    continue
+                }
+                aim_again(view here, spots[at].line)
+                return future.Poll<Option<Came<M>>, First<M>>.Pending(First<M> { spots: take spots, at: at, said: true, found: take found })
+            }
+            var spot = spots[at]
+            if aims(edit here, spot.line, said, edit cx) { return future.Poll<Option<Came<M>>, First<M>>.Pending(First<M> { spots: take spots, at: at, said: true, found: take found }) }
+            said = false
+            if leaving {
+                give_up(edit here, spot.line, spot.ticket)
+                at += 1
+                continue
+            }
+            let answer = look_at(edit here, spot.line, spot.ticket)
+            spot.ticket = 0
+            var next = at + 1
+            match take answer {
+                Taken.Message(message) => {
+                    found.add(Came<M> { from_: at, message: take message })
+                    next = 0
+                }
+                Taken.Closed => { spot.closed = true }
+                Taken.Wait(ticket) => { spot.ticket = ticket }
+            }
+            spots[at] = spot
+            at = next
+        }
+        return future.Poll<Option<Came<M>>, First<M>>.Ready(none)
+    }
+}
+
+/// The future of `stop`.
+pub opaque struct Halt<M> {
+    said: bool
+
+    pub func poll(take self, cx: edit future.Context): future.Poll<unit, Halt<M>> with here: edit Here<M> {
+        if !aims(edit here, NO_LINE, self.said, edit cx) { halt(here.hub) }
+        return future.Poll<unit, Halt<M>>.Pending(Halt<M> { said: true })
+    }
+}
+
+/// Waits for the next message of a line; none when the line is closed and everything in it was taken.
+pub func receive<M>(line: Line): Take<M> { return Take<M> { line: line.id, ticket: 0, said: false } }
+/// Waits for the next message of any of these lines, and says which one it came from; none when all of them are closed and empty.
+/// It looks in the order of the list, so when several have a message the first of them is served, always. A line with news that
+/// must not wait for the others, such as one that says to end, goes first.
+pub func receiveAny<M>(lines: List<Line>): First<M> {
+    var spots: List<Spot> = list[]
+    for line in lines { spots.add(Spot { line: line.id, ticket: 0, closed: false }) }
+    return First<M> { spots: take spots, at: 0, said: false, found: list[] }
+}
+/// Waits until the line has room and puts the message there; gives it back when the line is closed.
+pub func send<M>(line: Line, message: M): Give<M> { return Give<M> { line: line.id, ticket: 0, said: false, message: take message } }
+/// Starts another task, which the worker makes of the message (`Starts`). It waits while as many tasks as `Plan.starts` allows run and as
+/// many more wait to start; in a crew whose plan has no `starts` it gives the message back.
+pub func start<M>(job: M): Give<M> { return Give<M> { line: DOOR, ticket: 0, said: false, message: take job } }
+/// Says that nothing more comes. What is in the line can still be taken.
+pub func close<M>(line: Line): Shut<M> { return Shut<M> { line: line.id, said: false } }
+/// Ends the crew: from here on nothing happens at any line. This task and the others stay where they are until the crew is dropped.
+pub func stop<M>(): Halt<M> { return Halt<M> { said: false } }
+
+// ---- the crew ----
+
+/// The lines of a crew, before it is made.
+pub opaque struct Plan<M> {
+    rooms: List<u64>
+    names: List<String>
+    most: u64
+
+    /// Tasks may start others (`start`): at most `most` of those at once, and as many messages may wait to become one.
+    /// Then `workStarting` does the work.
+    pub func starts(edit self, most: u64) { self.most = most }
+
+    /// A line with room for `room` messages, at least 1.
+    pub func line(edit self, room: u64): Line { return self.named("", room) }
+    /// The same with a name, for `report`.
+    pub func named(edit self, name: view str, room: u64): Line {
+        self.rooms.add(if room == 0 { 1 } else { room })
+        self.names.add(String(name))
+        return Line { id: self.rooms.length - 1 }
+    }
+}
+pub func plan<M>(): Plan<M> { return Plan<M> { rooms: list[], names: list[], most: 0 } }
+
+struct Slot<F, T> {
+    // One frame or none, and one result or none: a list gives its element out without a copy.
+    frame: List<F>
+    result: List<T>
+    polls: u64
+    // For a place that waits for the message of its next task.
+    ticket: u64
+    // The room of `Here.calls`, kept from poll to poll.
+    calls: List<List<u64>>
+}
+
+/// How a task is made of a message, for a crew whose tasks start others. `F` is what the async function gives:
+///
+/// ```kon
+/// enum Job implements crew.Starts<workFuture> {
+///     Fetch(String)
+///     Count(u64)
+///
+///     func begin(take self): workFuture { return work(take self) }
+/// }
+/// async func work(job: Job): u64 with here: edit crew.Here<Job> { ... }
+/// ```
+pub interface Starts<F> {
+    func begin(take self): F
+}
+// The two kinds of crew, for a worker.
+pub interface Maker<F, M> {
+    func make(view self, job: M): Option<F>
+}
+pub struct Makes<F, M> implements Maker<F, M> where M: Starts<F> {
+    func make(view self, job: M): Option<F> { return some((take job).begin()) }
+}
+pub struct MakesNone<F, M> implements Maker<F, M> {
+    func make(view self, job: M): Option<F> { return none }
+}
+
+pub enum State implements Copy {
+    /// Every task is over.
+    Done
+    /// Some task can go on: the next turn has work.
+    Ready
+    /// Every task that is left waits (`waiting`), and none of them can call another one.
+    Waiting
+    /// `stop` was called.
+    Stopped
+}
+
+/// Where a task waits: for a message of `line`, or, when it is `sending`, for room in it. A task that waits for several lines is
+/// there once for each. One that waits to start another is `sending`, and its `line` is the number of lines.
+pub struct Place implements Copy {
+    task: u64
+    line: u64
+    sending: bool
+}
+
+pub struct Seat {
+    // Polls this worker made.
+    polls: u64
+    // How often it had no task and slept.
+    slept: u64
+}
+/// One for each worker that `parallelFor` starts.
+pub func seats(count: u64): List<Seat> {
+    var out: List<Seat> = list[]
+    for i in 0..count { out.add(Seat { polls: 0, slept: 0 }) }
+    return take out
+}
+
+pub opaque struct Crew<F, T, M> {
+    hub: Hub<M>
+    slots: List<Mutex<Slot<F, T>>>
+    names: List<String>
+    // What the tasks that were started gave, in the order they ended.
+    ended: Mutex<List<T>>
+    // Tasks start others.
+    grows: bool
+
+    pub func state(view self): State {
+        if self.hub.stop.load(MemoryOrder.SeqCst) { return State.Stopped }
+        // A message that is to become a task has made its place ready.
+        if self.hub.busy.load(MemoryOrder.SeqCst) != 0 { return State.Ready }
+        if self.hub.live.load(MemoryOrder.SeqCst) == 0 { return State.Done }
+        return State.Waiting
+    }
+    /// Tasks that are not over.
+    pub func live(view self): u64 { return self.hub.live.load(MemoryOrder.SeqCst) }
+    pub func stop(view self) { halt(view self.hub) }
+
+    /// Puts a message into a line from outside, without waiting; gives it back when the line is full or closed.
+    pub func post(view self, line: Line, message: M): Result<unit, M> { return self.give(line.id, take message) }
+    /// Starts a task from outside, without waiting; gives the message back when as many wait to start already.
+    pub func start(view self, job: M): Result<unit, M> {
+        if !self.grows { return err(take job) }
+        return self.give(self.hub.boxes.length - 1, take job)
+    }
+    func give(view self, line: u64, message: M): Result<unit, M> {
+        if true {
+            var guard = self.hub.boxes[line].lock()
+            var box = guard.getMut()
+            if box.closed || box.count() >= box.room { return err(take message) }
+            box.back.add(take message)
+        }
+        pass(view self.hub, line, false)
+        return ok(())
+    }
+    /// The results of the tasks that were started and have ended since the last call, in that order.
+    pub func ended(view self): List<T> {
+        var guard = self.ended.lock()
+        var those = guard.getMut()
+        var turned = backwards(edit those)
+        return backwards(edit turned)
+    }
+    /// Takes a message out of a line from outside, without waiting.
+    pub func fetch(view self, line: Line): Option<M> {
+        var got: Option<M> = none
+        if true {
+            var guard = self.hub.boxes[line.id].lock()
+            var box = guard.getMut()
+            box.turn()
+            got = box.front.pop()
+        }
+        if got.isSome() { pass(view self.hub, line.id, true) }
+        return take got
+    }
+    pub func shut(view self, line: Line) { shut_line(view self.hub, line.id) }
+
+    /// Who waits where, by task. Between turns this is all of them; during one it is a glance at a moving thing.
+    pub func waiting(view self): List<Place> {
+        var out: List<Place> = list[]
+        for line in 0..self.hub.boxes.length {
+            var guard = self.hub.boxes[line].lock()
+            var box = guard.getMut()
+            // A place without a task is nobody.
+            if line < self.names.length { look(view self.hub, view box.takers, line, false, edit out) }
+            look(view self.hub, view box.givers, line, true, edit out)
+        }
+        return take out
+    }
+    /// The same as a text for people: `task 2 waits for a message of orders`, a line for each.
+    pub func report(view self): String {
+        let places = self.waiting()
+        var text = String("")
+        for one in places {
+            let what = if one.sending { "room in" } else { "a message of" }
+            var line = "task {one.task} waits for {what} line {one.line}\n"
+            if one.line == self.names.length { line = "task {one.task} waits to start another\n" }
+            else if self.names[one.line].byteLength > 0 { line = "task {one.task} waits for {what} {self.names[one.line]}\n" }
+            text.append(line.sliceBytes(0, line.byteLength))
+        }
+        return take text
+    }
+}
+
+func backwards<T>(from_: edit List<T>): List<T> {
+    var out: List<T> = list[]
+    while some(one) = from_.pop() { out.add(take one) }
+    return take out
+}
+func look<M>(hub: view Hub<M>, side: view Side, line: u64, sending: bool, out: edit List<Place>) {
+    for i in side.head..side.queue.length {
+        let waiter = side.queue[i]
+        if waiter.task == GONE || hub.states[waiter.task].load(MemoryOrder.SeqCst) != WAITS { continue }
+        var at: u64 = 0
+        while at < out.length && out[at].task <= waiter.task { at += 1 }
+        out.insert(at, Place { task: waiter.task, line: line, sending: sending })
+    }
+}
+
+/// A crew of these frames, whose results come in the same order.
+pub func crew<F, T, M>(var plan: Plan<M>, var frames: List<F>): Crew<F, T, M> {
+    let fixed = frames.length
+    let count = fixed + plan.most
+    let grows = plan.most > 0
+    var boxes: List<Mutex<Box<M>>> = list[]
+    for room in plan.rooms {
+        boxes.add(Mutex(Box<M> { front: list[], back: list[], room: room, closed: false, takers: side(), givers: side() }))
+    }
+    // The places for tasks that are started wait for a message each, as a task does.
+    if grows {
+        var places = side()
+        for i in fixed..count { let ticket = places.join(i) }
+        boxes.add(Mutex(Box<M> { front: list[], back: list[], room: plan.most, closed: false, takers: take places, givers: side() }))
+    }
+    var states: List<sync.AtomicU64> = list[]
+    var calls: List<Mutex<List<u64>>> = list[]
+    var aimed: List<sync.AtomicU64> = list[]
+    var slots: List<Mutex<Slot<F, T>>> = list[]
+    let ready = ring.mpmcRing(count)
+    var waiting = backwards(edit frames)
+    for i in 0..count {
+        calls.add(Mutex(list[]))
+        if i < fixed {
+            aimed.add(sync.atomicU64(0))
+            states.add(sync.atomicU64(READY))
+            let put = ready.push(i)
+            slots.add(Mutex(Slot<F, T> { frame: list[(waiting.pop()).unwrap()], result: list[], polls: 0, ticket: 0, calls: list[list[]] }))
+        } else {
+            aimed.add(sync.atomicU64(boxes.length))
+            states.add(sync.atomicU64(WAITS))
+            slots.add(Mutex(Slot<F, T> { frame: list[], result: list[], polls: 0, ticket: i - fixed + 1, calls: list[list[]] }))
+        }
+    }
+    return Crew<F, T, M> {
+        hub: Hub<M> {
+            boxes: take boxes, states: take states, calls: take calls, fixed: fixed, ready: take ready, busy: sync.atomicU64(fixed), live: sync.atomicU64(fixed),
+            bell: sync.atomicU64(0), sleepers: sync.atomicU64(0), stop: sync.atomicBool(false), rehearsal: false, aims: take aimed
+        },
+        slots: take slots,
+        names: take plan.names,
+        ended: Mutex(list[]),
+        grows: grows
+    }
+}
+
+// One poll of a task that is ready, or a place without a task that looks for the message of its next one.
+func step<F, T, M, K>(all: view Crew<F, T, M>, task: u64, maker: view K) where F: future.Given<T, Here<M>> + Send, T: Send, M: Send, K: Maker<F, M> {
+    let hub = view all.hub
+    hub.states[task].store(RUNS, MemoryOrder.SeqCst)
+    if hub.rehearsal { hub.aims[task].store(0, MemoryOrder.SeqCst) }
+    var over = false
+    var again = false
+    if true {
+        var guard = all.slots[task].lock()
+        var slot = guard.getMut()
+        var here = Here<M> { hub: hub, me: task, calls: (slot.calls.pop()).unwrap(), later: false }
+        if true {
+            var calls_guard = hub.calls[task].lock()
+            var calls = calls_guard.getMut()
+            for one in calls { here.calls.add(one) }
+            calls.clear()
+        }
+        if slot.frame.length == 0 && !hub.stop.load(MemoryOrder.SeqCst) {
+            let door = hub.boxes.length - 1
+            // The result of the task before goes out with this step at the line, so that the explorer knows whose comes first.
+            if some(last) = slot.result.pop() {
+                var ended = all.ended.lock()
+                var those = ended.getMut()
+                those.add(take last)
+            }
+            let answer = look_at(edit here, door, slot.ticket)
+            slot.ticket = 0
+            match take answer {
+                Taken.Message(job) => {
+                    if some(frame) = maker.make(take job) {
+                        slot.frame.add(take frame)
+                        hub.live.fetchAdd(1, MemoryOrder.SeqCst)
+                    }
+                    // In a rehearsal taking the message is a step of its own.
+                    again = hub.rehearsal
+                }
+                Taken.Wait(ticket) => {
+                    slot.ticket = ticket
+                    aim_again(view here, door)
+                }
+                Taken.Closed => {}
+            }
+        }
+        if !again && slot.frame.length > 0 {
+            let frame = (slot.frame.pop()).unwrap()
+            slot.polls += 1
+            var cx = future.context()
+            match (take frame).poll(edit cx, edit here) {
+                future.Poll.Pending(next) => {
+                    slot.frame.add(take next)
+                    again = cx.again
+                }
+                future.Poll.Ready(value) => {
+                    slot.result.add(take value)
+                    over = true
+                }
+            }
+        }
+        if here.later {
+            var calls_guard = hub.calls[task].lock()
+            var calls = calls_guard.getMut()
+            for i in 0..here.calls.length { calls.insert(i, here.calls[i]) }
+        } else {
+            // An `await` does what it waited for. A future written by hand may have given up; then the next one in the line gets
+            // the call, or the message would lie there while others wait.
+            for one in here.calls { pass(hub, one / 2, one % 2 == 1) }
+        }
+        here.calls.clear()
+        slot.calls.add(take here.calls)
+    }
+    if over { hub.live.fetchAdd(MINUS_ONE, MemoryOrder.SeqCst) }
+    if over && task < hub.fixed {
+        hub.states[task].store(OVER, MemoryOrder.SeqCst)
+        // What called it meanwhile.
+        while true {
+            var from_: Option<u64> = none
+            if true {
+                var guard = hub.calls[task].lock()
+                var calls = guard.getMut()
+                from_ = calls.pop()
+            }
+            let one = from_ ?: break
+            pass(hub, one / 2, one % 2 == 1)
+        }
+    } else if over || again || hub.states[task].compareExchange(RUNS, WAITS, MemoryOrder.SeqCst) == CALLED {
+        // A place whose task is over looks for the next one.
+        if over && hub.rehearsal { hub.aims[task].store(hub.boxes.length, MemoryOrder.SeqCst) }
+        hub.states[task].store(READY, MemoryOrder.SeqCst)
+        make_ready(hub, task)
+        return
+    }
+    if hub.busy.fetchAdd(MINUS_ONE, MemoryOrder.SeqCst) == 1 { ring_bell(hub, EVERYBODY) }
+}
+const MINUS_ONE: u64 = 18446744073709551615
+
+/// A worker: polls tasks while there are any that can go on, and sleeps while only others run. Give it to `parallelFor` in a
+/// function of your own, which says the types. For a crew whose plan has `starts` it is `workStarting`.
+@requires(!all.grows)
+pub func work<F, T, M>(seat: edit Seat, all: view Crew<F, T, M>) where F: future.Given<T, Here<M>> + Send, T: Send, M: Send {
+    let maker = MakesNone<F, M> {}
+    serve(edit seat, all, view maker)
+}
+/// The same for a crew whose tasks start others: the message says how it becomes a task.
+pub func workStarting<F, T, M>(seat: edit Seat, all: view Crew<F, T, M>) where F: future.Given<T, Here<M>> + Send, T: Send, M: Starts<F> + Send {
+    let maker = Makes<F, M> {}
+    serve(edit seat, all, view maker)
+}
+func serve<F, T, M, K>(seat: edit Seat, all: view Crew<F, T, M>, maker: view K) where F: future.Given<T, Here<M>> + Send, T: Send, M: Send, K: Maker<F, M> {
+    let hub = view all.hub
+    while !hub.stop.load(MemoryOrder.SeqCst) {
+        // The bell is read before the look at the queue, so what comes after the look wakes this worker.
+        let bell = hub.bell.load(MemoryOrder.SeqCst)
+        if some(task) = hub.ready.pop() {
+            seat.polls += 1
+            step(all, task, maker)
+            continue
+        }
+        if hub.busy.load(MemoryOrder.SeqCst) == 0 { return }
+        seat.slept += 1
+        hub.sleepers.fetchAdd(1, MemoryOrder.SeqCst)
+        hub.bell.waitWhile(bell)
+        hub.sleepers.fetchAdd(MINUS_ONE, MemoryOrder.SeqCst)
+    }
+}
+
+func add_ended<T>(var those: List<T>, out: edit List<Option<T>>) {
+    var last = backwards(edit those)
+    while some(one) = last.pop() { out.add(some(take one)) }
+}
+/// Each task's result in order; none for one that is not over, whose frame is dropped here with all it owns. After them come those
+/// of started tasks that `ended` has not given out.
+pub func results<F, T, M>(all: Crew<F, T, M>): List<Option<T>> {
+    var out: List<Option<T>> = list[]
+    for i in 0..all.slots.length {
+        if i == all.hub.fixed { add_ended(all.ended(), edit out) }
+        var guard = all.slots[i].lock()
+        var slot = guard.getMut()
+        if i < all.hub.fixed || slot.result.length > 0 { out.add(slot.result.pop()) }
+    }
+    return take out
+}
+
+// ---- for std/explore.kon: one thread, and each poll does one thing at one line ----
+
+/// Before the first turn. Then `work` is not used.
+pub func rehearse<F, T, M>(all: edit Crew<F, T, M>) { all.hub.rehearsal = true }
+pub func isStop(line: u64): bool { return line == NO_LINE }
+/// The line that a task goes to next; none when it waits or is over, or has not got that far.
+pub func aimOf<F, T, M>(all: view Crew<F, T, M>, task: u64): Option<u64> {
+    let line = all.hub.aims[task].load(MemoryOrder.SeqCst)
+    if line == 0 || !isReady(all, task) { return none }
+    return some(line - 1)
+}
+pub func isReady<F, T, M>(all: view Crew<F, T, M>, task: u64): bool { return all.hub.states[task].load(MemoryOrder.SeqCst) == READY }
+pub func tasks<F, T, M>(all: view Crew<F, T, M>): u64 { return all.slots.length }
+/// One poll of a task that is ready.
+pub func poll<F, T, M>(all: view Crew<F, T, M>, task: u64) where F: future.Given<T, Here<M>> + Send, T: Send, M: Send {
+    let maker = MakesNone<F, M> {}
+    step(all, task, view maker)
+}
+/// The same with `Makes` or `MakesNone`, for either kind of crew.
+pub func pollWith<F, T, M, K>(all: view Crew<F, T, M>, task: u64, maker: view K) where F: future.Given<T, Here<M>> + Send, T: Send, M: Send, K: Maker<F, M> { step(all, task, maker) }
+pub func stopped<F, T, M>(all: view Crew<F, T, M>): bool { return all.hub.stop.load(MemoryOrder.SeqCst) }

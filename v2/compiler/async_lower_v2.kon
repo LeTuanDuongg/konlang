@@ -1,0 +1,1639 @@
+// `async func` as a source expansion (docs/v3/language/ASYNC_MODEL.md, spec 26.46).
+//
+// `async func name(params): R { body }` becomes `enum nameFuture implements F.Future<R>`, `func name(params): nameFuture`,
+// and `poll(take self, cx: edit F.Context): F.Poll<R, nameFuture>`. The enum has one variant for each place the body can go
+// on from: its start, each `await`, the head of each loop with an `await` in it, and what follows a branch or a loop with
+// one. A variant holds the names that are used from there on, and at an `await` the child future. `poll` is a loop over
+// `match take asyncState`: a piece of the body runs, puts the next place into `asyncState`, and goes round.
+//
+//     while left > 0 {                    F.S2(...) => {                       // the head of the loop
+//         let one: u64 = await next()         if F.rests(edit cx) { return Pending(F.S2(...)) }
+//         total += one            ->          if left > 0 { asyncState = F.S3(left, total, next())
+//     }                                                     continue }
+//     return total                            asyncState = F.S4(total) ...
+//                                         F.S3(left, total, child) => { match child.poll(edit cx) { ... } }
+//
+// `async func name(params): R with here: edit X` is lent `here` anew at each poll: its frame implements `F.Given<R, X>`, whose
+// `poll` has that context parameter, and `child.poll(edit cx)` gives it on like any call (spec 26.11). It is never kept.
+//
+// `@saved` before the function (extra roadmap X3.12, docs/v3/language/KEPT_RUNS.md): its frame may be written to disk at an
+// `await` and go on in another process, which may be a later version of the program. Its enum implements `F.Saved` too, each
+// child has to, and a variant that waits is named after what its `await` says and what is kept there (`wait_name`), so that
+// a version knows its own waits again. kept_v2.kon looks at the types of what is kept.
+//
+// Everything here is written as a person would write it, and the checker reads it like any other code: a name that was
+// moved away before an `await`, a loan that would last over one and a frame that is dropped while it waits are the cases it
+// knows already. What this file refuses is what cannot be written so: a name without a type, a form that is not offered.
+// The frame's shape goes to async_frame_plan_v2.kon, which checks it apart from this.
+import "todo_v2.kon" as todos
+import "parser.kon" as parser
+import "syntax.kon" as syn
+import "tokens.kon" as tok
+import "derive_v2.kon" as derive
+import "names_v2.kon" as names
+import "constant_names_v2.kon" as constants
+import "source_graph_v2.kon" as graph
+
+// Slots are numbered from 1: the parameters, then the other names in the order in which a state first keeps them, then the
+// children. `variant` and `field` say where a slot's type stands. States are numbered as the variants are, from 0.
+pub struct Frame {
+    name: List<u8>
+    start: u64
+    end: u64
+    parameters: u64
+    variant: List<u64>
+    field: List<u64>
+    // For each state: the slots it keeps, its child's slot or 0, the slots its piece of the body declares, the states that
+    // piece can go on to, whether it can end the function, and whether it is the head of a loop.
+    live: List<List<u64>>
+    child: List<u64>
+    born: List<List<u64>>
+    next: List<List<u64>>
+    ends: List<bool>
+    heads: List<bool>
+    // `@saved` stands before the function; then the name of each slot, for people.
+    saved: bool
+    names: List<List<u8>>
+}
+
+pub struct Lowering {
+    bytes: List<u8>
+    origins: List<derive.Origin>
+    removed: List<u64>
+    rejected: u64
+    outside: bool
+    // The rejected node is a `sequence func`, a form that was removed (2026-12-22).
+    retired: bool
+    // A loan or a raw pointer that would last over an `await`.
+    loan: bool
+    // What is wrong is about `@saved`.
+    saved: bool
+    // Why, and what to write instead; empty when the code alone says it.
+    why: List<u8>
+    fix: List<u8>
+    frames: List<Frame>
+}
+
+// ---- text with the places it comes from ----
+struct Out {
+    bytes: List<u8>
+    origins: List<derive.Origin>
+    // Text written here since `glue` belongs to the source between `from_` and `to`.
+    glue: u64
+    from_: u64
+    to: u64
+}
+func settle(out: edit Out) {
+    if out.bytes.length > out.glue { out.origins.add(derive.Origin { first: out.glue, last: out.bytes.length, start: out.from_, end: out.to, linear: false, made: 0 }) }
+    out.glue = out.bytes.length
+}
+// What is written from now on speaks of this node.
+func about(out: edit Out, node: syn.Node) {
+    settle(edit out)
+    out.from_ = node.start
+    out.to = node.end
+}
+func put_text(out: edit Out, words: view String) { for i in 0..words.byteLength { out.bytes.add(words.byte(i)) } }
+func put(out: edit Out, words: str) { out.bytes.addAll(words) }
+func put_all(out: edit Out, words: view List<u8>) { out.bytes.addAll(words.slice(0, words.length)) }
+// The source's own text, whose errors are shown where it stands.
+func copy(out: edit Out, source: ViewSlice<u8>, start: u64, end: u64) {
+    if end <= start { return }
+    settle(edit out)
+    let first = out.bytes.length
+    for i in start..end { out.bytes.add(source[i]) }
+    out.origins.add(derive.Origin { first: first, last: out.bytes.length, start: start, end: end, linear: true, made: 0 })
+    out.glue = out.bytes.length
+}
+func append(out: edit Out, more: view Out) {
+    settle(edit out)
+    let base = out.bytes.length
+    for i in 0..more.bytes.length { out.bytes.add(more.bytes[i]) }
+    for i in 0..more.origins.length {
+        var site = more.origins[i]
+        site.first += base
+        site.last += base
+        out.origins.add(site)
+    }
+    out.glue = out.bytes.length
+}
+
+func add(out: edit List<u8>, words: str) { out.addAll(words) }
+func same(a: view List<u8>, b: view List<u8>): bool {
+    if a.length != b.length { return false }
+    for i in 0..a.length { if a[i] != b[i] { return false } }
+    return true
+}
+func same_word(tree: view syn.Output, source: ViewSlice<u8>, a: u64, b: u64): bool {
+    let one = token_text(tree, source, a)
+    let two = token_text(tree, source, b)
+    return same(view one, view two)
+}
+func token_text(tree: view syn.Output, source: ViewSlice<u8>, token: u64): List<u8> {
+    var out: List<u8> = list[]
+    let at = tree.tokens[token - 1]
+    for i in at.start..at.end { out.add(source[i]) }
+    return take out
+}
+func says(text: view List<u8>, words: str): bool {
+    if text.length != words.byteLength { return false }
+    for i in 0..text.length { if text[i] != words.byte(i) { return false } }
+    return true
+}
+func min(a: u64, b: u64): u64 { return if a < b { a } else { b } }
+func contains(source: ViewSlice<u8>, start: u64, end: u64, words: str): bool {
+    var at = start
+    while at + words.byteLength <= end {
+        var hit = true
+        for i in 0..words.byteLength { if hit && source[at + i] != words.byte(i) { hit = false } }
+        if hit { return true }
+        at += 1
+    }
+    return false
+}
+func copied(items: view List<u64>): List<u64> {
+    var out: List<u64> = list[]
+    out.addAll(items.slice(0, items.length))
+    return take out
+}
+func has(items: view List<u64>, value: u64): bool {
+    for i in 0..items.length { if items[i] == value { return true } }
+    return false
+}
+func unit_of(ranges: view List<parser.SourceRange>, offset: u64): u64 {
+    for i in 0..ranges.length { if offset >= ranges[i].start && offset < ranges[i].end { return i + 1 } }
+    return 0
+}
+func members(tree: view syn.Output, head: u64): List<u64> {
+    var found: List<u64> = list[]
+    var next = head
+    while next != 0 {
+        let entry = tree.edges[next - 1]
+        found.add(entry.value)
+        next = entry.next
+    }
+    return take found
+}
+func is_unit(tree: view syn.Output, ty: u64): bool {
+    let node = tree.nodes[ty - 1]
+    return node.kind == syn.Kind.NamedType && node.first == 0 && node.flags == 1
+}
+
+// The type behind a name that `type NAME = ...` of the program gives it, else the type itself. A name of two files may
+// mean another one here, and then the checker, which knows, says so.
+func named_type(tree: view syn.Output, source: ViewSlice<u8>, ty: u64): u64 {
+    var at = ty
+    let items = members(tree, tree.nodes[tree.root - 1].head)
+    for round in 0..8 {
+        let node = tree.nodes[at - 1]
+        if node.kind != syn.Kind.NamedType || node.first == 0 || node.first != node.last { return at }
+        let name = token_text(tree, source, node.first)
+        var found: u64 = 0
+        for i in 0..items.length {
+            let item = tree.nodes[items[i] - 1]
+            if item.kind != syn.Kind.TypeAlias || item.count != 0 || (item.flags & syn.DistinctTypeFlag) != 0 { continue }
+            let its = token_text(tree, source, item.a)
+            if same(view its, view name) { found = item.b }
+        }
+        if found == 0 { return at }
+        at = found
+    }
+    return at
+}
+
+// ---- one function ----
+struct Local {
+    name: List<u8>
+    // The type as it is written in the source, or, for what this file declares, its text.
+    ty: u64
+    written: List<u8>
+    mutable: bool
+    // Where it is declared.
+    site: u64
+    // Bound by a pattern, so that no type is written anywhere.
+    pattern: bool
+    // The loop's own count that this name of a `for` stands for, plus 1.
+    counter: u64
+    // A loop's count or limit: kept as long as the loop, plus 1.
+    of_loop: u64
+    // How many blocks it stands in.
+    depth: u64
+}
+// A piece of the body that may still run, and how many blocks its statements stand in: a name of a deeper block is not
+// known there. So what a round of a loop declares is not kept for the next round.
+struct Span implements Copy {
+    start: u64
+    end: u64
+    depth: u64
+}
+enum Form implements Copy {
+    Rest
+    Wait
+    Head
+}
+// Where the body goes on: at `at` of `items`, then at `after`.
+struct State {
+    form: Form
+    items: List<u64>
+    at: u64
+    after: u64
+    scope: List<u64>
+    later: List<Span>
+    loops: List<u64>
+    // At an `await`: the statement it stands in, the node, and the type of the child future. At a head: the loop's statement.
+    statement: u64
+    waits_on: u64
+    child: List<u8>
+    // At an `await` of a `@saved` function: the variant's name.
+    known: List<u8>
+    live: List<u64>
+    declared: List<u64>
+    next: List<u64>
+    ends: bool
+    reached: bool
+    depth: u64
+}
+struct Loop {
+    head: u64
+    after: u64
+    count: u64
+    limit: u64
+    // The token of its name, or 0 (spec 26.104).
+    name: u64
+    // The local that counts the turns for `for i, x in ...`, plus 1 (spec 26.105).
+    turn: u64
+}
+struct Work {
+    out: Out
+    function: u64
+    unit: u64
+    alias: List<u8>
+    future: List<u8>
+    locals: List<Local>
+    states: List<State>
+    loops: List<Loop>
+    // How many blocks what is being written stands in.
+    depth: u64
+    // The constants of the function's file, by the tokens that name them.
+    constants: List<u64>
+    // The function's nodes that matter here, in the order of the text.
+    names: List<u64>
+    leaves: List<u64>
+    awaits: List<u64>
+    // The function each of `awaits` calls, or 0.
+    called: List<u64>
+    whiles: List<u64>
+    // Whether a `break` or `continue` names its loop (spec 26.104).
+    names_loops: bool
+    saved: bool
+    // The functions that have `@saved` before them.
+    lasting: List<u64>
+    // The `await`s of a `@saved` function whose future does not say that it can be saved.
+    unkept: List<u64>
+    rejected: u64
+    unsaved: bool
+    loan: bool
+    why: List<u8>
+    fix: List<u8>
+}
+// Where a piece ends: 0 the end of the function, else a state, twice its number, and one more when the loop's count goes up.
+func to(state: u64): u64 { return state * 2 }
+
+func refuse(w: edit Work, node: u64, why: String, fix: String) {
+    if w.rejected != 0 { return }
+    w.rejected = node
+    w.why.addAll(why)
+    w.fix.addAll(fix)
+}
+
+func unsaved(w: edit Work, node: u64, why: String, fix: String) {
+    if w.rejected == 0 { w.unsaved = true }
+    refuse(edit w, node, take why, take fix)
+}
+
+func within(tree: view syn.Output, nodes: view List<u64>, start: u64, end: u64): bool {
+    for i in 0..nodes.length {
+        let node = tree.nodes[nodes[i] - 1]
+        if node.start >= start && node.end <= end { return true }
+    }
+    return false
+}
+func uses(w: view Work, tree: view syn.Output, source: ViewSlice<u8>, name: view List<u8>, span: Span): bool {
+    for i in 0..w.names.length {
+        let node = tree.nodes[w.names[i] - 1]
+        if node.start < span.start || node.start >= span.end { continue }
+        let token = tree.tokens[node.a - 1]
+        if token.end - token.start != name.length { continue }
+        var hit = true
+        for k in 0..name.length { if source[token.start + k] != name[k] { hit = false } }
+        if hit { return true }
+    }
+    return false
+}
+
+// The `await` that is the whole of what a statement starts with: its value, or the condition it asks. 0 for none.
+func awaited(tree: view syn.Output, statement: u64): u64 {
+    let node = tree.nodes[statement - 1]
+    var value: u64 = 0
+    if node.kind == syn.Kind.Binding { value = node.c }
+    else if node.kind == syn.Kind.Assignment { value = node.b }
+    else if node.kind == syn.Kind.ExpressionStatement || node.kind == syn.Kind.Return || node.kind == syn.Kind.If || node.kind == syn.Kind.Match { value = node.a }
+    if value == 0 || tree.nodes[value - 1].kind != syn.Kind.Await { return 0 }
+    return value
+}
+
+// Where the text of an `await` begins: at the call's first word, which in `x |> await f(a)` stands before the `await`.
+func begins(tree: view syn.Output, value: u64): u64 {
+    let node = tree.nodes[value - 1]
+    if node.kind == syn.Kind.Await && tree.nodes[node.a - 1].start < node.start { return tree.nodes[node.a - 1].start }
+    return node.start
+}
+
+func statement_list(tree: view syn.Output, block: u64): List<u64> {
+    if block == 0 { return list[] }
+    if tree.nodes[block - 1].kind != syn.Kind.Block { return list[block] }
+    let items = members(tree, tree.nodes[block - 1].head)
+    // The `else` of an `if` with a pattern is a block in a block to the parser.
+    if items.length == 1 && tree.nodes[items[0] - 1].kind == syn.Kind.Block { return statement_list(tree, items[0]) }
+    return take items
+}
+func rest_of(tree: view syn.Output, items: view List<u64>, at: u64, depth: u64, later: view List<Span>): List<Span> {
+    var out: List<Span> = list[]
+    for i in at..items.length { out.add(Span { start: tree.nodes[items[i] - 1].start, end: tree.nodes[items[i] - 1].end, depth: depth }) }
+    for i in 0..later.length { out.add(later[i]) }
+    return take out
+}
+
+// The names of `scope` that are used in `spans`, or that a loop of `loops` counts with.
+func needed(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, scope: view List<u64>, spans: view List<Span>, loops: view List<u64>): List<u64> {
+    var out: List<u64> = list[]
+    for i in 0..scope.length {
+        let local = scope[i]
+        if w.locals[local].of_loop != 0 {
+            if has(loops, w.locals[local].of_loop - 1) { out.add(local) }
+            continue
+        }
+        var used = false
+        for k in 0..spans.length { if spans[k].depth >= w.locals[local].depth && uses(view w, tree, source, view w.locals[local].name, spans[k]) { used = true } }
+        if !used { continue }
+        // Another thing of this name was declared after it and stands before it.
+        var hidden: u64 = 0
+        for k in i + 1..scope.length { if same(view w.locals[scope[k]].name, view w.locals[local].name) { hidden = scope[k] + 1 } }
+        if hidden != 0 { continue }
+        let site = w.locals[local].site
+        let name = String.fromBytes(w.locals[local].name.clone()).unwrap()
+        if w.locals[local].pattern {
+            refuse(edit w, site, "async: `{name}` comes out of a pattern and is used after an `await`, so its type has to be written", "give it a name of its own with a type before the `await`: `let kept: T = take {name}`")
+            continue
+        }
+        if w.locals[local].ty == 0 && w.locals[local].written.length == 0 {
+            refuse(edit w, site, "async: `{name}` is used after an `await`, so its type has to be written", "write `{name}: T`, with the type it has")
+            continue
+        }
+        if w.locals[local].ty != 0 {
+            let written = tree.nodes[named_type(tree, source, w.locals[local].ty) - 1]
+            let kind = written.kind
+            let slice = contains(source, written.start, min(written.start + 10, written.end), "ViewSlice<") || contains(source, written.start, min(written.start + 10, written.end), "EditSlice<")
+            if (kind == syn.Kind.PointerType || kind == syn.Kind.BorrowType || slice) && w.rejected == 0 { w.loan = true }
+            if kind == syn.Kind.PointerType {
+                refuse(edit w, w.locals[local].ty, "async: `{name}` is a raw pointer, and nothing says that its place still stands after an `await`", "keep the owner, and ask for the address again after the `await`")
+                continue
+            }
+            if kind == syn.Kind.BorrowType || slice {
+                refuse(edit w, w.locals[local].ty, "async: `{name}` is borrowed, and a loan cannot last over an `await`: what it shows may be gone when the function goes on", "keep the owner, and borrow from it again after the `await`")
+                continue
+            }
+        }
+        if w.locals[local].counter != 0 { continue }
+        out.add(local)
+    }
+    return take out
+}
+
+func new_state(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, form: Form, items: view List<u64>, at: u64, after: u64, scope: view List<u64>, later: view List<Span>, loops: view List<u64>, statement: u64, waits_on: u64): u64 {
+    let depth = w.depth
+    var spans = rest_of(tree, items, at, depth, later)
+    // What the statement itself still does: the branches of `if await f()`, or the whole of a loop.
+    if statement != 0 && (form == Form.Head || waits_on != 0) {
+        let node = tree.nodes[statement - 1]
+        spans.add(Span { start: node.start, end: node.end, depth: depth })
+        if waits_on != 0 && node.kind != syn.Kind.If && node.kind != syn.Kind.Match {
+            // `place = await f()`: the place is found when the value is there.
+            spans[spans.length - 1] = Span { start: node.start, end: begins(tree, waits_on), depth: depth }
+        }
+        if waits_on != 0 && (node.kind == syn.Kind.If || node.kind == syn.Kind.Match) { spans[spans.length - 1] = Span { start: tree.nodes[waits_on - 1].end, end: node.end, depth: depth } }
+    }
+    let live = needed(edit w, tree, source, scope, view spans, loops)
+    w.states.add(State { form: form, items: copied(items), at: at, after: after, scope: copied(scope), later: copied_spans(later), loops: copied(loops), statement: statement,
+        waits_on: waits_on, child: list[], known: list[], live: take live, declared: list[], next: list[], ends: false, reached: false, depth: depth })
+    let made = w.states.length - 1
+    if w.saved && waits_on != 0 && w.rejected == 0 { wait_name(edit w, tree, source, made) }
+    return made
+}
+// The name of a wait in a file: a number made of the words of its statement up to the end of the `await`, without blanks and
+// comments, of the function's name and of the names kept there. Not the words themselves, since a program does not carry its source.
+func wait_name(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, state: u64) {
+    let wait = w.states[state].waits_on
+    let from_ = tree.nodes[w.states[state].statement - 1].start
+    var sum: u64 = 14695981039346656037
+    mix(edit sum, view w.future)
+    var token = tree.nodes[w.function - 1].a
+    while token <= tree.tokens.length && tree.tokens[token - 1].start < from_ { token += 1 }
+    while token <= tree.tokens.length && tree.tokens[token - 1].start < tree.nodes[wait - 1].end {
+        let word = token_text(tree, source, token)
+        mix(edit sum, view word)
+        token += 1
+    }
+    let between: List<u8> = list[]
+    mix(edit sum, view between)
+    for i in 0..w.states[state].live.length {
+        let local = w.states[state].live[i]
+        // What a loop counts with has the loop's number in its name, and that is no name of the program.
+        if w.locals[local].of_loop != 0 { mix(edit sum, view between) } else { mix(edit sum, view w.locals[local].name) }
+    }
+    let name = numbered(87, sum)
+    for i in 0..state {
+        if !same(view w.states[i].known, view name) { continue }
+        unsaved(edit w, wait, "@saved: this wait looks like another one of this function: the same words, and the same names kept. A file could not say at which of them it stands", "give the value another name, as in `let second: T = await ...`")
+        return
+    }
+    w.states[state].known = take name
+}
+func numbered(letter: u8, sum: u64): List<u8> {
+    var name: List<u8> = list[letter]
+    for i in 0..(16 as u64) {
+        let digit = (sum >> (60 - i * 4)) & 15
+        if digit < 10 { name.add((48 + digit) as u8) } else { name.add((87 + digit) as u8) }
+    }
+    return take name
+}
+// FNV-1a, with an end after each word.
+@wraps
+func mix(sum: edit u64, word: view List<u8>) {
+    for i in 0..word.length { sum = (sum ^ (word[i] as u64)) * 1099511628211 }
+    sum = (sum ^ 256) * 1099511628211
+}
+func copied_spans(items: view List<Span>): List<Span> {
+    var out: List<Span> = list[]
+    for i in 0..items.length { out.add(items[i]) }
+    return take out
+}
+
+// ---- writing ----
+func state_name(w: edit Work, state: u64) {
+    put_all(edit w.out, view w.future)
+    put(edit w.out, ".")
+    let known = w.states[state].known.clone()
+    variant_name(edit w.out, view known, state)
+}
+func variant_name(out: edit Out, known: view List<u8>, state: u64) {
+    if known.length > 0 {
+        put_all(edit out, known)
+        return
+    }
+    let words = "S{state}"
+    put_text(edit out, view words)
+}
+func poll_name(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>) {
+    put_all(edit w.out, view w.alias)
+    put(edit w.out, ".Poll<")
+    result_name(edit w.out, tree, source, w.function)
+    put(edit w.out, ", ")
+    put_all(edit w.out, view w.future)
+    put(edit w.out, ">")
+}
+func result_name(out: edit Out, tree: view syn.Output, source: ViewSlice<u8>, function: u64) {
+    let ty = tree.nodes[function - 1].b
+    if is_unit(tree, ty) { put(edit out, "unit") } else { copy(edit out, source, tree.nodes[ty - 1].start, tree.nodes[ty - 1].end) }
+}
+func type_name(out: edit Out, tree: view syn.Output, source: ViewSlice<u8>, local: view Local) {
+    if local.ty == 0 { put_all(edit out, view local.written) } else { copy(edit out, source, tree.nodes[local.ty - 1].start, tree.nodes[local.ty - 1].end) }
+}
+// Leaves the piece of state `from_` for `target`, with everything the state there keeps.
+func go(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, from_: u64, target: u64, child: bool) {
+    if w.rejected != 0 { return }
+    if target == 0 {
+        w.states[from_].ends = true
+        if !is_unit(tree, tree.nodes[w.function - 1].b) {
+            refuse(edit w, w.function, "async: the function can reach its end without a `return`, and it promises a value", "")
+            return
+        }
+        put(edit w.out, "return ")
+        poll_name(edit w, tree, source)
+        put(edit w.out, ".Ready(())\n")
+        return
+    }
+    let state = target / 2
+    w.states[state].reached = true
+    if !has(view w.states[from_].next, state) { w.states[from_].next.add(state) }
+    put(edit w.out, "asyncState = ")
+    state_name(edit w, state)
+    let count = w.states[state].live.length
+    if count > 0 || child { put(edit w.out, "(") }
+    for i in 0..count {
+        if i > 0 { put(edit w.out, ", ") }
+        let local = w.states[state].live[i]
+        // A loop's own count goes up when a round is over. It is below the limit then.
+        var up = false
+        if target % 2 == 1 && w.locals[local].of_loop != 0 {
+            let loop = w.locals[local].of_loop - 1
+            up = w.loops[loop].head == state && (w.loops[loop].count == local || w.loops[loop].turn == local + 1)
+        }
+        if !up { put(edit w.out, "take ") }
+        put_all(edit w.out, view w.locals[local].name)
+        if up { put(edit w.out, " + 1") }
+    }
+    if child {
+        if count > 0 { put(edit w.out, ", ") }
+        put(edit w.out, "take asyncChild")
+    }
+    if count > 0 || child { put(edit w.out, ")") }
+    // From a loop inside the statement, the way goes on with the loop over the states.
+    if w.names_loops { put(edit w.out, "\ncontinue asyncRun\n") } else { put(edit w.out, "\ncontinue\n") }
+}
+
+// A statement without an `await` in it, as it stands, but for the ways out of it.
+func plain(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, from_: u64, start: u64, end: u64, loops: view List<u64>) {
+    var position = start
+    for i in 0..w.leaves.length {
+        let id = w.leaves[i]
+        let node = tree.nodes[id - 1]
+        if node.start < start || node.end > end || w.rejected != 0 { continue }
+        if node.kind == syn.Kind.Return {
+            copy(edit w.out, source, position, node.start)
+            about(edit w.out, node)
+            put(edit w.out, "return ")
+            poll_name(edit w, tree, source)
+            put(edit w.out, ".Ready(")
+            if node.a == 0 { put(edit w.out, "()") } else { copy(edit w.out, source, tree.nodes[node.a - 1].start, tree.nodes[node.a - 1].end) }
+            put(edit w.out, ")")
+            position = node.end
+            w.states[from_].ends = true
+            continue
+        }
+        // One that belongs to a loop inside this statement stays.
+        var inner = false
+        for k in 0..w.whiles.length {
+            let loop = tree.nodes[w.whiles[k] - 1]
+            if loop.start >= start && loop.end <= end && loop.start <= node.start && loop.end >= node.end && (node.a == 0 || loop.d != 0 && same_word(tree, source, loop.d, node.a)) { inner = true }
+        }
+        if inner || loops.length == 0 { continue }
+        // The loop it means: the innermost one, or the one it names. A name that no loop has stays, and is refused as anywhere.
+        var at = loops.length
+        while node.a != 0 && at > 0 && (w.loops[loops[at - 1]].name == 0 || !same_word(tree, source, w.loops[loops[at - 1]].name, node.a)) { at -= 1 }
+        if at == 0 { continue }
+        let loop = loops[at - 1]
+        copy(edit w.out, source, position, node.start)
+        about(edit w.out, node)
+        var target = to(w.loops[loop].head) + 1
+        if node.kind == syn.Kind.Break { target = w.loops[loop].after }
+        go(edit w, tree, source, from_, target, false)
+        position = node.end
+    }
+    copy(edit w.out, source, position, end)
+    put(edit w.out, "\n")
+}
+
+// Whether every way through the statement leaves it.
+func leaves(tree: view syn.Output, id: u64): bool {
+    let node = tree.nodes[id - 1]
+    if node.kind == syn.Kind.Return || node.kind == syn.Kind.Break || node.kind == syn.Kind.Continue { return true }
+    if node.kind == syn.Kind.Unsafe { return leaves(tree, node.a) }
+    if node.kind == syn.Kind.If { return node.c != 0 && leaves(tree, node.b) && leaves(tree, node.c) }
+    if node.kind == syn.Kind.Match {
+        let arms = members(tree, node.head)
+        if arms.length == 0 { return false }
+        for i in 0..arms.length { if !leaves(tree, tree.nodes[arms[i] - 1].c) { return false } }
+        return true
+    }
+    if node.kind == syn.Kind.Block {
+        let items = members(tree, node.head)
+        for i in 0..items.length { if leaves(tree, items[i]) { return true } }
+    }
+    return false
+}
+
+func declare(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, state: u64, token: u64, ty: u64, mutable: bool, site: u64, pattern: bool): u64 {
+    w.locals.add(Local { name: token_text(tree, source, token), ty: ty, written: list[], mutable: mutable, site: site, pattern: pattern, counter: 0, of_loop: 0, depth: w.depth })
+    w.states[state].declared.add(w.locals.length - 1)
+    return w.locals.length - 1
+}
+// The names a pattern binds.
+func bind(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, state: u64, pattern: u64, scope: edit List<u64>) {
+    let span = tree.nodes[pattern - 1]
+    var next: List<u64> = list[pattern]
+    while next.length > 0 {
+        let id = next.remove(0)
+        let node = tree.nodes[id - 1]
+        if node.kind == syn.Kind.BindingPattern && constants.of(tree, source, view w.constants, node.a) != constants.Name.Compares { scope.add(declare(edit w, tree, source, state, node.a, 0, false, id, true)) }
+        if node.kind == syn.Kind.PatternField { next.add(node.b) }
+        let inside = members(tree, node.head)
+        for i in 0..inside.length { next.add(inside[i]) }
+    }
+}
+
+// The function a call names, of this file or as `alias.name` of an imported one, or 0.
+func callee(tree: view syn.Output, source: ViewSlice<u8>, ranges: view List<parser.SourceRange>, units: view graph.Graph, unit: u64, call: u64): u64 {
+    let node = tree.nodes[call - 1]
+    if node.kind != syn.Kind.Call { return 0 }
+    let named = tree.nodes[bare(tree, node.a) - 1]
+    var token = named.a
+    var start: u64 = 0
+    var end: u64 = 0
+    if named.kind == syn.Kind.Name {
+        start = ranges[unit - 1].start
+        end = ranges[unit - 1].end
+    } else if named.kind == syn.Kind.Member && tree.nodes[named.a - 1].kind == syn.Kind.Name {
+        let target = imported(tree, source, ranges, units, unit, tree.nodes[named.a - 1].a)
+        if target == 0 { return 0 }
+        start = units.units[target - 1].start
+        end = units.units[target - 1].end
+        token = named.b
+    } else { return 0 }
+    let wanted = token_text(tree, source, token)
+    let items = members(tree, tree.nodes[tree.root - 1].head)
+    for i in 0..items.length {
+        let item = tree.nodes[items[i] - 1]
+        if item.kind != syn.Kind.Function || item.start < start || item.start >= end { continue }
+        let name = token_text(tree, source, item.a)
+        if same(view name, view wanted) { return items[i] }
+    }
+    return 0
+}
+// A callee without the types written after it.
+func bare(tree: view syn.Output, id: u64): u64 {
+    if tree.nodes[id - 1].kind == syn.Kind.Instantiate { return tree.nodes[id - 1].a }
+    return id
+}
+// The unit that the name in `token` is an import of, or 0.
+func imported(tree: view syn.Output, source: ViewSlice<u8>, ranges: view List<parser.SourceRange>, units: view graph.Graph, unit: u64, token: u64): u64 {
+    let wanted = token_text(tree, source, token)
+    let items = members(tree, tree.nodes[tree.root - 1].head)
+    for i in 0..items.length {
+        let item = tree.nodes[items[i] - 1]
+        if item.kind != syn.Kind.Import || unit_of(ranges, item.start) != unit { continue }
+        let alias = token_text(tree, source, item.b)
+        if !same(view alias, view wanted) { continue }
+        for k in 0..units.links.length {
+            let link = units.links[k]
+            if link.source == unit && link.start == tree.tokens[item.b - 1].start { return link.target }
+        }
+    }
+    return 0
+}
+
+// Whether the type a function returns is declared without `Saved`. False too when it is not found here: then `lasting` asks.
+func unkept(tree: view syn.Output, source: ViewSlice<u8>, ranges: view List<parser.SourceRange>, units: view graph.Graph, function: u64): bool {
+    let ty = tree.nodes[tree.nodes[function - 1].b - 1]
+    var home = unit_of(ranges, tree.nodes[function - 1].start)
+    if ty.kind != syn.Kind.NamedType || ty.first == 0 || home == 0 { return false }
+    var token = ty.first
+    if token + 2 <= tree.tokens.length && tree.tokens[token].kind == tok.Kind.Dot {
+        home = imported(tree, source, ranges, units, home, token)
+        token += 2
+    }
+    if home == 0 { return false }
+    let wanted = token_text(tree, source, token)
+    let items = members(tree, tree.nodes[tree.root - 1].head)
+    for i in 0..items.length {
+        let item = tree.nodes[items[i] - 1]
+        if item.kind != syn.Kind.Struct && item.kind != syn.Kind.Enum || item.start < ranges[home - 1].start || item.end > ranges[home - 1].end { continue }
+        let name = token_text(tree, source, item.a)
+        if !same(view name, view wanted) { continue }
+        var at = item.a
+        while at <= tree.tokens.length && tree.tokens[at - 1].kind != tok.Kind.LBrace {
+            let word = token_text(tree, source, at)
+            if says(view word, "Saved") { return false }
+            at += 1
+        }
+        return true
+    }
+    return false
+}
+
+// The type of the future that `call` makes, as this file writes it; none when it cannot, and then `w` says why.
+func child_type(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, ranges: view List<parser.SourceRange>, child: u64, call: u64, wait: u64): List<u8> {
+    var out: List<u8> = list[]
+    let function = tree.nodes[child - 1]
+    let written = tree.nodes[tree.nodes[call - 1].a - 1]
+    let named = tree.nodes[bare(tree, tree.nodes[call - 1].a) - 1]
+    var alias: List<u8> = list[]
+    if named.kind == syn.Kind.Member {
+        alias = token_text(tree, source, tree.nodes[named.a - 1].a)
+        if (function.flags & 1) == 0 {
+            refuse(edit w, wait, "async: the module has this function, but without `pub`, so only its own file can wait for it", "write `pub` before it there")
+            return take out
+        }
+    }
+    if (function.flags & syn.AsyncFunctionFlag) != 0 {
+        if alias.length > 0 {
+            for i in 0..alias.length { out.add(alias[i]) }
+            add(edit out, ".")
+        }
+        let name = token_text(tree, source, function.a)
+        for i in 0..name.length { out.add(name[i]) }
+        add(edit out, "Future")
+        return take out
+    }
+    let parameters = members(tree, tree.nodes[function.d - 1].head)
+    var given: List<u64> = list[]
+    if written.kind == syn.Kind.Instantiate { given = members(tree, written.head) }
+    if given.length != parameters.length {
+        refuse(edit w, wait, "async: this function works for any type, and the frame has to say which it keeps", "write the types: `await receive<String>(line)`")
+        return take out
+    }
+    let ty = tree.nodes[function.b - 1]
+    let items = members(tree, tree.nodes[tree.root - 1].head)
+    let home = unit_of(ranges, function.start)
+    var token = function.a
+    while token <= tree.tokens.length && tree.tokens[token - 1].start < ty.start { token += 1 }
+    var last = ty.start
+    while token <= tree.tokens.length && tree.tokens[token - 1].start < ty.end {
+        let at = tree.tokens[token - 1]
+        for i in last..at.start { out.add(source[i]) }
+        last = at.end
+        token += 1
+        let word = token_text(tree, source, token - 1)
+        if at.kind != tok.Kind.Ident {
+            for i in 0..word.length { out.add(word[i]) }
+            continue
+        }
+        var put_in = false
+        for i in 0..parameters.length {
+            let name = token_text(tree, source, tree.nodes[parameters[i] - 1].a)
+            if put_in || !same(view name, view word) { continue }
+            for k in tree.nodes[given[i] - 1].start..tree.nodes[given[i] - 1].end { out.add(source[k]) }
+            put_in = true
+        }
+        if put_in { continue }
+        if alias.length > 0 {
+            if tree.tokens[token - 1].kind == tok.Kind.Dot {
+                refuse(edit w, wait, "async: the future of this function has a type of a third file, which this file cannot name", "wrap the call in a function of this file that returns the future")
+                return take out
+            }
+            for i in 0..items.length {
+                let item = tree.nodes[items[i] - 1]
+                if item.kind != syn.Kind.Struct && item.kind != syn.Kind.Enum && item.kind != syn.Kind.TypeAlias || unit_of(ranges, item.start) != home { continue }
+                let name = token_text(tree, source, item.a)
+                if put_in || !same(view name, view word) { continue }
+                for k in 0..alias.length { out.add(alias[k]) }
+                add(edit out, ".")
+                put_in = true
+            }
+        }
+        for i in 0..word.length { out.add(word[i]) }
+    }
+    return take out
+}
+
+// What a range counts in, as far as its text says: a cast, a length, a name with a type, or numbers alone.
+func counts_in(w: view Work, tree: view syn.Output, source: ViewSlice<u8>, scope: view List<u64>, id: u64): List<u8> {
+    let node = tree.nodes[id - 1]
+    var out: List<u8> = list[]
+    if node.kind == syn.Kind.Group || node.kind == syn.Kind.Unary { return counts_in(w, tree, source, scope, node.a) }
+    if node.kind == syn.Kind.Cast {
+        for i in tree.nodes[node.b - 1].start..tree.nodes[node.b - 1].end { out.add(source[i]) }
+        return take out
+    }
+    if node.kind == syn.Kind.Member {
+        let name = token_text(tree, source, node.b)
+        if says(view name, "length") || says(view name, "byteLength") { add(edit out, "u64") }
+        return take out
+    }
+    if node.kind == syn.Kind.Binary {
+        let left = counts_in(w, tree, source, scope, node.a)
+        if left.length > 0 { return take left }
+        return counts_in(w, tree, source, scope, node.b)
+    }
+    if node.kind == syn.Kind.Name {
+        let name = token_text(tree, source, node.a)
+        var at = scope.length
+        while at > 0 {
+            at -= 1
+            if !same(view w.locals[scope[at]].name, view name) { continue }
+            let ty = w.locals[scope[at]].ty
+            if ty != 0 { for i in tree.nodes[ty - 1].start..tree.nodes[ty - 1].end { out.add(source[i]) } }
+            else { return w.locals[scope[at]].written.clone() }
+            return take out
+        }
+    }
+    return take out
+}
+func only_numbers(tree: view syn.Output, id: u64): bool {
+    let node = tree.nodes[id - 1]
+    if node.kind == syn.Kind.IntegerLiteral { return true }
+    if node.kind == syn.Kind.Group || node.kind == syn.Kind.Unary { return only_numbers(tree, node.a) }
+    return node.kind == syn.Kind.Binary && only_numbers(tree, node.a) && only_numbers(tree, node.b)
+}
+
+// Whether the program has a function, or this function a local, that is called `todo` or `panic`.
+func own_todo(w: view Work, tree: view syn.Output, source: ViewSlice<u8>): bool {
+    for i in 0..w.locals.length { if says(view w.locals[i].name, "todo") || says(view w.locals[i].name, "panic") { return true } }
+    let top = members(tree, tree.nodes[tree.root - 1].head)
+    for i in 0..top.length {
+        let item = tree.nodes[top[i] - 1]
+        if item.kind != syn.Kind.Function { continue }
+        let name = token_text(tree, source, item.a)
+        if says(view name, "todo") || says(view name, "panic") { return true }
+    }
+    return false
+}
+// Writes `items` from `at` on, and then where they lead.
+func run(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, ranges: view List<parser.SourceRange>, state: u64, given: List<u64>, first: u64, after: u64, known: view List<u64>, later: view List<Span>, loops: view List<u64>) {
+    var items = take given
+    var scope = copied(known)
+    var at = first
+    var left = false
+    while at < items.length {
+        if w.rejected != 0 { return }
+        let id = items[at]
+        let node = tree.nodes[id - 1]
+        about(edit w.out, node)
+        // `let PATTERN = value else { ... }`, and `let (a, b) = value`: the parser put the rest of the block into the match.
+        if node.kind == syn.Kind.Match && (node.flags & 6) != 0 {
+            let arms = members(tree, node.head)
+            let wait = awaited(tree, id)
+            if wait != 0 {
+                await_at(edit w, tree, source, ranges, state, id, wait, view items, at + 1, after, view scope, later, loops)
+                return
+            }
+            let_pattern(edit w, tree, source, state, id, edit scope, loops)
+            items = statement_list(tree, tree.nodes[arms[0] - 1].c)
+            at = 0
+            continue
+        }
+        if !within(tree, view w.awaits, node.start, node.end) {
+            plain(edit w, tree, source, state, node.start, node.end, loops)
+            if node.kind == syn.Kind.Binding { scope.add(declare(edit w, tree, source, state, node.a, node.b, node.op == tok.Kind.Var, id, false)) }
+            if leaves(tree, id) { left = true }
+            at += 1
+            continue
+        }
+        let wait = awaited(tree, id)
+        if wait != 0 {
+            await_at(edit w, tree, source, ranges, state, id, wait, view items, at + 1, after, view scope, later, loops)
+            return
+        }
+        // An `await` somewhere inside.
+        var on = after
+        if at + 1 < items.length { on = to(new_state(edit w, tree, source, Form.Rest, view items, at + 1, after, view scope, later, loops, 0, 0)) }
+        let more = rest_of(tree, view items, at + 1, w.depth, later)
+        if node.kind == syn.Kind.If || node.kind == syn.Kind.Match {
+            branch(edit w, tree, source, ranges, state, id, 0, on, view scope, view more, loops)
+            return
+        }
+        if node.kind == syn.Kind.While && node.c != 0 {
+            // Such a loop is cut into states, and the check of its measure would be lost (spec 26.51).
+            refuse(edit w, id, "async: this loop waits, and `@decreases` cannot measure one that does", "leave `@decreases` out, or put the part that does not wait into a loop of its own")
+            return
+        }
+        if node.kind == syn.Kind.While || node.kind == syn.Kind.For {
+            enter(edit w, tree, source, state, id, on, view scope, view more, loops)
+            return
+        }
+        // In an `unsafe` block, say.
+        refuse(edit w, id, "async: this statement cannot hold an `await`", "put the `await` before or after it")
+        return
+    }
+    // A `todo` where the value should be given: nothing is left to do after it.
+    if !left && after == 0 && items.length > 0 && !is_unit(tree, tree.nodes[w.function - 1].b) && todos.written_end(tree, source, items[items.length - 1]) &&
+        !own_todo(view w, tree, source) {
+        left = true
+        w.states[state].ends = true
+    }
+    if !left { go(edit w, tree, source, state, after, false) }
+}
+
+// `let PATTERN = value` with its `else`, up to where the pattern's names are there. With an `await`, the value is there.
+func let_pattern(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, state: u64, id: u64, scope: edit List<u64>, loops: view List<u64>) {
+    let node = tree.nodes[id - 1]
+    let arms = members(tree, node.head)
+    let pattern = tree.nodes[tree.nodes[arms[0] - 1].a - 1]
+    let value = tree.nodes[node.a - 1]
+    let start = tree.tokens[node.first - 1].start
+    copy(edit w.out, source, start, begins(tree, node.a))
+    if value.kind == syn.Kind.Await { put(edit w.out, "take asyncValue") } else { copy(edit w.out, source, value.start, value.end) }
+    if arms.length > 1 {
+        let no = tree.nodes[tree.nodes[arms[1] - 1].c - 1]
+        if within(tree, view w.awaits, no.start, no.end) {
+            refuse(edit w, id, "async: the `else` of a `let` cannot wait", "write it as an `if` with a pattern")
+            return
+        }
+        put(edit w.out, " else ")
+        rest(edit w, tree, source, tree.nodes[arms[1] - 1].a)
+        plain(edit w, tree, source, state, no.start, no.end, loops)
+    } else { put(edit w.out, "\n") }
+    bind(edit w, tree, source, state, tree.nodes[arms[0] - 1].a, edit scope)
+}
+
+// The pattern after an `else` (spec 26.127), if one is written there: the parser's own `_` is as long as what it stands for.
+func rest(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, pattern: u64) {
+    let made = tree.nodes[pattern - 1]
+    if made.kind == syn.Kind.WildcardPattern && made.end > made.start + 1 { return }
+    copy(edit w.out, source, made.start, made.end)
+    put(edit w.out, " ")
+}
+
+// The statement `id` begins with the `await` `wait`: starts the child and goes to the state that waits for it.
+func await_at(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, ranges: view List<parser.SourceRange>, state: u64, id: u64, wait: u64, items: view List<u64>, next: u64, after: u64, scope: view List<u64>, later: view List<Span>, loops: view List<u64>) {
+    let call = tree.nodes[wait - 1].a
+    var child: u64 = 0
+    for i in 0..w.awaits.length { if w.awaits[i] == wait { child = w.called[i] } }
+    if child == 0 {
+        refuse(edit w, wait, "async: `await` takes a call of a function of this file or of an imported one, `f(...)` or `alias.f(...)`, whose type can be read there", "wrap it in a function of this file that returns the future")
+        return
+    }
+    if (tree.nodes[child - 1].flags & syn.AsyncFunctionFlag) == 0 && is_unit(tree, tree.nodes[child - 1].b) {
+        refuse(edit w, wait, "async: this function returns nothing, so there is nothing to wait for", "")
+        return
+    }
+    if w.saved && (tree.nodes[child - 1].flags & syn.AsyncFunctionFlag) != 0 && !has(view w.lasting, child) {
+        unsaved(edit w, wait, "@saved: the function waited for here is not `@saved`, so this one could not be saved while it waits", "write `@saved` before that one too")
+        return
+    }
+    if has(view w.unkept, wait) {
+        unsaved(edit w, wait, "@saved: the future waited for here does not implement `Saved`, so nothing says that it means anything after a restart", "wait for `kept.ask`, or write `implements future.Saved` where the future is declared if its fields mean the same in another process")
+        return
+    }
+    let kind = child_type(edit w, tree, source, ranges, child, call, wait)
+    let waiting = new_state(edit w, tree, source, Form.Wait, items, next, after, scope, later, loops, id, wait)
+    if w.rejected != 0 { return }
+    w.states[waiting].child = take kind
+    about(edit w.out, tree.nodes[wait - 1])
+    put(edit w.out, "let asyncChild = ")
+    // Its bound asks whether the child can be saved.
+    if w.saved {
+        put_all(edit w.out, view w.alias)
+        put(edit w.out, ".lasting(")
+    }
+    let called = tree.nodes[call - 1]
+    if (called.flags & syn.Piped) != 0 {
+        copy(edit w.out, source, called.start, tree.tokens[called.d - 2].start)
+        copy(edit w.out, source, tree.tokens[called.d - 1].start, called.end)
+    } else { copy(edit w.out, source, called.start, called.end) }
+    if w.saved { put(edit w.out, ")") }
+    put(edit w.out, "\n")
+    go(edit w, tree, source, state, to(waiting), true)
+}
+
+// An `if` or a `match` whose branches wait. `asked` is not 0 when its question was an `await` that is answered.
+func branch(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, ranges: view List<parser.SourceRange>, state: u64, id: u64, asked: u64, on: u64, scope: view List<u64>, later: view List<Span>, loops: view List<u64>) {
+    let node = tree.nodes[id - 1]
+    let start = tree.tokens[node.first - 1].start
+    let question = tree.nodes[node.a - 1]
+    if node.kind == syn.Kind.If {
+        copy(edit w.out, source, start, begins(tree, node.a))
+        if asked != 0 { put(edit w.out, "asyncValue") } else { copy(edit w.out, source, question.start, question.end) }
+        put(edit w.out, " {{\n")
+        w.depth += 1
+        run(edit w, tree, source, ranges, state, statement_list(tree, node.b), 0, on, scope, later, loops)
+        w.depth -= 1
+        put(edit w.out, "}}")
+        if node.c == 0 {
+            put(edit w.out, "\n")
+            go(edit w, tree, source, state, on, false)
+            return
+        }
+        put(edit w.out, " else {{\n")
+        w.depth += 1
+        run(edit w, tree, source, ranges, state, statement_list(tree, node.c), 0, on, scope, later, loops)
+        w.depth -= 1
+        put(edit w.out, "}}\n")
+        return
+    }
+    let arms = members(tree, node.head)
+    let pattern_if = tree.tokens[node.first - 1].kind == tok.Kind.If
+    copy(edit w.out, source, start, begins(tree, node.a))
+    if asked != 0 { put(edit w.out, "take asyncValue") } else { copy(edit w.out, source, question.start, question.end) }
+    put(edit w.out, " {{\n")
+    for i in 0..arms.length {
+        let arm = tree.nodes[arms[i] - 1]
+        var inner = copied(scope)
+        if pattern_if {
+            if i == 1 {
+                put(edit w.out, "}} else ")
+                rest(edit w, tree, source, arm.a)
+                put(edit w.out, "{{\n")
+            }
+        } else {
+            let head = tree.nodes[arm.a - 1]
+            copy(edit w.out, source, head.start, head.end)
+            if arm.b != 0 {
+                put(edit w.out, " when ")
+                copy(edit w.out, source, tree.nodes[arm.b - 1].start, tree.nodes[arm.b - 1].end)
+            }
+            put(edit w.out, " => {{\n")
+        }
+        w.depth += 1
+        bind(edit w, tree, source, state, arm.a, edit inner)
+        run(edit w, tree, source, ranges, state, statement_list(tree, arm.c), 0, on, view inner, later, loops)
+        w.depth -= 1
+        if !pattern_if { put(edit w.out, "}}\n") }
+    }
+    put(edit w.out, "}}\n")
+}
+
+// Goes to the head of a loop with an `await` in it.
+func enter(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, state: u64, id: u64, on: u64, scope: view List<u64>, later: view List<Span>, loops: view List<u64>) {
+    let node = tree.nodes[id - 1]
+    let loop = w.loops.length
+    var known = copied(scope)
+    var inside = copied(loops)
+    inside.add(loop)
+    if node.d != 0 {
+        for i in 0..loops.length {
+            let around = w.loops[loops[i]].name
+            if around == 0 || !same_word(tree, source, around, node.d) { continue }
+            refuse(edit w, id, "async: this loop has the name of a loop around it", "give one of them another name")
+            return
+        }
+    }
+    w.loops.add(Loop { head: 0, after: on, count: 0, limit: 0, name: node.d, turn: 0 })
+    if node.kind == syn.Kind.For {
+        let range = tree.nodes[node.b - 1]
+        if range.kind != syn.Kind.Range || node.op != tok.Kind.Invalid {
+            refuse(edit w, id, "async: a loop with an `await` in it goes over a range: a loan of the list's elements cannot last over the `await`", "write `for i in 0..items.length` and use `items[i]`")
+            return
+        }
+        var ty = counts_in(view w, tree, source, scope, range.b)
+        if ty.length == 0 { ty = counts_in(view w, tree, source, scope, range.a) }
+        if ty.length == 0 && only_numbers(tree, range.a) && only_numbers(tree, range.b) { add(edit ty, "i64") }
+        if ty.length == 0 {
+            refuse(edit w, node.b, "async: this loop waits, so what it counts in has to be written", "write the limit's type, as in `0..(n as u64)`")
+            return
+        }
+        let count = "asyncAt{loop}"
+        let limit = "asyncEnd{loop}"
+        for i in 0..(2 as u64) {
+            let end = i == 1
+            var name: List<u8> = list[]
+            if end { for k in 0..limit.byteLength { name.add(limit.byte(k)) } } else { for k in 0..count.byteLength { name.add(count.byte(k)) } }
+            put(edit w.out, "let ")
+            put_all(edit w.out, view name)
+            put(edit w.out, ": ")
+            put_all(edit w.out, view ty)
+            put(edit w.out, " = ")
+            var part = tree.nodes[range.a - 1]
+            if end { part = tree.nodes[range.b - 1] }
+            copy(edit w.out, source, part.start, part.end)
+            put(edit w.out, "\n")
+            w.locals.add(Local { name: take name, ty: 0, written: ty.clone(), mutable: false, site: id, pattern: false, counter: 0, of_loop: loop + 1, depth: w.depth })
+            w.states[state].declared.add(w.locals.length - 1)
+            known.add(w.locals.length - 1)
+            if end { w.loops[loop].limit = w.locals.length - 1 } else { w.loops[loop].count = w.locals.length - 1 }
+        }
+        if node.count != 0 {
+            let turn = "asyncTurn{loop}"
+            var name: List<u8> = list[]
+            for k in 0..turn.byteLength { name.add(turn.byte(k)) }
+            var whole: List<u8> = list[]
+            add(edit whole, "u64")
+            put(edit w.out, "let ")
+            put_all(edit w.out, view name)
+            put(edit w.out, ": u64 = 0\n")
+            w.locals.add(Local { name: take name, ty: 0, written: take whole, mutable: false, site: id, pattern: false, counter: 0, of_loop: loop + 1, depth: w.depth })
+            w.states[state].declared.add(w.locals.length - 1)
+            known.add(w.locals.length - 1)
+            w.loops[loop].turn = w.locals.length
+        }
+    }
+    let nothing: List<u64> = list[]
+    let head = new_state(edit w, tree, source, Form.Head, view nothing, 0, on, view known, later, view inside, id, 0)
+    w.loops[loop].head = head
+    go(edit w, tree, source, state, to(head), false)
+}
+
+// Gives the kept values their names back.
+func restore(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, state: u64) {
+    for i in 0..w.states[state].live.length {
+        let local = w.states[state].live[i]
+        if w.locals[local].mutable { put(edit w.out, "var ") } else { put(edit w.out, "let ") }
+        put_all(edit w.out, view w.locals[local].name)
+        put(edit w.out, ": ")
+        type_name(edit w.out, tree, source, view w.locals[local])
+        let words = " = take asyncSaved{i}\n"
+        put_text(edit w.out, view words)
+    }
+    for i in 0..w.states[state].scope.length {
+        let local = w.states[state].scope[i]
+        if w.locals[local].counter != 0 { count_name(edit w, local) }
+    }
+}
+func count_name(w: edit Work, local: u64) {
+    put(edit w.out, "let ")
+    put_all(edit w.out, view w.locals[local].name)
+    put(edit w.out, ": ")
+    put_all(edit w.out, view w.locals[local].written)
+    put(edit w.out, " = ")
+    put_all(edit w.out, view w.locals[w.locals[local].counter - 1].name)
+    put(edit w.out, "\n")
+}
+func kept(w: edit Work, state: u64, taken: bool, last: str) {
+    let count = w.states[state].live.length
+    if count == 0 && last.byteLength == 0 { return }
+    put(edit w.out, "(")
+    for i in 0..count {
+        if i > 0 { put(edit w.out, ", ") }
+        if taken { put(edit w.out, "take ") }
+        let words = "asyncSaved{i}"
+        put_text(edit w.out, view words)
+    }
+    if last.byteLength > 0 {
+        if count > 0 { put(edit w.out, ", ") }
+        put(edit w.out, last)
+    }
+    put(edit w.out, ")")
+}
+func pending(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, state: u64, last: str) {
+    put(edit w.out, "return ")
+    poll_name(edit w, tree, source)
+    put(edit w.out, ".Pending(")
+    state_name(edit w, state)
+    kept(edit w, state, true, last)
+    put(edit w.out, ")\n")
+}
+
+func arm_of(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, ranges: view List<parser.SourceRange>, state: u64) {
+    let form = w.states[state].form
+    let id = w.states[state].statement
+    var site = w.function
+    if id != 0 { site = id }
+    if w.states[state].waits_on != 0 { site = w.states[state].waits_on }
+    about(edit w.out, tree.nodes[site - 1])
+    state_name(edit w, state)
+    if form == Form.Wait { kept(edit w, state, false, "asyncChild") } else { kept(edit w, state, false, "") }
+    put(edit w.out, " => {{\n")
+    w.depth = w.states[state].depth
+    let items = copied(view w.states[state].items)
+    let at = w.states[state].at
+    let after = w.states[state].after
+    var scope = copied(view w.states[state].scope)
+    let later = copied_spans(view w.states[state].later)
+    let loops = copied(view w.states[state].loops)
+    if form == Form.Rest {
+        restore(edit w, tree, source, state)
+        run(edit w, tree, source, ranges, state, take items, at, after, view scope, view later, view loops)
+    } else if form == Form.Head {
+        put(edit w.out, "if ")
+        put_all(edit w.out, view w.alias)
+        put(edit w.out, ".rests(edit asyncContext) {{\n")
+        pending(edit w, tree, source, state, "")
+        put(edit w.out, "}}\n")
+        restore(edit w, tree, source, state)
+        let node = tree.nodes[id - 1]
+        let loop = loops[loops.length - 1]
+        // The round may be followed by another one.
+        var round = copied_spans(view later)
+        round.add(Span { start: node.start, end: node.end, depth: w.depth })
+        put(edit w.out, "if ")
+        w.depth += 1
+        if node.kind == syn.Kind.While {
+            copy(edit w.out, source, tree.nodes[node.a - 1].start, tree.nodes[node.a - 1].end)
+            put(edit w.out, " {{\n")
+            run(edit w, tree, source, ranges, state, statement_list(tree, node.b), 0, to(state) + 1, view scope, view round, view loops)
+        } else {
+            let limit = w.loops[loop].limit
+            let count = w.loops[loop].count
+            put_all(edit w.out, view w.locals[count].name)
+            put(edit w.out, " < ")
+            put_all(edit w.out, view w.locals[limit].name)
+            put(edit w.out, " {{\n")
+            let written = w.locals[count].written.clone()
+            w.locals.add(Local { name: token_text(tree, source, node.a), ty: 0, written: take written, mutable: false, site: id, pattern: false, counter: count + 1, of_loop: 0, depth: w.depth })
+            let name = w.locals.length - 1
+            count_name(edit w, name)
+            scope.add(name)
+            if node.count != 0 {
+                var whole: List<u8> = list[]
+                add(edit whole, "u64")
+                let index = tree.nodes[tree.edges[node.head - 1].value - 1].a
+                w.locals.add(Local { name: token_text(tree, source, index), ty: 0, written: take whole, mutable: false, site: id, pattern: false, counter: w.loops[loop].turn, of_loop: 0, depth: w.depth })
+                let other = w.locals.length - 1
+                count_name(edit w, other)
+                scope.add(other)
+            }
+            run(edit w, tree, source, ranges, state, statement_list(tree, node.c), 0, to(state) + 1, view scope, view round, view loops)
+        }
+        w.depth -= 1
+        put(edit w.out, "}}\n")
+        go(edit w, tree, source, state, after, false)
+    } else {
+        put(edit w.out, "match (take asyncChild).poll(edit asyncContext) {{\n")
+        put_all(edit w.out, view w.alias)
+        put(edit w.out, ".Poll.Pending(asyncNext) => {{\n")
+        pending(edit w, tree, source, state, "take asyncNext")
+        put(edit w.out, "}}\n")
+        put_all(edit w.out, view w.alias)
+        put(edit w.out, ".Poll.Ready(asyncValue) => {{\n")
+        restore(edit w, tree, source, state)
+        answered(edit w, tree, source, ranges, state, id, take items, at, after, edit scope, view later, view loops)
+        put(edit w.out, "}}\n}}\n")
+    }
+    put(edit w.out, "}}\n")
+}
+
+// The statement whose `await` is answered: `asyncValue` stands for it.
+func answered(w: edit Work, tree: view syn.Output, source: ViewSlice<u8>, ranges: view List<parser.SourceRange>, state: u64, id: u64, items: List<u64>, at: u64, after: u64, scope: edit List<u64>, later: view List<Span>, loops: view List<u64>) {
+    let node = tree.nodes[id - 1]
+    let wait = tree.nodes[w.states[state].waits_on - 1]
+    if node.kind == syn.Kind.Return {
+        put(edit w.out, "return ")
+        poll_name(edit w, tree, source)
+        put(edit w.out, ".Ready(take asyncValue)\n")
+        w.states[state].ends = true
+        return
+    }
+    if node.kind == syn.Kind.Match && (node.flags & 6) != 0 {
+        let_pattern(edit w, tree, source, state, id, edit scope, loops)
+        let arms = members(tree, node.head)
+        run(edit w, tree, source, ranges, state, statement_list(tree, tree.nodes[arms[0] - 1].c), 0, after, view scope, later, loops)
+        return
+    }
+    if node.kind == syn.Kind.If || node.kind == syn.Kind.Match {
+        var on = after
+        if at < items.length { on = to(new_state(edit w, tree, source, Form.Rest, view items, at, after, view scope, later, loops, 0, 0)) }
+        let more = rest_of(tree, view items, at, w.depth, later)
+        branch(edit w, tree, source, ranges, state, id, 1, on, view scope, view more, loops)
+        return
+    }
+    if node.kind != syn.Kind.ExpressionStatement {
+        copy(edit w.out, source, node.start, begins(tree, w.states[state].waits_on))
+        put(edit w.out, "take asyncValue\n")
+    }
+    // Nobody takes it: a statement of its own, so that a `Result` is seen (taken_v2.kon).
+    if node.kind == syn.Kind.ExpressionStatement { put(edit w.out, "take asyncValue\n") }
+    if node.kind == syn.Kind.Binding { scope.add(declare(edit w, tree, source, state, node.a, node.b, node.op == tok.Kind.Var, id, false)) }
+    run(edit w, tree, source, ranges, state, take items, at, after, view scope, later, loops)
+}
+
+func sorted(tree: view syn.Output, nodes: edit List<u64>, id: u64) {
+    var at = nodes.length
+    while at > 0 && tree.nodes[nodes[at - 1] - 1].start > tree.nodes[id - 1].start { at -= 1 }
+    nodes.insert(at, id)
+}
+
+func shape_of(w: view Work, tree: view syn.Output, parameters: u64): Frame {
+    let function = tree.nodes[w.function - 1]
+    var shape = Frame { name: w.future.clone(), start: function.start, end: function.end, parameters: parameters, variant: list[], field: list[], live: list[], child: list[], born: list[], next: list[], ends: list[], heads: list[], saved: w.saved, names: list[] }
+    var slot_of = List<u64>.filled(w.locals.length, 0)
+    for s in 0..w.states.length {
+        for i in 0..w.states[s].live.length {
+            let local = w.states[s].live[i]
+            if slot_of[local] != 0 { continue }
+            shape.variant.add(s)
+            shape.field.add(i)
+            shape.names.add(w.locals[local].name.clone())
+            slot_of[local] = shape.variant.length
+        }
+    }
+    for s in 0..w.states.length {
+        var live: List<u64> = list[]
+        for i in 0..w.states[s].live.length { live.add(slot_of[w.states[s].live[i]]) }
+        var born: List<u64> = list[]
+        for i in 0..w.states[s].declared.length {
+            let slot = slot_of[w.states[s].declared[i]]
+            if slot != 0 { born.add(slot) }
+        }
+        var child: u64 = 0
+        if w.states[s].form == Form.Wait {
+            shape.variant.add(s)
+            shape.field.add(live.length)
+            shape.names.add(list[])
+            child = shape.variant.length
+        }
+        shape.live.add(take live)
+        shape.child.add(child)
+        shape.born.add(take born)
+        shape.next.add(copied(view w.states[s].next))
+        shape.ends.add(w.states[s].ends)
+        shape.heads.add(w.states[s].form == Form.Head)
+    }
+    return take shape
+}
+
+func lower(lowering: edit Lowering, out: edit Out, tree: view syn.Output, source: ViewSlice<u8>, ranges: view List<parser.SourceRange>, units: view graph.Graph, id: u64, alias: u64, lasting: view List<u64>) {
+    let function = tree.nodes[id - 1]
+    lowering.rejected = id
+    if tree.nodes[function.d - 1].count != 0 { return }
+    let block = tree.nodes[function.c - 1]
+    var future = token_text(tree, source, function.a)
+    add(edit future, "Future")
+    let unit = unit_of(ranges, function.start)
+    var held: List<u64> = list[]
+    if unit != 0 { held = constants.declared(tree, ranges[unit - 1].start, ranges[unit - 1].end) }
+    var w = Work { constants: take held, out: Out { bytes: list[], origins: list[], glue: 0, from_: function.start, to: function.end }, function: id, unit: unit, alias: list[], future: take future,
+        locals: list[], states: list[], loops: list[], depth: 0, names: list[], leaves: list[], awaits: list[], called: list[], whiles: list[], names_loops: false, saved: has(lasting, id), lasting: copied(lasting), unkept: list[], rejected: 0, unsaved: false, loan: false, why: list[], fix: list[] }
+    // A function's nodes were made one after another, just before its own.
+    var at = id - 1
+    var refused: u64 = 0
+    // The statements that begin with an `await`.
+    var waiting: List<u64> = list[]
+    while at > 0 && tree.nodes[at - 1].start >= function.start {
+        let node = tree.nodes[at - 1]
+        if node.start >= block.start && node.end <= block.end {
+            if node.kind == syn.Kind.Name { w.names.add(at) }
+            if node.kind == syn.Kind.Await { sorted(tree, edit w.awaits, at) }
+            if node.kind == syn.Kind.Return || node.kind == syn.Kind.Break || node.kind == syn.Kind.Continue {
+                sorted(tree, edit w.leaves, at)
+                if node.kind != syn.Kind.Return && node.a != 0 { w.names_loops = true }
+            }
+            if node.kind == syn.Kind.While || node.kind == syn.Kind.For { w.whiles.add(at) }
+            if awaited(tree, at) != 0 { waiting.add(at) }
+            // A `region`, `transaction`, `handle` or builder block (spec 26.39, 26.81, 26.82, 26.84) is not offered in an async function yet.
+            if node.kind == syn.Kind.Defer || node.kind == syn.Kind.Try || node.kind == syn.Kind.Closure || node.kind == syn.Kind.Region || node.kind == syn.Kind.Transaction || node.kind == syn.Kind.Handle || node.kind == syn.Kind.Builder {
+                if refused == 0 || node.start < tree.nodes[refused - 1].start { refused = at }
+            }
+        }
+        at -= 1
+    }
+    if refused != 0 {
+        lowering.rejected = refused
+        return
+    }
+    for i in 0..w.awaits.length { w.called.add(callee(tree, source, ranges, units, w.unit, tree.nodes[w.awaits[i] - 1].a)) }
+    for i in 0..w.awaits.length {
+        let child = w.called[i]
+        if w.saved && child != 0 && (tree.nodes[child - 1].flags & syn.AsyncFunctionFlag) == 0 && unkept(tree, source, ranges, units, child) { w.unkept.add(w.awaits[i]) }
+    }
+    for i in 0..w.awaits.length {
+        let stray = tree.nodes[w.awaits[i] - 1]
+        var alone = false
+        for k in 0..waiting.length { if awaited(tree, waiting[k]) == w.awaits[i] { alone = true } }
+        if alone { continue }
+        lowering.rejected = w.awaits[i]
+        for k in 0..w.whiles.length {
+            let loop = tree.nodes[w.whiles[k] - 1]
+            if loop.kind != syn.Kind.While || stray.start < tree.nodes[loop.a - 1].start || stray.end > tree.nodes[loop.a - 1].end { continue }
+            add(edit lowering.why, "async: what a `while` asks cannot be an `await`")
+            add(edit lowering.fix, "write `while true` and ask inside: `let value: T = await ...`, then `if ... {{ break }}`")
+            return
+        }
+        add(edit lowering.why, "async: an `await` stands alone: it is the whole value of a `let`, `var`, assignment or `return`, a statement, or what an `if` or `match` asks")
+        add(edit lowering.fix, "give its value a name first: `let value: T = await ...`")
+        return
+    }
+    if alias == 0 {
+        add(edit lowering.why, "async: an async function needs `import future` in its own file, by this name and no other path")
+        add(edit lowering.fix, "write that line at the top of this file")
+        return
+    }
+    w.alias = token_text(tree, source, alias)
+    var scope: List<u64> = list[]
+    var given = members(tree, function.head)
+    var lent: u64 = 0
+    while given.length > 0 && (tree.nodes[given[given.length - 1] - 1].flags & 2) != 0 {
+        if lent != 0 {
+            lowering.rejected = lent
+            add(edit lowering.why, "async: an async function is lent one thing at each poll")
+            add(edit lowering.fix, "put what it needs into one struct: `with here: edit Here`")
+            return
+        }
+        lent = given.pop().unwrap()
+        let kind = tree.nodes[tree.nodes[lent - 1].b - 1]
+        if kind.kind != syn.Kind.BorrowType || kind.op != tok.Kind.Edit {
+            lowering.rejected = lent
+            add(edit lowering.why, "async: what an async function is lent at each poll is an `edit`, so that every executor lends it in one way")
+            add(edit lowering.fix, "write `edit` here; the function may still only read it")
+            return
+        }
+    }
+    for i in 0..given.length {
+        let parameter = tree.nodes[given[i] - 1]
+        if parameter.kind != syn.Kind.Parameter || parameter.b == 0 {
+            lowering.rejected = given[i]
+            return
+        }
+        let kind = tree.nodes[named_type(tree, source, parameter.b) - 1].kind
+        if kind == syn.Kind.BorrowType || kind == syn.Kind.PointerType {
+            lowering.rejected = parameter.b
+            lowering.loan = true
+            add(edit lowering.why, "async: an async function runs after its call is over, so it cannot borrow a parameter")
+            add(edit lowering.fix, "take the value itself, and give it back in the result if the caller needs it")
+            return
+        }
+        w.locals.add(Local { name: token_text(tree, source, parameter.a), ty: parameter.b, written: list[], mutable: false, site: given[i], pattern: false, counter: 0, of_loop: 0, depth: w.depth })
+        scope.add(i)
+    }
+    let nothing: List<Span> = list[]
+    let no_loops: List<u64> = list[]
+    w.states.add(State { form: Form.Rest, items: statement_list(tree, function.c), at: 0, after: 0, scope: copied(view scope), later: list[], loops: list[], statement: 0, waits_on: 0, child: list[], known: list[],
+        live: take scope, declared: list[], next: list[], ends: false, reached: true, depth: 0 })
+    if w.saved {
+        // The first variant names the function, so that a run that is over still says whose it was (std/kept.kon).
+        var sum: u64 = 14695981039346656037
+        mix(edit sum, view w.future)
+        w.states[0].known = numbered(70, sum)
+    }
+    var state: u64 = 0
+    while state < w.states.length && w.rejected == 0 {
+        arm_of(edit w, tree, source, ranges, state)
+        state += 1
+    }
+    if w.rejected == 0 { for s in 0..w.states.length { if !w.states[s].reached { refuse(edit w, w.states[s].items[w.states[s].at], "async: this statement can never run: the one before it always leaves", "") } } }
+    if w.rejected != 0 {
+        lowering.rejected = w.rejected
+        lowering.loan = w.loan
+        lowering.saved = w.unsaved
+        lowering.why = take w.why
+        lowering.fix = take w.fix
+        return
+    }
+    lowering.rejected = 0
+    settle(edit w.out)
+    lowering.frames.add(shape_of(view w, tree, given.length))
+
+    about(edit out, function)
+    let public = (function.flags & 1) != 0
+    if public { put(edit out, "pub ") }
+    put(edit out, "enum ")
+    put_all(edit out, view w.future)
+    put(edit out, " implements ")
+    put_all(edit out, view w.alias)
+    if lent == 0 { put(edit out, ".Future<") } else { put(edit out, ".Given<") }
+    result_name(edit out, tree, source, id)
+    if lent != 0 {
+        let what = tree.nodes[tree.nodes[tree.nodes[lent - 1].b - 1].a - 1]
+        put(edit out, ", ")
+        copy(edit out, source, what.start, what.end)
+    }
+    put(edit out, ">")
+    if w.saved {
+        put(edit out, ", ")
+        put_all(edit out, view w.alias)
+        put(edit out, ".Saved")
+    }
+    put(edit out, " {{\n")
+    for s in 0..w.states.length {
+        // What is wrong with something kept at a wait is shown there.
+        if w.saved && w.states[s].waits_on != 0 { about(edit out, tree.nodes[w.states[s].waits_on - 1]) }
+        variant_name(edit out, view w.states[s].known, s)
+        let count = w.states[s].live.length
+        let waits = w.states[s].form == Form.Wait
+        if count > 0 || waits { put(edit out, "(") }
+        for i in 0..count {
+            if i > 0 { put(edit out, ", ") }
+            type_name(edit out, tree, source, view w.locals[w.states[s].live[i]])
+        }
+        if waits {
+            if count > 0 { put(edit out, ", ") }
+            put_all(edit out, view w.states[s].child)
+        }
+        if count > 0 || waits { put(edit out, ")") }
+        put(edit out, "\n")
+    }
+    about(edit out, function)
+    // A public async function's frame must be pollable from the modules that import it.
+    if public { put(edit out, "pub ") }
+    put(edit out, "func poll(take self, asyncContext: edit ")
+    put_all(edit out, view w.alias)
+    put(edit out, ".Context): ")
+    put_all(edit out, view w.alias)
+    put(edit out, ".Poll<")
+    result_name(edit out, tree, source, id)
+    put(edit out, ", ")
+    put_all(edit out, view w.future)
+    put(edit out, ">")
+    if lent != 0 {
+        put(edit out, " with ")
+        copy(edit out, source, tree.nodes[lent - 1].start, tree.nodes[lent - 1].end)
+    }
+    put(edit out, " {{\nvar asyncState = take self\n")
+    if w.names_loops { put(edit out, "asyncRun: ") }
+    put(edit out, "while true {{\nmatch take asyncState {{\n")
+    append(edit out, view w.out)
+    // Every arm goes round or returns, so this is never reached; it gives the function its result.
+    put(edit out, "}}\n}}\nreturn (take asyncState).poll(edit asyncContext)\n}}\n}}\n")
+    if public { put(edit out, "pub ") }
+    put(edit out, "func ")
+    let name = token_text(tree, source, function.a)
+    put_all(edit out, view name)
+    put(edit out, "(")
+    for j in 0..given.length {
+        if j > 0 { put(edit out, ", ") }
+        put_all(edit out, view w.locals[j].name)
+        put(edit out, ": ")
+        type_name(edit out, tree, source, view w.locals[j])
+    }
+    put(edit out, "): ")
+    put_all(edit out, view w.future)
+    put(edit out, " {{\nreturn ")
+    put_all(edit out, view w.future)
+    put(edit out, ".")
+    variant_name(edit out, view w.states[0].known, 0)
+    if given.length > 0 {
+        put(edit out, "(")
+        for j in 0..given.length {
+            if j > 0 { put(edit out, ", ") }
+            put(edit out, "take ")
+            put_all(edit out, view w.locals[j].name)
+        }
+        put(edit out, ")")
+    }
+    put(edit out, "\n}}\n")
+    settle(edit out)
+    lowering.removed.add(function.start)
+}
+
+// The alias of `import "std/future.kon"` in a unit, or 0.
+func future_alias(tree: view syn.Output, source: ViewSlice<u8>, ranges: view List<parser.SourceRange>, unit: u64): u64 {
+    let items = members(tree, tree.nodes[tree.root - 1].head)
+    for i in 0..items.length {
+        let item = tree.nodes[items[i] - 1]
+        if item.kind == syn.Kind.Import && unit_of(ranges, item.start) == unit && (names.library(tree, source, item, "future") || contains(source, item.start, item.end, "\"std/future.kon\"")) { return item.b }
+    }
+    return 0
+}
+
+// Appends one generated range per async function. `rejected` names the first node that cannot be lowered; `outside` says it
+// is an await outside any async function.
+pub func prepare(source: ViewSlice<u8>, tree: view syn.Output, ranges: edit List<parser.SourceRange>, files: view graph.Graph): Lowering {
+    var lowering = Lowering { bytes: list[], origins: list[], removed: list[], rejected: 0, outside: false, retired: false, loan: false, saved: false, why: list[], fix: list[], frames: list[] }
+    let items = members(tree, tree.nodes[tree.root - 1].head)
+    var functions: List<u64> = list[]
+    var lasting: List<u64> = list[]
+    var previous: u64 = 0
+    for i in 0..items.length {
+        let item = tree.nodes[items[i] - 1]
+        if item.kind == syn.Kind.Function && (item.flags & syn.SequenceFunctionFlag) != 0 {
+            lowering.rejected = items[i]
+            lowering.retired = true
+            return take lowering
+        }
+        if item.kind == syn.Kind.Function && (item.flags & syn.AsyncFunctionFlag) != 0 {
+            // The lowered function is a new declaration and its body moves into a frame, so an attribute before it
+            // would bind to something else and check nothing (third attack 2026-12-21, finding N): refused.
+            // `@saved` is about the frame itself, and alone.
+            if previous != 0 && tree.nodes[previous - 1].kind == syn.Kind.Attribute && lowering.rejected == 0 {
+                let mark = tree.nodes[previous - 1]
+                let name = token_text(tree, source, mark.a)
+                let alone = i < 2 || tree.nodes[items[i - 2] - 1].kind != syn.Kind.Attribute
+                if says(view name, "saved") && alone {
+                    if mark.head == 0 {
+                        lasting.add(items[i])
+                        lowering.removed.add(mark.start)
+                    } else {
+                        lowering.rejected = previous
+                        lowering.saved = true
+                        add(edit lowering.why, "@saved: before an async function it takes no steps: a frame goes on in a version that has the same wait, or not at all")
+                        add(edit lowering.fix, "write `@saved` alone")
+                    }
+                } else { lowering.rejected = previous }
+            }
+            functions.add(items[i])
+        }
+        previous = items[i]
+    }
+    for i in 0..tree.nodes.length {
+        let node = tree.nodes[i]
+        if node.kind != syn.Kind.Await { continue }
+        var inside = false
+        for j in 0..functions.length {
+            let function = tree.nodes[functions[j] - 1]
+            if node.start >= function.start && node.end <= function.end { inside = true }
+        }
+        if !inside && (lowering.rejected == 0 || node.start < tree.nodes[lowering.rejected - 1].start) {
+            lowering.rejected = i + 1
+            lowering.outside = true
+        }
+    }
+    if lowering.rejected != 0 || functions.length == 0 { return take lowering }
+    var units: List<parser.SourceRange> = list[]
+    for i in 0..ranges.length { units.add(ranges[i]) }
+    var out = Out { bytes: list[], origins: list[], glue: source.length, from_: 0, to: 0 }
+    for i in 0..source.length { out.bytes.add(source[i]) }
+    for i in 0..functions.length {
+        let alias = future_alias(tree, source, view units, unit_of(view units, tree.nodes[functions[i] - 1].start))
+        let start = out.bytes.length
+        lower(edit lowering, edit out, tree, source, view units, files, functions[i], alias, view lasting)
+        if lowering.rejected != 0 { return take lowering }
+        ranges.add(parser.SourceRange { start: start, end: out.bytes.length })
+    }
+    lowering.bytes = take out.bytes
+    lowering.origins = take out.origins
+    return take lowering
+}
+// Drops the lowered async declarations from a tree parsed over the expanded source.
+pub func remove(tree:edit syn.Output, removed:view List<u64>) {
+    var root=tree.nodes[tree.root-1]
+    var previous:u64=0
+    var next=root.head
+    while next!=0 {
+        let entry=tree.edges[next-1]
+        let item=tree.nodes[entry.value-1]
+        var drop=false
+        // Async originals and the originals of I11-unrolled functions are both listed by their start.
+        if item.kind==syn.Kind.Function {
+            for i in 0..removed.length { if removed[i]==item.start { drop=true } }
+        }
+        if drop {
+            if previous==0 { root.head=entry.next }
+            else {
+                let before=tree.edges[previous-1]
+                tree.edges.set(previous-1,syn.Edge{value:before.value,next:entry.next})
+            }
+            root.count-=1
+        } else { previous=next }
+        next=entry.next
+    }
+    tree.nodes.set(tree.root-1,root)
+}

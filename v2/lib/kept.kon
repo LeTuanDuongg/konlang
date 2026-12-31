@@ -1,0 +1,274 @@
+/// Work that waits for a person or an event, and goes on after a restart (extra roadmap X3.12, docs/v3/language/KEPT_RUNS.md).
+///
+/// ```kon
+/// import future
+/// import kept
+///
+/// @saved
+/// async func order(table: u64): u64 with here: edit kept.Here<String, u64> {
+///     let price: u64 = await kept.ask<String, u64>(String("price"))
+///     let paid: u64 = await kept.ask<String, u64>(String("paid"))
+///     return price - paid
+/// }
+/// func main(): i32 {
+///     let begun = kept.open<orderFuture, String, u64, u64>("order.run", order(7))
+///     if begun.isErr() { return 1 }
+///     var run = (take begun).unwrap()
+///     if some(question) = run.question() { print("order: {question}?") }          // the answer may come in another process
+///     return 0
+/// }
+/// ```
+///
+/// The function asks, and who runs it answers: from a person, a socket, a timer. The file of a run holds the frame that waits, its
+/// question, and the answer once there is one. It is replaced whole or not at all, so a crash leaves the state before or the one
+/// after. What was answered is not asked for again.
+import "std/future.kon" as future
+import "saved.kon" as saved
+import "sys.kon" as sys
+
+/// What the function is lent at each poll: `async func f(...): T with here: edit kept.Here<Q, A>`.
+pub opaque struct Here<Q, A> {
+    // One or none of each.
+    question: List<Q>
+    answer: List<A>
+}
+
+/// The future of `ask`.
+pub opaque struct Answer<Q, A> implements future.Given<A, Here<Q, A>>, future.Saved {
+    // Until it was asked.
+    question: List<Q>
+
+    pub func poll(take self, cx: edit future.Context): future.Poll<A, Answer<Q, A>> with here: edit Here<Q, A> {
+        var question = take self.question
+        if question.length > 0 {
+            // One question at a time: of two that wait at once, the second is asked when the first is answered.
+            if here.question.length == 0 && here.answer.length == 0 { here.question.add((question.pop()).unwrap()) } else { future.yieldNow(edit cx) }
+            return future.Poll<A, Answer<Q, A>>.Pending(Answer<Q, A> { question: take question })
+        }
+        if some(value) = here.answer.pop() { return future.Poll<A, Answer<Q, A>>.Ready(take value) }
+        return future.Poll<A, Answer<Q, A>>.Pending(Answer<Q, A> { question: take question })
+    }
+}
+/// Asks who runs this function, and waits for the answer, for as long as it takes.
+pub func ask<Q, A>(question: Q): Answer<Q, A> { return Answer<Q, A> { question: list[take question] } }
+
+pub enum Trouble implements Copy {
+    /// There is a run in this file already.
+    Exists
+    /// There is no such file, or it cannot be read.
+    Missing
+    /// Not a file of a run.
+    NotARun
+    /// Cut short or changed.
+    Damaged
+    /// This program does not have the wait at which the run stands, or what it keeps there has another type.
+    Changed
+    /// Nested deeper than 64.
+    TooDeep
+    /// The file could not be written. The one from before is still there.
+    Unwritten
+    /// Another process went on with this run.
+    Elsewhere
+    /// The run asks nothing now.
+    NoQuestion
+    /// The function waits for something that is not a question and does not come by itself.
+    Idle
+}
+/// What to tell people.
+pub func why(trouble: Trouble): str {
+    match trouble {
+        Trouble.Exists => { return "there is a run in this file already" }
+        Trouble.Missing => { return "the file of the run is missing or cannot be read" }
+        Trouble.NotARun => { return "this is not the file of a run" }
+        Trouble.Damaged => { return "the file of the run is damaged" }
+        Trouble.Changed => { return "this version of the program does not have the place where the run waits" }
+        Trouble.TooDeep => { return "what the run keeps is nested too deep to be saved" }
+        Trouble.Unwritten => { return "the file of the run cannot be written" }
+        Trouble.Elsewhere => { return "another process went on with this run" }
+        Trouble.NoQuestion => { return "the run asks nothing now" }
+        Trouble.Idle => { return "the run waits for something that nobody can answer" }
+    }
+}
+
+// What lies in the file. Of each list there is one or none.
+struct Kept<F, Q, A, T> {
+    // Whose run it is: a number made of the function's name.
+    function: String
+    frame: List<F>
+    question: List<Q>
+    answer: List<A>
+    result: List<T>
+    number: u64
+}
+
+/// An answer that was not taken: nothing changed, on disk neither.
+pub struct NotTaken<A> {
+    why: Trouble
+    answer: A
+}
+
+pub opaque struct Run<F, Q, A, T> {
+    state: Kept<F, Q, A, T>
+    file: List<u8>
+    // The end of the file as this process wrote or read it, which is a sum over all of it; empty before the first time.
+    last: List<u8>
+    // The file holds this state.
+    safe: bool
+    again: bool
+    trouble: Option<Trouble>
+
+    /// What the function wants to know; none when it is over, or while the question is not on disk (`trouble`).
+    pub func question(view self): Option<view Q> from self {
+        if !self.safe || self.state.question.length == 0 { return none }
+        return some(view self.state.question[0])
+    }
+    /// The question's number, from 1. It is the same after a restart, so give it to the other side with what must not happen twice.
+    pub func number(view self): u64 { return self.state.number }
+    /// This question was asked before a restart, and what became of it is not known here.
+    pub func again(view self): bool { return self.again }
+    /// What the function gave, once it is over.
+    pub func result(view self): Option<view T> from self {
+        if self.state.result.length == 0 { return none }
+        return some(view self.state.result[0])
+    }
+    /// The result itself. The file stays until the program removes it.
+    pub func finish(take self): Option<T> {
+        var state = take self.state
+        return state.result.pop()
+    }
+    /// Why the file does not hold what this run knows; `save` tries again.
+    pub func trouble(view self): Option<Trouble> { return self.trouble }
+
+    /// Writes the answer down, then goes on to the next question or to the end, and writes that down.
+    pub func answer(edit self, value: A): Result<unit, NotTaken<A>> where F: future.Given<T, Here<Q, A>> + future.Saved {
+        if !self.safe || self.state.question.length == 0 { return err(NotTaken<A> { why: Trouble.NoQuestion, answer: take value }) }
+        self.state.answer.add(take value)
+        if err(trouble) = self.write() {
+            // It was not taken, so the question stands as before.
+            self.safe = true
+            return err(NotTaken<A> { why: trouble, answer: (self.state.answer.pop()).unwrap() })
+        }
+        self.goOn()
+        return ok(())
+    }
+    /// Writes the state once more, when that failed before.
+    pub func save(edit self): Result<unit, Trouble> {
+        if self.safe { return ok(()) }
+        if some(trouble) = self.trouble { if trouble == Trouble.Idle { return err(trouble) } }
+        self.trouble = none
+        if err(trouble) = self.write() {
+            self.trouble = some(trouble)
+            return err(trouble)
+        }
+        return ok(())
+    }
+
+    func goOn(edit self) where F: future.Given<T, Here<Q, A>> + future.Saved {
+        self.again = false
+        self.safe = false
+        self.state.question.clear()
+        var here = Here<Q, A> { question: list[], answer: list[] }
+        if some(answer) = self.state.answer.pop() { here.answer.add(take answer) }
+        while true {
+            let frame = (self.state.frame.pop()).unwrap()
+            var cx = future.context()
+            match (take frame).poll(edit cx, edit here) {
+                future.Poll.Ready(value) => {
+                    self.state.result.add(take value)
+                    break
+                }
+                future.Poll.Pending(next) => { self.state.frame.add(take next) }
+            }
+            // Nobody waits for it any more.
+            here.answer.clear()
+            if some(question) = here.question.pop() {
+                self.state.question.add(take question)
+                self.state.number += 1
+                break
+            }
+            if !cx.again {
+                self.trouble = some(Trouble.Idle)
+                return
+            }
+        }
+        // What failed stands in `self.trouble`, and `save` can be called again.
+        let _ = self.save()
+    }
+    // The state in the place of the file.
+    func write(edit self): Result<unit, Trouble> {
+        self.safe = false
+        let made = saved.keep<Kept<F, Q, A, T>>(view self.state, 0)
+        if made.isErr() { return err(Trouble.TooDeep) }
+        let bytes = (take made).unwrap()
+        // Somebody else may have gone on meanwhile, and that must not be undone.
+        var there: List<u8> = list[]
+        let found = sys.readFileAt(view self.file, edit there)
+        if self.last.length == 0 {
+            if found { return err(Trouble.Exists) }
+        } else if !found || !ends(view there, view self.last) { return err(Trouble.Elsewhere) }
+        if !sys.writeLasting(view self.file, view bytes) { return err(Trouble.Unwritten) }
+        self.last = tail(view bytes)
+        self.safe = true
+        return ok(())
+    }
+}
+const SUM: u64 = 64
+func tail(bytes: view List<u8>): List<u8> {
+    var out: List<u8> = list[]
+    for i in bytes.length - SUM..bytes.length { out.add(bytes[i]) }
+    return take out
+}
+func ends(bytes: view List<u8>, last: view List<u8>): bool {
+    if bytes.length < last.length { return false }
+    let start = bytes.length - last.length
+    for i in 0..last.length { if bytes[start + i] != last[i] { return false } }
+    return true
+}
+func letters(text: view str): List<u8> {
+    var out: List<u8> = list[]
+    for i in 0..text.byteLength { out.add(text.byte(i)) }
+    return take out
+}
+
+/// Begins a run in a new file, up to its first question.
+pub func start<F, Q, A, T>(file: view str, frame: F): Result<Run<F, Q, A, T>, Trouble> where F: future.Given<T, Here<Q, A>> + future.Saved {
+    if sys.exists(file) { return err(Trouble.Exists) }
+    var run = Run<F, Q, A, T> {
+        state: Kept<F, Q, A, T> { function: saved.firstVariant<F>(), frame: list[take frame], question: list[], answer: list[], result: list[], number: 0 },
+        file: letters(file), last: list[], safe: false, again: false, trouble: none
+    }
+    run.goOn()
+    if some(trouble) = run.trouble { return err(trouble) }
+    return ok(take run)
+}
+/// Goes on with the run in a file. When it was answered already, the function goes on with that answer first.
+pub func resume<F, Q, A, T>(file: view str): Result<Run<F, Q, A, T>, Trouble> where F: future.Given<T, Here<Q, A>> + future.Saved {
+    var bytes: List<u8> = list[]
+    if !sys.readFile(file, edit bytes) { return err(Trouble.Missing) }
+    let opened = saved.open(view bytes)
+    if err(refused) = opened {
+        return err(match refused {
+            saved.Refused.NotASave => { Trouble.NotARun }
+            saved.Refused.Newer => { Trouble.Changed }
+            _ => { Trouble.Damaged }
+        })
+    }
+    let old = (take opened).unwrap()
+    let fitted = saved.fitted<Kept<F, Q, A, T>>(view old) ?: return err(Trouble.Changed)
+    var run = Run<F, Q, A, T> { state: take fitted, file: letters(file), last: tail(view bytes), safe: true, again: false, trouble: none }
+    // A file that this module did not write may have the right table and hold no run.
+    let state = view run.state
+    let mine = saved.firstVariant<F>()
+    if mine != state.function { return err(Trouble.Changed) }
+    if state.frame.length + state.result.length != 1 || state.question.length != state.frame.length || state.answer.length > state.question.length { return err(Trouble.Damaged) }
+    if state.answer.length > 0 {
+        run.goOn()
+        if some(trouble) = run.trouble { return err(trouble) }
+    } else { run.again = state.question.length > 0 }
+    return ok(take run)
+}
+/// `resume` when there is such a file, else `start`.
+pub func open<F, Q, A, T>(file: view str, frame: F): Result<Run<F, Q, A, T>, Trouble> where F: future.Given<T, Here<Q, A>> + future.Saved {
+    if sys.exists(file) { return resume<F, Q, A, T>(file) }
+    return start<F, Q, A, T>(file, take frame)
+}

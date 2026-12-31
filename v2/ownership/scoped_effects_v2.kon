@@ -1,0 +1,1206 @@
+import "../ir/model_v2.kon" as ir
+import "own_effects_v2.kon" as effects
+import "region_check_v2.kon" as regions
+import "../compiler/own_library_v2.kon" as own_library
+
+pub enum Problem implements Copy {
+    None
+    Capture
+    Function
+    Foreign
+    Indirect
+    Unsafe
+    Global
+    Drop
+    NotSend
+}
+
+pub struct Finding implements Copy {
+    problem: Problem
+    site: u64
+}
+
+func parameter_can_send(module: view ir.Module, parameter: u64, marker: u64): bool {
+    if marker == 0 { return false }
+    let bounds = module.generic_parameters[parameter - 1].constraints
+    for i in 0..bounds.count {
+        let bound = module.interface_constraints[bounds.start + i]
+        if bound.declaration == marker && bound.type_arguments.count == 0 && bound.value_arguments.count == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// Walk instantiated owned fields and all payload variants, including through
+// owning indirections. Every edge is checked even in a recursive type.
+pub func can_send(module: view ir.Module, root: u64, marker: u64): bool {
+    // A region and its handles stay on the thread of the region's block (spec 26.39).
+    var visited: List<bool> = list[]
+    for i in 0..module.types.length { visited.add(false) }
+    var pending: List<u64> = list[root]
+    var next: u64 = 0
+    while next < pending.length {
+        let id = pending[next]
+        next += 1
+        if id == 0 || id > visited.length { return false }
+        if visited[id - 1] { continue }
+        visited.set(id - 1, true)
+        let info = module.types[id - 1]
+        let kind = info.kind
+        if kind == ir.TypeKind.TypeParameter {
+            if !parameter_can_send(view module, info.parameter, marker) { return false }
+            continue
+        }
+        if regions.region_type(view module, id) { return false }
+        if kind == ir.TypeKind.Unit || kind == ir.TypeKind.Bool || kind == ir.TypeKind.Integer ||
+            kind == ir.TypeKind.Float || kind == ir.TypeKind.StaticText || kind == ir.TypeKind.String { continue }
+        if kind == ir.TypeKind.List || kind == ir.TypeKind.Box || kind == ir.TypeKind.Array {
+            pending.add(info.element)
+            continue
+        }
+        if (kind != ir.TypeKind.Struct && kind != ir.TypeKind.Enum) || info.destructor != 0 ||
+            runtime_type(view module, info.symbol) { return false }
+        for i in 0..info.fields.count {
+            pending.add(module.fields[info.fields.start + i].ty)
+        }
+        for i in 0..info.variants.count {
+            let fields = module.variants[info.variants.start + i].fields
+            for j in 0..fields.count { pending.add(module.fields[fields.start + j].ty) }
+        }
+    }
+    return true
+}
+
+// What every call of a parallelFor's body reads at once: a `Send` value, or a struct that holds views of such values, by
+// itself or in a struct field. The caller waits for the last call, so a view in it outlives them all, and nothing can be
+// written through a view. An `edit` or anything else that is not `Send` stays refused.
+func can_share(module: view ir.Module, root: u64, marker: u64): bool {
+    if can_send(view module, root, marker) { return true }
+    if root == 0 || root > module.types.length { return false }
+    let info = module.types[root - 1]
+    if info.kind != ir.TypeKind.Struct || info.destructor != 0 || info.fields.count == 0 || runtime_type(view module, info.symbol) ||
+        regions.region_type(view module, root) { return false }
+    for i in 0..info.fields.count {
+        let field = module.fields[info.fields.start + i].ty
+        if field == 0 || field > module.types.length { return false }
+        let shape = module.types[field - 1]
+        if shape.kind == ir.TypeKind.View || shape.kind == ir.TypeKind.ViewSlice {
+            if !can_send(view module, shape.element, marker) { return false }
+        } else if !can_share(view module, field, marker) { return false }
+    }
+    return true
+}
+
+// Channel ends, tasks and scopes: the runtime makes them, and they have a thread or a scope of their own.
+func runtime_type(module: view ir.Module, symbol: u64): bool {
+    return internal_name(view module, symbol, "$channel_sender") ||
+        internal_name(view module, symbol, "$channel_receiver") ||
+        internal_name(view module, symbol, "$task_scope") ||
+        internal_name(view module, symbol, "$scoped_task") ||
+        internal_name(view module, symbol, "$scope_channel") ||
+        internal_name(view module, symbol, "$scope_sender") ||
+        internal_name(view module, symbol, "$scope_receiver")
+}
+
+func finding(problem: Problem, site: u64): Finding {
+    return Finding { problem: problem, site: site }
+}
+
+func global_place(module: view ir.Module, id: u64): bool {
+    if id == 0 { return false }
+    let root = module.places[id - 1].root
+    return root != 0 && module.locals[root - 1].role == ir.LocalRole.Static
+}
+
+pub func closure_target(module: view ir.Module, reference: u64): u64 {
+    var ty = reference
+    if ty == 0 { return 0 }
+    let kind = module.types[ty - 1].kind
+    if kind == ir.TypeKind.View || kind == ir.TypeKind.Edit { ty = module.types[ty - 1].element }
+    if ty == 0 || module.types[ty - 1].kind != ir.TypeKind.Closure { return 0 }
+    var result: u64 = 0
+    for i in 0..module.declarations.length {
+        if module.declarations[i].kind == ir.DeclKind.Function && module.declarations[i].ty == ty {
+            if result != 0 { return 0 }
+            result = i + 1
+        }
+    }
+    return result
+}
+
+func worker_target(module: view ir.Module, reference: u64, parameters: u64): u64 {
+    if reference == 0 { return 0 }
+    let input = module.types[reference - 1]
+    if input.kind != ir.TypeKind.View && input.kind != ir.TypeKind.Edit { return 0 }
+    let declaration = closure_target(view module, reference)
+    if declaration == 0 { return 0 }
+    let callback = module.declarations[declaration - 1]
+    if callback.kind != ir.DeclKind.Function || callback.signature == 0 { return 0 }
+    let signature = module.signatures[callback.signature - 1]
+    if signature.parameters.count != parameters || signature.result != 1 || signature.origin_bounds.count != 0 { return 0 }
+    if signature.receiver != ir.Receiver.View && signature.receiver != ir.Receiver.Edit { return 0 }
+    if signature.receiver == ir.Receiver.Edit && input.kind != ir.TypeKind.Edit { return 0 }
+    let formal = module.parameters[signature.parameters.start]
+    let formal_type = module.types[formal.ty - 1]
+    if formal_type.element != input.element { return 0 }
+    if signature.receiver == ir.Receiver.Edit {
+        if formal_type.kind != ir.TypeKind.Edit || formal.capability != ir.Capability.Edit { return 0 }
+    } else {
+        if formal_type.kind != ir.TypeKind.View || formal.capability != ir.Capability.View { return 0 }
+    }
+    return declaration
+}
+
+pub func pair_target(module: view ir.Module, reference: u64): u64 {
+    return worker_target(view module, reference, 1)
+}
+
+func internal_name(module: view ir.Module, id: u64, expected: str): bool {
+    if id == 0 || id > module.symbols.length || module.symbols[id - 1].source != 0 { return false }
+    return symbol_name(view module, id, expected)
+}
+
+func symbol_name(module: view ir.Module, id: u64, expected: str): bool {
+    if id == 0 || id > module.symbols.length { return false }
+    let symbol = module.symbols[id - 1]
+    if symbol.name == 0 || symbol.name > module.names.length { return false }
+    let name = module.names[symbol.name - 1]
+    if name.count != expected.byteLength || name.start > module.bytes.length ||
+        name.count > module.bytes.length - name.start { return false }
+    for i in 0..name.count {
+        if module.bytes[name.start + i] != expected.byte(i) { return false }
+    }
+    return true
+}
+
+pub func scope_type(module: view ir.Module, id: u64): bool {
+    if id == 0 || id > module.types.length { return false }
+    let ty = module.types[id - 1]
+    return ty.kind == ir.TypeKind.Struct && ty.copy == ir.CopyState.Affine &&
+        ty.drop == ir.DropState.Trivial && ty.fields.count == 0 &&
+        internal_name(view module, ty.symbol, "$task_scope")
+}
+
+pub func scope_reference(module: view ir.Module, id: u64): bool {
+    if id == 0 || id > module.types.length { return false }
+    let ty = module.types[id - 1]
+    return ty.kind == ir.TypeKind.View && scope_type(view module, ty.element)
+}
+
+pub func scope_body(module: view ir.Module, reference: u64): u64 {
+    let declaration = worker_target(view module, reference, 2)
+    if declaration == 0 { return 0 }
+    let sig = module.signatures[module.declarations[declaration - 1].signature - 1]
+    let scope = module.parameters[sig.parameters.start + 1]
+    if scope.capability != ir.Capability.View || !scope_reference(view module, scope.ty) { return 0 }
+    return declaration
+}
+
+func scoped_handle_payload(module: view ir.Module, id: u64, expected: str): u64 {
+    if id == 0 || id > module.types.length { return 0 }
+    let ty = module.types[id - 1]
+    if ty.kind != ir.TypeKind.Struct || ty.copy != ir.CopyState.Affine ||
+        ty.drop != ir.DropState.Trivial || !internal_name(view module, ty.symbol, expected) ||
+        ty.fields.count != 2 || ty.fields.start >= module.fields.length ||
+        module.fields.length - ty.fields.start < 2 || ty.element == 0 ||
+        ty.element > module.types.length { return 0 }
+    let handle = module.types[module.fields[ty.fields.start].ty - 1]
+    if handle.kind != ir.TypeKind.RawPointer || handle.element != 1 ||
+        !scope_reference(view module, module.fields[ty.fields.start + 1].ty) { return 0 }
+    return ty.element
+}
+
+pub func task_payload(module: view ir.Module, id: u64): u64 {
+    return scoped_handle_payload(view module, id, "$scoped_task")
+}
+
+pub func scope_channel_payload(module: view ir.Module, id: u64): u64 {
+    return scoped_handle_payload(view module, id, "$scope_channel")
+}
+
+pub func scope_endpoint_type_element(module: view ir.Module, id: u64, sender: bool): u64 {
+    var name: str = "$scope_receiver"
+    if sender { name = "$scope_sender" }
+    return scoped_handle_payload(view module, id, name)
+}
+
+pub func scope_endpoint_payload(module: view ir.Module, id: u64): u64 {
+    let tx = scope_endpoint_type_element(view module, id, true)
+    if tx != 0 { return tx }
+    return scope_endpoint_type_element(view module, id, false)
+}
+
+pub func task_worker(module: view ir.Module, closure: u64): ChannelWorker {
+    let no = ChannelWorker { declaration: 0, payload: 0 }
+    let declaration = closure_target(view module, closure)
+    if declaration == 0 || module.types[closure - 1].kind != ir.TypeKind.Closure { return no }
+    let target = module.declarations[declaration - 1]
+    if target.kind != ir.DeclKind.Function || target.signature == 0 { return no }
+    let sig = module.signatures[target.signature - 1]
+    if sig.parameters.count != 1 || sig.origin_bounds.count != 0 { return no }
+    let formal = module.parameters[sig.parameters.start]
+    if sig.receiver == ir.Receiver.Take {
+        if formal.ty != closure || formal.capability != ir.Capability.Owned { return no }
+    } else {
+        if sig.receiver != ir.Receiver.View && sig.receiver != ir.Receiver.Edit { return no }
+        let loan = module.types[formal.ty - 1]
+        if loan.element != closure { return no }
+        if sig.receiver == ir.Receiver.View && (loan.kind != ir.TypeKind.View || formal.capability != ir.Capability.View) { return no }
+        if sig.receiver == ir.Receiver.Edit && (loan.kind != ir.TypeKind.Edit || formal.capability != ir.Capability.Edit) { return no }
+    }
+    return ChannelWorker { declaration: declaration, payload: sig.result }
+}
+
+pub func endpoint_type_element(module: view ir.Module, id: u64, sender: bool): u64 {
+    if id == 0 || id > module.types.length { return 0 }
+    let opaque = module.types[id - 1]
+    if opaque.kind != ir.TypeKind.Struct || opaque.fields.count != 0 ||
+        opaque.copy != ir.CopyState.Affine || opaque.drop != ir.DropState.Trivial ||
+        opaque.element == 0 || opaque.element > module.types.length { return 0 }
+    var name: str = "$channel_receiver"
+    if sender { name = "$channel_sender" }
+    if !internal_name(view module, opaque.symbol, name) { return 0 }
+    return opaque.element
+}
+
+pub func endpoint_element(module: view ir.Module, reference: u64, sender: bool): u64 {
+    if reference == 0 || reference > module.types.length { return 0 }
+    let loan = module.types[reference - 1]
+    if loan.kind != ir.TypeKind.View { return 0 }
+    let pair = endpoint_type_element(view module, loan.element, sender)
+    if pair != 0 { return pair }
+    return scope_endpoint_type_element(view module, loan.element, sender)
+}
+
+pub struct ChannelWorker implements Copy {
+    declaration: u64
+    payload: u64
+}
+
+pub func channel_worker(module: view ir.Module, reference: u64, sender: bool): ChannelWorker {
+    let declaration = worker_target(view module, reference, 2)
+    if declaration == 0 { return ChannelWorker { declaration: 0, payload: 0 } }
+    let signature = module.signatures[module.declarations[declaration - 1].signature - 1]
+    let endpoint = module.parameters[signature.parameters.start + 1]
+    if endpoint.capability != ir.Capability.View || endpoint.ty == 0 || endpoint.ty > module.types.length {
+        return ChannelWorker { declaration: 0, payload: 0 }
+    }
+    let loan = module.types[endpoint.ty - 1]
+    if loan.kind != ir.TypeKind.View { return ChannelWorker { declaration: 0, payload: 0 } }
+    let payload = endpoint_type_element(view module, loan.element, sender)
+    return ChannelWorker { declaration: declaration, payload: payload }
+}
+
+func named_builtin(module: view ir.Module, id: u64, expected: str): bool {
+    if id == 0 || id > module.declarations.length { return false }
+    let declaration = module.declarations[id - 1]
+    if declaration.kind != ir.DeclKind.Builtin { return false }
+    return internal_name(view module, declaration.symbol, expected)
+}
+
+pub func pair_builtin(module: view ir.Module, id: u64): bool {
+    return named_builtin(view module, id, "$scoped_pair")
+}
+
+// I3 parallelFor: runs a named `func(edit T)` (or with the index and a shared value) on scoped worker threads over disjoint elements.
+pub func parallel_builtin(module: view ir.Module, id: u64): bool {
+    return named_builtin(view module, id, "$parallel_for") || rows_builtin(view module, id)
+}
+
+// parallelRows (spec 26.35): the same over rows of an `EditSlice<T>`, each a slice of its own.
+pub func rows_builtin(module: view ir.Module, id: u64): bool {
+    return named_builtin(view module, id, "$parallel_rows")
+}
+
+pub func channel_builtin(module: view ir.Module, id: u64): bool {
+    return named_builtin(view module, id, "$scoped_channel")
+}
+
+pub func channel_send(module: view ir.Module, id: u64): bool {
+    return named_builtin(view module, id, "$scoped_send")
+}
+
+// `tryReceive` (I3 select) has the receive's types, endpoints and admission rules; it only
+// returns none instead of waiting.
+pub func channel_receive(module: view ir.Module, id: u64): bool {
+    return named_builtin(view module, id, "$scoped_receive") || named_builtin(view module, id, "$scoped_try_receive")
+}
+
+pub func channel_try_receive(module: view ir.Module, id: u64): bool {
+    return named_builtin(view module, id, "$scoped_try_receive")
+}
+
+pub func run_scope(module: view ir.Module, id: u64): bool {
+    return named_builtin(view module, id, "$run_scope")
+}
+
+pub func spawn_task(module: view ir.Module, id: u64): bool {
+    return named_builtin(view module, id, "$spawn_task")
+}
+
+pub func join_task(module: view ir.Module, id: u64): bool {
+    return named_builtin(view module, id, "$join_task")
+}
+
+pub func scope_channel_builtin(module: view ir.Module, id: u64): bool {
+    return named_builtin(view module, id, "$scope_channel_new")
+}
+
+pub func scope_sender_builtin(module: view ir.Module, id: u64): bool {
+    return named_builtin(view module, id, "$scope_sender_new")
+}
+
+pub func scope_receiver_builtin(module: view ir.Module, id: u64): bool {
+    return named_builtin(view module, id, "$scope_receiver_new")
+}
+
+pub func scope_close_builtin(module: view ir.Module, id: u64): bool {
+    return named_builtin(view module, id, "$scope_channel_close")
+}
+
+pub func uses_tasks(module: view ir.Module): bool {
+    for i in 0..module.declarations.length {
+        if run_scope(view module, i + 1) || spawn_task(view module, i + 1) ||
+            join_task(view module, i + 1) || scope_channel_builtin(view module, i + 1) ||
+            scope_sender_builtin(view module, i + 1) || scope_receiver_builtin(view module, i + 1) ||
+            scope_close_builtin(view module, i + 1) { return true }
+    }
+    return false
+}
+
+pub func uses_channel(module: view ir.Module): bool {
+    for i in 0..module.declarations.length {
+        if channel_builtin(view module, i + 1) || channel_send(view module, i + 1) ||
+            channel_receive(view module, i + 1) { return true }
+    }
+    return false
+}
+
+func callee(module: view ir.Module, call: ir.Node): u64 {
+    if call.call_target == ir.CallTargetKind.Declaration { return call.a }
+    if call.call_target == ir.CallTargetKind.Place {
+        return closure_target(view module, module.places[call.a - 1].ty)
+    }
+    if call.call_target == ir.CallTargetKind.Value {
+        let value = module.nodes[call.a - 1]
+        if value.kind == ir.NodeKind.FunctionValue { return value.a }
+        return closure_target(view module, value.ty)
+    }
+    return 0
+}
+
+// C's square roots, which the backend turns into the processor's instruction: no foreign code runs, and the result
+// depends on the argument alone. The shape is the one llvm_native_v2 asks for.
+pub func square_root(module: view ir.Module, id: u64): bool {
+    let declaration = module.declarations[id - 1]
+    if declaration.kind != ir.DeclKind.Foreign || declaration.signature == 0 { return false }
+    let signature = module.signatures[declaration.signature - 1]
+    if signature.parameters.count != 1 || signature.result == 0 ||
+        module.parameters[signature.parameters.start].ty != signature.result { return false }
+    let result = module.types[signature.result - 1]
+    if result.kind != ir.TypeKind.Float { return false }
+    if result.bits == 64 { return symbol_name(view module, declaration.symbol, "sqrt") }
+    return symbol_name(view module, declaration.symbol, "sqrtf")
+}
+
+// C's functions of numbers: each gives a number for one or two of the same type and touches nothing that two threads
+// could share (`errno` is each thread's own).
+pub func plain_math(module: view ir.Module, id: u64): bool {
+    let declaration = module.declarations[id - 1]
+    if declaration.kind != ir.DeclKind.Foreign || declaration.signature == 0 || declaration.symbol == 0 { return false }
+    let signature = module.signatures[declaration.signature - 1]
+    let count = signature.parameters.count
+    if count == 0 || count > 2 || signature.result == 0 { return false }
+    for i in 0..count {
+        if module.parameters[signature.parameters.start + i].ty != signature.result { return false }
+    }
+    let result = module.types[signature.result - 1]
+    if result.kind != ir.TypeKind.Float { return false }
+    let one: List<str> = list["sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "exp2", "log", "log2", "log10", "cbrt", "floor", "ceil", "round", "trunc", "fabs"]
+    let two: List<str> = list["atan2", "pow", "fmod", "hypot", "fmin", "fmax"]
+    let name = module.names[module.symbols[declaration.symbol - 1].name - 1]
+    // `sinf` is the `sin` of an f32.
+    var length = name.count
+    if result.bits == 32 {
+        if length == 0 || module.bytes[name.start + length - 1] != 102 { return false }
+        length -= 1
+    }
+    let names = if count == 1 { view one } else { view two }
+    for word in names {
+        if word.byteLength != length { continue }
+        var same = true
+        for i in 0..length { if module.bytes[name.start + i] != word.byte(i) { same = false } }
+        if same { return true }
+    }
+    return false
+}
+// The function that a live game reads a `@tweak` constant through; it is changed between two ticks alone.
+func tweak_read(module: view ir.Module, id: u64): bool {
+    let declaration = module.declarations[id - 1]
+    if declaration.kind != ir.DeclKind.Foreign || declaration.signature == 0 || declaration.symbol == 0 { return false }
+    if module.signatures[declaration.signature - 1].parameters.count != 0 { return false }
+    let start: str = "kon_hot_read_"
+    let name = module.names[module.symbols[declaration.symbol - 1].name - 1]
+    if name.count <= start.byteLength { return false }
+    for i in 0..start.byteLength { if module.bytes[name.start + i] != start.byte(i) { return false } }
+    return true
+}
+
+// A raw pointer, or a struct with one, as `intoRawParts` gives. What the elements of a list are is asked where the list comes from.
+func pointer(module: view ir.Module, ty: u64): bool {
+    if ty == 0 { return false }
+    let info = module.types[ty - 1]
+    if info.kind == ir.TypeKind.RawPointer { return true }
+    for i in 0..info.fields.count {
+        let field = module.fields[info.fields.start + i].ty
+        if field != 0 && module.types[field - 1].kind == ir.TypeKind.RawPointer { return true }
+    }
+    return false
+}
+// A call that only a trusted file of the library may make on another thread.
+func outward(module: view ir.Module, called: u64): bool {
+    if called == 0 { return false }
+    let kind = module.declarations[called - 1].kind
+    return kind == ir.DeclKind.Foreign || kind == ir.DeclKind.Builtin && with_pointer(module, called)
+}
+
+// Kon's own calls that give a raw pointer or work on one: `data()` of a list, a store through `*p`.
+func with_pointer(module: view ir.Module, id: u64): bool {
+    let index = module.declarations[id - 1].signature
+    if index == 0 { return false }
+    let signature = module.signatures[index - 1]
+    if signature.result != 0 && module.types[signature.result - 1].kind == ir.TypeKind.RawPointer { return true }
+    for i in 0..signature.parameters.count {
+        let ty = module.parameters[signature.parameters.start + i].ty
+        if ty != 0 && module.types[ty - 1].kind == ir.TypeKind.RawPointer { return true }
+    }
+    return false
+}
+
+// An `unsafe` block that is there for C's functions of numbers: at least one, nothing else from outside and no raw memory.
+// What it calls of Kon's own is looked at like any other call, and a raw pointer by its type.
+func only_math(module: view ir.Module, block: u64): bool {
+    var roots: u64 = 0
+    let nodes = effects.subtree(view module, block)
+    for i in 0..nodes.length {
+        let node = module.nodes[nodes[i] - 1]
+        if node.kind == ir.NodeKind.RawStore || node.kind == ir.NodeKind.Dereference && !number_behind(view module, node) { return false }
+        if node.kind != ir.NodeKind.Call { continue }
+        let called = callee(view module, node)
+        if called == 0 { return false }
+        if module.declarations[called - 1].kind != ir.DeclKind.Foreign { continue }
+        if !plain_math(view module, called) { return false }
+        roots += 1
+    }
+    return roots > 0
+}
+
+// A number read through a `view` or an `edit`, as `"{n}"` does with `n: view u64`: a borrow like any other, no raw memory.
+func number_behind(module: view ir.Module, node: ir.Node): bool {
+    if node.a == 0 || node.a > module.nodes.length { return false }
+    let ty = module.nodes[node.a - 1].ty
+    if ty == 0 { return false }
+    let kind = module.types[ty - 1].kind
+    return kind == ir.TypeKind.View || kind == ir.TypeKind.Edit
+}
+
+// The library's own files whose raw memory is that of the lists and slices they are given, behind their own checks of every
+// place, and which keep nothing: what they do is as good on any thread as `add` is. By source: 0 not asked yet, 1 no, 2 yes.
+struct Trust { sources: List<u8> }
+func trust(module: view ir.Module): Trust { return Trust { sources: List<u8>.filled(module.sources.length + 1, 0) } }
+func trusted(module: view ir.Module, known: edit Trust, declaration: u64): bool {
+    let span = module.declarations[declaration - 1].span
+    if span == 0 { return false }
+    let source = module.spans[span - 1].source
+    if source >= known.sources.length { return false }
+    if known.sources[source] == 0 {
+        var good: u8 = 1
+        for file in ["std/map.kon", "std/sort.kon", "std/bytes.kon", "std/hash.kon"] {
+            if own_library.is_source(module, source, file) { good = 2 }
+        }
+        known.sources[source] = good
+    }
+    return known.sources[source] == 2
+}
+
+func check(module: view ir.Module, root: u64, summaries: view List<u64>, part: bool): Finding {
+    if root == 0 || root > module.declarations.length { return finding(Problem.Function, 0) }
+    var bodies: List<u64> = list[]
+    for i in 0..module.declarations.length { bodies.add(0) }
+    for i in 0..module.functions.length {
+        let body = module.functions[i]
+        bodies.set(body.declaration - 1, i + 1)
+    }
+
+    var sites: List<u64> = list[module.declarations[root - 1].span]
+    var pending: List<u64> = list[root]
+    var cursor: u64 = 0
+    var visited: List<bool> = list[]
+    var types: List<u64> = list[]
+    var known = trust(module)
+    for i in 0..module.declarations.length { visited.add(false) }
+    while cursor < pending.length {
+        let id = pending[cursor]
+        let site = sites[cursor]
+        cursor += 1
+        if visited[id - 1] { continue }
+        visited.set(id - 1, true)
+
+        let declaration = module.declarations[id - 1]
+        if declaration.kind == ir.DeclKind.Foreign {
+            if plain_math(view module, id) || tweak_read(view module, id) { continue }
+            return finding(Problem.Foreign, site)
+        }
+        if declaration.kind == ir.DeclKind.Builtin {
+            if channel_send(view module, id) || channel_receive(view module, id) || scope_close_builtin(view module, id) { continue }
+            // A worker may fork and join again: check_module admits the workers of every scopedJoin and parallelFor
+            // call in the module, these nested ones included, and the inner join ends before the outer worker returns.
+            if pair_builtin(view module, id) || parallel_builtin(view module, id) { continue }
+            if (summaries[id - 1] & (effects.unknown() | effects.io())) != 0 {
+                return finding(if with_pointer(view module, id) { Problem.Unsafe } else { Problem.Foreign }, site)
+            }
+            continue
+        }
+        if bodies[id - 1] == 0 {
+            // The module of a template has no body for a function that is not one, nor for the `join` that a bound of T
+            // gives. Each instance is in a module with all of them, and that is asked here as well.
+            // Nor has a part of a program for those left out: units_v2.kon asks what is known of them.
+            if (part || module.stage == ir.Stage.Templates) &&
+                (declaration.kind == ir.DeclKind.Function || declaration.kind == ir.DeclKind.Method) { continue }
+            return finding(Problem.Function, site)
+        }
+        let body = module.functions[bodies[id - 1] - 1]
+        let own = trusted(module, edit known, id)
+        for i in 0..body.locals.count {
+            let ty = module.locals[body.locals.start + i].ty
+            if !own || !pointer(module, ty) { types.add(ty) }
+        }
+        let nodes = effects.subtree(view module, body.body)
+        for i in 0..nodes.length {
+            let node = module.nodes[nodes[i] - 1]
+            let kind = node.kind
+            if !own && (kind == ir.NodeKind.Unsafe && !only_math(view module, nodes[i]) || kind == ir.NodeKind.RawStore ||
+                kind == ir.NodeKind.Dereference && !number_behind(view module, node)) {
+                return finding(Problem.Unsafe, node.span)
+            }
+            if own && kind == ir.NodeKind.Call && outward(module, callee(view module, node)) { continue }
+            if kind == ir.NodeKind.Call {
+                let called = callee(view module, node)
+                if called == 0 { return finding(Problem.Indirect, node.span) }
+                if node.call_target == ir.CallTargetKind.Place && global_place(view module, node.a) {
+                    return finding(Problem.Global, node.span)
+                }
+                sites.add(node.span)
+                pending.add(called)
+            }
+            if (kind == ir.NodeKind.Read || kind == ir.NodeKind.Assign || kind == ir.NodeKind.LoanIntent ||
+                kind == ir.NodeKind.TransferIntent) && global_place(view module, node.a) {
+                return finding(Problem.Global, node.span)
+            }
+            if node.ty != 0 && (!own || !pointer(module, node.ty)) { types.add(node.ty) }
+        }
+    }
+
+    var checked: List<bool> = list[]
+    for i in 0..module.types.length { checked.add(false) }
+    cursor = 0
+    while cursor < types.length {
+        let id = types[cursor]
+        cursor += 1
+        if id == 0 || checked[id - 1] { continue }
+        checked.set(id - 1, true)
+        let info = module.types[id - 1]
+        let scoped_ep = scope_endpoint_payload(view module, id)
+        if scoped_ep != 0 {
+            types.add(scoped_ep)
+            continue
+        }
+        if info.kind == ir.TypeKind.RawPointer || info.kind == ir.TypeKind.Foreign {
+            return finding(Problem.Unsafe, module.declarations[root - 1].span)
+        }
+        if info.destructor != 0 { return finding(Problem.Drop, module.declarations[info.destructor - 1].span) }
+        if info.kind == ir.TypeKind.List || info.kind == ir.TypeKind.Box || info.kind == ir.TypeKind.Array {
+            types.add(info.element)
+        }
+        for i in 0..info.fields.count { types.add(module.fields[info.fields.start + i].ty) }
+        for i in 0..info.variants.count {
+            let fields = module.variants[info.variants.start + i].fields
+            for j in 0..fields.count { types.add(module.fields[fields.start + j].ty) }
+        }
+    }
+    return finding(Problem.None, 0)
+}
+
+// What a module's functions do that code on another thread may not, each taken alone. By declaration.
+pub struct Alone {
+    // Whether the body itself does such a thing: what `check` looks for, without what it calls.
+    unfit: List<bool>
+    // Whether it calls a closure, which is not told by a declaration's name.
+    indirect: List<bool>
+    calls: List<List<u64>>
+    // The closures it makes, and the functions it hands to other threads.
+    makes: List<List<u64>>
+    hands: List<List<u64>>
+}
+// By type: whether `check` would refuse a function that uses it.
+func unfit_types(module: view ir.Module): List<bool> {
+    var out: List<bool> = list[]
+    var users: List<List<u64>> = list[]
+    for i in 0..module.types.length {
+        out.add(false)
+        users.add(list[])
+    }
+    var waiting: List<u64> = list[]
+    for i in 0..module.types.length {
+        let info = module.types[i]
+        let payload = scope_endpoint_payload(view module, i + 1)
+        if payload != 0 {
+            users[payload - 1].add(i + 1)
+            continue
+        }
+        if info.kind == ir.TypeKind.RawPointer || info.kind == ir.TypeKind.Foreign || info.destructor != 0 {
+            out.set(i, true)
+            waiting.add(i + 1)
+        }
+        if (info.kind == ir.TypeKind.List || info.kind == ir.TypeKind.Box || info.kind == ir.TypeKind.Array) && info.element != 0 { users[info.element - 1].add(i + 1) }
+        for k in 0..info.fields.count {
+            let ty = module.fields[info.fields.start + k].ty
+            if ty != 0 { users[ty - 1].add(i + 1) }
+        }
+        for k in 0..info.variants.count {
+            let fields = module.variants[info.variants.start + k].fields
+            for j in 0..fields.count {
+                let ty = module.fields[fields.start + j].ty
+                if ty != 0 { users[ty - 1].add(i + 1) }
+            }
+        }
+    }
+    while waiting.length > 0 {
+        let id = (waiting.pop()).unwrap()
+        for user in users[id - 1] {
+            if out[user - 1] { continue }
+            out.set(user - 1, true)
+            waiting.add(user)
+        }
+    }
+    return take out
+}
+// The function a call hands to another thread, for each of its operands that is one.
+func handed(module: view ir.Module, node: ir.Node, out: edit List<u64>) {
+    let first = node.operands.start
+    var count = node.operands.count
+    if parallel_builtin(view module, node.a) {
+        var at: u64 = 2
+        if rows_builtin(view module, node.a) { at = 3 }
+        if at < count {
+            let body = module.nodes[module.node_inputs[first + at] - 1]
+            if body.kind == ir.NodeKind.FunctionValue { out.add(body.a) }
+        }
+        return
+    }
+    if pair_builtin(view module, node.a) {
+        for j in 0..count { out.add(pair_target(view module, module.nodes[module.node_inputs[first + j] - 1].ty)) }
+        return
+    }
+    if channel_builtin(view module, node.a) {
+        for j in 1..count { out.add(channel_worker(view module, module.nodes[module.node_inputs[first + j] - 1].ty, j == 1).declaration) }
+        return
+    }
+    if spawn_task(view module, node.a) { for j in 0..count { out.add(task_worker(view module, module.nodes[module.node_inputs[first + j] - 1].ty).declaration) } }
+}
+pub func alone(module: view ir.Module, summaries: view List<u64>): Alone {
+    var out = Alone { unfit: list[], indirect: list[], calls: list[], makes: list[], hands: list[] }
+    for i in 0..module.declarations.length {
+        out.unfit.add(false)
+        out.indirect.add(false)
+        out.calls.add(list[])
+        out.makes.add(list[])
+        out.hands.add(list[])
+    }
+    let types = unfit_types(module)
+    // The few builtins that hand something over, and what a call of each other one means.
+    var hands: List<bool> = list[]
+    var free: List<bool> = list[]
+    for i in 0..module.declarations.length {
+        var gives = false
+        var fine = true
+        let kind = module.declarations[i].kind
+        if kind == ir.DeclKind.Foreign { fine = plain_math(module, i + 1) || tweak_read(module, i + 1) }
+        if kind == ir.DeclKind.Builtin {
+            gives = parallel_builtin(module, i + 1) || pair_builtin(module, i + 1) || channel_builtin(module, i + 1) || spawn_task(module, i + 1)
+            fine = gives && !channel_builtin(module, i + 1) && !spawn_task(module, i + 1) || channel_send(module, i + 1) || channel_receive(module, i + 1) || scope_close_builtin(module, i + 1) ||
+                (summaries[i] & (effects.unknown() | effects.io())) == 0
+        }
+        hands.add(gives)
+        free.add(fine)
+    }
+    var known = trust(module)
+    for f in 0..module.functions.length {
+        let body = module.functions[f]
+        let d = body.declaration - 1
+        let own = trusted(module, edit known, d + 1)
+        for i in 0..body.locals.count {
+            let ty = module.locals[body.locals.start + i].ty
+            if ty != 0 && types[ty - 1] && (!own || !pointer(module, ty)) { out.unfit.set(d, true) }
+        }
+        let nodes = effects.subtree(view module, body.body)
+        for i in 0..nodes.length {
+            let node = module.nodes[nodes[i] - 1]
+            let kind = node.kind
+            if node.ty != 0 && types[node.ty - 1] && (!own || !pointer(module, node.ty)) { out.unfit.set(d, true) }
+            if !own && (kind == ir.NodeKind.Unsafe && !only_math(view module, nodes[i]) || kind == ir.NodeKind.RawStore || kind == ir.NodeKind.Dereference && !number_behind(view module, node)) {
+                out.unfit.set(d, true)
+            }
+            if (kind == ir.NodeKind.Read || kind == ir.NodeKind.Assign || kind == ir.NodeKind.LoanIntent || kind == ir.NodeKind.TransferIntent) &&
+                global_place(view module, node.a) { out.unfit.set(d, true) }
+            if kind == ir.NodeKind.Closure && node.a != 0 && node.a <= module.functions.length { out.makes[d].add(module.functions[node.a - 1].declaration) }
+            if kind != ir.NodeKind.Call { continue }
+            let called = callee(view module, node)
+            if own && outward(module, called) { continue }
+            if called == 0 || node.call_target == ir.CallTargetKind.Place && global_place(view module, node.a) {
+                out.unfit.set(d, true)
+                continue
+            }
+            if node.call_target != ir.CallTargetKind.Declaration { out.indirect.set(d, true) }
+            else if hands[called - 1] { handed(module, node, edit out.hands[d]) }
+            let kind_called = module.declarations[called - 1].kind
+            if kind_called == ir.DeclKind.Foreign || kind_called == ir.DeclKind.Builtin {
+                if !free[called - 1] { out.unfit.set(d, true) }
+            } else { out.calls[d].add(called) }
+        }
+    }
+    return take out
+}
+
+func captures_can_run(module: view ir.Module, reference: u64): bool {
+    let input = module.types[reference - 1]
+    let environment = module.types[input.element - 1]
+    for i in 0..environment.fields.count {
+        let field = module.fields[environment.fields.start + i]
+        let shape = module.types[field.ty - 1]
+        var ty = field.ty
+        if shape.kind == ir.TypeKind.Edit && input.kind != ir.TypeKind.Edit { return false }
+        if shape.kind == ir.TypeKind.View || shape.kind == ir.TypeKind.Edit { ty = shape.element }
+        // A slice stays the caller's: both workers are done before the call comes back, and no other slice reaches what
+        // an `EditSlice` can change, the other half of a `splitAt` included.
+        let kind = module.types[ty - 1].kind
+        if kind == ir.TypeKind.EditSlice || kind == ir.TypeKind.ViewSlice { ty = module.types[ty - 1].element }
+        if !can_send(view module, ty, 0) { return false }
+    }
+    return true
+}
+
+pub func uses_pair(module: view ir.Module): bool {
+    for i in 0..module.declarations.length {
+        if pair_builtin(view module, i + 1) || parallel_builtin(view module, i + 1) { return true }
+    }
+    return false
+}
+
+func payload_variant(module: view ir.Module, variant: ir.Variant, ty: u64): bool {
+    return variant.fields.count == 1 && variant.fields.start < module.fields.length &&
+        module.fields[variant.fields.start].ty == ty
+}
+
+func operation_result(module: view ir.Module, result: u64, payload: u64, sending: bool): bool {
+    if result == 0 || result > module.types.length { return false }
+    let sum = module.types[result - 1]
+    if sum.kind != ir.TypeKind.Enum || sum.variants.count != 2 ||
+        sum.variants.start > module.variants.length ||
+        module.variants.length - sum.variants.start < 2 { return false }
+    let first = module.variants[sum.variants.start]
+    let second = module.variants[sum.variants.start + 1]
+    if first.ordinal != 0 || second.ordinal != 1 { return false }
+    if sending {
+        return internal_name(view module, sum.symbol, "Result") &&
+            payload_variant(view module, first, 1) && payload_variant(view module, second, payload)
+    }
+    return internal_name(view module, sum.symbol, "Option") &&
+        payload_variant(view module, first, payload) && second.fields.count == 0
+}
+
+func send_marker(module: view ir.Module): u64 {
+    for i in 0..module.declarations.length {
+        let declaration = module.declarations[i]
+        if declaration.kind == ir.DeclKind.Interface &&
+            internal_name(view module, declaration.symbol, "Send") { return i + 1 }
+    }
+    return 0
+}
+
+func check_channel_operation(module: view ir.Module, node: ir.Node, sending: bool, marker: u64): bool {
+    var count: u64 = 1
+    if sending { count = 2 }
+    if node.operands.count != count { return false }
+    let endpoint = module.nodes[module.node_inputs[node.operands.start] - 1]
+    let payload = endpoint_element(view module, endpoint.ty, sending)
+    if payload == 0 || !can_send(view module, payload, marker) { return false }
+    let signature_id = module.declarations[node.a - 1].signature
+    if signature_id == 0 { return false }
+    let signature = module.signatures[signature_id - 1]
+    if signature.receiver != ir.Receiver.None || signature.origin_bounds.count != 0 ||
+        signature.result != node.ty || signature.parameters.count != count { return false }
+    let formal = module.parameters[signature.parameters.start]
+    if formal.ty != endpoint.ty || formal.capability != ir.Capability.View { return false }
+    if sending {
+        let input = module.nodes[module.node_inputs[node.operands.start + 1] - 1]
+        let message = module.parameters[signature.parameters.start + 1]
+        if input.ty != payload || message.ty != payload || message.capability != ir.Capability.Owned { return false }
+    }
+    return operation_result(view module, node.ty, payload, sending)
+}
+
+func option_payload(module: view ir.Module, id: u64): u64 {
+    if id == 0 || id > module.types.length { return 0 }
+    let sum = module.types[id - 1]
+    if sum.kind != ir.TypeKind.Enum || sum.variants.count != 2 ||
+        sum.variants.start >= module.variants.length || module.variants.length - sum.variants.start < 2 ||
+        !internal_name(view module, sum.symbol, "Option") { return 0 }
+    let first = module.variants[sum.variants.start]
+    let second = module.variants[sum.variants.start + 1]
+    if first.ordinal != 0 || second.ordinal != 1 || first.fields.count != 1 ||
+        first.fields.start >= module.fields.length || second.fields.count != 0 { return 0 }
+    return module.fields[first.fields.start].ty
+}
+
+func scope_origin(module: view ir.Module, declaration: u64): bool {
+    for i in 0..module.imported_summaries.length {
+        let imported=module.imported_summaries[i]
+        if imported.declaration!=declaration { continue }
+        if imported.knowledge!=ir.Knowledge.Known || imported.origins.count!=1 ||
+            imported.origins.start>=module.origin_summaries.length { return false }
+        let summary=module.origin_summaries[imported.origins.start]
+        if summary.declaration!=declaration || summary.knowledge!=ir.Knowledge.Known ||
+            summary.capability!=ir.Capability.Owned || summary.output.count!=0 ||
+            summary.roots.count!=1 || summary.roots.start>=module.origin_roots.length { return false }
+        let root=module.origin_roots[summary.roots.start]
+        return root.kind==ir.OriginRootKind.Parameter && root.parameter_index==0 &&
+            root.projection.count==0
+    }
+    return false
+}
+
+func holds_scoped_kind(module:view ir.Module,id:u64,include_endpoints:bool,depth:u64):bool {
+    if id==0 || id>module.types.length { return false }
+    if depth>=64 { return true }
+    if scope_type(view module,id) || task_payload(view module,id)!=0 || scope_channel_payload(view module,id)!=0 { return true }
+    if scope_endpoint_payload(view module,id)!=0 { return include_endpoints }
+    let ty=module.types[id-1]
+    if ty.kind==ir.TypeKind.RawPointer || ty.kind==ir.TypeKind.Function { return false }
+    if ty.element!=0 && holds_scoped_kind(view module,ty.element,include_endpoints,depth+1) { return true }
+    for i in 0..ty.fields.count {
+        if holds_scoped_kind(view module,module.fields[ty.fields.start+i].ty,include_endpoints,depth+1) { return true }
+    }
+    for i in 0..ty.variants.count {
+        let fields=module.variants[ty.variants.start+i].fields
+        for j in 0..fields.count {
+            if holds_scoped_kind(view module,module.fields[fields.start+j].ty,include_endpoints,depth+1) { return true }
+        }
+    }
+    return false
+}
+
+func holds_scoped_task(module:view ir.Module,id:u64,depth:u64):bool {
+    return holds_scoped_kind(view module,id,false,depth)
+}
+
+func borrowed_place(module:view ir.Module, place:ir.Place):bool {
+    let root=module.locals[place.root-1]
+    let root_kind=module.types[root.ty-1].kind
+    if root.role==ir.LocalRole.Static || root_kind==ir.TypeKind.View || root_kind==ir.TypeKind.Edit { return true }
+    for i in 0..place.projections.count {
+        let step=module.projections[place.projections.start+i]
+        if step.ty==0 || step.ty>module.types.length { return true }
+        let kind=module.types[step.ty-1].kind
+        if step.kind==ir.ProjectionKind.Dereference || kind==ir.TypeKind.View || kind==ir.TypeKind.Edit {
+            return true
+        }
+    }
+    return false
+}
+
+func check_task_escape(module:view ir.Module,node:ir.Node):bool {
+    if node.kind==ir.NodeKind.Closure && holds_scoped_kind(view module,node.ty,false,0) { return false }
+    if node.kind==ir.NodeKind.Assign {
+        let place=module.places[node.a-1]
+        if holds_scoped_kind(view module,place.ty,true,0) && borrowed_place(view module,place) { return false }
+    }
+    if node.ty!=0 {
+        let kind=module.types[node.ty-1].kind
+        if (kind==ir.TypeKind.List || kind==ir.TypeKind.AllocList || kind==ir.TypeKind.Box ||
+            kind==ir.TypeKind.Map || kind==ir.TypeKind.Set || kind==ir.TypeKind.Shared) &&
+            holds_scoped_kind(view module,node.ty,true,0) { return false }
+    }
+    if node.kind==ir.NodeKind.Call && node.call_target==ir.CallTargetKind.Declaration {
+        let declaration=module.declarations[node.a-1]
+        if declaration.kind==ir.DeclKind.Builtin && declaration.signature!=0 {
+            let signature=module.signatures[declaration.signature-1]
+            for i in 0..signature.parameters.count {
+                let parameter=module.parameters[signature.parameters.start+i]
+                if parameter.capability==ir.Capability.Edit && holds_scoped_kind(view module,parameter.ty,true,0) {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+func check_task_operation(module: view ir.Module, node: ir.Node, marker: u64, summaries: view List<u64>, part: bool): Finding {
+    let starting = spawn_task(view module, node.a)
+    let running = run_scope(view module, node.a)
+    var count: u64 = 1
+    if starting { count = 2 }
+    let decl = module.declarations[node.a - 1]
+    if node.operands.count != count || decl.signature == 0 { return finding(Problem.Function, node.span) }
+    let sig = module.signatures[decl.signature - 1]
+    if sig.parameters.count != count || sig.result != node.ty || sig.receiver != ir.Receiver.None ||
+        sig.origin_bounds.count != 0 { return finding(Problem.Function, node.span) }
+    let input = module.nodes[module.node_inputs[node.operands.start] - 1]
+    let formal = module.parameters[sig.parameters.start]
+    if input.ty != formal.ty { return finding(Problem.Function, input.span) }
+    if running {
+        let body = scope_body(view module, input.ty)
+        if body == 0 || node.ty != 2 { return finding(Problem.Function, input.span) }
+        var capability = ir.Capability.View
+        if module.types[input.ty - 1].kind == ir.TypeKind.Edit { capability = ir.Capability.Edit }
+        if formal.capability != capability { return finding(Problem.Capture, input.span) }
+        return finding(Problem.None, 0)
+    }
+    let result = option_payload(view module, node.ty)
+    if starting {
+        if !scope_reference(view module, input.ty) || formal.capability != ir.Capability.View ||
+            !scope_origin(view module,node.a) {
+            return finding(Problem.Capture, input.span)
+        }
+        let worker = module.nodes[module.node_inputs[node.operands.start + 1] - 1]
+        let worker_param = module.parameters[sig.parameters.start + 1]
+        let entry = task_worker(view module, worker.ty)
+        if entry.declaration == 0 || worker_param.ty != worker.ty || worker_param.capability != ir.Capability.Owned ||
+            task_payload(view module, result) != entry.payload { return finding(Problem.Function, worker.span) }
+        let environment = module.types[worker.ty - 1]
+        for i in 0..environment.fields.count {
+            let field = module.fields[environment.fields.start + i]
+            let ep_payload = scope_endpoint_payload(view module, field.ty)
+            if ep_payload != 0 {
+                if !can_send(view module, ep_payload, marker) { return finding(Problem.Capture, worker.span) }
+                continue
+            }
+            if !can_send(view module, field.ty, marker) { return finding(Problem.Capture, worker.span) }
+        }
+        if !can_send(view module,entry.payload,marker) { return finding(Problem.Capture, worker.span) }
+        let verification = check(view module,entry.declaration,view summaries,part)
+        if verification.problem != Problem.None { return finding(verification.problem,worker.span) }
+    } else {
+        let payload = task_payload(view module,input.ty)
+        if payload == 0 || payload != result || formal.capability != ir.Capability.Owned ||
+            !can_send(view module,payload,marker) { return finding(Problem.Function,input.span) }
+    }
+    return finding(Problem.None,0)
+}
+
+func view_target(module: view ir.Module, id: u64): u64 {
+    if id == 0 || id > module.types.length { return 0 }
+    let ty = module.types[id - 1]
+    if ty.kind != ir.TypeKind.View { return 0 }
+    return ty.element
+}
+
+func check_scope_channel_op(module: view ir.Module, node: ir.Node, marker: u64): Finding {
+    let creating = scope_channel_builtin(view module, node.a)
+    let closing = scope_close_builtin(view module, node.a)
+    var count: u64 = 2
+    if closing { count = 1 }
+    let decl = module.declarations[node.a - 1]
+    if node.operands.count != count || decl.signature == 0 { return finding(Problem.Function, node.span) }
+    let sig = module.signatures[decl.signature - 1]
+    if sig.parameters.count != count || sig.result != node.ty || sig.receiver != ir.Receiver.None ||
+        sig.origin_bounds.count != 0 { return finding(Problem.Function, node.span) }
+    let first = module.nodes[module.node_inputs[node.operands.start] - 1]
+    let first_param = module.parameters[sig.parameters.start]
+    if first.ty != first_param.ty { return finding(Problem.Function, first.span) }
+    if closing {
+        if node.ty != 2 || first_param.capability != ir.Capability.View { return finding(Problem.Function, first.span) }
+        let inner = view_target(view module, first.ty)
+        if inner == 0 { return finding(Problem.Function, first.span) }
+        if scope_channel_payload(view module, inner) == 0 &&
+            scope_endpoint_type_element(view module, inner, true) == 0 {
+            return finding(Problem.Function, first.span)
+        }
+        return finding(Problem.None, 0)
+    }
+    if !scope_reference(view module, first.ty) || first_param.capability != ir.Capability.View ||
+        !scope_origin(view module, node.a) {
+        return finding(Problem.Capture, first.span)
+    }
+    let second = module.nodes[module.node_inputs[node.operands.start + 1] - 1]
+    let second_param = module.parameters[sig.parameters.start + 1]
+    if second.ty != second_param.ty { return finding(Problem.Function, second.span) }
+    if creating {
+        if second.ty != 10 || second_param.capability != ir.Capability.Owned {
+            return finding(Problem.Function, second.span)
+        }
+        let inner = option_payload(view module, node.ty)
+        let payload = scope_channel_payload(view module, inner)
+        if payload == 0 { return finding(Problem.Function, node.span) }
+        if !can_send(view module, payload, marker) { return finding(Problem.Capture, node.span) }
+        return finding(Problem.None, 0)
+    }
+    if second_param.capability != ir.Capability.View { return finding(Problem.Function, second.span) }
+    let channel_ty = view_target(view module, second.ty)
+    let channel_payload = scope_channel_payload(view module, channel_ty)
+    if channel_payload == 0 { return finding(Problem.Function, second.span) }
+    let want_sender = scope_sender_builtin(view module, node.a)
+    if scope_endpoint_type_element(view module, node.ty, want_sender) != channel_payload {
+        return finding(Problem.Function, node.span)
+    }
+    if !can_send(view module, channel_payload, marker) { return finding(Problem.Capture, node.span) }
+    return finding(Problem.None, 0)
+}
+
+pub func check_module(module: view ir.Module): Finding { return check_part(module, false) }
+// check_module; `part` when functions of the program are left out of the module.
+pub func check_part(module: view ir.Module, part: bool): Finding {
+    let tasks=uses_tasks(view module)
+    if !tasks && !uses_pair(view module) && !uses_channel(view module) { return finding(Problem.None, 0) }
+    let summaries = effects.infer(view module)
+    let marker = send_marker(view module)
+    for i in 0..module.nodes.length {
+        let node = module.nodes[i]
+        if tasks && !check_task_escape(view module,node) { return finding(Problem.Capture,node.span) }
+        if node.ty != 0 {
+            let ty = module.types[node.ty - 1]
+            if internal_name(view module, ty.symbol, "$channel_sender") ||
+                internal_name(view module, ty.symbol, "$channel_receiver") ||
+                internal_name(view module, ty.symbol, "$task_scope") {
+                // Only the runtime can supply an endpoint, by borrowed pointer
+                // to a callback parameter. There is no owned endpoint value.
+                return finding(Problem.Capture, node.span)
+            }
+            if (node.kind == ir.NodeKind.Cast || node.kind == ir.NodeKind.Dereference ||
+                node.kind == ir.NodeKind.Literal) &&
+                (endpoint_element(view module, node.ty, true) != 0 ||
+                 endpoint_element(view module, node.ty, false) != 0 ||
+                 scope_reference(view module, node.ty) || task_payload(view module, node.ty) != 0 ||
+                 scope_channel_payload(view module, node.ty) != 0 ||
+                 scope_endpoint_payload(view module, node.ty) != 0) {
+                return finding(Problem.Capture, node.span)
+            }
+            if node.kind == ir.NodeKind.Construct &&
+                (task_payload(view module, node.ty) != 0 ||
+                 scope_channel_payload(view module, node.ty) != 0 ||
+                 scope_endpoint_payload(view module, node.ty) != 0) {
+                return finding(Problem.Capture, node.span)
+            }
+        }
+        if node.kind != ir.NodeKind.Call || node.call_target != ir.CallTargetKind.Declaration { continue }
+        if run_scope(view module,node.a) || spawn_task(view module,node.a) || join_task(view module,node.a) {
+            let verification=check_task_operation(view module,node,marker,view summaries,part)
+            if verification.problem!=Problem.None { return verification }
+            continue
+        }
+        if scope_channel_builtin(view module, node.a) || scope_sender_builtin(view module, node.a) ||
+            scope_receiver_builtin(view module, node.a) || scope_close_builtin(view module, node.a) {
+            let verification = check_scope_channel_op(view module, node, marker)
+            if verification.problem != Problem.None { return verification }
+            continue
+        }
+        let sending = channel_send(view module, node.a)
+        if sending || channel_receive(view module, node.a) {
+            if !check_channel_operation(view module, node, sending, marker) { return finding(Problem.Function, node.span) }
+            continue
+        }
+        if (endpoint_element(view module, node.ty, true) != 0 ||
+             endpoint_element(view module, node.ty, false) != 0 || scope_reference(view module,node.ty) ||
+             task_payload(view module,node.ty)!=0 || scope_channel_payload(view module,node.ty)!=0 ||
+             scope_endpoint_payload(view module,node.ty)!=0) &&
+            module.declarations[node.a - 1].kind == ir.DeclKind.Foreign {
+            return finding(Problem.Capture, node.span)
+        }
+        if parallel_builtin(view module, node.a) {
+            // The body must be a named function, so its effects are known; it runs on other threads with
+            // `edit` access to disjoint elements, so the element type must be Send.
+            // parallelRows has the size of a row after its slice, and its body always takes the row's number.
+            let rows = rows_builtin(view module, node.a)
+            var extra: u64 = 0
+            if rows { extra = 1 }
+            if node.operands.count != 3 + extra && node.operands.count != 4 + extra { return finding(Problem.Function, node.span) }
+            let items = module.nodes[module.node_inputs[node.operands.start] - 1]
+            let body = module.nodes[module.node_inputs[node.operands.start + 2 + extra] - 1]
+            if body.kind != ir.NodeKind.FunctionValue { return finding(Problem.Indirect, node.span) }
+            let loan = module.types[items.ty - 1]
+            if rows && loan.kind != ir.TypeKind.EditSlice || !rows && loan.kind != ir.TypeKind.Edit { return finding(Problem.Capture, node.span) }
+            var element = loan.element
+            if !rows { element = module.types[loan.element - 1].element }
+            if !can_send(view module, element, marker) { return finding(Problem.NotSend, node.span) }
+            // The body takes the element, then its index if it wants it, then the shared value if there is one.
+            let called = module.declarations[body.a - 1].signature
+            if called == 0 { return finding(Problem.Function, body.span) }
+            let formals = module.signatures[called - 1].parameters
+            let plain = node.operands.count - 2 - extra
+            if rows && (formals.count != plain + 1 || module.parameters[formals.start].ty != items.ty) { return finding(Problem.Function, body.span) }
+            if formals.count != plain && formals.count != plain + 1 ||
+                module.types[module.parameters[formals.start].ty - 1].element != element ||
+                formals.count == plain + 1 && module.parameters[formals.start + 1].ty != 10 { return finding(Problem.Function, body.span) }
+            if node.operands.count == 4 + extra {
+                // Every worker reads `shared` at once, as scopedJoin's workers read what they capture by `view`.
+                let shared = module.nodes[module.node_inputs[node.operands.start + 3 + extra] - 1]
+                let held = module.types[shared.ty - 1]
+                if held.kind != ir.TypeKind.View { return finding(Problem.Capture, shared.span) }
+                if !can_share(view module, held.element, marker) { return finding(Problem.NotSend, shared.span) }
+                if module.parameters[formals.start + formals.count - 1].ty != shared.ty { return finding(Problem.Function, body.span) }
+            }
+            let verification = check(view module, body.a, view summaries, part)
+            if verification.problem != Problem.None { return verification }
+            continue
+        }
+        let channel = channel_builtin(view module, node.a)
+        if !channel && !pair_builtin(view module, node.a) { continue }
+        var count: u64 = 2
+        if channel { count = 3 }
+        if node.operands.count != count || node.ty != 2 ||
+            module.declarations[node.a - 1].signature == 0 { return finding(Problem.Function, node.span) }
+        let signature = module.signatures[module.declarations[node.a - 1].signature - 1]
+        if signature.receiver != ir.Receiver.None || signature.result != 2 ||
+            signature.parameters.count != count || signature.origin_bounds.count != 0 {
+            return finding(Problem.Function, node.span)
+        }
+        var first: u64 = 0
+        var payload: u64 = 0
+        if channel {
+            first = 1
+            let capacity = module.nodes[module.node_inputs[node.operands.start] - 1]
+            let parameter = module.parameters[signature.parameters.start]
+            if capacity.ty != 10 || parameter.ty != 10 || parameter.capability != ir.Capability.Owned {
+                return finding(Problem.Function, node.span)
+            }
+        }
+        for j in first..count {
+            let operand = module.nodes[module.node_inputs[node.operands.start + j] - 1]
+            var root: u64 = 0
+            if channel {
+                let worker = channel_worker(view module, operand.ty, j == first)
+                root = worker.declaration
+                if worker.payload == 0 || j != first && worker.payload != payload {
+                    return finding(Problem.Function, operand.span)
+                }
+                if j == first {
+                    payload = worker.payload
+                    if !can_send(view module, payload, marker) { return finding(Problem.Capture, operand.span) }
+                }
+            } else {
+                root = pair_target(view module, operand.ty)
+            }
+            if root == 0 { return finding(Problem.Function, operand.span) }
+            let parameter = module.parameters[signature.parameters.start + j]
+            var capability = ir.Capability.View
+            if module.types[operand.ty - 1].kind == ir.TypeKind.Edit { capability = ir.Capability.Edit }
+            if parameter.ty != operand.ty || parameter.capability != capability { return finding(Problem.Function, operand.span) }
+            if !captures_can_run(view module, operand.ty) { return finding(Problem.Capture, operand.span) }
+            let result = check(view module, root, view summaries, part)
+            if result.problem != Problem.None { return finding(result.problem, operand.span) }
+        }
+    }
+    return finding(Problem.None, 0)
+}

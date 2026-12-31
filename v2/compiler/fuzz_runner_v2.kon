@@ -1,0 +1,613 @@
+// H5: Deterministic property fuzz runner (`kon test --fuzz-runs=N --fuzz-seed=S <file.kon>`).
+// Discovers `@fuzz` / `fuzz func` targets taking ViewSlice<u8> or scalar arguments (i64/u64/i32/u32/bool),
+// generates a native compiled fuzz+shrink harness with boundary integers, bit flips, byte insert/delete,
+// and splicing, executes N runs with seed S, minimizes any failing input, and reports seed, bytes, and exit code.
+import "cli_host_v2.kon" as host
+import "../lib/process.kon" as process
+import "../lib/sys.kon" as sys
+import "../lib/text.kon" as text
+import "overflow_words_v2.kon" as overflow_words
+
+struct FuzzTarget {
+    name: String
+    kind: u64 // 1 = ViewSlice<u8>, 2 = scalar tuple
+    paramTypes: List<String>
+    // Whether it gives a `bool`, which says whether what it checks holds.
+    answers: bool
+}
+
+func sameStr(a: view str, b: str): bool {
+    if a.byteLength != b.byteLength { return false }
+    for i in 0..b.byteLength {
+        if a.byte(i) != b.byte(i) { return false }
+    }
+    return true
+}
+
+// Whether `word` stands at byte `at`. Byte by byte: `at + word.byteLength` may be inside a character of the source.
+func wordAt(source: view str, at: u64, word: str): bool {
+    if at + word.byteLength > source.byteLength { return false }
+    for i in 0..word.byteLength { if source.byte(at + i) != word.byte(i) { return false } }
+    return true
+}
+
+func isIdChar(b: u8): bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+func trimSpaces(s: view str): String {
+    var a: u64 = 0
+    while a < s.byteLength && (s.byte(a) == 32 || s.byte(a) == 9 || s.byte(a) == 13 || s.byte(a) == 10) { a += 1 }
+    var b = s.byteLength
+    while b > a && (s.byte(b - 1) == 32 || s.byte(b - 1) == 9 || s.byte(b - 1) == 13 || s.byte(b - 1) == 10) { b -= 1 }
+    return String(s.sliceBytes(a, b))
+}
+
+/// Scans source for `@fuzz` or `fuzz func` declarations and returns the transformed source (replacing `fuzz func` with `pub func`).
+func extractTargets(source: view str, targets: edit List<FuzzTarget>): String {
+    var out = String("")
+    var i: u64 = 0
+    var pendingFuzz = false
+    while i < source.byteLength {
+        // Detect `@fuzz` line
+        if wordAt(source, i, "@fuzz") {
+            let after = i + 5
+            if after == source.byteLength || !isIdChar(source.byte(after)) {
+                pendingFuzz = true
+                i = after
+                continue
+            }
+        }
+        // Detect `fuzz func ` keyword form and normalize it to `pub func ` in the compiled harness.
+        if wordAt(source, i, "fuzz func ") {
+            let prevOk = i == 0 || !isIdChar(source.byte(i - 1))
+            if prevOk {
+                pendingFuzz = true
+                out.append("pub ")
+                i += 5
+                continue
+            }
+        }
+        // If `pendingFuzz` and we see `func <name>(<params>)`, record the target!
+        if pendingFuzz && wordAt(source, i, "func ") {
+            let prevOk = i == 0 || !isIdChar(source.byte(i - 1))
+            if prevOk {
+                pendingFuzz = false
+                var p = i + 5
+                while p < source.byteLength && source.byte(p) == 32 { p += 1 }
+                let nStart = p
+                while p < source.byteLength && isIdChar(source.byte(p)) { p += 1 }
+                let nEnd = p
+                while p < source.byteLength && source.byte(p) != 40 { p += 1 }
+                if p < source.byteLength && nEnd > nStart {
+                    let pStart = p + 1
+                    var depth: u64 = 1
+                    p += 1
+                    while p < source.byteLength && depth > 0 {
+                        if source.byte(p) == 40 { depth += 1 }
+                        else if source.byte(p) == 41 { depth -= 1 }
+                        p += 1
+                    }
+                    let pEnd = p - 1
+                    var result = p
+                    while result < source.byteLength && (source.byte(result) == 32 || source.byte(result) == 58) { result += 1 }
+                    let answers = wordAt(source, result, "bool")
+                    let nameStr = String(source.sliceBytes(nStart, nEnd))
+                    let paramsRaw = source.sliceBytes(pStart, pEnd)
+                    // Parse comma-separated `arg: Type`
+                    var pTypes: List<String> = list[]
+                    var cur: u64 = 0
+                    var brDepth: u64 = 0
+                    var segStart: u64 = 0
+                    while cur <= paramsRaw.byteLength {
+                        var isSep = false
+                        if cur == paramsRaw.byteLength {
+                            isSep = true
+                        } else {
+                            let ch = paramsRaw.byte(cur)
+                            if ch == 60 { brDepth += 1 }
+                            else if ch == 62 && brDepth > 0 { brDepth -= 1 }
+                            else if ch == 44 && brDepth == 0 { isSep = true }
+                        }
+                        if isSep && cur > segStart {
+                            let seg = paramsRaw.sliceBytes(segStart, cur)
+                            var colon = seg.byteLength
+                            for c in 0..seg.byteLength {
+                                if seg.byte(c) == 58 {
+                                    colon = c
+                                    break
+                                }
+                            }
+                            if colon < seg.byteLength {
+                                pTypes.add(trimSpaces(seg.sliceBytes(colon + 1, seg.byteLength)))
+                            }
+                            segStart = cur + 1
+                        }
+                        cur += 1
+                    }
+                    var kind: u64 = 2
+                    if pTypes.length == 1 {
+                        let t0: view str = pTypes[0].sliceBytes(0, pTypes[0].byteLength)
+                        if sameStr(t0, "ViewSlice<u8>") {
+                            kind = 1
+                        }
+                    }
+                    targets.add(FuzzTarget { name: take nameStr, kind: kind, paramTypes: take pTypes, answers: answers })
+                }
+            }
+        }
+        // Rename any existing `func main(` in the target file to `func __kon_orig_main(` so the harness owns `main()`.
+        if wordAt(source, i, "func main(") {
+            let prevOk = i == 0 || !isIdChar(source.byte(i - 1))
+            if prevOk {
+                out.append("func __kon_orig_main(")
+                i += 10
+                continue
+            }
+        }
+        // A whole character: a slice does not begin or end inside one.
+        var end = i + 1
+        while end < source.byteLength && (source.byte(end) & 192) == 128 { end += 1 }
+        out.append(source.sliceBytes(i, end))
+        i = end
+    }
+    return take out
+}
+
+func appendU64(out: edit String, v: u64) {
+    let s = host.format_u64(v)
+    out.append(s.sliceBytes(0, s.byteLength))
+}
+
+// The expression that makes a value of the type `ty` up, or "" for a type the runner knows no values of.
+func made_up(ty: view str): str {
+    if sameStr(ty, "bool") { return "(__fuzz_rng(edit rng) % 2) == 1" }
+    if sameStr(ty, "i64") { return "__fuzz_boundary_i64(__fuzz_rng(edit rng))" }
+    if sameStr(ty, "u64") { return "__fuzz_boundary_i64(__fuzz_rng(edit rng)) as u64" }
+    if sameStr(ty, "i32") { return "(__fuzz_boundary_i64(__fuzz_rng(edit rng)) % 100000) as i32" }
+    if sameStr(ty, "u32") { return "(__fuzz_rng(edit rng) % 100000) as u32" }
+    if sameStr(ty, "i8") { return "__fuzz_near(__fuzz_boundary_i64(__fuzz_rng(edit rng)), -128, 127) as i8" }
+    if sameStr(ty, "i16") { return "__fuzz_near(__fuzz_boundary_i64(__fuzz_rng(edit rng)), -32768, 32767) as i16" }
+    if sameStr(ty, "u8") { return "((__fuzz_boundary_i64(__fuzz_rng(edit rng)) as u64) & 255) as u8" }
+    if sameStr(ty, "u16") { return "((__fuzz_boundary_i64(__fuzz_rng(edit rng)) as u64) & 65535) as u16" }
+    if sameStr(ty, "f64") { return "(__fuzz_boundary_i64(__fuzz_rng(edit rng)) as f64) / 4.0" }
+    if sameStr(ty, "f32") { return "((__fuzz_boundary_i64(__fuzz_rng(edit rng)) as f64) / 4.0) as f32" }
+    return ""
+}
+// Whether a failing value of the type is made smaller by halves.
+func whole(ty: view str): bool {
+    return !sameStr(ty, "bool") && !sameStr(ty, "f32") && !sameStr(ty, "f64")
+}
+// False after saying which function the runner cannot call, and why.
+func known(targets: view List<FuzzTarget>): bool {
+    for t in targets {
+        if !t.answers {
+            let line = "K2-FUZZ: `{t.name}` gives no `bool`; a fuzz function gives `true` while what it checks holds\n"
+            let _ = host.error_text(line.sliceBytes(0, line.byteLength))
+            return false
+        }
+        if t.kind == 1 { continue }
+        for ty in t.paramTypes {
+            if made_up(ty.sliceBytes(0, ty.byteLength)).byteLength != 0 { continue }
+            let line = "K2-FUZZ: `{t.name}` takes a `{ty}`, and the fuzzer has no values of that type; it makes numbers, `bool`, and one `ViewSlice<u8>`\n"
+            let _ = host.error_text(line.sliceBytes(0, line.byteLength))
+            return false
+        }
+    }
+    return true
+}
+
+func appendHarness(out: edit String, targets: view List<FuzzTarget>, runs: u64, seed: u64, telling: bool) {
+    out.append("\n// --- Auto-generated H5 Property Fuzz & Shrink Harness ---\n")
+    out.append("func __fuzz_rng(state: edit u64): u64 {{\n")
+    out.append("    var x = state\n")
+    out.append("    if x == 0 {{ x = 88172645463325252 }}\n")
+    out.append("    x = x ^ (x << 13)\n")
+    out.append("    x = x ^ (x >> 7)\n")
+    out.append("    x = x ^ (x << 17)\n")
+    out.append("    state = x\n")
+    out.append("    return x\n")
+    out.append("}}\n")
+    out.append("func __fuzz_boundary_i64(r: u64): i64 {{\n")
+    out.append("    let m = r % 12\n")
+    out.append("    if m == 0 {{ return 0 }}\n")
+    out.append("    if m == 1 {{ return 1 }}\n")
+    out.append("    if m == 2 {{ return -1 }}\n")
+    out.append("    if m == 3 {{ return 127 }}\n")
+    out.append("    if m == 4 {{ return -128 }}\n")
+    out.append("    if m == 5 {{ return 255 }}\n")
+    out.append("    if m == 6 {{ return 65535 }}\n")
+    out.append("    if m == 7 {{ return -32768 }}\n")
+    out.append("    if m == 8 {{ return 2147483647 }}\n")
+    out.append("    if m == 9 {{ return -2147483648 }}\n")
+    out.append("    return ((r % 2001) as i64) - 1000\n")
+    out.append("}}\n")
+    out.append("func __fuzz_near(v: i64, low: i64, high: i64): i64 {{\n")
+    out.append("    if v < low {{ return low }}\n")
+    out.append("    if v > high {{ return high }}\n")
+    out.append("    return v\n")
+    out.append("}}\n")
+    out.append("func __fuzz_mutate_bytes(seed: edit u64, corpus: view List<List<u8>>, iter: u64): List<u8> {{\n")
+    out.append("    var data: List<u8> = list[]\n")
+    out.append("    let mode = __fuzz_rng(edit seed) % 5\n")
+    out.append("    if corpus.length > 0 && mode != 0 {{\n")
+    out.append("        let pick = __fuzz_rng(edit seed) % corpus.length\n")
+    out.append("        let base = view corpus[pick]\n")
+    out.append("        for i in 0..base.length {{ data.add(base[i]) }}\n")
+    out.append("        if mode == 1 && data.length > 0 {{\n")
+    out.append("            let idx = __fuzz_rng(edit seed) % data.length\n")
+    out.append("            let bit = ((1 as u64) << (__fuzz_rng(edit seed) % 8)) as u8\n")
+    out.append("            data[idx] = data[idx] ^ bit\n")
+    out.append("        }} else if mode == 2 && data.length < 64 {{\n")
+    out.append("            data.add((__fuzz_rng(edit seed) % 256) as u8)\n")
+    out.append("        }} else if mode == 3 && data.length > 0 {{\n")
+    out.append("            let idx = __fuzz_rng(edit seed) % data.length\n")
+    out.append("            let dropped = data.remove(idx)\n")
+    out.append("        }} else if corpus.length > 1 {{\n")
+    out.append("            let p2 = __fuzz_rng(edit seed) % corpus.length\n")
+    out.append("            let other = view corpus[p2]\n")
+    out.append("            let half = other.length / 2\n")
+    out.append("            for j in half..other.length {{\n")
+    out.append("                if data.length < 64 {{ data.add(other[j]) }}\n")
+    out.append("            }}\n")
+    out.append("        }}\n")
+    out.append("        return take data\n")
+    out.append("    }}\n")
+    out.append("    let len = __fuzz_rng(edit seed) % 24\n")
+    out.append("    for k in 0..len {{\n")
+    out.append("        if iter % 3 == 0 {{\n")
+    out.append("            data.add(((65 as u64) + (__fuzz_rng(edit seed) % 26)) as u8)\n")
+    out.append("        }} else {{\n")
+    out.append("            data.add((__fuzz_rng(edit seed) % 256) as u8)\n")
+    out.append("        }}\n")
+    out.append("    }}\n")
+    out.append("    return take data\n")
+    out.append("}}\n")
+    out.append("func __fuzz_print_hex(bytes: view List<u8>) {{\n")
+    out.append("    var hex = String(\"\")\n")
+    out.append("    let digits = String(\"0123456789abcdef\")\n")
+    out.append("    for i in 0..bytes.length {{\n")
+    out.append("        let b = bytes[i] as u64\n")
+    out.append("        let hi = b / 16\n")
+    out.append("        let lo = b % 16\n")
+    out.append("        let h1: view str = digits.sliceBytes(hi, hi + 1)\n")
+    out.append("        let h2: view str = digits.sliceBytes(lo, lo + 1)\n")
+    out.append("        hex.append(h1)\n")
+    out.append("        hex.append(h2)\n")
+    out.append("    }}\n")
+    out.append("    print(\"FUZZ_MINIMIZED_LEN={{bytes.length}} HEX={{hex}}\")\n")
+    out.append("}}\n")
+
+    // Emit one runner per fuzz target.
+    for ti in 0..targets.length {
+        let t = view targets[ti]
+        let tName: view str = t.name.sliceBytes(0, t.name.byteLength)
+        out.append("func __run_fuzz_")
+        appendU64(edit out, ti)
+        out.append("(): i32 {{\n")
+        out.append("    var rng: u64 = ")
+        appendU64(edit out, seed + ti * 131 + 1)
+        out.append("\n")
+        if t.kind == 1 {
+            out.append("    var corpus: List<List<u8>> = list[]\n")
+            out.append("    corpus.add(list[])\n")
+            out.append("    corpus.add(list[0 as u8])\n")
+            out.append("    corpus.add(list[66 as u8, 85 as u8, 71 as u8, 33 as u8])\n")
+            out.append("    for iter in 0..(")
+            appendU64(edit out, runs)
+            out.append(" as u64) {{\n")
+            out.append("        var input = __fuzz_mutate_bytes(edit rng, view corpus, iter)\n")
+            if telling {
+                out.append("        print(\"FUZZ_STOP target={tName} seed={seed} run={{iter}}\")\n")
+                out.append("        __fuzz_print_hex(view input)\n")
+            }
+            out.append("        if !")
+            out.append(tName)
+            out.append("(input.slice(0, input.length)) {{\n")
+            out.append("            var shrunk = true\n")
+            out.append("            while shrunk && input.length > 0 {{\n")
+            out.append("                shrunk = false\n")
+            out.append("                var idx: u64 = 0\n")
+            out.append("                while idx < input.length {{\n")
+            out.append("                    var cand: List<u8> = list[]\n")
+            out.append("                    for j in 0..input.length {{\n")
+            out.append("                        if j != idx {{ cand.add(input[j]) }}\n")
+            out.append("                    }}\n")
+            out.append("                    if !")
+            out.append(tName)
+            out.append("(cand.slice(0, cand.length)) {{\n")
+            out.append("                        input = take cand\n")
+            out.append("                        shrunk = true\n")
+            out.append("                        break\n")
+            out.append("                    }}\n")
+            out.append("                    idx += 1\n")
+            out.append("                }}\n")
+            out.append("            }}\n")
+            out.append("            print(\"FUZZ_FAIL target=")
+            out.append(tName)
+            out.append(" seed=")
+            appendU64(edit out, seed)
+            out.append(" run={{iter}}\")\n")
+            out.append("            __fuzz_print_hex(view input)\n")
+            out.append("            return 1\n")
+            out.append("        }}\n")
+            out.append("        if corpus.length < 32 && iter % 7 == 0 {{ corpus.add(take input) }}\n")
+            out.append("    }}\n")
+            out.append("    print(\"FUZZ_PASS target=")
+            out.append(tName)
+            out.append(" runs=")
+            appendU64(edit out, runs)
+            out.append(" seed=")
+            appendU64(edit out, seed)
+            out.append("\")\n")
+            out.append("    return 0\n")
+        } else {
+            out.append("    for iter in 0..(")
+            appendU64(edit out, runs)
+            out.append(" as u64) {{\n")
+            for p in 0..t.paramTypes.length {
+                let pty: view str = t.paramTypes[p].sliceBytes(0, t.paramTypes[p].byteLength)
+                out.append("        var a")
+                appendU64(edit out, p)
+                out.append(": ")
+                out.append(pty)
+                out.append(" = ")
+                let made = made_up(pty)
+                out.append(made)
+                out.append("\n")
+            }
+            if telling {
+                out.append("        print(\"FUZZ_STOP target={tName} seed={seed} run={{iter}}\")\n")
+                for p in 0..t.paramTypes.length { out.append("        print(\"  arg{p}={{a{p}}}\")\n") }
+            }
+            out.append("        if !")
+            out.append(tName)
+            out.append("(")
+            for p in 0..t.paramTypes.length {
+                if p > 0 { out.append(", ") }
+                out.append("a")
+                appendU64(edit out, p)
+            }
+            out.append(") {{\n")
+            for p in 0..t.paramTypes.length {
+                let pty: view str = t.paramTypes[p].sliceBytes(0, t.paramTypes[p].byteLength)
+                if whole(pty) {
+                    out.append("            for s in 0..(24 as u64) {{\n")
+                    out.append("                let half = a")
+                    appendU64(edit out, p)
+                    out.append(" / 2\n")
+                    out.append("                if half == a")
+                    appendU64(edit out, p)
+                    out.append(" {{ break }}\n")
+                    out.append("                let saved = a")
+                    appendU64(edit out, p)
+                    out.append("\n")
+                    out.append("                a")
+                    appendU64(edit out, p)
+                    out.append(" = half\n")
+                    out.append("                if ")
+                    out.append(tName)
+                    out.append("(")
+                    for q in 0..t.paramTypes.length {
+                        if q > 0 { out.append(", ") }
+                        out.append("a")
+                        appendU64(edit out, q)
+                    }
+                    out.append(") {{\n                    a")
+                    appendU64(edit out, p)
+                    out.append(" = saved\n                    break\n                }}\n")
+                    out.append("            }}\n")
+                }
+            }
+            out.append("            print(\"FUZZ_FAIL target=")
+            out.append(tName)
+            out.append(" seed=")
+            appendU64(edit out, seed)
+            out.append(" run={{iter}}\")\n")
+            for p in 0..t.paramTypes.length {
+                out.append("            print(\"  arg")
+                appendU64(edit out, p)
+                out.append("={{a")
+                appendU64(edit out, p)
+                out.append("}}\")\n")
+            }
+            out.append("            return 1\n")
+            out.append("        }}\n")
+            out.append("    }}\n")
+            out.append("    print(\"FUZZ_PASS target=")
+            out.append(tName)
+            out.append(" runs=")
+            appendU64(edit out, runs)
+            out.append(" seed=")
+            appendU64(edit out, seed)
+            out.append("\")\n")
+            out.append("    return 0\n")
+        }
+        out.append("}}\n")
+    }
+
+    out.append("func main(): i32 {{\n")
+    for ti in 0..targets.length {
+        out.append("    let r")
+        appendU64(edit out, ti)
+        out.append(" = __run_fuzz_")
+        appendU64(edit out, ti)
+        out.append("()\n")
+        out.append("    if r")
+        appendU64(edit out, ti)
+        out.append(" != 0 {{ return r")
+        appendU64(edit out, ti)
+        out.append(" }}\n")
+    }
+    out.append("    return 0\n")
+    out.append("}}\n")
+}
+
+func parseU64(s: view str): Option<u64> {
+    if s.byteLength == 0 { return none }
+    var v: u64 = 0
+    for i in 0..s.byteLength {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return none }
+        v = v * 10 + ((b - 48) as u64)
+    }
+    return some(v)
+}
+
+/// Whether the file named in the arguments holds a target.
+pub func has_target(): bool {
+    var at: u64 = 2
+    while true {
+        let asked = host.argument(at)
+        if asked.isErr() { return false }
+        let word = (take asked).unwrap()
+        if word.isNone() { return false }
+        let path = (take word).unwrap()
+        at += 1
+        if path.byteLength < 5 || !sameStr(path.sliceBytes(path.byteLength - 4, path.byteLength), ".kon") { continue }
+        let loaded = host.read_bytes_view(path.sliceBytes(0, path.byteLength))
+        if loaded.isErr() { return false }
+        let text = String.fromBytes((take loaded).unwrap())
+        if text.isNone() { return false }
+        let source = (take text).unwrap()
+        var targets: List<FuzzTarget> = list[]
+        let harness = extractTargets(source.sliceBytes(0, source.byteLength), edit targets)
+        return targets.length > 0
+    }
+    return false
+}
+
+func usage(): i32 {
+    let _ = host.error_text("usage: kon test [--fuzz-runs=N] [--fuzz-seed=S] [--[no-]check-overflow] <file.kon>\n")
+    return 2
+}
+/// Entry point for `kon test --fuzz-runs=N --fuzz-seed=S <file.kon>`.
+pub func run(): i32 {
+    var runs: u64 = 256
+    var seed: u64 = 1
+    var sourcePath = String("")
+    var idx: u64 = 2
+    while true {
+        let argRes = host.argument(idx)
+        if argRes.isErr() { return 2 }
+        let opt = (take argRes).unwrap()
+        if opt.isNone() { break }
+        let arg = (take opt).unwrap()
+        let av: view str = arg.sliceBytes(0, arg.byteLength)
+        if av.byteLength > 12 && sameStr(av.sliceBytes(0, 12), "--fuzz-runs=") {
+            let p = parseU64(av.sliceBytes(12, av.byteLength))
+            if p.isNone() { return usage() }
+            runs = (take p).unwrap()
+        } else if av.byteLength > 12 && sameStr(av.sliceBytes(0, 12), "--fuzz-seed=") {
+            let p = parseU64(av.sliceBytes(12, av.byteLength))
+            if p.isNone() { return usage() }
+            seed = (take p).unwrap()
+        } else if sameStr(av, "--seed") || sameStr(av, "--runs") || sameStr(av, "--fuzz-seed") || sameStr(av, "--fuzz-runs") {
+            // `kon fuzz --seed N --runs N`: the value is the next argument.
+            let valueRes = host.argument(idx + 1)
+            if valueRes.isErr() { return 2 }
+            let value = (take valueRes).unwrap()
+            if value.isNone() { return usage() }
+            let number = (take value).unwrap()
+            let p = parseU64(number.sliceBytes(0, number.byteLength))
+            if p.isNone() { return usage() }
+            if sameStr(av, "--seed") || sameStr(av, "--fuzz-seed") { seed = (take p).unwrap() }
+            else { runs = (take p).unwrap() }
+            idx += 1
+        } else if sameStr(av, "--fuzz") || overflow_words.word(av) != 0 {
+            // default runs=256, seed=1
+        } else if sourcePath.byteLength == 0 {
+            sourcePath = take arg
+        } else {
+            return usage()
+        }
+        idx += 1
+    }
+    if sourcePath.byteLength == 0 {
+        return usage()
+    }
+    let sv: view str = sourcePath.sliceBytes(0, sourcePath.byteLength)
+    let loaded = host.read_bytes_view(sv)
+    if loaded.isErr() {
+        let _ = host.error_text("K2-FUZZ: cannot read target file\n")
+        return 2
+    }
+    let bytes = (take loaded).unwrap()
+    let dec = String.fromBytes(take bytes)
+    if dec.isNone() {
+        let _ = host.error_text("K2-FUZZ: the target file is not UTF-8 text\n")
+        return 2
+    }
+    let srcText = (take dec).unwrap()
+
+    var targets: List<FuzzTarget> = list[]
+    var harness = extractTargets(srcText.sliceBytes(0, srcText.byteLength), edit targets)
+    if targets.length == 0 {
+        let _ = host.error_text("K2-FUZZ: no `@fuzz` or `fuzz func` target found\n")
+        return 2
+    }
+    if !known(view targets) { return 2 }
+    let bare = harness.clone()
+    appendHarness(edit harness, view targets, runs, seed, false)
+
+    var harnessPath = String(sv)
+    harnessPath.append(".fuzz_harness.kon")
+    let built_as = "{sv}.fuzz_harness.exe"
+    let exePath = host.startable(built_as.sliceBytes(0, built_as.byteLength))
+    let hv: view str = harnessPath.sliceBytes(0, harnessPath.byteLength)
+    let ev: view str = exePath.sliceBytes(0, exePath.byteLength)
+
+    let exeRes = host.executable()
+    if exeRes.isErr() { return 6 }
+    let konExe = (take exeRes).unwrap()
+    let buildRc = built(konExe, view harness, hv, ev)
+    if buildRc != 0 { return buildRc }
+
+    let emptyArgs: List<String> = list[]
+    let runPr = host.run_process(ev, take emptyArgs)
+    var runRc: i32 = -1
+    if runPr.isOk() {
+        runRc = (take runPr).unwrap().code
+    }
+    let _ = host.remove_file_view(ev)
+    if runRc != 0 && runRc != 1 && runPr.isOk() {
+        // The function stopped the program itself, so nobody said with what. The same inputs once more, each told before it is tried.
+        var telling = bare.clone()
+        appendHarness(edit telling, view targets, runs, seed, true)
+        if built(konExe, view telling, hv, ev) == 0 {
+            let done = process.runKept(list[String(ev)])
+            let said = done.outputText()
+            var from_: u64 = 0
+            var last = said.byteLength
+            while some(next) = text.findFrom(said, "FUZZ_STOP ", from_) {
+                last = next
+                from_ = next + 1
+            }
+            if last < said.byteLength {
+                var end = said.byteLength
+                if some(stop) = text.findFrom(said, "trap:", last) { end = stop }
+                let part = String(said.sliceBytes(last, end))
+                let _ = host.print_text(part.sliceBytes(0, part.byteLength))
+            }
+            let _ = host.remove_file_view(ev)
+        }
+    }
+    return runRc
+}
+// Builds the program of `source`, which is put into `file` for it; 0 when it was made.
+func built(kon: view String, source: view String, file: view str, program: view str): i32 {
+    let data = text.toBytes(source)
+    if host.write_bytes_view(file, view data).isErr() {
+        let _ = host.error_text("K2-FUZZ: cannot write fuzz harness\n")
+        return 6
+    }
+    var words: List<String> = list[String("build"), String(file), String("-o"), String(program)]
+    if sys.isWindows() { words.add(String("--fast-dev")) }
+    overflow_words.hand_on(edit words)
+    var code: i32 = -1
+    let ran = host.run_process(kon.sliceBytes(0, kon.byteLength), take words)
+    if ran.isOk() { code = (take ran).unwrap().code }
+    let _ = host.remove_file_view(file)
+    if code != 0 { let _ = host.remove_file_view(program) }
+    return code
+}

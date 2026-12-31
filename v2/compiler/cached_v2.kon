@@ -1,0 +1,361 @@
+// X1.14 `@cached(n)` (spec 26.114, docs/v3/language/CACHED.md): a pure function that remembers its last n results.
+//
+// The checker, the proofs and the effects see the function as written. Only the backend knows better: the body gets the
+// name `@fN.plain`, and `@fN` becomes a function that looks for the arguments among those of the last n calls that ran the
+// body, and runs the body when they are not there. A build that leaves this out gives the same answers.
+//
+// Two calls are the same when every bit of their arguments is: a key is one word for each number in the arguments, never
+// the bytes between them. So 0.0 and -0.0 are two calls, and a NaN is found again only by the same NaN. The body runs
+// before anything is stored, so a call that traps leaves nothing, and a function that calls itself finds the store whole.
+//
+// Each thread has a store of its own (`@fN.store`): no lock, nothing shared, no allocation. In words of 64 bits:
+//     results held, the oldest one's place, `buckets` chain heads, then n entries of
+//     next in the chain (low half) and bucket (high half), the key, the result.
+// Places count from 1, and 0 ends a chain. A new result goes to the front of its chain, so the oldest result, which is the
+// one to go, is always the last of its chain.
+import "../ir/model_v2.kon" as ir
+import "type_layout_v2.kon" as layouts
+
+// The most words a key has, and the most bytes a store takes in each thread.
+pub const KeyWords: u64 = 64
+pub const StoreBytes: u64 = 65536
+
+pub struct Shape implements Copy {
+    // Results kept, words of a key and of a result, words of an entry, chains, words of the store.
+    kept: u64
+    key: u64
+    result: u64
+    entry: u64
+    buckets: u64
+    words: u64
+}
+
+func bare(m: view ir.Module, ty: u64): u64 {
+    if ty == 0 || ty > m.types.length { return 0 }
+    let t = m.types[ty - 1]
+    // A `view str` may show a String, which can change; a `str` cannot.
+    if t.kind == ir.TypeKind.View { return if m.types[t.element - 1].kind == ir.TypeKind.StaticText { 0 } else { t.element } }
+    return ty
+}
+
+func most(): u64 { return 1000000 }
+
+// The words that say which value of this type it is, or `most()` when that cannot be said in few words, or when the
+// value holds something that lives elsewhere. `gone` fields are read by nothing, so they say nothing.
+func words_of(m: view ir.Module, table: view layouts.Table, ty: u64, depth: u64): u64 {
+    if ty == 0 || ty > m.types.length || depth > 32 { return most() }
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Unit { return 0 }
+    if t.kind == ir.TypeKind.Bool { return 1 }
+    if t.kind == ir.TypeKind.Integer || t.kind == ir.TypeKind.Float { return if t.bits <= 64 { 1 } else { most() } }
+    // A `str` is a text of the program itself: it is never written and never goes, so its place says what it says.
+    if t.kind == ir.TypeKind.StaticText { return 2 }
+    if t.kind == ir.TypeKind.Array {
+        let one = words_of(m, table, t.element, depth + 1)
+        let whole = layouts.cached(m, table, ty, 0)
+        let item = layouts.cached(m, table, t.element, 0)
+        if one >= most() || !whole.valid || !item.valid { return most() }
+        if one == 0 || item.size == 0 { return 0 }
+        let all = whole.size / item.size * one
+        return if all > most() { most() } else { all }
+    }
+    if t.destructor != 0 || t.drop != ir.DropState.Trivial || t.copy != ir.CopyState.Copy { return most() }
+    if t.kind == ir.TypeKind.Struct {
+        if layouts.has_rule(view table.overrides, ty) { return most() }
+        return fields_of(m, table, t.fields, depth)
+    }
+    if t.kind == ir.TypeKind.Enum {
+        var largest: u64 = 0
+        for v in 0..t.variants.count {
+            let one = fields_of(m, table, m.variants[t.variants.start + v].fields, depth)
+            if one > largest { largest = one }
+        }
+        return if largest >= most() { most() } else { largest + 1 }
+    }
+    return most()
+}
+func fields_of(m: view ir.Module, table: view layouts.Table, fields: ir.Range, depth: u64): u64 {
+    var sum: u64 = 0
+    for i in 0..fields.count {
+        if layouts.is_gone(table, fields.start + i) { continue }
+        sum += words_of(m, table, m.fields[fields.start + i].ty, depth + 1)
+        if sum >= most() { return most() }
+    }
+    return sum
+}
+
+func up(n: u64): u64 { return (n + 7) / 8 }
+
+// What the store of a function looks like; `kept` is 0 when it can have none.
+pub func shape(m: view ir.Module, table: view layouts.Table, signature: ir.Signature, kept: u64): Shape {
+    var s = Shape { kept: 0, key: 0, result: 0, entry: 0, buckets: 1, words: 0 }
+    if kept == 0 { return s }
+    for i in 0..signature.parameters.count {
+        s.key += words_of(m, table, bare(m, m.parameters[signature.parameters.start + i].ty), 0)
+        if s.key > KeyWords { return s }
+    }
+    let result = layouts.cached(m, table, signature.result, 0)
+    if words_of(m, table, signature.result, 0) >= most() || !result.valid || result.size == 0 { return s }
+    s.result = up(result.size)
+    s.entry = 1 + s.key + s.result
+    while s.buckets < kept && s.buckets < 65536 { s.buckets = s.buckets * 2 }
+    if s.buckets <= 4 { s.buckets = 1 }
+    if kept > StoreBytes { return s }
+    s.words = 2 + s.buckets + kept * s.entry
+    if s.words * 8 > StoreBytes { return s }
+    s.kept = kept
+    return s
+}
+
+// Why a function cannot have `@cached(kept)`, or nothing. Its arguments are measured as they are written.
+pub func refused(m: view ir.Module, overrides: List<layouts.Override>, signature: ir.Signature, kept: u64): String {
+    let none_: List<u64> = list[]
+    let table = layouts.prepare(m, take overrides, view none_, view none_)
+    if kept == 0 { return String("cached: `@cached(n)` keeps the last n results; n is at least 1") }
+    for i in 0..signature.parameters.count {
+        let ty = m.parameters[signature.parameters.start + i].ty
+        let words = words_of(m, view table, bare(m, ty), 0)
+        if words >= most() {
+            return String("cached: the arguments are numbers, `bool`, `str`, and arrays, tuples, structs and enums of those that are `Copy`, or a `view` of one; two calls are compared by them, bit for bit")
+        }
+    }
+    let result = layouts.cached(m, view table, signature.result, 0)
+    if m.types[signature.result - 1].kind == ir.TypeKind.Unit { return String("cached: the function returns nothing to remember") }
+    if words_of(m, view table, signature.result, 0) >= most() || !result.valid || result.size == 0 {
+        return String("cached: the result is a number, a `bool`, a `str`, or an array, tuple, struct or enum of those that is `Copy`; an owned value would have one owner more")
+    }
+    var key: u64 = 0
+    for i in 0..signature.parameters.count { key += words_of(m, view table, bare(m, m.parameters[signature.parameters.start + i].ty), 0) }
+    if key > KeyWords { return "cached: the arguments hold {key} numbers; at most {KeyWords} can be compared at each call" }
+    if shape(m, view table, signature, kept).kept == 0 {
+        let entry = 1 + key + up(result.size)
+        return "cached: {kept} results of {entry * 8} bytes are too many; every thread has a store of its own, of at most {StoreBytes} bytes for one function"
+    }
+    return String("")
+}
+
+// Adds a text made on the spot.
+func say(out: edit String, text: String) { out.append(text.sliceBytes(0, text.byteLength)) }
+struct Writer {
+    out: String
+    next: u64
+}
+func fresh(w: edit Writer): u64 {
+    w.next += 1
+    return w.next
+}
+// Writes the number in `value`, of the type `ty`, as the word `word` of the key.
+func keep_number(w: edit Writer, m: view ir.Module, ty: u64, value: String, word: u64) {
+    let t = m.types[ty - 1]
+    var bits = t.bits as u64
+    if t.kind == ir.TypeKind.Bool { bits = 1 }
+    var held = take value
+    if t.kind == ir.TypeKind.Float {
+        let as_bits = fresh(edit w)
+        let kind = if bits == 32 { "float" } else { "double" }
+        say(edit w.out, "  %c{as_bits} = bitcast {kind} {held} to i{bits}\n")
+        held = "%c{as_bits}"
+    }
+    if bits < 64 {
+        let wide = fresh(edit w)
+        say(edit w.out, "  %c{wide} = zext i{bits} {held} to i64\n")
+        held = "%c{wide}"
+    }
+    keep_word(edit w, take held, word)
+}
+func keep_word(w: edit Writer, value: String, word: u64) {
+    let at = fresh(edit w)
+    say(edit w.out, "  %c{at} = getelementptr i64, ptr %key, i64 {word}\n  store i64 {value}, ptr %c{at}\n")
+}
+func number_type(m: view ir.Module, ty: u64): str {
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Bool { return "i1" }
+    if t.kind == ir.TypeKind.Float { return if t.bits == 32 { "float" } else { "double" } }
+    if t.bits == 8 { return "i8" }
+    if t.bits == 16 { return "i16" }
+    return if t.bits == 32 { "i32" } else { "i64" }
+}
+func load(w: edit Writer, kind: str, base: view String, offset: u64): u64 {
+    let at = fresh(edit w)
+    let value = fresh(edit w)
+    say(edit w.out, "  %c{at} = getelementptr i8, ptr {base}, i64 {offset}\n  %c{value} = load {kind}, ptr %c{at}\n")
+    return value
+}
+// Writes the words of the value of type `ty` that lies `offset` bytes after `base`, from the word `word` on.
+func keep_value(w: edit Writer, m: view ir.Module, table: view layouts.Table, ty: u64, base: view String, offset: u64, word: u64) {
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Unit { return }
+    if t.kind == ir.TypeKind.StaticText {
+        let start = load(edit w, "ptr", base, offset)
+        let place = fresh(edit w)
+        say(edit w.out, "  %c{place} = ptrtoint ptr %c{start} to i64\n")
+        keep_word(edit w, "%c{place}", word)
+        let length = load(edit w, "i64", base, offset + 8)
+        keep_word(edit w, "%c{length}", word + 1)
+        return
+    }
+    if t.kind == ir.TypeKind.Array {
+        let one = words_of(m, table, t.element, 0)
+        let item = layouts.cached(m, table, t.element, 0)
+        if one == 0 { return }
+        for i in 0..layouts.cached(m, table, ty, 0).size / item.size {
+            keep_value(edit w, m, table, t.element, base, offset + i * item.size, word + i * one)
+        }
+        return
+    }
+    if t.kind == ir.TypeKind.Struct {
+        keep_fields(edit w, m, table, t.fields, base, offset, word)
+        return
+    }
+    if t.kind == ir.TypeKind.Enum {
+        // The case, then what that case holds. The key starts as zeros, so what other cases would hold says nothing.
+        let tag = load(edit w, "i64", base, offset)
+        keep_word(edit w, "%c{tag}", word)
+        if words_of(m, table, ty, 0) == 1 { return }
+        let id = fresh(edit w)
+        say(edit w.out, "  switch i64 %c{tag}, label %case{id}.end [")
+        for v in 0..t.variants.count {
+            let variant = m.variants[t.variants.start + v]
+            if fields_of(m, table, variant.fields, 0) != 0 { say(edit w.out, " i64 {variant.ordinal}, label %case{id}.{v}") }
+        }
+        w.out.append(" ]\n")
+        for v in 0..t.variants.count {
+            let variant = m.variants[t.variants.start + v]
+            if fields_of(m, table, variant.fields, 0) == 0 { continue }
+            say(edit w.out, "case{id}.{v}:\n")
+            keep_fields(edit w, m, table, variant.fields, base, offset + 8, word + 1)
+            say(edit w.out, "  br label %case{id}.end\n")
+        }
+        say(edit w.out, "case{id}.end:\n")
+        return
+    }
+    let kind = number_type(m, ty)
+    let value = load(edit w, kind, base, offset)
+    keep_number(edit w, m, ty, "%c{value}", word)
+}
+func keep_fields(w: edit Writer, m: view ir.Module, table: view layouts.Table, fields: ir.Range, base: view String, offset: u64, word: u64) {
+    var at = word
+    for i in 0..fields.count {
+        if layouts.is_gone(table, fields.start + i) { continue }
+        let ty = m.fields[fields.start + i].ty
+        let words = words_of(m, table, ty, 0)
+        if words == 0 { continue }
+        let place = layouts.known_offset(table, fields, i).unwrap()
+        keep_value(edit w, m, table, ty, base, offset + place, at)
+        at += words
+    }
+}
+func scalar(m: view ir.Module, ty: u64): bool {
+    let kind = m.types[ty - 1].kind
+    return kind == ir.TypeKind.Bool || kind == ir.TypeKind.Integer || kind == ir.TypeKind.Float
+}
+func holds_cases(m: view ir.Module, ty: u64, depth: u64): bool {
+    let t = m.types[ty - 1]
+    if depth > 32 || t.kind == ir.TypeKind.Enum { return true }
+    if t.kind == ir.TypeKind.Array { return holds_cases(m, t.element, depth + 1) }
+    if t.kind != ir.TypeKind.Struct { return false }
+    for i in 0..t.fields.count { if holds_cases(m, m.fields[t.fields.start + i].ty, depth + 1) { return true } }
+    return false
+}
+
+// The two functions and the store. `types` are the parameters' LLVM types as the emitter spells them, empty for one that
+// is not handed over, and `result` the result's. `through`: the result goes where the first argument points (`.sret`).
+pub func functions(m: view ir.Module, table: view layouts.Table, declaration: u64, signature: ir.Signature, s: Shape, types: view List<String>, result: view String, through: bool): String {
+    var w = Writer { out: String(""), next: 0 }
+    let store = "@f{declaration}.store"
+    let entries = 2 + s.buckets
+    say(edit w.out, "{store} = internal thread_local global [{s.words} x i64] zeroinitializer, align 16\n")
+    var given = String("")
+    var handed = String("")
+    for i in 0..types.length {
+        if types[i].byteLength == 0 { continue }
+        if given.byteLength > 0 {
+            given.append(", ")
+            handed.append(", ")
+        }
+        say(edit given, "{types[i]} %a{i + 1}")
+        say(edit handed, "{types[i]} %a{i + 1}")
+    }
+    let comma = if given.byteLength > 0 { ", " } else { "" }
+    let bytes = layouts.cached(m, table, signature.result, 0).size
+    if through { say(edit w.out, "define internal void @f{declaration}.sret(ptr sret({result}) %result{comma}{given}) {{\nentry:\n") }
+    else { say(edit w.out, "define internal {result} @f{declaration}({given}) {{\nentry:\n  %result = alloca {result}\n") }
+    var key = s.key
+    if key == 0 { key = 1 }
+    say(edit w.out, "  %key = alloca [{key} x i64]\n")
+    var cases = false
+    for i in 0..signature.parameters.count {
+        let ty = m.parameters[signature.parameters.start + i].ty
+        let held = bare(m, ty)
+        if holds_cases(m, held, 0) { cases = true }
+        if held == ty && !scalar(m, ty) && types[i].byteLength > 0 { say(edit w.out, "  %p{i + 1} = alloca {types[i]}\n") }
+    }
+    if cases { say(edit w.out, "  store [{key} x i64] zeroinitializer, ptr %key\n") }
+    var word: u64 = 0
+    for i in 0..signature.parameters.count {
+        let ty = m.parameters[signature.parameters.start + i].ty
+        let held = bare(m, ty)
+        let words = words_of(m, table, held, 0)
+        let argument = "%a{i + 1}"
+        let copied = "%p{i + 1}"
+        if held != ty { keep_value(edit w, m, table, held, view argument, 0, word) }
+        else if scalar(m, ty) { keep_number(edit w, m, ty, "%a{i + 1}", word) }
+        else if types[i].byteLength > 0 {
+            say(edit w.out, "  store {types[i]} %a{i + 1}, ptr %p{i + 1}\n")
+            keep_value(edit w, m, table, held, view copied, 0, word)
+        }
+        word += words
+    }
+    // Which chain: every word is mixed in, and the high bits, which all of them reach, choose.
+    var hash = String("0")
+    for i in 0..s.key {
+        if s.buckets == 1 { break }
+        let at = fresh(edit w)
+        say(edit w.out, "  %h{at}.p = getelementptr i64, ptr %key, i64 {i}\n  %h{at}.w = load i64, ptr %h{at}.p\n  %h{at}.x = xor i64 {hash}, %h{at}.w\n  %h{at}.m = mul i64 %h{at}.x, 11400714819323198485\n  %h{at}.s = lshr i64 %h{at}.m, 32\n  %h{at} = xor i64 %h{at}.m, %h{at}.s\n")
+        hash = "%h{at}"
+    }
+    say(edit w.out, "  %bucket = and i64 {hash}, {s.buckets - 1}\n  %store = getelementptr i64, ptr {store}, i64 0\n  %chain = add i64 %bucket, 2\n  %head = getelementptr i64, ptr %store, i64 %chain\n  %first = load i64, ptr %head\n  br label %next\n")
+    let label = last_label(view w.out)
+    say(edit w.out, "next:\n  %at = phi i64 [ %first, %{label} ], [ %follow, %other ]\n  %end = icmp eq i64 %at, 0\n  br i1 %end, label %miss, label %look\n")
+    say(edit w.out, "look:\n  %before = sub i64 %at, 1\n  %skip = mul i64 %before, {s.entry}\n  %place = add i64 %skip, {entries}\n  %entry.p = getelementptr i64, ptr %store, i64 %place\n")
+    var differs = String("0")
+    for i in 0..s.key {
+        say(edit w.out, "  %l{i}.p = getelementptr i64, ptr %entry.p, i64 {i + 1}\n  %l{i} = load i64, ptr %l{i}.p\n  %k{i}.p = getelementptr i64, ptr %key, i64 {i}\n  %k{i} = load i64, ptr %k{i}.p\n  %x{i} = xor i64 %l{i}, %k{i}\n  %d{i} = or i64 {differs}, %x{i}\n")
+        differs = "%d{i}"
+    }
+    say(edit w.out, "  %same = icmp eq i64 {differs}, 0\n  br i1 %same, label %hit, label %other\n")
+    w.out.append("other:\n  %link = load i64, ptr %entry.p\n  %follow = and i64 %link, 4294967295\n  br label %next\n")
+    say(edit w.out, "hit:\n  %kept = getelementptr i64, ptr %entry.p, i64 {s.key + 1}\n")
+    if through { say(edit w.out, "  call void @llvm.memcpy.p0.p0.i64(ptr %result, ptr %kept, i64 {bytes}, i1 false)\n  ret void\n") }
+    else { say(edit w.out, "  %known = load {result}, ptr %kept\n  ret {result} %known\n") }
+    w.out.append("miss:\n")
+    if through {
+        say(edit w.out, "  call void @f{declaration}.plain.sret(ptr sret({result}) %result{comma}{handed})\n  call void @f{declaration}.keep(ptr %key, ptr %result, i64 %bucket)\n  ret void\n}}\n")
+    } else {
+        say(edit w.out, "  %made = call {result} @f{declaration}.plain({handed})\n  store {result} %made, ptr %result\n  call void @f{declaration}.keep(ptr %key, ptr %result, i64 %bucket)\n  ret {result} %made\n}}\n")
+    }
+    // Keeps a result, in the place of the oldest when all places are taken.
+    say(edit w.out, "define internal void @f{declaration}.keep(ptr %key, ptr %value, i64 %bucket) noinline {{\nentry:\n  %store = getelementptr i64, ptr {store}, i64 0\n  %held = load i64, ptr %store\n  %full = icmp eq i64 %held, {s.kept}\n  br i1 %full, label %oldest, label %grow\n")
+    w.out.append("grow:\n  %more = add i64 %held, 1\n  store i64 %more, ptr %store\n  br label %fill\n")
+    say(edit w.out, "oldest:\n  %turn = getelementptr i64, ptr %store, i64 1\n  %old = load i64, ptr %turn\n  %after = add i64 %old, 1\n  %around = icmp eq i64 %after, {s.kept}\n  %then = select i1 %around, i64 0, i64 %after\n  store i64 %then, ptr %turn\n")
+    say(edit w.out, "  %old.skip = mul i64 %old, {s.entry}\n  %old.at = add i64 %old.skip, {entries}\n  %old.p = getelementptr i64, ptr %store, i64 %old.at\n  %old.word = load i64, ptr %old.p\n  %old.bucket = lshr i64 %old.word, 32\n  %old.chain = add i64 %old.bucket, 2\n  br label %find\n")
+    w.out.append("find:\n  %from.at = phi i64 [ %old.chain, %oldest ], [ %pass.at, %pass ]\n  %from = getelementptr i64, ptr %store, i64 %from.at\n  %seen = load i64, ptr %from\n  %seen.at = and i64 %seen, 4294967295\n  %found = icmp eq i64 %seen.at, %after\n  br i1 %found, label %cut, label %pass\n")
+    say(edit w.out, "pass:\n  %pass.before = sub i64 %seen.at, 1\n  %pass.skip = mul i64 %pass.before, {s.entry}\n  %pass.at = add i64 %pass.skip, {entries}\n  br label %find\n")
+    w.out.append("cut:\n  %last = and i64 %seen, 18446744069414584320\n  store i64 %last, ptr %from\n  br label %fill\n")
+    say(edit w.out, "fill:\n  %slot = phi i64 [ %held, %grow ], [ %old, %cut ]\n  %skip = mul i64 %slot, {s.entry}\n  %at = add i64 %skip, {entries}\n  %entry.p = getelementptr i64, ptr %store, i64 %at\n  %chain = add i64 %bucket, 2\n  %head = getelementptr i64, ptr %store, i64 %chain\n  %first = load i64, ptr %head\n  %high = shl i64 %bucket, 32\n  %word = or i64 %high, %first\n  store i64 %word, ptr %entry.p\n  %number = add i64 %slot, 1\n  store i64 %number, ptr %head\n")
+    if s.key != 0 { say(edit w.out, "  %to = getelementptr i64, ptr %entry.p, i64 1\n  call void @llvm.memcpy.p0.p0.i64(ptr %to, ptr %key, i64 {s.key * 8}, i1 false)\n") }
+    say(edit w.out, "  %kept = getelementptr i64, ptr %entry.p, i64 {s.key + 1}\n  call void @llvm.memcpy.p0.p0.i64(ptr %kept, ptr %value, i64 {bytes}, i1 false)\n  ret void\n}}\n\n")
+    return take w.out
+}
+
+// The label of the block being written: the last line that is one.
+func last_label(text: view String): String {
+    var at = text.byteLength
+    while at > 0 {
+        var start = at - 1
+        while start > 0 && text.byte(start - 1) != 10 { start = start - 1 }
+        if at > start + 2 && text.byte(start) != 32 && text.byte(at - 2) == 58 { return String(text.sliceBytes(start, at - 2)) }
+        at = start
+    }
+    return String("entry")
+}

@@ -1,0 +1,505 @@
+// KonRender-NG: the render graph.
+//
+// A frame is a list of passes, each a graphics pass (colour and depth targets) or a compute pass, and what each
+// pass does with each resource: writes it as a colour or depth target, samples it, reads or writes it as a storage
+// image, or reads or writes a storage buffer. compile() then, once:
+//   - gives each transient image a lifetime (first to last pass using it) and places it on a physical image,
+//     sharing one between images of the same description whose lifetimes do not overlap;
+//   - walks the passes in order, tracking each physical image's layout, and records before each pass the image
+//     layout transitions and the execution and memory dependencies its uses need (write -> read, read -> write,
+//     write -> write), and the buffer dependencies between passes;
+//   - makes a render pass and framebuffer for each graphics pass.
+// Each frame, begin() replays a pass's precomputed barriers and begins its render pass, end() ends it; both write
+// through the graph's Scratch, so recording a frame allocates nothing. Two timestamps per pass give its GPU time.
+import "../../gpu/vk_compute.kon" as vk
+import "rhi.kon" as rhi
+
+// What a pass does with a resource.
+pub const USE_COLOR: u32 = 1
+pub const USE_DEPTH: u32 = 2
+pub const USE_SAMPLED: u32 = 3
+pub const USE_STORAGE_READ: u32 = 4
+pub const USE_STORAGE_WRITE: u32 = 5
+pub const USE_BUFFER_READ: u32 = 6
+pub const USE_BUFFER_WRITE: u32 = 7
+pub const USE_COPY_SOURCE: u32 = 8
+pub const USE_INDIRECT: u32 = 9
+pub const USE_VERTEX: u32 = 10
+
+pub struct ImageDesc implements Copy {
+    pub format: u32
+    pub width: u32
+    pub height: u32
+    pub levels: u32
+}
+
+pub struct Resource {
+    pub name: String
+    pub buffer: bool
+    pub desc: ImageDesc
+    // Transient images share physical images; persistent ones keep their own across frames.
+    pub persistent: bool
+    pub first: u32
+    pub last: u32
+    // Its physical image, from 1 (0: none).
+    pub physical: u32
+    // The usage bits every pass needs of it.
+    pub usage: u32
+}
+
+pub struct Use implements Copy {
+    pub resource: u32
+    pub kind: u32
+}
+
+pub struct Barrier implements Copy {
+    // A physical image (from 1), or 0 for a global memory barrier.
+    pub physical: u32
+    pub old: u32
+    pub layout: u32
+    pub source_stage: u32
+    pub source_access: u32
+    pub target_stage: u32
+    pub target_access: u32
+}
+
+pub struct Pass {
+    pub name: String
+    pub compute: bool
+    pub uses: List<Use>
+    pub clear: List<f32>
+    pub barriers: List<Barrier>
+    pub render_pass: u64
+    pub framebuffer: u64
+    pub width: u32
+    pub height: u32
+    pub colors: u32
+    pub depth: bool
+    // A graphics pass that keeps its targets' contents (load) instead of clearing them.
+    pub load: bool
+}
+
+pub struct Graph {
+    pub resources: List<Resource>
+    pub passes: List<Pass>
+    pub images: List<rhi.Img>
+    // Barriers after the last pass (persistent images back to their start-of-frame layout, exports).
+    pub tail: List<Barrier>
+    pub timer: rhi.Timer
+    pub scratch: rhi.Scratch
+    pub compiled: bool
+    // Bytes of device memory the physical images take, and what they would take unshared.
+    pub image_bytes: u64
+    pub unshared_bytes: u64
+    // Transient images may share physical images (true by default; false keeps every image's last contents for
+    // inspection after a frame).
+    pub share: bool
+    // Memory left by an earlier graph, for the images of this one; what is not needed is given back in compile().
+    pub rooms: List<rhi.Room>
+}
+
+pub func graph(): Graph {
+    return Graph { resources: list[], passes: list[], images: list[], tail: list[], timer: rhi.Timer { pool: 0, count: 0, period: 0.0 as f32, results: list[] },
+        scratch: rhi.scratch(), compiled: false, image_bytes: 0, unshared_bytes: 0, share: true, rooms: list[] }
+}
+
+// A transient image, from 1.
+pub func image(g: edit Graph, name: str, format: u32, width: u32, height: u32, levels: u32): u32 {
+    g.resources.add(Resource { name: String(name), buffer: false, desc: ImageDesc { format: format, width: width, height: height, levels: levels },
+        persistent: false, first: 4294967295, last: 0, physical: 0, usage: 0 })
+    return g.resources.length as u32
+}
+
+// An image kept across frames (never shared), from 1.
+pub func persistent_image(g: edit Graph, name: str, format: u32, width: u32, height: u32, levels: u32): u32 {
+    let r = image(edit g, name, format, width, height, levels)
+    g.resources[(r - 1) as u64].persistent = true
+    return r
+}
+
+// A storage buffer the caller owns, tracked only for dependencies, from 1.
+pub func buffer(g: edit Graph, name: str): u32 {
+    g.resources.add(Resource { name: String(name), buffer: true, desc: ImageDesc { format: 0, width: 0, height: 0, levels: 0 },
+        persistent: true, first: 4294967295, last: 0, physical: 0, usage: 0 })
+    return g.resources.length as u32
+}
+
+// A pass, from 1; a graphics pass clears its colour targets to `clear` (r, g, b, a) and depth to 1.
+pub func pass(g: edit Graph, name: str, compute: bool): u32 {
+    g.passes.add(Pass { name: String(name), compute: compute, uses: list[], clear: list[0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32],
+        barriers: list[], render_pass: 0, framebuffer: 0, width: 0, height: 0, colors: 0, depth: false, load: false })
+    return g.passes.length as u32
+}
+
+// Graphics pass `p` draws over its targets' contents instead of clearing them.
+// A check reads image `r` back (TRANSFER_SRC), besides what the passes do with it.
+pub func readable(g: edit Graph, r: u32) { g.resources[(r - 1) as u64].usage = g.resources[(r - 1) as u64].usage | 1 }
+
+pub func set_load(g: edit Graph, p: u32) { g.passes[(p - 1) as u64].load = true }
+
+pub func set_clear(g: edit Graph, p: u32, r: f32, gr: f32, b: f32, a: f32) {
+    let i = (p - 1) as u64
+    g.passes[i].clear = list[r, gr, b, a]
+}
+
+// Pass `p` uses resource `r` as `kind` (USE_*). Colour targets are numbered in the order they are added.
+pub func uses(g: edit Graph, p: u32, r: u32, kind: u32) {
+    let i = (p - 1) as u64
+    g.passes[i].uses.add(Use { resource: r, kind: kind })
+}
+
+// The physical image index (from 1) of resource `r`, after compile.
+pub func physical(g: view Graph, r: u32): u64 { return g.resources[(r - 1) as u64].physical as u64 }
+
+// The view of every level of resource `r`'s image, and of level `level` alone.
+pub func all_view(g: view Graph, r: u32): u64 { return g.images[physical(view g, r) - 1].all }
+pub func level_view(g: view Graph, r: u32, level: u32): u64 { return g.images[physical(view g, r) - 1].levels_views[level as u64] }
+pub func image_handle(g: view Graph, r: u32): u64 { return g.images[physical(view g, r) - 1].image }
+
+func usage_of(kind: u32): u32 {
+    if kind == USE_COLOR { return 16 | 1 }
+    if kind == USE_DEPTH { return 32 | 1 }
+    if kind == USE_SAMPLED { return 4 }
+    if kind == USE_STORAGE_READ || kind == USE_STORAGE_WRITE { return 8 }
+    if kind == USE_COPY_SOURCE { return 1 }
+    return 0
+}
+
+func layout_of(kind: u32): u32 {
+    if kind == USE_COLOR { return rhi.LAYOUT_COLOR }
+    if kind == USE_DEPTH { return rhi.LAYOUT_DEPTH }
+    if kind == USE_SAMPLED { return rhi.LAYOUT_SHADER_READ }
+    if kind == USE_COPY_SOURCE { return rhi.LAYOUT_TRANSFER_SRC }
+    return rhi.LAYOUT_GENERAL
+}
+
+func stage_of(kind: u32, compute: bool): u32 {
+    if kind == USE_COLOR { return rhi.PS_COLOR_OUT }
+    if kind == USE_DEPTH { return rhi.PS_EARLY_DEPTH | rhi.PS_LATE_DEPTH }
+    if kind == USE_COPY_SOURCE { return rhi.PS_TRANSFER }
+    if kind == USE_INDIRECT { return rhi.PS_INDIRECT }
+    if kind == USE_VERTEX { return 4 }
+    if compute { return rhi.PS_COMPUTE }
+    return rhi.PS_VERTEX | rhi.PS_FRAGMENT
+}
+
+func access_of(kind: u32): u32 {
+    if kind == USE_COLOR { return rhi.A_COLOR_READ | rhi.A_COLOR_WRITE }
+    if kind == USE_DEPTH { return rhi.A_DEPTH_READ | rhi.A_DEPTH_WRITE }
+    if kind == USE_SAMPLED || kind == USE_STORAGE_READ || kind == USE_BUFFER_READ { return rhi.A_SHADER_READ }
+    if kind == USE_STORAGE_WRITE || kind == USE_BUFFER_WRITE { return rhi.A_SHADER_READ | rhi.A_SHADER_WRITE }
+    if kind == USE_COPY_SOURCE { return rhi.A_TRANSFER_READ }
+    if kind == USE_INDIRECT { return rhi.A_INDIRECT }
+    if kind == USE_VERTEX { return rhi.A_VERTEX }
+    return 0
+}
+
+func writes(kind: u32): bool {
+    return kind == USE_COLOR || kind == USE_DEPTH || kind == USE_STORAGE_WRITE || kind == USE_BUFFER_WRITE
+}
+
+// Places images, records barriers and makes render passes; 0 on success, else the failing pass (from 1) or 9999
+// for an image that could not be made.
+pub func compile(gpu: view vk.Gpu, g: edit Graph): u32 {
+    // Lifetimes and usage.
+    for p in 0..g.passes.length {
+        for u in 0..g.passes[p].uses.length {
+            let use = g.passes[p].uses[u]
+            let r = (use.resource - 1) as u64
+            if (p as u32) < g.resources[r].first { g.resources[r].first = p as u32 }
+            if (p as u32) > g.resources[r].last { g.resources[r].last = p as u32 }
+            g.resources[r].usage = g.resources[r].usage | usage_of(use.kind)
+        }
+    }
+    // Physical images: a transient image takes the first free one of its description, else a new one.
+    var busy_until: List<u32> = list[]
+    var descs: List<ImageDesc> = list[]
+    var usages: List<u32> = list[]
+    var shared_ok: List<bool> = list[]
+    for r in 0..g.resources.length {
+        if g.resources[r].buffer || g.resources[r].first == 4294967295 { continue }
+        let d = g.resources[r].desc
+        var chosen: u64 = 0
+        if !g.resources[r].persistent && g.share {
+            for k in 0..descs.length {
+                let e = descs[k]
+                if chosen == 0 && shared_ok[k] && e.format == d.format && e.width == d.width && e.height == d.height && e.levels == d.levels &&
+                    busy_until[k] < g.resources[r].first {
+                    chosen = k + 1
+                }
+            }
+        }
+        if chosen == 0 {
+            descs.add(d)
+            busy_until.add(0)
+            usages.add(0)
+            shared_ok.add(!g.resources[r].persistent)
+            chosen = descs.length
+        }
+        busy_until[chosen - 1] = g.resources[r].last
+        usages[chosen - 1] = usages[chosen - 1] | g.resources[r].usage
+        g.resources[r].physical = chosen as u32
+        var bytes: u64 = 0
+        for k in 0..(d.levels as u64) { bytes += (rhi.extent(d.width, k as u32) as u64) * (rhi.extent(d.height, k as u32) as u64) * rhi.texel_bytes(d.format) }
+        g.unshared_bytes += bytes
+    }
+    for k in 0..descs.length {
+        let d = descs[k]
+        // Images kept for inspection can be copied out (rhi.download).
+        var usage = usages[k]
+        if !g.share { usage = usage | 1 }
+        let made = rhi.image_in(view gpu, d.width, d.height, d.format, usage, d.levels, edit g.rooms)
+        if made.image == 0 { return 9999 }
+        g.image_bytes += rhi.image_bytes(view made)
+        g.images.add(take made)
+    }
+    rhi.free_rooms(gpu, edit g.rooms)
+    // Barriers: walk the passes tracking each physical image's layout and last access, and each buffer's.
+    var layouts: List<u32> = list[]
+    var last_stage: List<u32> = list[]
+    var last_access: List<u32> = list[]
+    var last_write: List<bool> = list[]
+    var owner: List<u32> = list[]
+    for k in 0..g.images.length {
+        layouts.add(0)
+        last_stage.add(rhi.PS_TOP)
+        last_access.add(0)
+        last_write.add(false)
+        owner.add(0)
+    }
+    // A persistent image starts each frame in the layout of its first use (the tail barriers restore it); compile
+    // moves it there once from UNDEFINED.
+    var starts: List<u32> = list[]
+    for k in 0..g.images.length { starts.add(0) }
+    for r in 0..g.resources.length {
+        if g.resources[r].buffer || !g.resources[r].persistent || g.resources[r].physical == 0 { continue }
+        let k = (g.resources[r].physical - 1) as u64
+        var found = false
+        for p in 0..g.passes.length {
+            for u in 0..g.passes[p].uses.length {
+                if !found && g.passes[p].uses[u].resource == (r as u32) + 1 {
+                    starts[k] = layout_of(g.passes[p].uses[u].kind)
+                    found = true
+                }
+            }
+        }
+        layouts[k] = starts[k]
+        owner[k] = (r as u32) + 1
+    }
+    var buffer_stage: List<u32> = list[]
+    var buffer_access: List<u32> = list[]
+    var buffer_written: List<bool> = list[]
+    for r in 0..g.resources.length {
+        buffer_stage.add(rhi.PS_TOP)
+        buffer_access.add(0)
+        buffer_written.add(false)
+    }
+    for p in 0..g.passes.length {
+        let compute = g.passes[p].compute
+        var global_source: u32 = 0
+        var global_source_access: u32 = 0
+        var global_target: u32 = 0
+        var global_target_access: u32 = 0
+        for u in 0..g.passes[p].uses.length {
+            let use = g.passes[p].uses[u]
+            let r = (use.resource - 1) as u64
+            let stage = stage_of(use.kind, compute)
+            let access = access_of(use.kind)
+            let writing = writes(use.kind)
+            if g.resources[r].buffer {
+                // Read after write: wait for the writer. Write after read or write: wait for both.
+                let hazard = buffer_written[r] || (writing && buffer_stage[r] != rhi.PS_TOP)
+                if hazard {
+                    global_source = global_source | buffer_stage[r]
+                    global_source_access = global_source_access | buffer_access[r]
+                    global_target = global_target | stage
+                    global_target_access = global_target_access | access
+                }
+                if writing {
+                    buffer_stage[r] = stage
+                    buffer_access[r] = access
+                    buffer_written[r] = true
+                } else if buffer_written[r] {
+                    // Later writers must wait for this reader too.
+                    buffer_stage[r] = stage
+                    buffer_access[r] = access
+                    buffer_written[r] = false
+                } else {
+                    if buffer_stage[r] == rhi.PS_TOP { buffer_stage[r] = stage } else { buffer_stage[r] = buffer_stage[r] | stage }
+                    buffer_access[r] = buffer_access[r] | access
+                }
+                continue
+            }
+            let k = (g.resources[r].physical - 1) as u64
+            var old = layouts[k]
+            // A transient image first used in this frame by this resource starts undefined (its contents are new),
+            // unless a loading pass keeps them.
+            let first_use = owner[k] != use.resource
+            if first_use && !g.resources[r].persistent && !g.passes[p].load {
+                old = rhi.LAYOUT_UNDEFINED
+            }
+            owner[k] = use.resource
+            let layout = layout_of(use.kind)
+            if old != layout || last_write[k] || writing {
+                var source_stage = last_stage[k]
+                if source_stage == 0 { source_stage = rhi.PS_TOP }
+                g.passes[p].barriers.add(Barrier { physical: k as u32 + 1, old: old, layout: layout, source_stage: source_stage,
+                    source_access: last_access[k], target_stage: stage, target_access: access })
+                last_stage[k] = stage
+                last_access[k] = access
+            } else {
+                last_stage[k] = last_stage[k] | stage
+                last_access[k] = last_access[k] | access
+            }
+            layouts[k] = layout
+            last_write[k] = writing
+            if writing {
+                last_stage[k] = stage
+                last_access[k] = access
+            }
+        }
+        if global_target != 0 {
+            g.passes[p].barriers.add(Barrier { physical: 0, old: 0, layout: 0, source_stage: global_source, source_access: global_source_access,
+                target_stage: global_target, target_access: global_target_access })
+        }
+    }
+    // Persistent images return to the layout their first use of the next frame expects.
+    for k in 0..g.images.length {
+        if starts[k] != 0 && starts[k] != layouts[k] {
+            g.tail.add(Barrier { physical: k as u32 + 1, old: layouts[k], layout: starts[k], source_stage: last_stage[k], source_access: last_access[k],
+                target_stage: rhi.PS_ALL, target_access: rhi.A_MEMORY_READ | rhi.A_MEMORY_WRITE })
+            layouts[k] = starts[k]
+        }
+    }
+    // And move there once now, from UNDEFINED.
+    let k0 = rhi.cmds(view gpu)
+    var status = rhi.begin(edit g.scratch, view k0)
+    for k in 0..g.images.length {
+        if status == 0 && starts[k] != 0 {
+            rhi.image_barrier_levels(edit g.scratch, k0.buffer, g.images[k].image, g.images[k].aspect, 0, g.images[k].levels, 0, starts[k], rhi.PS_TOP, 0,
+                rhi.PS_ALL, rhi.A_MEMORY_READ | rhi.A_MEMORY_WRITE)
+            g.images[k].layout = starts[k]
+        }
+    }
+    if status == 0 { status = rhi.submit_wait(edit g.scratch, view gpu, view k0) }
+    rhi.free_cmds(view gpu, view k0)
+    if status != 0 { return 9998 }
+    // Render passes and framebuffers.
+    for p in 0..g.passes.length {
+        if g.passes[p].compute { continue }
+        var formats: List<u32> = list[]
+        var views: List<u64> = list[]
+        var depth_format: u32 = 0
+        var depth_view: u64 = 0
+        var width: u32 = 0
+        var height: u32 = 0
+        for u in 0..g.passes[p].uses.length {
+            let use = g.passes[p].uses[u]
+            if use.kind != USE_COLOR && use.kind != USE_DEPTH { continue }
+            let r = (use.resource - 1) as u64
+            let k = (g.resources[r].physical - 1) as u64
+            width = g.images[k].width
+            height = g.images[k].height
+            if use.kind == USE_COLOR {
+                formats.add(g.images[k].format)
+                views.add(g.images[k].levels_views[0])
+            } else {
+                depth_format = g.images[k].format
+                depth_view = g.images[k].levels_views[0]
+            }
+        }
+        if depth_view != 0 { views.add(depth_view) }
+        let load = g.passes[p].load
+        let render_pass = rhi.render_pass(view gpu, view formats, depth_format, !load, rhi.LAYOUT_COLOR, rhi.LAYOUT_COLOR, rhi.LAYOUT_DEPTH)
+        if render_pass == 0 { return (p as u32) + 1 }
+        let framebuffer = rhi.framebuffer(view gpu, render_pass, view views, width, height)
+        if framebuffer == 0 { return (p as u32) + 1 }
+        g.passes[p].render_pass = render_pass
+        g.passes[p].framebuffer = framebuffer
+        g.passes[p].width = width
+        g.passes[p].height = height
+        g.passes[p].colors = formats.length as u32
+        g.passes[p].depth = depth_view != 0
+    }
+    g.timer = rhi.timer(view gpu, (g.passes.length as u32) * 2 + 2)
+    g.compiled = true
+    return 0
+}
+
+// The render pass of graphics pass `p` (for making its pipelines).
+pub func render_pass_of(g: view Graph, p: u32): u64 { return g.passes[(p - 1) as u64].render_pass }
+
+func replay(g: edit Graph, cmd: u64, b: Barrier) {
+    if b.physical == 0 {
+        rhi.memory_barrier(edit g.scratch, cmd, b.source_stage, b.source_access, b.target_stage, b.target_access)
+        return
+    }
+    let k = (b.physical - 1) as u64
+    let image = g.images[k].image
+    let aspect = g.images[k].aspect
+    let levels = g.images[k].levels
+    rhi.image_barrier_levels(edit g.scratch, cmd, image, aspect, 0, levels, b.old, b.layout, b.source_stage, b.source_access, b.target_stage,
+        b.target_access)
+    g.images[k].layout = b.layout
+}
+
+// Starts a frame's recording: resets the pass timestamps.
+pub func begin_frame(g: edit Graph, cmd: u64) {
+    rhi.reset_timer(cmd, view g.timer)
+    rhi.stamp(cmd, view g.timer, 0)
+}
+
+// Records pass `p`'s barriers and, for a graphics pass, begins its render pass (viewport over the whole target).
+pub func begin(g: edit Graph, cmd: u64, p: u32) {
+    let i = (p - 1) as u64
+    for b in 0..g.passes[i].barriers.length {
+        let barrier = g.passes[i].barriers[b]
+        replay(edit g, cmd, barrier)
+    }
+    if !g.passes[i].compute {
+        let colors = g.passes[i].colors
+        let depth = g.passes[i].depth
+        rhi.begin_pass(edit g.scratch, cmd, g.passes[i].render_pass, g.passes[i].framebuffer, g.passes[i].width, g.passes[i].height, colors, depth,
+            view g.passes[i].clear)
+    }
+}
+
+pub func end(g: edit Graph, cmd: u64, p: u32) {
+    let i = (p - 1) as u64
+    if !g.passes[i].compute { rhi.end_pass(cmd) }
+    rhi.stamp(cmd, view g.timer, p)
+}
+
+// Ends a frame's recording: the tail barriers.
+pub func end_frame(g: edit Graph, cmd: u64) {
+    for b in 0..g.tail.length {
+        let barrier = g.tail[b]
+        replay(edit g, cmd, barrier)
+    }
+}
+
+// GPU milliseconds of pass `p` in the last finished frame (after rhi.collect on g.timer).
+pub func pass_ms(g: view Graph, p: u32): f64 { return rhi.elapsed_ms(view g.timer, p - 1, p) }
+
+/// The memory of this graph's images, for the graph that follows it: free_graph then leaves it alone.
+pub func rooms_out(g: edit Graph): List<rhi.Room> {
+    var out: List<rhi.Room> = list[]
+    for k in 0..g.images.length {
+        if g.images[k].memory == 0 { continue }
+        out.add(rhi.Room { memory: g.images[k].memory, size: g.images[k].room, kind: g.images[k].kind })
+        g.images[k].memory = 0
+    }
+    return take out
+}
+
+pub func free_graph(gpu: view vk.Gpu, g: view Graph) {
+    for p in 0..g.passes.length {
+        rhi.free_framebuffer(view gpu, g.passes[p].framebuffer)
+        rhi.free_pass(view gpu, g.passes[p].render_pass)
+    }
+    for k in 0..g.images.length { rhi.free_img(view gpu, view g.images[k]) }
+    rhi.free_timer(view gpu, view g.timer)
+}
+
+// The number of physical images and of transient images placed on them.
+pub func physical_count(g: view Graph): u64 { return g.images.length }

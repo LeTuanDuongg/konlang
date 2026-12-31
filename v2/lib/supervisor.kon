@@ -1,0 +1,297 @@
+// Supervised task groups (queued specs 3 phase 2 and 4 phase 3): a failing child restarts by itself, one-for-one,
+// with a restart cap and backoff, and neither the other children nor the host program stop.
+//
+// Children are values of the program's own type `C` that do their work a step at a time. Each round the host runs
+// one step of every running child on all cores through `parallelFor` (one line, since threads start only from code
+// that is not generic), then `settle` applies the policy on the host thread with the host's clock:
+//
+//     func step(slot: edit sup.Slot<Npc>, group: view sup.Group<World>) { sup.step(edit slot, view group) }
+//     ...
+//     var slots = sup.slots(take npcs)
+//     let group = sup.group(take world, slots.length, 64)             // 64-message mailboxes
+//     let policy = sup.oneForOne(5, 10000, 10, 2000)                  // 5 restarts in 10 s, backoff 10 ms to 2 s
+//     every frame:
+//         parallelFor(edit slots, cores, step, view group)
+//         let report = sup.settle(edit slots, policy, sys.monotonicMillis())
+//
+// Kon has no exceptions and a trap still ends the process, so a child reports failure by returning
+// `Outcome.Failed` (for example from an `err` it got). Then only that child is restarted (`restart`), after a
+// backoff that doubles up to the policy's maximum; a child that fails more than `maxRestarts` times within
+// `windowMillis` is given up, and the rest go on; its `dropped` runs in the next round. `Done` ends a child normally.
+//
+// Children talk through bounded mailboxes of u64 messages (MPMC rings, no lock): `post` fails when the mailbox is
+// full, which is the backpressure, and `postWithin` retries a bounded number of times first.
+//
+// `group.stop()` starts a graceful drain: each running child gets up to `drainSteps` more steps in which `stopping()`
+// is true, to flush its work and return `Done`; then it is stopped.
+import "ring.kon" as ring
+import "sync.kon" as sync
+import "cancel.kon" as cancel
+
+pub enum Outcome implements Copy {
+    // Still working: step again next round.
+    Running
+    // Finished normally.
+    Done
+    // Failed: restart this child under the policy.
+    Failed
+}
+
+// Which child is running a step. Only this module makes one, so a child reads its own mailbox.
+pub opaque struct Here implements Copy {
+    index: u64
+
+    pub func child(view self): u64 { return self.index }
+}
+
+pub interface Child<S> {
+    // One step of work.
+    func step(edit self, me: Here, group: view Group<S>): Outcome
+    // Back to a clean starting state after a failure.
+    func restart(edit self)
+    // Called once in a round after the supervisor gave this child up, or stopped it in a drain: it gets no more steps,
+    // so it lets go of what others may wait for (attack round 5, finding 20).
+    func dropped(edit self, me: Here, group: view Group<S>)
+}
+
+pub struct Policy implements Copy {
+    maxRestarts: u64
+    windowMillis: u64
+    firstBackoffMillis: u64
+    maxBackoffMillis: u64
+    drainSteps: u64
+}
+
+// Restart only the child that failed, at most `maxRestarts` times in any `windowMillis`, waiting `firstBackoffMillis`
+// before the first restart and twice as long each time after, up to `maxBackoffMillis`. Draining gives 8 steps.
+pub func oneForOne(maxRestarts: u64, windowMillis: u64, firstBackoffMillis: u64, maxBackoffMillis: u64): Policy {
+    return Policy {
+        maxRestarts: maxRestarts, windowMillis: windowMillis, firstBackoffMillis: firstBackoffMillis,
+        maxBackoffMillis: maxBackoffMillis, drainSteps: 8
+    }
+}
+
+// What every child shares: the program's input, the mailboxes and the stop flag.
+pub opaque struct Group<S> {
+    input: S
+    mailboxes: List<ring.MpmcRing>
+    stop: cancel.CancelToken
+    posted: sync.AtomicU64
+    refused: sync.AtomicU64
+
+    pub func input(view self): view S from self { return view self.input }
+
+    // Puts `message` in child `to`'s mailbox; false when it is full, `to` is unknown, or the group is stopping.
+    @noalloc
+    pub func post(view self, to: u64, message: u64): bool {
+        if to >= self.mailboxes.length || self.stop.isCancelled() {
+            self.refused.fetchAdd(1, MemoryOrder.Relaxed)
+            return false
+        }
+        if self.mailboxes[to].push(message) {
+            self.posted.fetchAdd(1, MemoryOrder.Relaxed)
+            return true
+        }
+        self.refused.fetchAdd(1, MemoryOrder.Relaxed)
+        return false
+    }
+
+    // `post`, retried up to `tries` times while the mailbox is full.
+    @noalloc
+    pub func postWithin(view self, to: u64, message: u64, tries: u64): bool {
+        var left = tries
+        while true {
+            if to >= self.mailboxes.length || self.stop.isCancelled() { break }
+            if self.mailboxes[to].push(message) {
+                self.posted.fetchAdd(1, MemoryOrder.Relaxed)
+                return true
+            }
+            if left == 0 { break }
+            left -= 1
+        }
+        self.refused.fetchAdd(1, MemoryOrder.Relaxed)
+        return false
+    }
+
+    // The next message for the child running this step.
+    @noalloc
+    pub func receive(view self, me: Here): Option<u64> {
+        if me.index >= self.mailboxes.length { return none }
+        return self.mailboxes[me.index].pop()
+    }
+
+    pub func stop(view self) { self.stop.cancel() }
+    pub func stopping(view self): bool { return self.stop.isCancelled() }
+    pub func posted(view self): u64 { return self.posted.load(MemoryOrder.Acquire) }
+    pub func refused(view self): u64 { return self.refused.load(MemoryOrder.Acquire) }
+}
+
+// A group for `children` children, each with a mailbox of `mailbox` messages.
+pub func group<S>(input: S, children: u64, mailbox: u64): Group<S> {
+    var boxes: List<ring.MpmcRing> = list[]
+    for i in 0..children { boxes.add(ring.mpmcRing(mailbox)) }
+    return Group<S> {
+        input: take input, mailboxes: take boxes, stop: cancel.cancelToken(), posted: sync.atomicU64(0),
+        refused: sync.atomicU64(0)
+    }
+}
+
+pub enum Mode implements Copy {
+    Active
+    // Failed; restarts when the host's clock reaches `waitUntil`.
+    Backoff
+    // Due: restarted at its next step.
+    Restarting
+    Done
+    // Failed too often within the window.
+    GaveUp
+    // Did not finish while the group drained.
+    Stopped
+}
+
+// One element of the list given to parallelFor.
+pub opaque struct Slot<C> {
+    index: u64
+    child: C
+    mode: Mode
+    // What the last step returned; `stepped` says whether there was a step since the last settle.
+    last: Outcome
+    stepped: bool
+    // Whether a child that gets no more steps was told so.
+    told: bool
+    // Failure times (host clock) within the window.
+    failures: List<i64>
+    restarts: u64
+    backoff: u64
+    waitUntil: i64
+    steps: u64
+    drained: u64
+
+    pub func mode(view self): Mode { return self.mode }
+    pub func restarts(view self): u64 { return self.restarts }
+    pub func steps(view self): u64 { return self.steps }
+    pub func waitUntil(view self): i64 { return self.waitUntil }
+    pub func child(view self): view C from self { return view self.child }
+}
+
+pub func slots<C>(var children: List<C>): List<Slot<C>> {
+    var out: List<Slot<C>> = list[]
+    var index: u64 = 0
+    while children.length > 0 {
+        let child = children.remove(0)
+        out.add(Slot<C> {
+            index: index, child: take child, mode: Mode.Active, last: Outcome.Running, stepped: false, told: false, failures: list[],
+            restarts: 0, backoff: 0, waitUntil: 0, steps: 0, drained: 0
+        })
+        index += 1
+    }
+    return take out
+}
+
+// The children back, in order, whatever their mode.
+pub func children<C>(var slots: List<Slot<C>>): List<C> {
+    var out: List<C> = list[]
+    while slots.length > 0 {
+        let slot = slots.remove(0)
+        out.add(take slot.child)
+    }
+    return take out
+}
+
+// The parallelFor body: one step of this child if it is running (restarting it first when due).
+pub func step<C, S>(slot: edit Slot<C>, group: view Group<S>) where C: Child<S> + Send, S: Send {
+    if slot.mode == Mode.Restarting {
+        slot.child.restart()
+        slot.mode = Mode.Active
+    }
+    if (slot.mode == Mode.GaveUp || slot.mode == Mode.Stopped) && !slot.told {
+        slot.told = true
+        slot.child.dropped(Here { index: slot.index }, view group)
+    }
+    if slot.mode != Mode.Active { return }
+    if group.stopping() { slot.drained += 1 }
+    slot.last = slot.child.step(Here { index: slot.index }, view group)
+    slot.stepped = true
+    slot.steps += 1
+}
+
+pub struct Report implements Copy {
+    // Children running or waiting to restart.
+    alive: u64
+    restartsScheduled: u64
+    gaveUp: u64
+    done: u64
+    stopped: u64
+}
+
+// After a round, on the host thread: applies the policy with the host's clock `now` (milliseconds).
+pub func settle<C>(slots: edit List<Slot<C>>, policy: Policy, now: i64): Report {
+    var report = Report { alive: 0, restartsScheduled: 0, gaveUp: 0, done: 0, stopped: 0 }
+    for i in 0..slots.length {
+        let stepped = slots[i].stepped
+        slots[i].stepped = false
+        let mode = slots[i].mode
+        if mode == Mode.Active && stepped {
+            match slots[i].last {
+                Outcome.Done => { slots[i].mode = Mode.Done }
+                Outcome.Failed => {
+                    failed(edit slots[i], policy, now)
+                    if slots[i].mode == Mode.GaveUp { report.gaveUp += 1 } else { report.restartsScheduled += 1 }
+                }
+                Outcome.Running => {
+                    // A good step: the next failure starts the backoff over.
+                    slots[i].backoff = 0
+                    if slots[i].drained >= policy.drainSteps && policy.drainSteps > 0 { slots[i].mode = Mode.Stopped }
+                }
+            }
+        } else if mode == Mode.Backoff && now >= slots[i].waitUntil {
+            slots[i].mode = Mode.Restarting
+        }
+        match slots[i].mode {
+            Mode.Active | Mode.Backoff | Mode.Restarting => { report.alive += 1 }
+            Mode.Done => { report.done += 1 }
+            Mode.Stopped => { report.stopped += 1 }
+            Mode.GaveUp => {}
+        }
+    }
+    return report
+}
+
+func failed<C>(slot: edit Slot<C>, policy: Policy, now: i64) {
+    // Forget failures older than the window, then count this one.
+    var kept: List<i64> = list[]
+    for at in slot.failures { if now - at < policy.windowMillis as i64 { kept.add(at) } }
+    kept.add(now)
+    slot.failures = take kept
+    if slot.failures.length > policy.maxRestarts {
+        slot.mode = Mode.GaveUp
+        return
+    }
+    if slot.backoff == 0 {
+        slot.backoff = policy.firstBackoffMillis
+    } else {
+        slot.backoff = slot.backoff * 2
+        if slot.backoff > policy.maxBackoffMillis { slot.backoff = policy.maxBackoffMillis }
+    }
+    slot.restarts += 1
+    slot.mode = Mode.Backoff
+    slot.waitUntil = now + (slot.backoff as i64)
+    // A zero backoff restarts at the next step.
+    if slot.backoff == 0 { slot.mode = Mode.Restarting }
+}
+
+// Children running, waiting to restart, or due to restart.
+pub func alive<C>(slots: view List<Slot<C>>): u64 {
+    var count: u64 = 0
+    for slot in slots {
+        let mode = slot.mode
+        if mode == Mode.Active || mode == Mode.Backoff || mode == Mode.Restarting { count += 1 }
+    }
+    return count
+}
+
+// Starts the drain: children waiting to restart are stopped at once; running ones get their drain steps.
+pub func drain<C, S>(slots: edit List<Slot<C>>, group: view Group<S>) {
+    group.stop()
+    for edit slot in slots { if slot.mode == Mode.Backoff || slot.mode == Mode.Restarting { slot.mode = Mode.Stopped } }
+}

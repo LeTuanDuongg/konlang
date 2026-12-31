@@ -1,0 +1,614 @@
+// db: tables of your own structs in one file. What was committed stays, also through a power cut; what was not is as if it had
+// never been done.
+//
+//     import db
+//
+//     struct Hero { id: u64
+//         name: String
+//         team: u32
+//         hp: i64 }
+//
+//     var base = (db.open("heroes.kdb")).unwrap()
+//     let heroes = (base.table<Hero, u64>("heroes", h => h.id)).unwrap()
+//     let byTeam = (heroes.index(edit base, "team", h => h.team)).unwrap()
+//     let perTeam = (heroes.counted(edit base, "hp per team", h => h.team, h => h.hp)).unwrap()
+//
+//     heroes.put(edit base, Hero { id: 7, name: String("An"), team: 3, hp: 90 })
+//     let an = heroes.get(edit base, 7)                          // Option<Hero>
+//     for hero in byTeam.at(edit base, 3) { print(hero.name) }
+//     print("{perTeam.at(edit base, 3).sum}")                    // as quick for a million rows as for ten
+//     let done = base.commit()                                   // ok, or why not
+//
+// The key of a table and that of an index can be any value that `@saved` keeps: a number, a text, an enum, a tuple, a struct.
+// Rows come in the order of their keys. An index and a count are kept right at every `put` and `remove`; one that is new, or
+// that another program did not keep, is made again from the rows. The name stands for the question: ask something else, give
+// it another name.
+import "disk.kon" as disk
+import "store.kon" as store
+import "saved.kon" as saved
+import "bytes.kon" as raw
+
+pub enum Trouble derive(Copy, Show, Order) {
+    /// The folder is not there, or the file may not be written.
+    CannotOpen
+    /// Another program has it open.
+    InUse
+    /// The file holds something else, or was written by a later version.
+    NotAStore
+    /// A page is not what was written there.
+    Damaged
+    /// The disk refused to read or to write.
+    Disk
+    /// The table holds rows of another type; `changed` brings them up.
+    OtherRows
+    /// A row or a key has a part that cannot be kept, or is nested too deep.
+    CannotKeep
+    /// A key takes more than 1000 bytes; for an index, together with the key of the row.
+    KeyTooLong
+}
+func trouble_of(why: store.Trouble): Trouble {
+    match why {
+        store.Trouble.NotAStore => { return Trouble.NotAStore }
+        store.Trouble.Damaged => { return Trouble.Damaged }
+        store.Trouble.Disk => { return Trouble.Disk }
+    }
+}
+
+/// How many rows a group has, and the sum of what was asked of them.
+pub struct Total derive(Copy, Equal, Show) {
+    pub count: u64
+    pub sum: i64
+}
+
+// ---------- what a program asks of its rows ----------
+
+struct Mark {
+    key: List<u8>
+    // For a count: the group itself, so that all groups can be told, and what it adds.
+    group: List<u8>
+    amount: i64
+}
+interface Tie {
+    // Of the row that lies at `at`.
+    func mark(view self, at: *u8): Mark
+    // Of the row in these bytes.
+    func read(view self, bytes: view List<u8>): Option<Mark>
+}
+struct By<T, J> implements Tie {
+    row: saved.Form<T>
+    form: saved.Form<J>
+    key: Func<view T, J>
+    amount: Func<view T, i64>
+    sums: bool
+
+    func of(view self, key: view J, amount: i64): Mark {
+        return Mark { key: self.form.key(key), group: if self.sums { self.form.bytes(key) } else { list[] }, amount: amount }
+    }
+    func mark(view self, at: *u8): Mark {
+        // The row is lent as the one element of a list, and the list then forgets it.
+        let of = self.key
+        let much = self.amount
+        var none_: List<T> = list[]
+        unsafe {
+            var parts = (take none_).intoRawParts()
+            let before = parts
+            parts.data = at as *T
+            parts.len = 1
+            parts.capacity = 1
+            let lent: List<T> = List.fromRawParts(parts)
+            let key = of(lent[0])
+            let out = self.of(view key, much(lent[0]))
+            let gone = (take lent).intoRawParts()
+            let empty: List<T> = List.fromRawParts(before)
+            return take out
+        }
+    }
+    func read(view self, bytes: view List<u8>): Option<Mark> {
+        let row = try self.row.value(bytes)
+        let of = self.key
+        let much = self.amount
+        let key = of(row)
+        return some(self.of(view key, much(row)))
+    }
+}
+struct Kept {
+    name: String
+    tree: store.Tree
+    shape: List<u8>
+    how: Box<dyn Tie>
+    sums: bool
+    // Whether the file says that it is there.
+    listed: bool
+}
+struct Rows {
+    name: String
+    tree: store.Tree
+    shape: List<u8>
+    ties: List<Kept>
+    // Goes up with every commit that changed the table. An index that says another number missed something.
+    version: u64
+    listed: bool
+    // Since the last commit, and since the file was opened.
+    touched: bool
+    ever: bool
+}
+
+// ---------- the base ----------
+
+pub opaque struct Db {
+    store: store.Store
+    book: store.Tree
+    tables: List<Rows>
+    wrong: Option<Trouble>
+
+    /// What went wrong, if anything. After a key that was too long `undo` makes all well again; after trouble with the file
+    /// open it anew.
+    pub func trouble(view self): Option<Trouble> {
+        if some(why) = self.store.trouble() { return some(trouble_of(why)) }
+        return self.wrong
+    }
+    /// How many bytes the file takes.
+    pub func size(view self): u64 { return self.store.size() }
+    /// The memory for what was read, 32 MB when nothing is said.
+    pub func remember(edit self, bytes: u64) { self.store.remember(bytes) }
+    func fail(edit self, why: Trouble) { if self.wrong.isNone() { self.wrong = some(why) } }
+
+    /// The table with this name; `key` tells one row from another. A new one is empty.
+    pub func table<T, K>(edit self, name: view str, key: Func<view T, K>): Result<Table<T, K>, Trouble> {
+        let row = saved.form<T>() ?: return err(Trouble.CannotKeep)
+        let first = saved.form<K>() ?: return err(Trouble.CannotKeep)
+        let shape = shape_of<T, K>()
+        for i, one in self.tables {
+            if one.name != name { continue }
+            if !same(view one.shape, view shape) { return err(Trouble.OtherRows) }
+            return ok(Table<T, K> { at: i, row: take row, form: take first, key: key })
+        }
+        let entry = "t:{name}"
+        let tree = self.store.tree(entry)
+        let written = self.store.get(self.book, letters(entry))
+        if some(why) = self.trouble() { return err(why) }
+        var version: u64 = 0
+        if some(record) = view written {
+            if record.length < 8 || !ends_with(record, view shape) { return err(Trouble.OtherRows) }
+            version = raw.u64At(record, 0)
+        }
+        self.tables.add(Rows { name: String(name), tree: tree, shape: take shape, ties: list[], version: version, listed: written.isSome(), touched: false, ever: false })
+        return ok(Table<T, K> { at: self.tables.length - 1, row: take row, form: take first, key: key })
+    }
+    /// Brings the rows of a table that holds `A` up to `B`. Before `table`; the key of each row has to stay the same. False
+    /// when the table does not hold `A`, so a program can go through all its versions in turn.
+    pub func changed<A, B, K>(edit self, name: view str, step: Func<A, B>, key: Func<view B, K>): Result<bool, Trouble> {
+        let old = saved.form<A>() ?: return err(Trouble.CannotKeep)
+        let new_ = saved.form<B>() ?: return err(Trouble.CannotKeep)
+        let first = saved.form<K>() ?: return err(Trouble.CannotKeep)
+        let entry = "t:{name}"
+        let tree = self.store.tree(entry)
+        let written = self.store.get(self.book, letters(entry))
+        let some(record) = view written else { return ok(false) }
+        if record.length < 8 || !ends_with(record, shape_of<A, K>()) { return ok(false) }
+        for one in self.tables { if one.name == name { return err(Trouble.OtherRows) } }
+        var at = store.from(list[])
+        while at.next(edit self.store, tree) {
+            let was = old.value(at.valueBytes()) ?: return err(Trouble.Damaged)
+            let is_ = step(take was)
+            let bytes = new_.bytes(view is_)
+            let mine = first.key(key(is_))
+            if bytes.length == 0 { return err(Trouble.CannotKeep) }
+            if !same(view mine, at.keyBytes()) { return err(Trouble.OtherRows) }
+            if !self.store.put(tree, view mine, view bytes) { return err(self.trouble() ?: Trouble.Damaged) }
+        }
+        let version = raw.u64At(record, 0) + 1
+        self.list_(entry, version, shape_of<B, K>())
+        if some(why) = self.trouble() { return err(why) }
+        return ok(true)
+    }
+    func list_(edit self, name: view str, version: u64, shape: view List<u8>) {
+        var record: List<u8> = list[]
+        for i in 0..(8 as u64) { record.add((version >> i * 8 & 255) as u8) }
+        record.addAll(shape.slice(0, shape.length))
+        let put = self.store.put(self.book, letters(name), view record)
+    }
+    func tie(edit self, t: u64, name: view str, shape: List<u8>, how: Box<dyn Tie>, sums: bool): Result<u64, Trouble> {
+        for i, one in self.tables[t].ties {
+            if one.name != name { continue }
+            if one.sums != sums || !same(view one.shape, view shape) { return err(Trouble.OtherRows) }
+            return ok(i)
+        }
+        let entry = "i:{self.tables[t].name}/{name}"
+        let tree = self.store.tree(entry)
+        let written = self.store.get(self.book, letters(entry))
+        var good = false
+        if some(record) = view written {
+            good = record.length >= 8 && ends_with(record, view shape) && raw.u64At(record, 0) == self.tables[t].version && !self.tables[t].ever
+        }
+        self.tables[t].ties.add(Kept { name: String(name), tree: tree, shape: take shape, how: take how, sums: sums, listed: good })
+        let i = self.tables[t].ties.length - 1
+        if !good { self.make(t, i) }
+        if some(why) = self.trouble() { return err(why) }
+        return ok(i)
+    }
+    // Makes an index from the rows.
+    func make(edit self, t: u64, i: u64) {
+        let tree = self.tables[t].ties[i].tree
+        self.store.clear(tree)
+        var at = store.from(list[])
+        while at.next(edit self.store, self.tables[t].tree) {
+            let some(mark) = self.tables[t].ties[i].how.read(at.valueBytes()) else {
+                self.fail(Trouble.Damaged)
+                return
+            }
+            self.enter(tree, self.tables[t].ties[i].sums, take mark, at.keyBytes(), false)
+        }
+    }
+    // Writes a row into an index, or takes it out.
+    func enter(edit self, tree: store.Tree, sums: bool, mark: Mark, key: view List<u8>, out: bool) {
+        var place = take mark
+        if !sums {
+            // What it says is how much of it is not the row's key.
+            let own: List<u8> = list[(place.key.length & 255) as u8, (place.key.length >> 8 & 255) as u8]
+            place.key.addAll(key.slice(0, key.length))
+            if out {
+                let gone = self.store.remove(tree, view place.key)
+                return
+            }
+            if place.key.length > store.MOST_KEY { self.fail(Trouble.KeyTooLong) }
+            let put = self.store.put(tree, view place.key, view own)
+            return
+        }
+        var total = self.total(tree, view place.key)
+        if out {
+            total.count -= 1
+            total.sum = minus(total.sum, place.amount)
+            if total.count == 0 {
+                let gone = self.store.remove(tree, view place.key)
+                return
+            }
+        } else {
+            total.count += 1
+            total.sum = plus(total.sum, place.amount)
+        }
+        if place.key.length > store.MOST_KEY { self.fail(Trouble.KeyTooLong) }
+        var bytes: List<u8> = list[]
+        for i in 0..(8 as u64) { bytes.add((total.count >> i * 8 & 255) as u8) }
+        for i in 0..(8 as u64) { bytes.add((total.sum as u64 >> i * 8 & 255) as u8) }
+        bytes.addAll(place.group.slice(0, place.group.length))
+        let put = self.store.put(tree, view place.key, view bytes)
+    }
+    func total(edit self, tree: store.Tree, key: view List<u8>): Total {
+        let held = self.store.get(tree, key) ?: return Total { count: 0, sum: 0 }
+        return total_in(view held)
+    }
+    func place(edit self, t: u64, key: view List<u8>, bytes: view List<u8>, at: *u8): bool {
+        if self.trouble().isSome() { return false }
+        if key.length == 0 && bytes.length == 0 {
+            self.fail(Trouble.CannotKeep)
+            return false
+        }
+        if key.length > store.MOST_KEY {
+            self.fail(Trouble.KeyTooLong)
+            return false
+        }
+        let tree = self.tables[t].tree
+        if self.tables[t].ties.length > 0 {
+            let before = self.store.get(tree, key)
+            for i in 0..self.tables[t].ties.length {
+                let sums = self.tables[t].ties[i].sums
+                let into = self.tables[t].ties[i].tree
+                let now = self.tables[t].ties[i].how.mark(at)
+                if some(held) = view before {
+                    let some(was) = self.tables[t].ties[i].how.read(held) else {
+                        self.fail(Trouble.Damaged)
+                        return false
+                    }
+                    if same(view was.key, view now.key) && was.amount == now.amount { continue }
+                    self.enter(into, sums, take was, key, true)
+                }
+                self.enter(into, sums, take now, key, false)
+            }
+        }
+        self.tables[t].touched = true
+        self.tables[t].ever = true
+        return self.store.put(tree, key, bytes) && self.wrong.isNone()
+    }
+    func take_out(edit self, t: u64, key: view List<u8>): bool {
+        if self.trouble().isSome() { return false }
+        let tree = self.tables[t].tree
+        let held = self.store.get(tree, key) ?: return false
+        for i in 0..self.tables[t].ties.length {
+            let some(was) = self.tables[t].ties[i].how.read(view held) else {
+                self.fail(Trouble.Damaged)
+                return false
+            }
+            self.enter(self.tables[t].ties[i].tree, self.tables[t].ties[i].sums, take was, key, true)
+        }
+        self.tables[t].touched = true
+        self.tables[t].ever = true
+        return self.store.remove(tree, key)
+    }
+    // The rows of table `t` between two keys, both with what begins with them; by way of index `i` when there is one.
+    func between(edit self, t: u64, i: Option<u64>, low: List<u8>, high: view List<u8>): List<List<u8>> {
+        var out: List<List<u8>> = list[]
+        let tree = if some(at) = i { self.tables[t].ties[at].tree } else { self.tables[t].tree }
+        var at = store.from(take low)
+        while at.next(edit self.store, tree) {
+            if behind(at.keyBytes(), high) { break }
+            if !self.found(t, i, view at, edit out) { break }
+        }
+        return take out
+    }
+    func some_(edit self, t: u64, i: Option<u64>, many: u64, back: bool): List<List<u8>> {
+        var out: List<List<u8>> = list[]
+        let tree = if some(at) = i { self.tables[t].ties[at].tree } else { self.tables[t].tree }
+        var at = if back { store.backwards() } else { store.from(list[]) }
+        while out.length < many && at.next(edit self.store, tree) { if !self.found(t, i, view at, edit out) { break } }
+        return take out
+    }
+    func found(edit self, t: u64, i: Option<u64>, at: view store.Cursor, out: edit List<List<u8>>): bool {
+        if i.isNone() {
+            out.add(at.valueBytes().clone())
+            return true
+        }
+        let own = row_key(at) ?: list[]
+        let some(row) = self.store.get(self.tables[t].tree, view own) else {
+            self.fail(Trouble.Damaged)
+            return false
+        }
+        out.add(take row)
+        return true
+    }
+    /// Keeps all that was done since the last commit. Once it is ok, a power cut takes nothing of it back. After an error the
+    /// file is as it was at the commit before.
+    pub func commit(edit self): Result<unit, Trouble> {
+        if some(why) = self.trouble() { return err(why) }
+        for t in 0..self.tables.length {
+            let touched = self.tables[t].touched
+            if touched { self.tables[t].version += 1 }
+            let version = self.tables[t].version
+            if touched || !self.tables[t].listed { self.list_("t:{self.tables[t].name}", version, self.tables[t].shape.clone()) }
+            for i in 0..self.tables[t].ties.length {
+                if !touched && self.tables[t].ties[i].listed { continue }
+                self.list_("i:{self.tables[t].name}/{self.tables[t].ties[i].name}", version, self.tables[t].ties[i].shape.clone())
+            }
+        }
+        match self.store.commit() {
+            ok(_) => { }
+            err(why) => { return err(trouble_of(why)) }
+        }
+        for edit one in self.tables {
+            one.listed = true
+            one.touched = false
+            for edit tie in one.ties { tie.listed = true }
+        }
+        return ok(())
+    }
+    /// Forgets all that was done since the last commit.
+    pub func undo(edit self) {
+        self.store.undo()
+        self.wrong = none
+        for t in 0..self.tables.length {
+            self.tables[t].touched = false
+            for i in 0..self.tables[t].ties.length { if !self.tables[t].ties[i].listed { self.make(t, i) } }
+        }
+    }
+    /// Reads the whole file. None when every page is as it was written, and every index and count of the tables in use says
+    /// what their rows say.
+    pub func check(edit self): Option<Trouble> {
+        if some(why) = self.trouble() { return some(why) }
+        if some(why) = self.store.check() { return some(trouble_of(why)) }
+        for t in 0..self.tables.length {
+            for i in 0..self.tables[t].ties.length {
+                let tree = self.tables[t].ties[i].tree
+                let sums = self.tables[t].ties[i].sums
+                var count: u64 = 0
+                var sum: i64 = 0
+                var at = store.from(list[])
+                while at.next(edit self.store, self.tables[t].tree) {
+                    let mark = self.tables[t].ties[i].how.read(at.valueBytes()) ?: return some(Trouble.Damaged)
+                    var key = mark.key.clone()
+                    if !sums { key.addAll(at.keyBytes().slice(0, at.keyBytes().length)) }
+                    if self.store.get(tree, view key).isNone() { return some(Trouble.Damaged) }
+                    count += 1
+                    sum = plus(sum, mark.amount)
+                }
+                if !sums {
+                    if self.store.count(tree) != count { return some(Trouble.Damaged) }
+                    continue
+                }
+                var groups = store.from(list[])
+                while groups.next(edit self.store, tree) {
+                    let total = total_in(groups.valueBytes())
+                    if total.count > count { return some(Trouble.Damaged) }
+                    count -= total.count
+                    sum = minus(sum, total.sum)
+                }
+                if count != 0 || sum != 0 { return some(Trouble.Damaged) }
+            }
+        }
+        return self.trouble()
+    }
+}
+func row_key(at: view store.Cursor): Option<List<u8>> {
+    let own = at.valueBytes()
+    if own.length != 2 { return none }
+    let from_ = own[0] as u64 | own[1] as u64 << 8
+    let key = at.keyBytes()
+    if from_ > key.length { return none }
+    return some(list[..key.slice(from_, key.length)])
+}
+func total_in(held: view List<u8>): Total {
+    if held.length < 16 { return Total { count: 0, sum: 0 } }
+    return Total { count: raw.u64At(held, 0), sum: raw.u64At(held, 8) as i64 }
+}
+@wraps
+func plus(a: i64, b: i64): i64 { return (a as u64 + b as u64) as i64 }
+@wraps
+func minus(a: i64, b: i64): i64 { return (a as u64 - b as u64) as i64 }
+func letters(of: view str): List<u8> {
+    var out: List<u8> = list[]
+    for i in 0..of.byteLength { out.add(of.byte(i)) }
+    return take out
+}
+func same(a: view List<u8>, b: view List<u8>): bool {
+    if a.length != b.length { return false }
+    for i in 0..a.length { if a[i] != b[i] { return false } }
+    return true
+}
+func ends_with(record: view List<u8>, shape: view List<u8>): bool {
+    if record.length != shape.length + 8 { return false }
+    for i in 0..shape.length { if record[i + 8] != shape[i] { return false } }
+    return true
+}
+// Whether `key` comes after all that begin with `high`.
+func behind(key: view List<u8>, high: view List<u8>): bool {
+    let both = if key.length < high.length { key.length } else { high.length }
+    for i in 0..both { if key[i] != high[i] { return key[i] > high[i] } }
+    return false
+}
+func shape_of<T, K>(): List<u8> {
+    var out = saved.shape<T>()
+    let key = saved.shape<K>()
+    out.addAll(key.slice(0, key.length))
+    return take out
+}
+
+// ---------- tables, indexes and counts ----------
+
+/// Rows of the type T, each with a key of the type K of its own.
+pub opaque struct Table<T, K> {
+    at: u64
+    row: saved.Form<T>
+    form: saved.Form<K>
+    key: Func<view T, K>
+
+    /// Keeps the row, in place of the one with the same key. False when it cannot be kept; then no commit is made before `undo`.
+    pub func put(view self, base: edit Db, row: view T): bool {
+        let of = self.key
+        let key = of(row)
+        let bytes = self.row.bytes(row)
+        let where_ = self.form.key(view key)
+        if bytes.length == 0 {
+            base.fail(Trouble.CannotKeep)
+            return false
+        }
+        unsafe { return base.place(self.at, view where_, view bytes, row as *T as *u8) }
+    }
+    /// The row with this key.
+    pub func get(view self, base: edit Db, key: view K): Option<T> {
+        let held = try base.store.get(base.tables[self.at].tree, self.form.key(key))
+        return self.row.value(view held)
+    }
+    /// Takes the row with this key away. False when there was none.
+    pub func remove(view self, base: edit Db, key: view K): bool { return base.take_out(self.at, self.form.key(key)) }
+    /// How many rows there are.
+    pub func count(view self, base: view Db): u64 { return base.store.count(base.tables[self.at].tree) }
+    /// All rows, in the order of their keys. For more than fit in memory see `walk`.
+    pub func all(view self, base: edit Db): List<T> { return self.made(base.some_(self.at, none, 18446744073709551615, false)) }
+    /// The rows from the key `low` to the key `high`, both with them.
+    pub func between(view self, base: edit Db, low: view K, high: view K): List<T> {
+        return self.made(base.between(self.at, none, self.form.key(low), self.form.key(high)))
+    }
+    /// The `many` rows with the lowest keys.
+    pub func first(view self, base: edit Db, many: u64): List<T> { return self.made(base.some_(self.at, none, many, false)) }
+    /// The `many` rows with the highest keys, the highest first.
+    pub func last(view self, base: edit Db, many: u64): List<T> { return self.made(base.some_(self.at, none, many, true)) }
+    /// A place in the table for `next`, before its first row:
+    ///
+    ///     var at = heroes.walk()
+    ///     while some(hero) = heroes.next(edit base, edit at) { ... }
+    ///
+    /// The table may be changed on the way.
+    pub func walk(view self): store.Cursor { return store.from(list[]) }
+    pub func next(view self, base: edit Db, at: edit store.Cursor): Option<T> {
+        if !at.next(edit base.store, base.tables[self.at].tree) { return none }
+        return self.row.value(at.valueBytes())
+    }
+    /// The rows by something else than their key: `heroes.index(edit base, "team", h => h.team)`. Many rows may have the same.
+    pub func index<J>(view self, base: edit Db, name: view str, of: Func<view T, J>): Result<Index<T, J>, Trouble> {
+        let how = by<T, J>(of, row => 0, false) ?: return err(Trouble.CannotKeep)
+        let at = try base.tie(self.at, name, saved.shape<J>(), Box(take how) as dyn Tie, false)
+        let row = saved.form<T>() ?: return err(Trouble.CannotKeep)
+        let form = saved.form<J>() ?: return err(Trouble.CannotKeep)
+        return ok(Index<T, J> { table: self.at, at: at, row: take row, form: take form })
+    }
+    /// How many rows are in each group, and the sum of `amount` over them, kept at every change.
+    pub func counted<J>(view self, base: edit Db, name: view str, of: Func<view T, J>, amount: Func<view T, i64>): Result<Count<J>, Trouble> {
+        let how = by<T, J>(of, amount, true) ?: return err(Trouble.CannotKeep)
+        let at = try base.tie(self.at, name, saved.shape<J>(), Box(take how) as dyn Tie, true)
+        let form = saved.form<J>() ?: return err(Trouble.CannotKeep)
+        return ok(Count<J> { table: self.at, at: at, form: take form })
+    }
+    func made(view self, rows: List<List<u8>>): List<T> { return values(view self.row, take rows) }
+}
+func by<T, J>(of: Func<view T, J>, amount: Func<view T, i64>, sums: bool): Option<By<T, J>> {
+    let row = try saved.form<T>()
+    let form = try saved.form<J>()
+    return some(By<T, J> { row: take row, form: take form, key: of, amount: amount, sums: sums })
+}
+func values<T>(form: view saved.Form<T>, rows: List<List<u8>>): List<T> {
+    var out: List<T> = list[]
+    out.reserve(rows.length)
+    for bytes in rows { if some(row) = form.value(view bytes) { out.add(take row) } }
+    return take out
+}
+/// The rows of a table by something else than their key.
+pub opaque struct Index<T, J> {
+    table: u64
+    at: u64
+    row: saved.Form<T>
+    form: saved.Form<J>
+
+    /// The rows that have this value, in the order of their keys.
+    pub func at(view self, base: edit Db, value: view J): List<T> { return self.between(edit base, value, value) }
+    /// The rows from `low` to `high`, both with them, in the order of this index.
+    pub func between(view self, base: edit Db, low: view J, high: view J): List<T> {
+        return values(view self.row, base.between(self.table, some(self.at), self.form.key(low), self.form.key(high)))
+    }
+    /// The `many` rows with the lowest values.
+    pub func first(view self, base: edit Db, many: u64): List<T> { return values(view self.row, base.some_(self.table, some(self.at), many, false)) }
+    /// The `many` rows with the highest values, the highest first: the ten best players.
+    pub func last(view self, base: edit Db, many: u64): List<T> { return values(view self.row, base.some_(self.table, some(self.at), many, true)) }
+}
+pub struct Group<J> {
+    pub of: J
+    pub total: Total
+}
+/// How many rows of a table each group has, and a sum over them.
+pub opaque struct Count<J> {
+    table: u64
+    at: u64
+    form: saved.Form<J>
+
+    /// Nothing and 0 for a group without rows.
+    pub func at(view self, base: edit Db, group: view J): Total { return base.total(base.tables[self.table].ties[self.at].tree, self.form.key(group)) }
+    /// All groups that have rows, in their order.
+    pub func all(view self, base: edit Db): List<Group<J>> {
+        var out: List<Group<J>> = list[]
+        var at = store.from(list[])
+        while at.next(edit base.store, base.tables[self.table].ties[self.at].tree) {
+            let held = at.valueBytes()
+            if held.length < 16 { break }
+            let group = self.form.value(list[..held.slice(16, held.length)]) ?: break
+            out.add(Group<J> { of: take group, total: total_in(held) })
+        }
+        return take out
+    }
+}
+
+/// Opens the file, or makes it.
+pub func open(path: view str): Result<Db, Trouble> {
+    match disk.open(path) {
+        ok(file) => { return on(Box(take file) as dyn disk.Disk) }
+        err(why) => { return err(if why == disk.Trouble.InUse { Trouble.InUse } else { Trouble.CannotOpen }) }
+    }
+}
+/// The same on any other disk: `db.on(Box(disk.memory()) as dyn disk.Disk)` is gone with the program.
+pub func on(where_: Box<dyn disk.Disk>): Result<Db, Trouble> {
+    match store.open(take where_) {
+        ok(kept) => {
+            var own = take kept
+            let book = own.tree("book")
+            return ok(Db { store: take own, book: book, tables: list[], wrong: none })
+        }
+        err(why) => { return err(trouble_of(why)) }
+    }
+}

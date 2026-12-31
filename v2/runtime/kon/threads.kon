@@ -1,0 +1,179 @@
+// Scoped threads and parallelFor on Windows: v2/runtime/scoped_thread.c in Kon (roadmap item 15).
+// Made into a library object of kon-runtime.a: kon build threads.kon --kon-opt --shared -o v2-scoped_thread.o
+import "win32.kon" as w
+
+extern "C" func kon_v2_alloc(bytes: u64): *u8
+extern "C" func kon_v2_free(block: *u8)
+extern "C" func _beginthreadex(security: *u8, stack: u32, start: Func<*u8, u32>, argument: *u8, flags: u32, id: *u32): u64
+extern "C" func CreateThreadpoolWork(callback: Func<*u8, *u8, *u8, unit>, context: *u8, environment: *u8): u64
+extern "C" func SubmitThreadpoolWork(work: u64)
+extern "C" func WaitForThreadpoolWorkCallbacks(work: u64, cancel: i32)
+extern "C" func CloseThreadpoolWork(work: u64)
+// The program's callbacks, called through their addresses.
+@call_pointer
+extern "C" func call1(f: u64, context: *u8)
+@call_pointer
+extern "C" func call2(f: u64, element: *u8, shared: *u8)
+@call_pointer
+extern "C" func call_index(f: u64, element: *u8, at: u64)
+@call_pointer
+extern "C" func call_shared_index(f: u64, element: *u8, at: u64, shared: *u8)
+
+extern "C" func SetThreadStackGuarantee(bytes: *u8): i32
+// 1 once the thread has room to say that its stack is full, and at 4 what is asked for (the system writes there).
+@thread_bytes(8)
+extern "C" func thread_room(): *u8
+// Keeps 64 KB of this thread's stack for the report of a full one (llvm_native_v2.stack_guard has the handler).
+func keep_room() {
+    unsafe {
+        let room = thread_room()
+        if w.get32(room, 0) != 0 { return }
+        w.put32(room, 0, 1)
+        w.put32(room, 4, 65536)
+        let kept = SetThreadStackGuarantee(w.at8(room, 4))
+    }
+}
+
+// A thread: entry 0, context 8, handle 16.
+func entry(thread: *u8): u32 {
+    keep_room()
+    unsafe { call1(w.get64(thread, 0), w.pointer8(w.get64(thread, 8))) }
+    return 0
+}
+
+// The context stays owned by the caller if the launch fails. A successful launch gives the entry sole access to it
+// until the caller joins.
+export func kon_v2_thread_start(start: *u8, context: *u8): *u8 {
+    var thread = w.null8()
+    unsafe { thread = kon_v2_alloc(24) }
+    if w.is_null8(thread) { return thread }
+    w.put64(thread, 0, w.address8(start))
+    w.put64(thread, 8, w.address8(context))
+    var handle: u64 = 0
+    unsafe { handle = _beginthreadex(w.null8(), 0, entry, thread, 0, w.NULL as *u32) }
+    if handle != 0 {
+        w.put64(thread, 16, handle)
+        return thread
+    }
+    unsafe { kon_v2_free(thread) }
+    return w.null8()
+}
+
+// Consumes the joinable handle only on success. The caller can read the result and release the context after a
+// successful join.
+export func kon_v2_thread_join(thread: *u8): i32 {
+    let handle = w.get64(thread, 16)
+    var waited: u32 = 0
+    unsafe { waited = w.WaitForSingleObject(handle, 4294967295) }
+    if waited != 0 { return 0 }
+    unsafe {
+        let closed = w.CloseHandle(handle)
+        kon_v2_free(thread)
+    }
+    return 1
+}
+
+// Both callback environments stay borrowed from the waiting scope.
+export func kon_v2_thread_pair(first: *u8, first_context: *u8, second: *u8, second_context: *u8): i32 {
+    let thread = kon_v2_thread_start(first, first_context)
+    if w.is_null8(thread) { return 0 }
+    unsafe { call1(w.address8(second), second_context) }
+    if kon_v2_thread_join(thread) == 0 { unsafe { w.abort() } }
+    return 1
+}
+
+// parallelFor: `body` runs once per element of a contiguous buffer, on the caller and up to `workers` - 1 helpers.
+// Each takes the next run of elements when it has finished one, so costly elements do not leave the others idle. The
+// caller works too and returns when every element is done and no helper is inside the loop, so the borrowed buffer
+// outlives them all. Helpers that have not begun by then are not needed: nothing waits for them, and a parallelFor
+// inside another cannot block. The helpers are the process's own pool threads, which outlive the call.
+//
+// A loop: body 0, body_shared 8, shared 16, data 24, stride 32, count 40, run 48, indexed 56 (1 when the body also takes
+// the element's index), next 64 (on its own cache line).
+func work(loop: *u8) {
+    let count = w.get64(loop, 40)
+    let run = w.get64(loop, 48)
+    let body = w.get64(loop, 0)
+    let stride = w.get64(loop, 32)
+    let data = w.get64(loop, 24)
+    let indexed = w.get64(loop, 56) != 0
+    while w.get64(loop, 64) < count {
+        var at: u64 = 0
+        unsafe { at = w.kon_atomic_add64(w.address8(loop) + 64, run) }
+        if at >= count { return }
+        var end = at + run
+        if count - at < run { end = count }
+        while at < end {
+            unsafe {
+                if indexed {
+                    if body != 0 { call_index(body, w.pointer8(data + at * stride), at) }
+                    else { call_shared_index(w.get64(loop, 8), w.pointer8(data + at * stride), at, w.pointer8(w.get64(loop, 16))) }
+                } else if body != 0 { call1(body, w.pointer8(data + at * stride)) }
+                else { call2(w.get64(loop, 8), w.pointer8(data + at * stride), w.pointer8(w.get64(loop, 16))) }
+            }
+            at += 1
+        }
+    }
+}
+func helper(instance: *u8, context: *u8, pool_work: *u8) {
+    keep_room()
+    work(context)
+}
+
+func parallel_run(loop: *u8, wanted: u64): i32 {
+    let count = w.get64(loop, 40)
+    var workers = wanted
+    if workers > 64 { workers = 64 }
+    if workers > count { workers = count }
+    w.put64(loop, 48, count)
+    if workers < 2 {
+        work(loop)
+        return 1
+    }
+    var run = count / (workers * 16)
+    if run == 0 { run = 1 }
+    w.put64(loop, 48, run)
+    var pool: u64 = 0
+    unsafe { pool = CreateThreadpoolWork(helper, loop, w.null8()) }
+    if pool != 0 { for i in 1..workers { unsafe { SubmitThreadpoolWork(pool) } } }
+    work(loop)
+    if pool != 0 {
+        unsafe {
+            WaitForThreadpoolWorkCallbacks(pool, 1)
+            CloseThreadpoolWork(pool)
+        }
+    }
+    return 1
+}
+
+func run_loop(body: u64, body_shared: u64, shared: u64, data: u64, count: u64, stride: u64, workers: u64, indexed: u64): i32 {
+    let loop = w.heap(128)
+    if w.is_null8(loop) { unsafe { w.abort() } }
+    w.put64(loop, 0, body)
+    w.put64(loop, 8, body_shared)
+    w.put64(loop, 16, shared)
+    w.put64(loop, 24, data)
+    w.put64(loop, 32, stride)
+    w.put64(loop, 40, count)
+    w.put64(loop, 56, indexed)
+    let done = parallel_run(loop, workers)
+    w.unheap(loop)
+    return done
+}
+
+export func kon_v2_parallel_for(body: *u8, data: *u8, count: u64, stride: u64, workers: u64): i32 {
+    return run_loop(w.address8(body), 0, 0, w.address8(data), count, stride, workers, 0)
+}
+
+export func kon_v2_parallel_for_shared(body: *u8, data: *u8, count: u64, stride: u64, workers: u64, shared: *u8): i32 {
+    return run_loop(0, w.address8(body), w.address8(shared), w.address8(data), count, stride, workers, 0)
+}
+
+// The same with a body that also takes the element's index, after the element.
+export func kon_v2_parallel_for_index(body: *u8, data: *u8, count: u64, stride: u64, workers: u64): i32 {
+    return run_loop(w.address8(body), 0, 0, w.address8(data), count, stride, workers, 1)
+}
+
+export func kon_v2_parallel_for_shared_index(body: *u8, data: *u8, count: u64, stride: u64, workers: u64, shared: *u8): i32 {
+    return run_loop(0, w.address8(body), w.address8(shared), w.address8(data), count, stride, workers, 1)
+}

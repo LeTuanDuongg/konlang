@@ -1,0 +1,214 @@
+// Constant arrays and tables with rows, `const T: [[i8; 2]; 3] = ...` (spec 26.33 and 26.137): one constant whose bytes are the numbers,
+// row behind row. What is read of them, `T[y][x]`, is lowered in source_ir_v2.kon.
+import "syntax.kon" as syn
+import "tree_read_v2.kon" as trees
+import "../ir/model_v2.kon" as ir
+import "source_ir_v2.kon" as source_ir
+import "const_eval_v2.kon" as const_eval
+import "const_scalars_v2.kon" as scalar
+import "constant_bytes_v2.kon" as constants
+import "refusals_v2.kon" as refusals
+import "constant_floats_v2.kon" as fixed_floats
+import "constant_structs_v2.kon" as fixed_structs
+import "lower_read_v2.kon" as reads
+
+// Only scalar layouts have an exact size here. A row of length N or N + 1
+// has no bytes for its length until the generic has been specialized.
+pub func scalar_array_size(state:edit source_ir.State, id:u64):Option<u64> {
+    var ty=state.module.types[id-1]
+    var elements:u64=1
+    while ty.kind==ir.TypeKind.Array {
+        if state.module.constants[ty.length-1].kind!=ir.ConstantKind.Value { return none }
+        elements*=source_ir.constant_scalar(edit state,ty.length).bits
+        ty=state.module.types[ty.element-1]
+    }
+    if ty.kind==ir.TypeKind.Bool { return some(elements) }
+    if ty.kind==ir.TypeKind.Integer || ty.kind==ir.TypeKind.Float {
+        return some(elements*(((ty.bits as u64)+7)/8))
+    }
+    return none
+}
+
+// For an indexed place evaluate the borrow, including its bounds checks, before
+// giving the constant length. A wildcard alone would discard the address
+// calculation. Bind a view so the row itself need not be copied or moved.
+pub func row_length(state:edit source_ir.State, storage:u64, ty:u64, count:ir.Node, site:syn.Node):u64 {
+    let length=source_ir.add(edit state,count)
+    if storage==0 { return length }
+    let steps=state.module.places[storage-1].projections
+    for i in 0..steps.count {
+        if state.module.projections[steps.start+i].kind!=ir.ProjectionKind.Index { continue }
+        let reference=source_ir.borrowed(edit state,ty,false)
+        var loan=source_ir.node(edit state,ir.NodeKind.LoanIntent,reference,site)
+        loan.a=storage
+        loan.op=ir.Operator.View
+        let read=source_ir.add(edit state,loan)
+        let parent=state.scope
+        state.scope=source_ir.scope(edit state,site)
+        let name=source_ir.named_word(edit state,"$row")
+        let row=source_ir.local(edit state,name,reference,false,ir.LocalRole.Local,count.span)
+        state.module.patterns.add(ir.Pattern{kind:ir.PatternKind.Binding,ty:reference,span:count.span,a:row,items:ir.empty_range(),fields:ir.empty_range(),mutable:false})
+        state.bindings.pop()
+        state.scope=parent
+        var result=source_ir.node(edit state,ir.NodeKind.Match,count.ty,site)
+        result.a=read
+        result.arms=ir.Range{start:state.module.arms.length,count:1}
+        state.module.arms.add(ir.Arm{pattern:state.module.patterns.length,guard:0,body:length,span:count.span})
+        return source_ir.add(edit state,result)
+    }
+    return length
+}
+
+// Whether two types are one array type: two spellings of it may be two entries.
+pub func same_table(state:view source_ir.State, one:u64, other:u64):bool {
+    let got=state.module.types[one-1]
+    let want=state.module.types[other-1]
+    if want.kind!=ir.TypeKind.Array || got.kind!=want.kind || got.length!=want.length { return false }
+    return got.element==want.element || same_table(state,got.element,want.element)
+}
+
+// The numbers of `[a, b, c]` or `[[a, b], [c, d]]`, constant expressions without calls: each by the scalar evaluator, so no function
+// body is lowered yet, and a `const func` may read the constant.
+func written_rows(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, value:syn.Node, ty:u64, values:edit List<scalar.Value>):bool {
+    let shape=state.module.types[ty-1]
+    let element=state.module.types[shape.element-1]
+    let count=constants.array_length(view state.module,shape)
+    if value.kind!=syn.Kind.Array || value.count!=count {
+        refusals.wrong_count(edit state,source,value,ty,count)
+        return false
+    }
+    let whole=element.kind==ir.TypeKind.Integer
+    let expected=scalar.Value{bits:0,width:if whole { element.bits } else { 1 },signed:element.signed,boolean:element.kind==ir.TypeKind.Bool}
+    var next=value.head
+    while next!=0 {
+        let item:syn.Edge=source_ir.edge(view tree,next)
+        next=item.next
+        if element.kind==ir.TypeKind.Array {
+            if !written_rows(edit state,view tree,source,source_ir.ast(view tree,item.value),shape.element,edit values) { return false }
+            continue
+        }
+        if element.kind==ir.TypeKind.Float {
+            let bits=fixed_floats.worked_out(edit state,tree,source,item.value,shape.element) ?: return false
+            values.add(scalar.fraction(bits,element.bits))
+            continue
+        }
+        let roots:List<u64> = list[item.value]
+        let resolved=source_ir.scalar_targets(edit state,view tree,view tree,source,take roots)
+        if state.error.kind!=source_ir.Error.None { return false }
+        var budget=const_eval.Budget{steps:state.const_steps,exact:state.exact}
+        let result=const_eval.evaluate_typed_expression(source,view tree,view tree,item.value,
+            view state.constants,take resolved,edit budget,state.source_starts.slice(0,state.source_starts.length),expected)
+        state.const_steps=budget.steps
+        match take result {
+            ok(one) => { values.add(one) }
+            err(error) => {
+                state.error=source_ir.written(view state.derive_origins,source_ir.const_diagnostic(take error))
+                return false
+            }
+        }
+    }
+    return true
+}
+// Whether the table `decl` is read before those that a call makes, so that a `const func` may read it: one of plain numbers.
+// A fraction that has to be worked out first makes it a late one.
+pub func early(tree:view syn.Output, source:ViewSlice<u8>, decl:syn.Node):bool {
+    if !trees.plain_array(tree,source,decl.c) { return false }
+    var held=source_ir.ast(tree,decl.b)
+    while held.kind==syn.Kind.ArrayType { held=source_ir.ast(tree,held.a) }
+    let ty=if held.first==0 { 0 } else { reads.primitive(source,tree.tokens[held.first-1]) }
+    return ty!=11 && ty!=12 || written_fractions(tree,source_ir.ast(tree,decl.c))
+}
+func written_fractions(tree:view syn.Output, value:syn.Node):bool {
+    var next=value.head
+    while next!=0 {
+        let item=source_ir.edge(tree,next)
+        next=item.next
+        var one=source_ir.ast(tree,item.value)
+        if one.kind==syn.Kind.Array {
+            if !written_fractions(tree,one) { return false }
+            continue
+        }
+        if one.kind==syn.Kind.Unary { one=source_ir.ast(tree,one.a) }
+        if one.kind!=syn.Kind.FloatLiteral { return false }
+    }
+    return true
+}
+// Whether the table `decl` holds structs: it is made when their fields are known (`ready`), after all other constants.
+pub func holds_structs(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, decl:syn.Node):bool {
+    var held=source_ir.ast(tree,decl.b)
+    while held.kind==syn.Kind.ArrayType { held=source_ir.ast(tree,held.a) }
+    if held.first==0 || reads.primitive(source,tree.tokens[held.first-1])!=0 { return false }
+    let origin=state.source
+    state.source=source_ir.source_of(edit state,decl.start)
+    let ty=source_ir.resolve_type(edit state,tree,source,decl.b)
+    state.source=origin
+    if ty==0 { return false }
+    let last=constants.leaf(view state.module,state.module.types[ty-1])
+    return last!=0 && state.module.types[last-1].kind==ir.TypeKind.Struct
+}
+// The module constant with the bytes of the table `entry`, made now when it holds structs; 0 after an error.
+pub func ready(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, entry:u64, site:syn.Node):u64 {
+    var item=state.assets[entry-1]
+    if !item.structs { return item.literal }
+    if state.in_const_func {
+        // As with a struct constant (spec 26.40).
+        return source_ir.worded_problem(edit state,source_ir.Error.ConstForbidden,site,"const: a `const func` cannot read a constant table of structs; pass what it needs of it")
+    }
+    if item.literal!=0 { return item.literal }
+    let decl=source_ir.ast(tree,item.definition)
+    if item.making { return source_ir.teach_words(edit state,source_ir.Error.ConstCycle,decl,"const: a constant table reads itself","write the value out in this place, or give it a constant of its own above and read that one") }
+    if !state.members_ready {
+        return source_ir.worded_problem(edit state,source_ir.Error.ConstForbidden,decl,"const: a constant table of structs is read before struct fields are known, by an array constant or a type")
+    }
+    item.making=true
+    state.assets.set(entry-1,item)
+    let origin=state.source
+    state.source=source_ir.source_of(edit state,decl.start)
+    item.literal=array_constant(edit state,tree,source,decl,source_ir.ast(tree,decl.c))
+    state.source=origin
+    item.making=false
+    state.assets.set(entry-1,item)
+    return item.literal
+}
+// A `const NAME: [T; N] = expression` whose elements are numbers, bools or structs of such: the module constant holding its bytes, or 0
+// after an error.
+pub func array_constant(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, decl:syn.Node, value:syn.Node):u64 {
+    let declared=source_ir.resolve_type(edit state,view tree,source,decl.b)
+    if declared==0 { return 0 }
+    let shape=state.module.types[declared-1]
+    // What the innermost rows hold: `[[i8; 2]; 3]` is six `i8`, one row behind the other.
+    let held=constants.leaf(view state.module,shape)
+    if held==0 { return source_ir.problem(edit state,source_ir.Error.ConstForbidden,value) }
+    let element=state.module.types[held-1]
+    let structs=element.kind==ir.TypeKind.Struct
+    if structs {
+        if fixed_structs.leaves_of(edit state,held,0)==0 { return fixed_structs.refused(edit state,tree,held,decl) }
+    } else if element.kind!=ir.TypeKind.Integer && element.kind!=ir.TypeKind.Bool && element.kind!=ir.TypeKind.Float { return source_ir.problem(edit state,source_ir.Error.ConstForbidden,value) }
+    let width=constants.packed(view state.module,held,0)
+    let rows=constants.array_length(view state.module,shape)
+    let row=constants.element_bytes(view state.module,shape)/width
+    if rows==0 || row==0 || rows>65536 || row>65536 || rows*row>65536 { return source_ir.problem(edit state,source_ir.Error.Limit,value) }
+    let count=rows*row
+    var values:List<scalar.Value> =list[]
+    if !structs && trees.plain_array(view tree,source,decl.c) {
+        if !written_rows(edit state,view tree,source,value,declared,edit values) { return 0 }
+    } else {
+        let computed=source_ir.evaluate_ctfe_values(edit state,view tree,view tree,source,decl.c,declared,value)
+        if computed.isNone() || state.error.kind!=source_ir.Error.None { return 0 }
+        values=(take computed).unwrap()
+    }
+    let leaves=if structs { fixed_structs.leaves_of(edit state,held,0) } else { 1 }
+    if values.length!=count*leaves { return source_ir.problem(edit state,source_ir.Error.Type,value) }
+    if state.asset_bytes+count*width>1048576 { return source_ir.problem(edit state,source_ir.Error.Limit,value) }
+    state.asset_bytes+=count*width
+    var bytes:List<u8> =list[]
+    for i in 0..values.length {
+        var bits=values[i].bits
+        for b in 0..((values[i].width as u64)+7)/8 {
+            let low:u64=bits&255
+            bytes.add(low as u8)
+            bits=bits>>8
+        }
+    }
+    return source_ir.scalar_constant(edit state,declared,take bytes)
+}

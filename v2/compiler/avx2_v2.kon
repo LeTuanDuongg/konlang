@@ -1,0 +1,151 @@
+// Final instruction selection for --kon-opt --cpu=x86-64-v3. The allocator has
+// already assigned two XMM registers to each four-double value. Keep the whole
+// value in the YMM register of its low half while both halves travel together.
+import "ssa_v2.kon" as s
+import "ssa_lanes_v2.kon" as lanes
+import "x64_v2.kon" as x
+
+func packed(item: s.Ins): bool {
+    if item.op != s.Lanes || item.ty != 12 || item.imm & 255 != lanes.Packed { return false }
+    let code = item.imm >> 8
+    return code == 88 || code == 89 || code == 92 || code == 94
+}
+func adjacent(g: view s.Graph, lo: s.Ins, hi: s.Ins): bool {
+    if hi.imm < lo.imm || hi.imm - lo.imm != 16 { return false }
+    if lo.a == hi.a { return true }
+    let a = g.ins[lo.a]
+    let b = g.ins[hi.a]
+    return a.op == s.Index && b.op == s.Index && a.a == b.a && a.b == b.b && a.imm == b.imm
+}
+func xmm(place: u64): bool { return place >= 16 && place < 32 }
+func operand(g: view s.Graph, place: view List<u64>, plan: view List<u64>, a: u64, b: u64): bool {
+    if a != b { return plan[a] == b + 1 }
+    if plan[a] != 0 && plan[a] <= g.ins.length { return false }
+    return g.ins[a].op == s.Number || xmm(place[a])
+}
+
+// The only skipped instructions compute addresses folded into a load/store.
+// No call, spill or unrelated memory operation may split a group.
+func following(g: view s.Graph, part: view List<bool>, items: view List<u64>, from_: u64): u64 {
+    var k = from_
+    while k < items.length {
+        let id = items[k]
+        let op = g.ins[id].op
+        if !part[id] || op != s.Index && op != s.Offset { break }
+        k += 1
+    }
+    return k
+}
+
+// A bounds check between computation and store can stay exactly where it is.
+// Only traverse integer guards with one incoming edge on the store path.
+// A failed guard cannot need the high half: the two stores are the only uses.
+func guarded_store(g: view s.Graph, part: view List<bool>, block: u64, start: u64, low: u64, high: u64, depth: u64, plan: edit List<u64>): bool {
+    let items = view g.blocks[block].items
+    let k = following(g, part, items, start)
+    if k == items.length { return false }
+    let id = items[k]
+    let lo = g.ins[id]
+    if lo.op == s.Store && lo.b == low && !part[id] {
+        let next = following(g, part, items, k + 1)
+        if next == items.length || part[items[next]] { return false }
+        let hi = g.ins[items[next]]
+        if hi.op != s.Store || hi.b != high || !adjacent(g, lo, hi) { return false }
+        plan[id] = items[next] + 1
+        plan[items[next]] = s.none_()
+        return true
+    }
+    if depth == 0 || lo.op != s.Compare || !part[id] || k + 2 != items.length { return false }
+    let branch = g.ins[items[k + 1]]
+    if branch.op != s.Branch || branch.a != id || s.is_float(g.ins[lo.a].ty) { return false }
+    for dest in [g.blocks[block].yes, g.blocks[block].no] {
+        if dest >= g.blocks.length || g.blocks[dest].before.length != 1 { continue }
+        if guarded_store(g, part, dest, 0, low, high, depth - 1, edit plan) { return true }
+    }
+    return false
+}
+
+// Zero means ordinary SSE, none_ means the high half, otherwise the partner
+// plus one. Add g.ins.length when the last result has to leave in two XMMs.
+pub func plan_pairs(g: view s.Graph, part: view List<bool>, place: view List<u64>, uses: view List<u64>): List<u64> {
+    var plan = List<u64>.filled(g.ins.length, 0)
+    for block in 0..g.order.length {
+        let items = view g.blocks[g.order[block]].items
+        var at: u64 = 0
+        while at < items.length {
+            let start = at
+            at += 1
+            let first = g.ins[items[start]]
+            if first.op != s.Load || first.ty != 12 || plan[items[start]] != 0 { continue }
+            var k = start
+            var live: u64 = 0
+            var end = start
+            var last: u64 = 0
+            while k < items.length && k - start < 128 {
+                let other = following(g, part, items, k + 1)
+                if other == items.length { break }
+                let a = items[k]
+                let b = items[other]
+                let lo = g.ins[a]
+                let hi = g.ins[b]
+                if lo.op != hi.op || lo.ty != 12 || hi.ty != 12 || part[a] || part[b] { break }
+                if lo.op == s.Store { break }
+                if !xmm(place[a]) || !xmm(place[b]) || place[a] == place[b] || uses[a] == 0 || uses[b] == 0 { break }
+                if lo.op == s.Load {
+                    if !adjacent(g, lo, hi) { break }
+                } else if packed(lo) && hi.imm == lo.imm {
+                    if !operand(g, place, view plan, lo.a, hi.a) || !operand(g, place, view plan, lo.b, hi.b) { break }
+                    if lo.a == hi.a && lo.b == hi.b { break }
+                    if lo.a != hi.a { live -= 2 }
+                    if lo.b != hi.b { live -= 2 }
+                    if live == 0 {
+                        last = a
+                        end = other + 1
+                    }
+                } else { break }
+                plan[a] = b + 1
+                plan[b] = s.none_()
+                live += uses[a] + uses[b]
+                k = following(g, part, items, other + 1)
+            }
+            // Only a closed prefix can be emitted. Later pairs may have other users.
+            for i in end..k { plan[items[i]] = 0 }
+            if end > start {
+                let high = plan[last] - 1
+                if uses[last] != 1 || uses[high] != 1 || !guarded_store(g, part, g.order[block], end, last, high, 2, edit plan) {
+                    plan[last] += g.ins.length
+                }
+                at = end
+            }
+        }
+    }
+    return take plan
+}
+
+// VEX.256.66, W=0. R/X/B and the first source (vvvv) are inverted.
+func prefix(code: edit List<u8>, map_: u64, opcode: u64, dst: u64, left: u64, base: u64, index: u64) {
+    var second = 224 + map_
+    if dst >= 8 { second -= 128 }
+    if index >= 8 && index != x.no_register() { second -= 64 }
+    if base >= 8 && base != x.no_register() { second -= 32 }
+    if second & 127 == 97 {
+        code.add(197)
+        code.add(((second & 128) + (15 - left) * 8 + 5) as u8)
+    } else {
+        code.add(196)
+        code.add(second as u8)
+        code.add(((15 - left) * 8 + 5) as u8)
+    }
+    code.add(opcode as u8)
+}
+pub func memory(code: edit List<u8>, opcode: u64, reg: u64, m: x.Memory) {
+    let map_: u64 = if opcode == 26 || opcode == 89 { 2 } else { 1 }
+    prefix(edit code, map_, opcode, reg, 0, m.base, m.index)
+    x.memory_tail(edit code, reg, m)
+}
+pub func registers(code: edit List<u8>, opcode: u64, dst: u64, left: u64, right: u64) {
+    let map_: u64 = if opcode == 24 || opcode == 25 { 3 } else { 1 }
+    prefix(edit code, map_, opcode, dst, left, right, x.no_register())
+    code.add((192 + (dst & 7) * 8 + (right & 7)) as u8)
+    if map_ == 3 { code.add(1) }
+}

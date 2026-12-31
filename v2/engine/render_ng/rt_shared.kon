@@ -1,0 +1,545 @@
+// KonRender-AAA M2: what the hybrid ray-query passes share, one source for the GPU shaders in rt/ and their CPU
+// reference (the CPU runs the same functions over shader.kon's Moller-Trumbore traversal).
+//
+// Scene data for hit shading, in storage buffers:
+//   - instances: INSTANCE_FLOATS per TLAS instance, indexed by the instance custom index (the scene item): the
+//     row-major 3 x 4 model matrix (12), albedo rgb + metallic (4), roughness, kind (0 opaque, 1 glass, 2 water), index of
+//     refraction, the item's first index in the merged index buffer (4), emissive rgb times strength, 1 when the
+//     extended material that follows is in use (4), clearcoat and its roughness, thin-film strength, index of
+//     refraction and thickness in nm, dispersion, 1 for an area light's marker, the item's place (from 1) in the path
+//     tracer's list of glowing items (8), its surface texture from 1 (0: none) and how often it (or the page) repeats per unit, its
+//     glTF material's page from 1 (0: none) and the page's size (page_shared.kon) (4); kind 2 is water (water_shared.kon);
+//   - indices: the merged u32 index buffer (a triangle's corners at first + 3 * primitive index);
+//   - vertices: the merged vertex buffer, six floats per vertex (object-space position, normal).
+// Masks: opaque instances 1, glass 2, the area lights' emissive markers 4, and 8 on glass that casts caustics
+// (dispersive glass). Shadow rays see only opaque instances (glass casts no shadow: there is no any-hit transmission; a
+// light's marker does not hide its own light), and the sun's also the caustic casters while rt_caustic carries their
+// light; GI rays see opaque instances and markers; camera-path rays (reflection, refraction) see everything.
+//
+// Random numbers come from an integer hash of the pixel, the frame and the sample dimension, so the GPU and the CPU
+// draw the same samples.
+import "../../gpu/shader.kon" as s
+import "pbr.kon" as p
+
+pub const INSTANCE_FLOATS: u32 = 36
+pub const MASK_OPAQUE: u32 = 1
+pub const MASK_GLASS: u32 = 2
+pub const MASK_EMITTER: u32 = 4
+pub const MASK_CASTER: u32 = 8
+pub const MASK_DIFFUSE: u32 = 5
+pub const MASK_ALL: u32 = 255
+// gl_RayFlagsOpaqueEXT, and TerminateOnFirstHit for visibility.
+pub const RAY_OPAQUE: u32 = 1
+pub const RAY_SHADOW: u32 = 5
+
+// Caustics: PHOTONS x PHOTONS photons a frame unless the scene asks for more, shared by up to MAX_CASTERS casters; a pixel's sums hold irradiance times
+// CAUSTIC_SCALE.
+pub const PHOTONS: u32 = 192
+pub const MAX_CASTERS: u32 = 8
+pub const CAUSTIC_SCALE: f32 = 1024.0
+// Glowing items the path tracer samples directly; more than these are found only by its bounces.
+pub const MAX_EMITTERS: u32 = 16
+
+// Push constants of every RT pass. flags: 1 soft sun (cone samples; else a hard shadow ray), 2 local lights, 4 GI
+// second bounce, 8 reflections on, 16 refraction on, 32 SVGF's result in the composite, 64 caustics, 256 fog in
+// reflections; casters and
+// caster_first count and place the caustic casters' records (centre, radius, item) in the materials buffer; sun_cone the sun's angular radius (radians);
+// light_radius the radius of the spherical area lights; gi the indirect diffuse strength; photons how many caustic photons a frame
+// along each side of their square (a still picture sets more: the pass costs in proportion to its square).
+pub struct RtPush implements Copy {
+    pub width: u32
+    pub height: u32
+    pub frame: u32
+    pub flags: u32
+    pub light_count: u32
+    pub instances: u32
+    pub casters: u32
+    pub caster_first: u32
+    pub sun_cone: f32
+    pub light_radius: f32
+    pub gi: f32
+    pub max_dist: f32
+    pub photons: u32
+}
+
+// One ray hit, shaded: world position, the normal facing the ray, the material.
+pub struct Hit implements Copy {
+    pub found: bool
+    pub inside: bool
+    pub t: f32
+    pub pos: s.Vec3
+    pub n: s.Vec3
+    pub albedo: s.Vec3
+    pub metal: f32
+    pub rough: f32
+    pub kind: f32
+    pub ior: f32
+    pub emissive: s.Vec3
+    pub item: u32
+    pub prim: u32
+    pub dispersion: f32
+    // Where in its triangle: the weights of corners 1 and 2.
+    pub bary: s.Vec2
+}
+
+func zero3(): s.Vec3 { return s.vec3(0.0 as f32, 0.0 as f32, 0.0 as f32) }
+
+pub func no_hit(): Hit {
+    return Hit { found: false, inside: false, t: 0.0 as f32, pos: zero3(), n: zero3(), albedo: zero3(), metal: 0.0 as f32, rough: 1.0 as f32,
+        kind: 0.0 as f32, ior: 1.0 as f32, emissive: zero3(), item: 0, prim: 0, dispersion: 0.0 as f32, bary: s.vec2(0.0, 0.0) }
+}
+
+// A uniform random number in [0, 1) for sample dimension `dim` of pixel (x, y) in frame `frame`.
+@wraps
+pub func rand(x: u32, y: u32, frame: u32, dim: u32): f32 {
+    return p.hash01(x * 1973 + y * 9277 + dim * 26699, frame * 7919 + dim * 104729 + 1)
+}
+
+// rand() for what is averaged over frames: a random start for each pixel, then steps of `step` (an irrational part of 1), so
+// the numbers of successive frames fill [0, 1) evenly.
+pub func even(x: u32, y: u32, frame: u32, dim: u32, step: f32): f32 { return s.fract(rand(x, y, 0, dim) + ((frame & 1023) as f32) * step) }
+
+// An orthonormal basis around unit vector n: tangent t and bitangent b.
+pub func tangent_of(n: s.Vec3): s.Vec3 {
+    var a = s.vec3(1.0 as f32, 0.0 as f32, 0.0 as f32)
+    if s.abs(n.x) > (0.9 as f32) { a = s.vec3(0.0 as f32, 1.0 as f32, 0.0 as f32) }
+    return s.normalize3(p.cross3(a, n))
+}
+
+// Local direction (x, y, z) in the frame (t, b, n).
+pub func to_world(n: s.Vec3, v: s.Vec3): s.Vec3 {
+    let t = tangent_of(n)
+    let b = p.cross3(n, t)
+    return s.add3(s.add3(s.scale3(t, v.x), s.scale3(b, v.y)), s.scale3(n, v.z))
+}
+
+// A cosine-weighted direction about n (pdf cos / pi) from two uniforms.
+pub func cosine_dir(n: s.Vec3, u1: f32, u2: f32): s.Vec3 {
+    let r = s.sqrt(u1)
+    let phi = u2 * (6.2831853 as f32)
+    let z = s.sqrt(s.max((1.0 as f32) - u1, 0.0 as f32))
+    return s.normalize3(to_world(n, s.vec3(r * s.cos(phi), r * s.sin(phi), z)))
+}
+
+// A direction uniformly inside the cone of half-angle with cosine `cos_max` about d.
+pub func cone_dir(d: s.Vec3, cos_max: f32, u1: f32, u2: f32): s.Vec3 {
+    let one = 1.0 as f32
+    let z = one - u1 * (one - cos_max)
+    let r = s.sqrt(s.max(one - z * z, 0.0 as f32))
+    let phi = u2 * (6.2831853 as f32)
+    return s.normalize3(to_world(d, s.vec3(r * s.cos(phi), r * s.sin(phi), z)))
+}
+
+// A point on the unit sphere from two uniforms.
+pub func sphere_dir(u1: f32, u2: f32): s.Vec3 {
+    let one = 1.0 as f32
+    let z = one - (2.0 as f32) * u1
+    let r = s.sqrt(s.max(one - z * z, 0.0 as f32))
+    let phi = u2 * (6.2831853 as f32)
+    return s.vec3(r * s.cos(phi), r * s.sin(phi), z)
+}
+
+// A GGX half vector about n for roughness `rough` (alpha = rough^2), distributed as D(h) (n.h).
+pub func ggx_half(n: s.Vec3, rough: f32, u1: f32, u2: f32): s.Vec3 {
+    let one = 1.0 as f32
+    let a = rough * rough
+    let cos2 = (one - u1) / (one + (a * a - one) * u1)
+    let cos_t = s.sqrt(s.max(cos2, 0.0 as f32))
+    let sin_t = s.sqrt(s.max(one - cos2, 0.0 as f32))
+    let phi = u2 * (6.2831853 as f32)
+    return s.normalize3(to_world(n, s.vec3(sin_t * s.cos(phi), sin_t * s.sin(phi), cos_t)))
+}
+
+pub func schlick(f0: f32, cos_t: f32): f32 {
+    let m = s.clamp((1.0 as f32) - cos_t, 0.0 as f32, 1.0 as f32)
+    let m2 = m * m
+    return f0 + ((1.0 as f32) - f0) * m2 * m2 * m
+}
+
+pub func schlick3(f0: s.Vec3, cos_t: f32): s.Vec3 {
+    let m = s.clamp((1.0 as f32) - cos_t, 0.0 as f32, 1.0 as f32)
+    let m2 = m * m
+    let w = m2 * m2 * m
+    return s.vec3(f0.x + ((1.0 as f32) - f0.x) * w, f0.y + ((1.0 as f32) - f0.y) * w, f0.z + ((1.0 as f32) - f0.z) * w)
+}
+
+// Snell refraction of unit `i` through the surface with normal `n` (facing against i) at index ratio eta = n1 / n2;
+// a zero vector on total internal reflection.
+pub func refract3(i: s.Vec3, n: s.Vec3, eta: f32): s.Vec3 {
+    let one = 1.0 as f32
+    let c = (0.0 as f32) - s.dot3(n, i)
+    let k = one - eta * eta * (one - c * c)
+    if k < (0.0 as f32) { return zero3() }
+    return s.normalize3(s.add3(s.scale3(i, eta), s.scale3(n, eta * c - s.sqrt(k))))
+}
+
+// The Smith-Schlick geometry term of the renderer's GGX (k = (r + 1)^2 / 8).
+pub func smith(rough: f32, nv: f32, nl: f32): f32 {
+    let one = 1.0 as f32
+    let r1 = rough + one
+    let k = r1 * r1 * (0.125 as f32)
+    return (nv / (nv * (one - k) + k)) * (nl / (nl * (one - k) + k))
+}
+
+// The same term for a direction drawn from the lobe (k = alpha / 2): the one above is widened for the sun and the lamps, and
+// would leave a dark rim on whatever mirrors.
+pub func smith_drawn(rough: f32, nv: f32, nl: f32): f32 {
+    let one = 1.0 as f32
+    let k = rough * rough * (0.5 as f32)
+    return (nv / (nv * (one - k) + k)) * (nl / (nl * (one - k) + k))
+}
+
+// The diffuse (without the surface's diffuse colour, for denoising) and specular parts of p.brdf for light from
+// direction `l` with radiance `radiance`.
+pub struct Split implements Copy {
+    pub diffuse: s.Vec3
+    pub specular: s.Vec3
+}
+
+pub func brdf_split(sf: p.Surface, l: s.Vec3, radiance: s.Vec3): Split {
+    let one = 1.0 as f32
+    if sf.kind > 3.5 { return Split { diffuse: p.brdf(sf, l, radiance), specular: zero3() } }
+    let nl = s.dot3(sf.n, l)
+    if nl <= (0.0 as f32) { return Split { diffuse: zero3(), specular: zero3() } }
+    let h = s.normalize3(s.add3(sf.v, l))
+    let nv = s.max(s.dot3(sf.n, sf.v), 0.0001 as f32)
+    let nh = s.max(s.dot3(sf.n, h), 0.0 as f32)
+    let vh = s.max(s.dot3(sf.v, h), 0.0 as f32)
+    let a = sf.rough * sf.rough
+    let a2 = a * a
+    let dd = p.lobe_width(nh, a2)
+    let pi = 3.14159265 as f32
+    let distribution = a2 / (pi * dd * dd)
+    let fresnel = schlick3(sf.f0, vh)
+    var spec = s.scale3(fresnel, distribution * smith(sf.rough, nv, nl) / ((4.0 as f32) * nv * nl))
+    if sf.kind > 0.5 && sf.kind < 1.5 { spec = s.scale3(fresnel, p.skin_lobes(sf.rough, nv, nl, nh)) }
+    let kd = s.vec3(one - fresnel.x, one - fresnel.y, one - fresnel.z)
+    if sf.coat > (0.0 as f32) {
+        // The coat reflects its share; the rest reaches the base (as p.brdf).
+        let fc = p.coat_fresnel(sf, vh)
+        let top = fc * p.coat_lobe(sf, nv, nl, nh)
+        return Split { diffuse: s.scale3(s.mul3(kd, radiance), (one - fc) * nl / pi),
+            specular: s.scale3(s.mul3(s.add3(s.scale3(spec, one - fc), s.vec3(top, top, top)), radiance), nl) }
+    }
+    return Split { diffuse: s.scale3(s.mul3(kd, radiance), nl / pi), specular: s.scale3(s.mul3(spec, radiance), nl) }
+}
+
+// The scene item seen through the G-buffer's id texel (item + 1; 0 for the sky).
+pub func item_of(id: f32): u32 {
+    if id < (0.5 as f32) { return 0 }
+    return ((id + (0.5 as f32)) as u32) - 1
+}
+
+// An id texel's value kept in a half float: items 2048 apart share one (a neighbour or last frame's pixel is never that far).
+pub func item_mark(id: f32): f32 {
+    if id < (2049.0 as f32) { return id }
+    return id - s.floor(id * (0.00048828125 as f32)) * (2048.0 as f32) + (1.0 as f32)
+}
+
+// Is the ray (origin, dir) blocked by an opaque instance before `tmax`?
+pub func occluded(tlas: s.AccelStruct, origin: s.Vec3, dir: s.Vec3, tmax: f32): bool { return occluded_by(tlas, MASK_OPAQUE, origin, dir, tmax) }
+
+// The same for the instances in `mask`.
+pub func occluded_by(tlas: s.AccelStruct, mask: u32, origin: s.Vec3, dir: s.Vec3, tmax: f32): bool {
+    var q = s.rayQuery()
+    s.rayInitialize(edit q, tlas, RAY_SHADOW, mask, origin, 0.001 as f32, dir, tmax)
+    while s.rayProceed(edit q) { s.rayCommitHit(edit q) }
+    return s.rayCommittedType(edit q) != 0
+}
+
+// The closest hit of the ray among instances in `mask`, shaded from the scene buffers.
+pub func trace(tlas: s.AccelStruct, instances: ViewSlice<f32>, indices: ViewSlice<u32>, vertices: ViewSlice<f32>, origin: s.Vec3, dir: s.Vec3, tmax: f32,
+    mask: u32): Hit {
+    var q = s.rayQuery()
+    s.rayInitialize(edit q, tlas, RAY_OPAQUE, mask, origin, 0.001 as f32, dir, tmax)
+    while s.rayProceed(edit q) { s.rayCommitHit(edit q) }
+    if s.rayCommittedType(edit q) == 0 { return no_hit() }
+    let t = s.rayCommittedT(edit q)
+    let item = s.rayCommittedInstanceId(edit q)
+    let prim = s.rayCommittedPrimitiveIndex(edit q)
+    let bary = s.rayCommittedBarycentrics(edit q)
+    return hit_at(instances, indices, vertices, origin, dir, t, item, prim, bary)
+}
+
+/// The square of how much the item is stretched along one of its own axes (`at`: its record, and 0, 1 or 2 for x, y or z).
+pub func wide2(instances: ViewSlice<f32>, at: u64): f32 {
+    return s.max(instances[at] * instances[at] + instances[at + 4] * instances[at + 4] + instances[at + 8] * instances[at + 8], 1.0e-12)
+}
+
+// What the ray (origin, dir) met after `t`: triangle `prim` of `item`, at `bary` in it, with its normal and material.
+pub func hit_at(instances: ViewSlice<f32>, indices: ViewSlice<u32>, vertices: ViewSlice<f32>, origin: s.Vec3, dir: s.Vec3, t: f32, item: u32, prim: u32,
+    bary: s.Vec2): Hit {
+    let one = 1.0 as f32
+    let b = (item * INSTANCE_FLOATS) as u64
+    let first = instances[b + 19] as u64
+    let k = first + (prim as u64) * 3
+    let i0 = (indices[k] as u64) * 6
+    let i1 = (indices[k + 1] as u64) * 6
+    let i2 = (indices[k + 2] as u64) * 6
+    let w0 = one - bary.x - bary.y
+    let nx = (vertices[i0 + 3] * w0 + vertices[i1 + 3] * bary.x + vertices[i2 + 3] * bary.y) / wide2(instances, b)
+    let ny = (vertices[i0 + 4] * w0 + vertices[i1 + 4] * bary.x + vertices[i2 + 4] * bary.y) / wide2(instances, b + 1)
+    let nz = (vertices[i0 + 5] * w0 + vertices[i1 + 5] * bary.x + vertices[i2 + 5] * bary.y) / wide2(instances, b + 2)
+    // (As pbr.upright.)
+    var n = s.normalize3(s.vec3(instances[b] * nx + instances[b + 1] * ny + instances[b + 2] * nz,
+        instances[b + 4] * nx + instances[b + 5] * ny + instances[b + 6] * nz, instances[b + 8] * nx + instances[b + 9] * ny + instances[b + 10] * nz))
+    var inside = false
+    if s.dot3(n, dir) > (0.0 as f32) {
+        n = s.scale3(n, (0.0 as f32) - one)
+        inside = true
+    }
+    return Hit { found: true, inside: inside, t: t, pos: s.add3(origin, s.scale3(dir, t)), n: n, albedo: s.vec3(instances[b + 12], instances[b + 13], instances[b + 14]),
+        metal: instances[b + 15], rough: instances[b + 16], kind: instances[b + 17], ior: instances[b + 18],
+        emissive: s.vec3(instances[b + 20], instances[b + 21], instances[b + 22]), item: item, prim: prim, dispersion: instances[b + 29], bary: bary }
+}
+
+// The hit as a surface seen along -dir, with its extended material (as p.surface_ext for the camera's own pixels).
+pub func hit_surface(instances: ViewSlice<f32>, h: Hit, dir: s.Vec3): p.Surface {
+    let one = 1.0 as f32
+    let dielectric = 0.04 as f32
+    let f0 = s.vec3(s.mix(dielectric, h.albedo.x, h.metal), s.mix(dielectric, h.albedo.y, h.metal), s.mix(dielectric, h.albedo.z, h.metal))
+    var sf = p.Surface { along: s.vec3(0.0, 1.0, 0.0), pos: h.pos, n: h.n, v: s.scale3(dir, (0.0 as f32) - one), kind: 0.0, open: 1.0, diffuse: s.scale3(h.albedo, one - h.metal), f0: f0,
+        rough: s.clamp(h.rough, 0.045 as f32, one), ao: one, emissive: h.emissive, coat: 0.0 as f32, coat_rough: 0.0 as f32 }
+    let b = (h.item * INSTANCE_FLOATS) as u64
+    if instances[b + 23] < (0.5 as f32) { return sf }
+    sf.coat = instances[b + 24]
+    sf.coat_rough = s.clamp(instances[b + 25], 0.045 as f32, one)
+    let film = instances[b + 26]
+    if film > (0.0 as f32) { sf.f0 = p.mix3(f0, p.airy(f0, s.dot3(sf.n, sf.v), instances[b + 27], instances[b + 28]), film) }
+    return sf
+}
+
+// The index of refraction of colour channel c (0 red, 1 green, 2 blue) for glass of index `ior` and the given
+// dispersion (20 / Abbe number): red bends least, blue most.
+pub func channel_ior(ior: f32, dispersion: f32, c: u32): f32 {
+    let half = (ior - (1.0 as f32)) * (0.025 as f32) * dispersion
+    if c == 0 { return ior - half }
+    if c == 2 { return ior + half }
+    return ior
+}
+
+// World-space corner k (0..2) of triangle `prim` of the item with record start b.
+pub func corner(instances: ViewSlice<f32>, indices: ViewSlice<u32>, vertices: ViewSlice<f32>, b: u64, prim: u32, k: u32): s.Vec3 {
+    let v = (indices[(instances[b + 19] as u64) + ((prim * 3 + k) as u64)] as u64) * 6
+    let x = vertices[v]
+    let y = vertices[v + 1]
+    let z = vertices[v + 2]
+    return s.vec3(instances[b] * x + instances[b + 1] * y + instances[b + 2] * z + instances[b + 3],
+        instances[b + 4] * x + instances[b + 5] * y + instances[b + 6] * z + instances[b + 7],
+        instances[b + 8] * x + instances[b + 9] * y + instances[b + 10] * z + instances[b + 11])
+}
+
+// What blocks the sun: opaque instances, and the caustic casters while the caustic pass runs.
+pub func sun_mask(pc: RtPush): u32 {
+    if (pc.flags & 64) != 0 { return MASK_OPAQUE | MASK_CASTER }
+    return MASK_OPAQUE
+}
+
+// The light reaching point `pos` (normal n) from point light `i`, sampled on its sphere of radius `radius` with
+// uniforms (u1, u2), shadowed: its direction in .xyz of `dir_out`'s return and the radiance.
+pub struct LightSample implements Copy {
+    pub l: s.Vec3
+    pub radiance: s.Vec3
+}
+
+pub func light_sample(tlas: s.AccelStruct, lights: ViewSlice<f32>, i: u32, pos: s.Vec3, n: s.Vec3, radius: f32, u1: f32, u2: f32): LightSample {
+    let one = 1.0 as f32
+    let b = (i * p.LIGHT_FLOATS) as u64
+    let center = s.vec3(lights[b], lights[b + 1], lights[b + 2])
+    let reach = lights[b + 3]
+    let to_center = s.sub3(center, pos)
+    let d2 = s.dot3(to_center, to_center)
+    if d2 >= reach * reach { return LightSample { l: zero3(), radiance: zero3() } }
+    if lights[b + 7] > 1.5 {
+        // Any point of its face, with the light that a piece as large as the whole would send from there.
+        let q = p.panel_of(p.Light { pos: s.vec4(center.x, center.y, center.z, reach), color: s.vec4(0.0, 0.0, 0.0, 2.0), dir: s.vec4(lights[b + 8], lights[b + 9], lights[b + 10], lights[b + 11]), view: s.vec4(0.0, 0.0, 0.0, lights[b + 15]) })
+        let on = s.sub3(s.add3(q.middle, s.add3(s.scale3(q.side, u1 * 2.0 - 1.0), s.scale3(q.up, u2 * 2.0 - 1.0))), pos)
+        let far2 = s.max(s.dot3(on, on), 0.0001)
+        let far = s.sqrt(far2)
+        let way = s.scale3(on, 1.0 / far)
+        let face = -s.dot3(way, q.facing)
+        if face <= 0.0 || s.dot3(n, way) <= 0.0 || occluded(tlas, s.add3(pos, s.scale3(n, 0.01)), way, far - 0.02) { return LightSample { l: way, radiance: zero3() } }
+        let k = d2 / (reach * reach)
+        return LightSample { l: way, radiance: s.scale3(s.vec3(lights[b + 4], lights[b + 5], lights[b + 6]), (one - k * k) * (one - k * k) * q.area * face / far2) }
+    }
+    // The renderer's falloff toward the centre (as p.local_light), times visibility of a point on the sphere.
+    let q = d2 / (reach * reach)
+    let window = s.clamp(one - q * q, 0.0 as f32, one)
+    var falloff = window * window / (d2 + one)
+    let lc = s.scale3(to_center, one / s.max(s.sqrt(d2), 0.0001 as f32))
+    if lights[b + 7] > (0.5 as f32) {
+        let cd = (0.0 as f32) - s.dot3(lc, s.vec3(lights[b + 8], lights[b + 9], lights[b + 10]))
+        let t = s.clamp((cd - lights[b + 11]) / s.max(lights[b + 15] - lights[b + 11], 0.0001 as f32), 0.0 as f32, one)
+        falloff = falloff * t * t
+    }
+    if falloff <= (0.0 as f32) || s.dot3(n, lc) <= (0.0 as f32) { return LightSample { l: zero3(), radiance: zero3() } }
+    let target = s.add3(center, s.scale3(sphere_dir(u1, u2), radius))
+    let to = s.sub3(target, pos)
+    let dist = s.length3(to)
+    let l = s.scale3(to, one / s.max(dist, 0.0001 as f32))
+    let origin = s.add3(pos, s.scale3(n, 0.01 as f32))
+    if occluded(tlas, origin, l, dist - radius * (0.5 as f32)) { return LightSample { l: lc, radiance: zero3() } }
+    return LightSample { l: lc, radiance: s.scale3(s.vec3(lights[b + 4], lights[b + 5], lights[b + 6]), falloff) }
+}
+
+// The sun's radiance at `pos` (normal n) along a direction in its cone, shadowed by the instances in `mask`; .l the
+// direction used.
+pub func sun_sample(tlas: s.AccelStruct, mask: u32, cam: p.Camera, pos: s.Vec3, n: s.Vec3, cone: f32, u1: f32, u2: f32): LightSample {
+    let sun = s.xyz(cam.sun_dir)
+    var l = sun
+    if cone > (0.0 as f32) { l = cone_dir(sun, s.cos(cone), u1, u2) }
+    if s.dot3(n, l) <= (0.0 as f32) { return LightSample { l: sun, radiance: zero3() } }
+    let origin = s.add3(pos, s.scale3(n, 0.01 as f32))
+    if occluded_by(tlas, mask, origin, l, 1000.0 as f32) { return LightSample { l: sun, radiance: zero3() } }
+    return LightSample { l: sun, radiance: s.scale3(s.xyz(cam.sun_color), cam.sun_dir.w) }
+}
+
+// Diffuse transmission for a thin canopy. Offset towards the incident light
+// so that the leaf itself cannot occlude it. Other branches still cast shadows.
+pub func leaf_light(tlas: s.AccelStruct, cam: p.Camera, pc: RtPush, pos: s.Vec3, n: s.Vec3, eye: s.Vec3): s.Vec3 {
+    let sun = s.xyz(cam.sun_dir)
+    let forward = s.pow(s.clamp(-s.dot3(sun,eye),(0.0 as f32),(1.0 as f32)),(8.0 as f32))
+    let back = s.clamp((0.41 as f32)-(0.59 as f32)*s.dot3(n,sun),(0.0 as f32),(1.0 as f32))
+    let sky = s.scale3(s.xyz(cam.sky),(0.17 as f32)+(0.25 as f32)*s.max((0.0 as f32),n.y))
+    if back <= (0.0 as f32) || cam.sun_dir.w <= (0.0 as f32) { return sky }
+    let origin = s.add3(pos,s.scale3(sun,(0.012 as f32)))
+    if occluded_by(tlas,sun_mask(pc),origin,sun,(1000.0 as f32)) { return sky }
+    let tint = p.mix3(s.vec3((1.0 as f32),(0.49 as f32),(0.12 as f32)),s.vec3((0.94 as f32),(0.97 as f32),(0.43 as f32)),s.clamp((sun.y-(0.18 as f32))*(2.6 as f32),(0.0 as f32),(1.0 as f32)))
+    return s.add3(sky,s.scale3(s.mul3(s.xyz(cam.sun_color),tint),cam.sun_dir.w*back*((0.19 as f32)+(0.68 as f32)*forward)))
+}
+
+// The radiance leaving hit `h` toward the ray: emission, and the diffuse light of the sun and one local light
+// (picked uniformly, weighted by the count), each through a shadow ray; plus a little sky for the second-order
+// light this estimate leaves out when `ambient` > 0.
+pub func shade_hit(tlas: s.AccelStruct, lights: ViewSlice<f32>, cam: p.Camera, pc: RtPush, h: Hit, u1: f32, u2: f32, u3: f32, ambient: f32): s.Vec3 {
+    let one = 1.0 as f32
+    let pi = 3.14159265 as f32
+    var color = h.emissive
+    var diffuse = s.scale3(h.albedo, one - h.metal)
+    // Glass and metal hits keep a dim diffuse so reflections of them are not black.
+    if h.kind > (0.5 as f32) { diffuse = s.scale3(h.albedo, 0.05 as f32) }
+    if h.metal > (0.5 as f32) { diffuse = s.scale3(h.albedo, 0.25 as f32) }
+    let sun = sun_sample(tlas, sun_mask(pc), cam, h.pos, h.n, pc.sun_cone, u1, u2)
+    var irradiance = s.scale3(sun.radiance, s.max(s.dot3(h.n, sun.l), 0.0 as f32))
+    if (pc.flags & 2) != 0 && pc.light_count > 0 {
+        var pick = (u3 * (pc.light_count as f32)) as u32
+        if pick >= pc.light_count { pick = pc.light_count - 1 }
+        let ls = light_sample(tlas, lights, pick, h.pos, h.n, pc.light_radius, u2, u1)
+        irradiance = s.add3(irradiance, s.scale3(ls.radiance, s.max(s.dot3(h.n, ls.l), 0.0 as f32) * (pc.light_count as f32)))
+    }
+    color = s.add3(color, s.scale3(s.mul3(diffuse, irradiance), one / pi))
+    if ambient > (0.0 as f32) {
+        let t = h.n.y * (0.5 as f32) + (0.5 as f32)
+        let hemi = s.vec3(s.mix(cam.ground.x, cam.sky.x, t), s.mix(cam.ground.y, cam.sky.y, t), s.mix(cam.ground.z, cam.sky.z, t))
+        color = s.add3(color, s.scale3(s.mul3(diffuse, hemi), ambient))
+    }
+    return color
+}
+
+// The surface of a G-buffer pixel, as the raster lighting sees it.
+pub func pixel_surface(cam: p.Camera, x: i32, y: i32, depth: f32, a: s.Vec4, nb: s.Vec4, e: s.Vec4): p.Surface { return p.surface(cam, x, y, depth, a, nb, e) }
+
+// ---------- M3: SVGF denoising (rt_denoise.kon) ----------
+
+// One SVGF pass: the image size; flags 1 history valid, 2 spatial variance for young history; step the a-trous
+// spacing (1, 2, 4, 8, 16); alpha / alpha_m the least weight of the new frame in colour and moments; sigma_l, sigma_z,
+// sigma_n the luminance, depth and normal edge-stopping strengths; max_history the longest history kept.
+pub struct SvgfPush implements Copy {
+    pub width: u32
+    pub height: u32
+    pub flags: u32
+    pub step: u32
+    pub alpha: f32
+    pub alpha_m: f32
+    pub sigma_l: f32
+    pub sigma_z: f32
+    pub sigma_n: f32
+    pub max_history: f32
+    pub pad0: f32
+    pub pad1: f32
+}
+
+// The B3-spline weights of the 5-tap a-trous kernel, at offset -2..2.
+pub func kernel5(i: i32): f32 {
+    if i == 0 { return 0.375 as f32 }
+    if i == 1 || i == 0 - 1 { return 0.25 as f32 }
+    return 0.0625 as f32
+}
+
+// The normal edge-stopping weight max(0, n.m)^sigma_n for sigma_n a power of two (128 here): repeated squaring.
+pub func normal_weight(n: s.Vec3, m: s.Vec3, sigma_n: f32): f32 {
+    var w = s.max(s.dot3(n, m), 0.0 as f32)
+    var k = 1.0 as f32
+    while k < sigma_n {
+        w = w * w
+        k = k * (2.0 as f32)
+    }
+    return w
+}
+
+pub func exp_neg(x: f32): f32 { return s.exp2((0.0 as f32) - x * (1.442695 as f32)) }
+
+// The reflection filter's record of a pixel, in the alpha of a half float (whole numbers to 2048 are exact): its history's
+// length (up to 31), its roughness in 31sts and its kind (1 glass, negative encoding for 2 water); unpacked to x, y, z.
+pub func pack_gloss(length: f32, rough: f32, kind: f32): f32 {
+    let half = 0.5 as f32
+    var glass = 0.0 as f32
+    if kind > half { glass = 1.0 as f32 }
+    // (A mean of equal lengths may come out a hair low.)
+    let code = s.floor(s.min(length + (0.02 as f32), 31.0 as f32)) * (64.0 as f32) + s.floor(s.clamp(rough, 0.0 as f32, 1.0 as f32) * (31.0 as f32) + half) * (2.0 as f32) + glass
+    if kind > (1.5 as f32) { return -code }
+    return code
+}
+
+pub func unpack_gloss(v: f32): s.Vec3 {
+    let length = s.floor(s.abs(v) * (0.015625 as f32))
+    let rest = s.abs(v) - length * (64.0 as f32)
+    let rough = s.floor(rest * (0.5 as f32))
+    var kind = rest - rough * (2.0 as f32)
+    if v < (0.0 as f32) { kind = 2.0 as f32 }
+    return s.vec3(length, rough * (0.032258065 as f32), kind)
+}
+
+// The temporal upscaler: output size, flags (1 on, 2 no history yet), the internal size and the frame's jitter
+// in NDC; blend the most weight a frame's samples get.
+pub struct TaauPush implements Copy {
+    pub width: u32
+    pub height: u32
+    pub flags: u32
+    pub pad: u32
+    pub blend: f32
+    pub in_width: f32
+    pub in_height: f32
+    pub pad0: f32
+    pub jitter_x: f32
+    pub jitter_y: f32
+    pub pad1: f32
+    pub pad2: f32
+}
+
+// ---------- M4: textured, streamed materials (streaming.kon) ----------
+
+// The push constants of a textured G-buffer draw: the raster Draw and, in `tex`, x the texture's world-space tiling
+// (texels repeat every 1 / x units), y the mip level to sample (the draw's screen-size level, never finer than the
+// finest resident level), z the texels a pixel at distance 1 covers at one repeat per unit (0: the level is y for the whole
+// draw), w unused.
+pub struct DrawTex implements Copy {
+    pub model: s.Mat4
+    pub prev_model: s.Mat4
+    pub albedo: s.Vec4
+    pub params: s.Vec4
+    pub emissive: s.Vec4
+    pub tex: s.Vec4
+    // As in pbr.Draw.
+    pub coat: s.Vec4
+    pub irid: s.Vec4
+}
+
+// Triplanar weights from a unit normal (|n| raised to the 4th power, normalised).
+pub func triplanar(n: s.Vec3): s.Vec3 {
+    let ax = n.x * n.x * n.x * n.x
+    let ay = n.y * n.y * n.y * n.y
+    let az = n.z * n.z * n.z * n.z
+    let total = ax + ay + az + (0.00001 as f32)
+    return s.vec3(ax / total, ay / total, az / total)
+}

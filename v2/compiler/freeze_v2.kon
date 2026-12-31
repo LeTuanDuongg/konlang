@@ -1,0 +1,2131 @@
+// `kon freeze FILE FUNCTION` and what `kon test` does with what it kept (spec 26.111, docs/v3/language/FREEZE.md).
+//
+// Freeze builds the program with one function wrapped: the wrapper writes down what each call was given and gave, over
+// std/freeze.kon. The compilers it starts read the changed text through KON_SOURCE_OVERLAY, so no file of the project is
+// touched. Then the calls are made again, and one that does not give the same is not kept.
+//
+// How a value is written and read is made here from the program's own types, in the file that declares each, where its
+// private fields are open. Outside data must not get into a file that is kept with the sources: taint_v2.kon is asked
+// whether any reaches the wrapper, and names that say secret are refused.
+import "../lib/number.kon" as decimal
+import "../lib/sys.kon" as sys
+import "../ir/model_v2.kon" as ir
+import "cli_host_v2.kon" as host
+import "mcp_v2.kon" as mcp
+import "overflow_words_v2.kon" as overflow_words
+import "own_library_v2.kon" as own_library
+import "parser.kon" as parser
+import "source_graph_v2.kon" as graph
+import "source_ir_v2.kon" as front
+import "source_passes_v2.kon" as passes
+import "syntax.kon" as syn
+import "taint_v2.kon" as taint
+import "tokens.kon" as tok
+
+// ---- text --------------------------------------------------------------------------------------------------------
+
+func put(out: edit List<u8>, words: str) { out.addAll(words) }
+func putView(out: edit List<u8>, words: view str) { out.addAll(words) }
+func putAll(out: edit List<u8>, words: view List<u8>) { out.addAll(words.slice(0, words.length)) }
+func putNumber(out: edit List<u8>, value: u64) {
+    if value >= 10 { putNumber(edit out, value / 10) }
+    out.add((48 + value % 10) as u8)
+}
+func bytes(words: str): List<u8> {
+    var out: List<u8> = list[]
+    put(edit out, words)
+    return take out
+}
+func numbered(words: str, value: u64): List<u8> {
+    var out = bytes(words)
+    putNumber(edit out, value)
+    return take out
+}
+func joined(first: view List<u8>, words: str): List<u8> {
+    var out = first.clone()
+    put(edit out, words)
+    return take out
+}
+func same(left: view List<u8>, right: view List<u8>): bool {
+    if left.length != right.length { return false }
+    for i in 0..left.length { if left[i] != right[i] { return false } }
+    return true
+}
+func says(left: view List<u8>, right: str): bool {
+    if left.length != right.byteLength { return false }
+    for i in 0..left.length { if left[i] != right.byte(i) { return false } }
+    return true
+}
+func starts(left: view List<u8>, right: str): bool {
+    if left.length < right.byteLength { return false }
+    for i in 0..right.byteLength { if left[i] != right.byte(i) { return false } }
+    return true
+}
+func part(whole: view List<u8>, start: u64, end: u64): List<u8> {
+    var out: List<u8> = list[]
+    for i in start..end { out.add(whole[i]) }
+    return take out
+}
+func shown(words: view List<u8>): String {
+    let made = String.fromBytes(words.clone())
+    if made.isNone() { return String("(not UTF-8)") }
+    return (take made).unwrap()
+}
+func say(words: view List<u8>) {
+    let line = shown(words)
+    let _ = host.print_text(line.sliceBytes(0, line.byteLength))
+}
+func complain(words: view List<u8>) {
+    let line = shown(words)
+    let _ = host.error_text(line.sliceBytes(0, line.byteLength))
+}
+func blank(c: u8): bool { return c == 32 || c == 9 || c == 10 || c == 13 }
+
+// ---- the program and its types -----------------------------------------------------------------------------------
+
+// One codec: the functions for one type, in the text of the unit `host`. A type of std is written by each file that uses
+// it, since the library is not changed; `prefix` is then the name that file knows the module by, with a dot.
+struct Codec {
+    host: u64
+    unit: u64
+    node: u64
+    prefix: List<u8>
+    suffix: List<u8>
+    bindings: List<Binding>
+    // Whether a value must be read back too, and what has been written so far.
+    read: bool
+    putDone: bool
+    getDone: bool
+}
+struct Binding {
+    name: List<u8>
+    value: List<u8>
+}
+// Where the names in a type are looked up: a unit, and what stands before them in the text being written.
+struct Scope {
+    host: u64
+    unit: u64
+    prefix: List<u8>
+}
+struct World {
+    program: graph.Graph
+    tree: syn.Output
+    codecs: List<Codec>
+    // What goes at the end of each unit.
+    added: List<List<u8>>
+    counter: u64
+    // The first thing that cannot be kept, as a whole message with its code.
+    wrong: List<u8>
+    // What is being kept, for messages.
+    about: List<u8>
+    edits: List<Change>
+}
+// Text to stand in place of the bytes `start`..`end` of the loaded program.
+struct Change {
+    start: u64
+    end: u64
+    text: List<u8>
+}
+struct Parameter {
+    name: List<u8>
+    // Without `view` or `edit`.
+    ty: List<u8>
+    // 0 by value, 1 view, 2 edit, 3 the receiver by view, 4 by edit, 5 by take.
+    way: u64
+}
+struct Target {
+    unit: u64
+    node: u64
+    owner: u64
+    name: List<u8>
+    ownerName: List<u8>
+    parameters: List<Parameter>
+    result: List<u8>
+}
+
+func nodeOf(w: view World, id: u64): syn.Node { return w.tree.nodes[id - 1] }
+func tokenText(w: view World, token: u64): List<u8> {
+    let t = w.tree.tokens[token - 1]
+    return part(view w.program.bytes, t.start, t.end)
+}
+// A type as it stands in the source, without the blanks that mean nothing.
+func typeText(w: view World, id: u64): List<u8> {
+    let node = nodeOf(w, id)
+    if node.first == 0 { return bytes("unit") }
+    var out: List<u8> = list[]
+    for t in node.first..node.last + 1 {
+        let token = w.tree.tokens[t - 1]
+        if token.kind == tok.Kind.Newline { continue }
+        for i in token.start..token.end { out.add(w.program.bytes[i]) }
+        if token.kind == tok.Kind.View || token.kind == tok.Kind.Edit { out.add(32) }
+    }
+    return take out
+}
+func refuse(w: edit World, code: str, words: view List<u8>) {
+    if w.wrong.length > 0 { return }
+    put(edit w.wrong, code)
+    put(edit w.wrong, ": ")
+    putAll(edit w.wrong, words)
+    put(edit w.wrong, "\n")
+}
+func cannot(w: edit World, ty: view List<u8>, why: str) {
+    var line = w.about.clone()
+    put(edit line, " has the type `")
+    putAll(edit line, ty)
+    put(edit line, "`, ")
+    put(edit line, why)
+    refuse(edit w, "K2-FREEZE-002", view line)
+}
+
+func unitOf(w: view World, node: syn.Node): u64 {
+    for i in 0..w.program.units.length {
+        if node.start >= w.program.units[i].start && node.end <= w.program.units[i].end { return i + 1 }
+    }
+    return 0
+}
+func pathOf(w: view World, unit: u64): String { return shown(view w.program.units[unit - 1].path) }
+// Whether a unit is one of the toolchain's own files, whose text is not to be changed.
+func ofLibrary(w: view World, unit: u64): bool {
+    if unit == w.program.collections { return true }
+    let path = pathOf(w, unit)
+    let place = path.sliceBytes(0, path.byteLength)
+    if graph.is_packed(place) { return true }
+    let found = host.executable()
+    if found.isErr() { return false }
+    let me = (take found).unwrap()
+    var end = me.byteLength
+    while end > 0 && me.byte(end - 1) != 47 && me.byte(end - 1) != 92 { end -= 1 }
+    var from = place.byteLength
+    while from > 0 && place.byte(from - 1) != 47 && place.byte(from - 1) != 92 { from -= 1 }
+    let folders: List<String> = list[String("std/"), String("../std/")]
+    for i in 0..folders.length {
+        var twin = String(me.sliceBytes(0, end))
+        twin.append(folders[i].sliceBytes(0, folders[i].byteLength))
+        twin.append(place.sliceBytes(from, place.byteLength))
+        if host.same_file(twin.sliceBytes(0, twin.byteLength), place) { return true }
+    }
+    return false
+}
+
+// The struct, enum or type alias with this name in a unit, or 0.
+func declared(w: view World, unit: u64, name: view List<u8>): u64 {
+    let from = w.program.units[unit - 1].start
+    let to = w.program.units[unit - 1].end
+    var next = nodeOf(w, w.tree.root).head
+    while next != 0 {
+        let entry = w.tree.edges[next - 1]
+        next = entry.next
+        let item = nodeOf(w, entry.value)
+        if item.start < from || item.end > to { continue }
+        if item.kind != syn.Kind.Struct && item.kind != syn.Kind.Enum && item.kind != syn.Kind.TypeAlias { continue }
+        if same(tokenText(w, item.a), name) { return entry.value }
+    }
+    return 0
+}
+// The unit a module name stands for in a unit, or 0.
+func imported(w: view World, unit: u64, alias: view List<u8>): u64 {
+    for i in 0..w.program.links.length {
+        let link = w.program.links[i]
+        if link.source == unit && same(part(view w.program.bytes, link.start, link.end), alias) { return link.target }
+    }
+    return 0
+}
+
+// The text between the brackets of `Name<...>`, or nothing.
+func inner(ty: view List<u8>, name: str): List<u8> {
+    let head = name.byteLength
+    if ty.length < head + 3 || ty[head] != 60 || ty[ty.length - 1] != 62 || !starts(ty, name) { return list[] }
+    return part(ty, head + 1, ty.length - 1)
+}
+// Where the comma of `A,B` is, outside all brackets; the length when there is none.
+func comma(ty: view List<u8>): u64 {
+    var depth: u64 = 0
+    for i in 0..ty.length {
+        let c = ty[i]
+        if c == 60 || c == 91 || c == 40 { depth += 1 }
+        if (c == 62 || c == 93 || c == 41) && depth > 0 { depth -= 1 }
+        if c == 44 && depth == 0 { return i }
+    }
+    return ty.length
+}
+func isSigned(ty: view List<u8>): bool { return says(ty, "i8") || says(ty, "i16") || says(ty, "i32") || says(ty, "i64") }
+func isUnsigned(ty: view List<u8>): bool { return says(ty, "u8") || says(ty, "u16") || says(ty, "u32") || says(ty, "u64") }
+func most(ty: view List<u8>): str {
+    if says(ty, "u8") { return "255" }
+    if says(ty, "u16") { return "65535" }
+    if says(ty, "u32") { return "4294967295" }
+    if says(ty, "u64") { return "18446744073709551615" }
+    if says(ty, "i8") { return "127" }
+    if says(ty, "i16") { return "32767" }
+    if says(ty, "i32") { return "2147483647" }
+    return "9223372036854775807"
+}
+func builtIn(ty: view List<u8>): bool {
+    return isSigned(ty) || isUnsigned(ty) || says(ty, "f32") || says(ty, "f64") || says(ty, "bool") || says(ty, "String") || says(ty, "str") || says(ty, "unit")
+}
+func isName(ty: view List<u8>): bool {
+    if ty.length == 0 { return false }
+    for i in 0..ty.length {
+        let c = ty[i]
+        if !(c == 95 || c == 46 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 128) { return false }
+    }
+    return true
+}
+// A type of `scope` in the words of its host file.
+func qualified(scope: view Scope, ty: view List<u8>): List<u8> {
+    if scope.prefix.length == 0 { return ty.clone() }
+    var out: List<u8> = list[]
+    var at: u64 = 0
+    while at < ty.length {
+        var end = at
+        while end < ty.length && isName(part(ty, end, end + 1)) { end += 1 }
+        if end == at {
+            out.add(ty[at])
+            at += 1
+            continue
+        }
+        let word = part(ty, at, end)
+        let digit = word[0] >= 48 && word[0] <= 57
+        if !digit && !builtIn(view word) && !says(view word, "List") && !says(view word, "Option") && !says(view word, "Result") { putAll(edit out, view scope.prefix) }
+        putAll(edit out, view word)
+        at = end
+    }
+    return take out
+}
+
+// Names that say what is behind them is not for a file others read.
+func secret(name: view List<u8>): bool {
+    var plain: List<u8> = list[]
+    for i in 0..name.length {
+        var c = name[i]
+        if c == 95 { continue }
+        if c >= 65 && c <= 90 { c += 32 }
+        plain.add(c)
+    }
+    let words: List<List<u8>> = list[bytes("password"), bytes("passwd"), bytes("passphrase"), bytes("secret"), bytes("credential"), bytes("apikey"),
+        bytes("privatekey"), bytes("accesstoken"), bytes("refreshtoken"), bytes("sessiontoken"), bytes("authtoken")]
+    for k in 0..words.length {
+        let word = view words[k]
+        if plain.length < word.length { continue }
+        for at in 0..plain.length - word.length + 1 {
+            var all = true
+            for i in 0..word.length { if plain[at + i] != word[i] { all = false } }
+            if all { return true }
+        }
+    }
+    return false
+}
+func guard(w: edit World, name: view List<u8>) {
+    if !secret(name) { return }
+    var line = w.about.clone()
+    put(edit line, " says that it holds a secret, and what is kept can be read by everyone who has the sources; freeze a function that is not given it")
+    refuse(edit w, "K2-FREEZE-003", view line)
+}
+
+// The number of the codec for the nominal type `ty` in `scope`, from 1, or 0 when it cannot be kept. `call` becomes what
+// stands before the names of its functions.
+func codec(w: edit World, scope: view Scope, ty: view List<u8>, read: bool, call: edit List<u8>): u64 {
+    var base = ty.length
+    for i in 0..ty.length {
+        if ty[i] == 60 {
+            base = i
+            break
+        }
+    }
+    var dot = base
+    for i in 0..base { if ty[i] == 46 { dot = i } }
+    var unit = scope.unit
+    var prefix = scope.prefix.clone()
+    var name = part(ty, 0, base)
+    let suffix = part(ty, base, ty.length)
+    if dot < base {
+        if scope.prefix.length > 0 {
+            cannot(edit w, ty, "which a type of the library takes from another module: kon freeze does not follow it there")
+            return 0
+        }
+        unit = imported(w, scope.unit, part(ty, 0, dot))
+        name = part(ty, dot + 1, base)
+        prefix = part(ty, 0, dot + 1)
+    }
+    var node: u64 = 0
+    if unit != 0 { node = declared(w, unit, view name) }
+    if node == 0 {
+        cannot(edit w, ty, "which kon freeze cannot write down: it keeps numbers, bool, String, List, Option, fixed arrays, and structs and enums of those")
+        return 0
+    }
+    var where_ = scope.host
+    let library = ofLibrary(w, unit)
+    if !library && dot < base {
+        // Its own file writes it.
+        where_ = unit
+        call.clear()
+        putAll(edit call, view prefix)
+        prefix = list[]
+    }
+    for i in 0..w.codecs.length {
+        if w.codecs[i].host == where_ && w.codecs[i].node == node && same(view w.codecs[i].prefix, view prefix) && same(view w.codecs[i].suffix, view suffix) {
+            if read { w.codecs[i].read = true }
+            return i + 1
+        }
+    }
+    let generic = nodeOf(w, node)
+    // Report the concrete type at the use that requested it, before the next
+    // argument or the result replaces w.about.
+    if library && generic.kind == syn.Kind.Struct {
+        var member = generic.head
+        while member != 0 {
+            let entry = w.tree.edges[member - 1]
+            member = entry.next
+            let field = nodeOf(w, entry.value)
+            if field.kind != syn.Kind.Field { break }
+            if (field.flags & 1) == 0 || (generic.flags & syn.OpaqueStructFlag) != 0 {
+                cannot(edit w, ty, "whose fields are not open outside the library's file")
+                return 0
+            }
+        }
+    }
+    var parameters = generic.d
+    var next: u64 = 0
+    if generic.kind == syn.Kind.TypeAlias { parameters = generic.count }
+    else if parameters != 0 && nodeOf(w, parameters).kind == syn.Kind.Signature {
+        let signature = nodeOf(w, parameters)
+        parameters = signature.count
+        if generic.kind == syn.Kind.Struct { next = signature.head }
+    }
+    var bindings: List<Binding> = list[]
+    var args: List<u8> = list[]
+    if suffix.length > 2 && suffix[suffix.length - 1] == 62 { args = part(view suffix, 1, suffix.length - 1) }
+    while next != 0 && args.length > 0 {
+        let edge = w.tree.edges[next - 1]
+        let param = nodeOf(w, edge.value)
+        if param.flags != 0 { break }
+        let at = comma(view args)
+        bindings.add(Binding { name: tokenText(w, param.a), value: part(view args, 0, at) })
+        next = edge.next
+        if at == args.length { args.clear() } else { args = part(view args, at + 1, args.length) }
+    }
+    if bindings.length != parameters || args.length != 0 || (suffix.length != 0 && parameters == 0) {
+        cannot(edit w, ty, "which needs a concrete struct with a type for each parameter")
+        return 0
+    }
+    w.codecs.add(Codec { host: where_, unit: unit, node: node, prefix: take prefix, suffix: take suffix, bindings: take bindings, read: read, putDone: false, getDone: false })
+    return w.codecs.length
+}
+
+// ---- writing a value ---------------------------------------------------------------------------------------------
+
+func call(out: edit List<u8>, name: str, value: view List<u8>, after: str) {
+    put(edit out, "kon_frozen.")
+    put(edit out, name)
+    put(edit out, "(edit kf_o, ")
+    putAll(edit out, value)
+    put(edit out, after)
+    put(edit out, ")\n")
+}
+func literal(out: edit List<u8>, words: view List<u8>) {
+    put(edit out, "kon_frozen.put(edit kf_o, \"")
+    for i in 0..words.length {
+        if words[i] == 34 || words[i] == 92 { out.add(92) }
+        // A brace in a text begins an expression; two are one.
+        if words[i] == 123 || words[i] == 125 { out.add(words[i]) }
+        out.add(words[i])
+    }
+    put(edit out, "\")\n")
+}
+func sign(out: edit List<u8>, words: str) { literal(edit out, bytes(words)) }
+
+// Statements that write `value`, a place of type `ty`, into `o`.
+func writes(w: edit World, scope: view Scope, ty: view List<u8>, value: view List<u8>, out: edit List<u8>) {
+    if w.wrong.length > 0 { return }
+    if starts(ty, "view ") || starts(ty, "edit ") {
+        writes(edit w, scope, part(ty, 5, ty.length), value, edit out)
+        return
+    }
+    if isSigned(ty) { call(edit out, "addSigned", value, " as i64")
+        return }
+    if isUnsigned(ty) { call(edit out, "addUnsigned", value, " as u64")
+        return }
+    if says(ty, "f64") { call(edit out, "addFloat", value, "")
+        return }
+    if says(ty, "f32") { call(edit out, "addSingle", value, "")
+        return }
+    if says(ty, "bool") { call(edit out, "addBool", value, "")
+        return }
+    if says(ty, "str") { call(edit out, "addText", value, "")
+        return }
+    if says(ty, "unit") || says(ty, "()") { sign(edit out, "null")
+        return }
+    var lent = bytes("view ")
+    putAll(edit lent, value)
+    if says(ty, "String") { call(edit out, "addString", view lent, "")
+        return }
+    if says(ty, "List<u8>") {
+        var whole = value.clone()
+        put(edit whole, ".slice(0, ")
+        putAll(edit whole, value)
+        put(edit whole, ".length)")
+        call(edit out, "addBytes", view whole, "")
+        return
+    }
+    if says(ty, "ViewSlice<u8>") { call(edit out, "addBytes", value, "")
+        return }
+    var element = inner(ty, "List")
+    if element.length == 0 { element = inner(ty, "ViewSlice") }
+    if element.length == 0 && ty.length > 4 && ty[0] == 91 {
+        var end = ty.length - 1
+        while end > 0 && ty[end] != 59 { end -= 1 }
+        element = part(ty, 1, end)
+    }
+    w.counter += 1
+    let id = w.counter
+    if element.length > 0 {
+        sign(edit out, "[")
+        let index = numbered("kf_i", id)
+        put(edit out, "for ")
+        putAll(edit out, view index)
+        put(edit out, " in 0..")
+        putAll(edit out, value)
+        put(edit out, ".length {{\nif ")
+        putAll(edit out, view index)
+        put(edit out, " > 0 {{ kf_o.add(44) }}\n")
+        var item = value.clone()
+        item.add(91)
+        putAll(edit item, view index)
+        item.add(93)
+        writes(edit w, scope, view element, view item, edit out)
+        put(edit out, "}}\n")
+        sign(edit out, "]")
+        return
+    }
+    let optional = inner(ty, "Option")
+    if optional.length > 0 {
+        let held = numbered("kf_p", id)
+        put(edit out, "match view ")
+        putAll(edit out, value)
+        put(edit out, " {{\nsome(")
+        putAll(edit out, view held)
+        put(edit out, ") => {{\n")
+        sign(edit out, "[")
+        writes(edit w, scope, view optional, view held, edit out)
+        sign(edit out, "]")
+        put(edit out, "}}\nnone => {{\n")
+        sign(edit out, "null")
+        put(edit out, "}}\n}}\n")
+        return
+    }
+    let either = inner(ty, "Result")
+    if either.length > 0 {
+        let at = comma(view either)
+        if at == either.length { cannot(edit w, ty, "which kon freeze cannot read")
+            return }
+        let held = numbered("kf_p", id)
+        put(edit out, "match view ")
+        putAll(edit out, value)
+        put(edit out, " {{\nok(")
+        putAll(edit out, view held)
+        put(edit out, ") => {{\n")
+        sign(edit out, "{{\"ok\":")
+        writes(edit w, scope, part(view either, 0, at), view held, edit out)
+        put(edit out, "}}\nerr(")
+        putAll(edit out, view held)
+        put(edit out, ") => {{\n")
+        sign(edit out, "{{\"err\":")
+        writes(edit w, scope, part(view either, at + 1, either.length), view held, edit out)
+        put(edit out, "}}\n}}\n")
+        sign(edit out, "}}")
+        return
+    }
+    var before: List<u8> = list[]
+    let number = codec(edit w, scope, ty, false, edit before)
+    putAll(edit out, view before)
+    putAll(edit out, numbered("kon_frozen_put_", number))
+    put(edit out, "(edit kf_o, ")
+    putAll(edit out, view lent)
+    put(edit out, ")\n")
+}
+
+// ---- reading it back ---------------------------------------------------------------------------------------------
+
+func binds(out: edit List<u8>, target: view List<u8>) {
+    put(edit out, "var ")
+    putAll(edit out, target)
+    put(edit out, " = ")
+}
+func asks(out: edit List<u8>, c: u64) {
+    put(edit out, "try kon_frozen.sign(edit kf_r, ")
+    putNumber(edit out, c)
+    put(edit out, ")\n")
+}
+// Statements that read a value of type `ty` from `r` into a new variable `target`, in a function that gives a `Result`.
+func reads(w: edit World, scope: view Scope, ty: view List<u8>, target: view List<u8>, out: edit List<u8>) {
+    if w.wrong.length > 0 { return }
+    if isSigned(ty) || isUnsigned(ty) {
+        binds(edit out, target)
+        if isSigned(ty) { put(edit out, "(try kon_frozen.signed(edit kf_r, ") } else { put(edit out, "(try kon_frozen.unsigned(edit kf_r, ") }
+        put(edit out, most(ty))
+        put(edit out, ")) as ")
+        putAll(edit out, ty)
+        put(edit out, "\n")
+        return
+    }
+    var reader = ""
+    if says(ty, "f64") { reader = "float" }
+    if says(ty, "f32") { reader = "single" }
+    if says(ty, "bool") { reader = "flag" }
+    if says(ty, "String") { reader = "text" }
+    if says(ty, "List<u8>") { reader = "bytes" }
+    if reader.byteLength > 0 {
+        binds(edit out, target)
+        put(edit out, "try kon_frozen.")
+        put(edit out, reader)
+        put(edit out, "(edit kf_r)\n")
+        return
+    }
+    w.counter += 1
+    let id = w.counter
+    let item = numbered("kf_e", id)
+    let element = inner(ty, "List")
+    if element.length > 0 {
+        let count = numbered("kf_n", id)
+        asks(edit out, 91)
+        put(edit out, "var ")
+        putAll(edit out, target)
+        put(edit out, ": ")
+        putAll(edit out, qualified(scope, ty))
+        put(edit out, " = list[]\nvar ")
+        putAll(edit out, view count)
+        put(edit out, ": u64 = 0\nwhile true {{\nif !(try kon_frozen.more(edit kf_r, ")
+        putAll(edit out, view count)
+        put(edit out, ")) {{ break }}\n")
+        putAll(edit out, view count)
+        put(edit out, " += 1\n")
+        reads(edit w, scope, view element, view item, edit out)
+        putAll(edit out, target)
+        put(edit out, ".add(take ")
+        putAll(edit out, view item)
+        put(edit out, ")\n}}\n")
+        return
+    }
+    if ty.length > 4 && ty[0] == 91 {
+        var end = ty.length - 1
+        while end > 0 && ty[end] != 59 { end -= 1 }
+        var count: u64 = 0
+        for i in end + 1..ty.length - 1 { if ty[i] >= 48 && ty[i] <= 57 && count < 1000 { count = count * 10 + ((ty[i] - 48) as u64) } else { count = 1000 } }
+        if count == 0 || count > 256 {
+            cannot(edit w, ty, "and an argument may be an array of 1 to 256 elements, the count written as a number")
+            return
+        }
+        asks(edit out, 91)
+        for k in 0..count {
+            if k > 0 { asks(edit out, 44) }
+            var one = joined(view item, "_")
+            putNumber(edit one, k)
+            reads(edit w, scope, part(ty, 1, end), view one, edit out)
+        }
+        asks(edit out, 93)
+        put(edit out, "var ")
+        putAll(edit out, target)
+        put(edit out, ": ")
+        putAll(edit out, qualified(scope, ty))
+        put(edit out, " = [")
+        for k in 0..count {
+            if k > 0 { put(edit out, ", ") }
+            put(edit out, "take ")
+            putAll(edit out, view item)
+            put(edit out, "_")
+            putNumber(edit out, k)
+        }
+        put(edit out, "]\n")
+        return
+    }
+    let optional = inner(ty, "Option")
+    if optional.length > 0 {
+        put(edit out, "var ")
+        putAll(edit out, target)
+        put(edit out, ": ")
+        putAll(edit out, qualified(scope, ty))
+        put(edit out, " = none\nif !kon_frozen.null(edit kf_r) {{\n")
+        asks(edit out, 91)
+        reads(edit w, scope, view optional, view item, edit out)
+        asks(edit out, 93)
+        putAll(edit out, target)
+        put(edit out, " = some(take ")
+        putAll(edit out, view item)
+        put(edit out, ")\n}}\n")
+        return
+    }
+    if says(ty, "str") {
+        cannot(edit w, ty, "which only a literal can be: take `view str`")
+        return
+    }
+    if says(ty, "unit") {
+        cannot(edit w, ty, "which cannot be made again from a file: an argument may be a number, bool, String, List, Option, a fixed array, or a struct or enum of those")
+        return
+    }
+    var before: List<u8> = list[]
+    let number = codec(edit w, scope, ty, true, edit before)
+    binds(edit out, target)
+    put(edit out, "try ")
+    putAll(edit out, view before)
+    putAll(edit out, numbered("kon_frozen_get_", number))
+    put(edit out, "(edit kf_r)\n")
+}
+
+// ---- the functions of one type -----------------------------------------------------------------------------------
+
+func described(w: view World, node: syn.Node, member: view List<u8>): List<u8> {
+    var out = bytes("`")
+    putAll(edit out, tokenText(w, node.a))
+    out.add(46)
+    putAll(edit out, member)
+    out.add(96)
+    return take out
+}
+// Substitute whole names once, so Pair<B,A> cannot capture names in the arguments.
+func fieldType(w: view World, number: u64, id: u64): List<u8> {
+    let ty = typeText(w, id)
+    let bindings = view w.codecs[number - 1].bindings
+    if bindings.length == 0 { return take ty }
+    var out: List<u8> = list[]
+    var at: u64 = 0
+    while at < ty.length {
+        var end = at
+        while end < ty.length && isName(part(view ty, end, end + 1)) { end += 1 }
+        if end == at {
+            out.add(ty[at])
+            at += 1
+            continue
+        }
+        let word = part(view ty, at, end)
+        var matched = false
+        for i in 0..bindings.length {
+            if same(view word, view bindings[i].name) {
+                putAll(edit out, view bindings[i].value)
+                matched = true
+                break
+            }
+        }
+        if !matched { putAll(edit out, view word) }
+        at = end
+    }
+    return take out
+}
+func putFunction(w: edit World, number: u64) {
+    let c = view w.codecs[number - 1]
+    let node = nodeOf(w, c.node)
+    let scope = Scope { host: c.host, unit: c.unit, prefix: c.prefix.clone() }
+    let home = c.host
+    var name = c.prefix.clone()
+    putAll(edit name, tokenText(w, node.a))
+    putAll(edit name, view c.suffix)
+    var out = bytes("pub func ")
+    putAll(edit out, numbered("kon_frozen_put_", number))
+    put(edit out, "(kf_o: edit List<u8>, v: view ")
+    putAll(edit out, view name)
+    put(edit out, ") {{\n")
+    if node.kind == syn.Kind.TypeAlias {
+        var value = bytes("v")
+        let ty = typeText(w, node.b)
+        if (node.flags & syn.DistinctTypeFlag) != 0 {
+            value = bytes("(v as ")
+            putAll(edit value, view ty)
+            value.add(41)
+        }
+        writes(edit w, view scope, view ty, view value, edit out)
+    } else if node.kind == syn.Kind.Struct {
+        var next = node.head
+        var first = true
+        while next != 0 {
+            let entry = w.tree.edges[next - 1]
+            next = entry.next
+            let field = nodeOf(w, entry.value)
+            if field.kind != syn.Kind.Field { break }
+            let called = tokenText(w, field.a)
+            w.about = described(w, node, view called)
+            guard(edit w, view called)
+            var head: List<u8> = list[]
+            if first { head.add(123) } else { head.add(44) }
+            first = false
+            head.add(34)
+            putAll(edit head, view called)
+            put(edit head, "\":")
+            literal(edit out, view head)
+            var value = bytes("v.")
+            putAll(edit value, view called)
+            writes(edit w, view scope, fieldType(w, number, field.b), view value, edit out)
+        }
+        if first { sign(edit out, "{{") }
+        sign(edit out, "}}")
+    } else {
+        put(edit out, "match v {{\n")
+        var next = node.head
+        while next != 0 {
+            let entry = w.tree.edges[next - 1]
+            next = entry.next
+            let variant = nodeOf(w, entry.value)
+            if variant.kind != syn.Kind.Variant { break }
+            let called = tokenText(w, variant.a)
+            w.about = described(w, node, view called)
+            putAll(edit out, view name)
+            out.add(46)
+            putAll(edit out, view called)
+            if variant.count > 0 {
+                out.add(40)
+                for k in 0..variant.count {
+                    if k > 0 { put(edit out, ", ") }
+                    putAll(edit out, numbered("part", k))
+                }
+                out.add(41)
+            }
+            put(edit out, " => {{\n")
+            var head = bytes("[\"")
+            putAll(edit head, view called)
+            head.add(34)
+            literal(edit out, view head)
+            var payload = variant.head
+            var k: u64 = 0
+            while payload != 0 {
+                let item = w.tree.edges[payload - 1]
+                payload = item.next
+                sign(edit out, ",")
+                writes(edit w, view scope, typeText(w, item.value), numbered("part", k), edit out)
+                k += 1
+            }
+            sign(edit out, "]")
+            put(edit out, "}}\n")
+        }
+        put(edit out, "}}\n")
+    }
+    put(edit out, "}}\n")
+    putAll(edit w.added[home - 1], view out)
+}
+func getFunction(w: edit World, number: u64) {
+    let c = view w.codecs[number - 1]
+    let node = nodeOf(w, c.node)
+    let scope = Scope { host: c.host, unit: c.unit, prefix: c.prefix.clone() }
+    let home = c.host
+    var name = c.prefix.clone()
+    putAll(edit name, tokenText(w, node.a))
+    putAll(edit name, view c.suffix)
+    var out = bytes("pub func ")
+    putAll(edit out, numbered("kon_frozen_get_", number))
+    put(edit out, "(kf_r: edit kon_frozen.Reader): Result<")
+    putAll(edit out, view name)
+    put(edit out, ", kon_frozen.Unfit> {{\n")
+    if node.kind == syn.Kind.TypeAlias {
+        reads(edit w, view scope, typeText(w, node.b), bytes("got"), edit out)
+        if (node.flags & syn.DistinctTypeFlag) != 0 {
+            put(edit out, "return ok(got as ")
+            putAll(edit out, view name)
+            put(edit out, ")\n")
+        } else { put(edit out, "return ok(take got)\n") }
+    } else if node.kind == syn.Kind.Struct {
+        asks(edit out, 123)
+        var made: List<u8> = list[]
+        var next = node.head
+        var k: u64 = 0
+        while next != 0 {
+            let entry = w.tree.edges[next - 1]
+            next = entry.next
+            let field = nodeOf(w, entry.value)
+            if field.kind != syn.Kind.Field { break }
+            let called = tokenText(w, field.a)
+            w.about = described(w, node, view called)
+            if k > 0 { asks(edit out, 44)
+                put(edit made, ", ") }
+            put(edit out, "try kon_frozen.key(edit kf_r, \"")
+            putAll(edit out, view called)
+            put(edit out, "\")\n")
+            let target = numbered("got", k)
+            reads(edit w, view scope, fieldType(w, number, field.b), view target, edit out)
+            putAll(edit made, view called)
+            put(edit made, ": take ")
+            putAll(edit made, view target)
+            k += 1
+        }
+        asks(edit out, 125)
+        put(edit out, "return ok(")
+        putAll(edit out, view name)
+        put(edit out, " {{ ")
+        putAll(edit out, view made)
+        put(edit out, " }})\n")
+    } else {
+        asks(edit out, 91)
+        put(edit out, "let which = try kon_frozen.text(edit kf_r)\n")
+        var next = node.head
+        while next != 0 {
+            let entry = w.tree.edges[next - 1]
+            next = entry.next
+            let variant = nodeOf(w, entry.value)
+            if variant.kind != syn.Kind.Variant { break }
+            let called = tokenText(w, variant.a)
+            w.about = described(w, node, view called)
+            put(edit out, "if which == String(\"")
+            putAll(edit out, view called)
+            put(edit out, "\") {{\n")
+            var payload = variant.head
+            var k: u64 = 0
+            while payload != 0 {
+                let item = w.tree.edges[payload - 1]
+                payload = item.next
+                asks(edit out, 44)
+                reads(edit w, view scope, typeText(w, item.value), numbered("got", k), edit out)
+                k += 1
+            }
+            asks(edit out, 93)
+            put(edit out, "return ok(")
+            putAll(edit out, view name)
+            out.add(46)
+            putAll(edit out, view called)
+            if k > 0 {
+                out.add(40)
+                for i in 0..k {
+                    if i > 0 { put(edit out, ", ") }
+                    put(edit out, "take ")
+                    putAll(edit out, numbered("got", i))
+                }
+                out.add(41)
+            }
+            put(edit out, ")\n}}\n")
+        }
+        put(edit out, "return err(kon_frozen.unfit(view kf_r))\n")
+    }
+    put(edit out, "}}\n")
+    putAll(edit w.added[home - 1], view out)
+}
+// Writes the functions of every type asked for, and of the types in those.
+func finish(w: edit World) {
+    var busy = true
+    while busy && w.wrong.length == 0 {
+        busy = false
+        for i in 0..w.codecs.length {
+            if !w.codecs[i].putDone {
+                w.codecs[i].putDone = true
+                putFunction(edit w, i + 1)
+                busy = true
+            }
+            if w.codecs[i].read && !w.codecs[i].getDone {
+                w.codecs[i].getDone = true
+                getFunction(edit w, i + 1)
+                busy = true
+            }
+        }
+    }
+}
+
+// ---- the function ------------------------------------------------------------------------------------------------
+
+// A program that cannot be read is a failure with the status of `kon check`, which has said why.
+func opened(path: view str): Result<World, i32> {
+    let loaded = passes.load_file_large(path)
+    if loaded.isErr() { return err(checked(path)) }
+    let program = (take loaded).unwrap()
+    var ranges: List<parser.SourceRange> = list[]
+    var added: List<List<u8>> = list[]
+    for i in 0..program.units.length {
+        ranges.add(parser.SourceRange { start: program.units[i].start, end: program.units[i].end })
+        added.add(list[])
+    }
+    let tree = parser.parse_programs_large(program.bytes.slice(0, program.bytes.length), ranges.slice(0, ranges.length))
+    if tree.root == 0 { return err(checked(path)) }
+    return ok(World { program: take program, tree: take tree, codecs: list[], added: take added, counter: 0, wrong: list[], about: list[], edits: list[] })
+}
+func checked(path: view str): i32 {
+    let me = host.executable()
+    if me.isErr() { return 3 }
+    let kon = (take me).unwrap()
+    let done = host.run_process(kon.sliceBytes(0, kon.byteLength), list[String("check"), String(path)])
+    if done.isErr() { return 3 }
+    let code = (take done).unwrap().code
+    if code == 0 { return 3 }
+    return code
+}
+func unitFor(w: view World, path: view str): u64 {
+    for i in 0..w.program.units.length {
+        let place = pathOf(w, i + 1)
+        if i + 1 != w.program.collections && host.same_file(place.sliceBytes(0, place.byteLength), path) { return i + 1 }
+    }
+    return 0
+}
+// The function `name`, or `Type.name`, of a unit: its node and its type's, 0 when there is none.
+func looked(w: view World, unit: u64, name: view List<u8>, owner: edit u64): u64 {
+    var dot = name.length
+    for i in 0..name.length { if name[i] == 46 { dot = i } }
+    var list_ = nodeOf(w, w.tree.root).head
+    var wanted = name.clone()
+    owner = 0
+    if dot < name.length {
+        owner = declared(w, unit, part(name, 0, dot))
+        if owner == 0 { return 0 }
+        list_ = nodeOf(w, owner).head
+        wanted = part(name, dot + 1, name.length)
+    }
+    let from = w.program.units[unit - 1].start
+    let to = w.program.units[unit - 1].end
+    while list_ != 0 {
+        let entry = w.tree.edges[list_ - 1]
+        list_ = entry.next
+        let item = nodeOf(w, entry.value)
+        if item.kind == syn.Kind.Function && item.start >= from && item.end <= to && same(tokenText(w, item.a), view wanted) { return entry.value }
+    }
+    return 0
+}
+func found(w: edit World, unit: u64, name: view List<u8>): Option<Target> {
+    var owner: u64 = 0
+    let id = looked(w, unit, name, edit owner)
+    if id == 0 {
+        var line = bytes("no function `")
+        putAll(edit line, name)
+        put(edit line, "` in ")
+        let path = pathOf(w, unit)
+        putView(edit line, path.sliceBytes(0, path.byteLength))
+        put(edit line, " (a method is `Type.name`)")
+        refuse(edit w, "K2-FREEZE-001", view line)
+        return none
+    }
+    let node = nodeOf(w, id)
+    var why = ""
+    if (node.flags & 4294967294) != 0 { why = "is async, exported or const: kon freeze keeps the calls of plain functions" }
+    if nodeOf(w, node.d).count != 0 || owner != 0 && nodeOf(w, owner).d != 0 && nodeOf(w, nodeOf(w, owner).d).count != 0 {
+        why = "is generic: freeze a function that calls it with the types you use"
+    }
+    if owner == 0 && says(name, "main") { why = "is the program itself" }
+    var target = Target { unit: unit, node: id, owner: owner, name: name.clone(), ownerName: list[], parameters: list[], result: typeText(w, node.b) }
+    if owner != 0 {
+        target.ownerName = tokenText(w, nodeOf(w, owner).a)
+        target.name = tokenText(w, node.a)
+    }
+    var next = node.head
+    while next != 0 {
+        let entry = w.tree.edges[next - 1]
+        next = entry.next
+        let given = nodeOf(w, entry.value)
+        if given.kind == syn.Kind.Receiver {
+            var way: u64 = 3
+            if given.op == tok.Kind.Edit { way = 4 }
+            if given.op == tok.Kind.Take { way = 5 }
+            target.parameters.add(Parameter { name: bytes("self"), ty: target.ownerName.clone(), way: way })
+            continue
+        }
+        if (given.flags & 2) != 0 { why = "takes a context (`with`): freeze a function that is given its values" }
+        var ty = typeText(w, given.b)
+        var way: u64 = 0
+        if starts(view ty, "view ") && !says(view ty, "view str") { way = 1 }
+        if starts(view ty, "edit ") { way = 2 }
+        if way != 0 { ty = part(view ty, 5, ty.length) }
+        target.parameters.add(Parameter { name: tokenText(w, given.a), ty: take ty, way: way })
+    }
+    if starts(view target.result, "edit ") { why = "gives a place to write to, which is not a value" }
+    if starts(view target.result, "view ") || starts(view target.result, "ViewSlice<") {
+        for i in 0..target.parameters.length {
+            if target.parameters[i].way == 2 || target.parameters[i].way == 4 { why = "gives a loan of what it may also change: freeze a function that gives a value" }
+        }
+    }
+    if why.byteLength > 0 {
+        var line = bytes("`")
+        putAll(edit line, name)
+        put(edit line, "` ")
+        put(edit line, why)
+        refuse(edit w, "K2-FREEZE-001", view line)
+        return none
+    }
+    return some(take target)
+}
+func fullName(target: view Target): List<u8> {
+    if target.owner == 0 { return target.name.clone() }
+    var out = target.ownerName.clone()
+    out.add(46)
+    putAll(edit out, view target.name)
+    return take out
+}
+func changes(target: view Target): bool {
+    for i in 0..target.parameters.length { if target.parameters[i].way == 2 || target.parameters[i].way == 4 { return true } }
+    return false
+}
+
+// ---- the text of the wrapper and of the calls made again ----------------------------------------------------------
+
+// Statements that write the arguments, all of them or those the call may change, as one object. `names` stand for them.
+func writesArguments(w: edit World, scope: view Scope, target: view Target, names: view List<List<u8>>, changed: bool, out: edit List<u8>) {
+    sign(edit out, "{{")
+    var first = true
+    for i in 0..target.parameters.length {
+        let p = view target.parameters[i]
+        if changed && p.way != 2 && p.way != 4 { continue }
+        var head: List<u8> = list[]
+        if !first { head.add(44) }
+        first = false
+        head.add(34)
+        putAll(edit head, view p.name)
+        put(edit head, "\":")
+        literal(edit out, view head)
+        w.about = bytes("`")
+        putAll(edit w.about, view p.name)
+        put(edit w.about, "` of `")
+        putAll(edit w.about, fullName(target))
+        w.about.add(96)
+        if !changed { guard(edit w, view p.name) }
+        writes(edit w, scope, view p.ty, view names[i], edit out)
+    }
+    sign(edit out, "}}")
+}
+// What stands behind the arguments: a tab, the result, a tab and what the call left in its `edit` arguments.
+func writesResult(w: edit World, scope: view Scope, target: view Target, names: view List<List<u8>>, out: edit List<u8>) {
+    put(edit out, "kf_o.add(9)\n")
+    w.about = bytes("the result of `")
+    putAll(edit w.about, fullName(target))
+    w.about.add(96)
+    writes(edit w, scope, view target.result, bytes("kon_frozen_result"), edit out)
+    put(edit out, "kf_o.add(9)\n")
+    writesArguments(edit w, scope, target, names, true, edit out)
+}
+func called(target: view Target, name: view List<u8>, names: view List<List<u8>>, out: edit List<u8>) {
+    var first: u64 = 0
+    if target.parameters.length > 0 && target.parameters[0].way >= 3 {
+        first = 1
+        if target.parameters[0].way == 5 { put(edit out, "(take ")
+            putAll(edit out, view names[0])
+            put(edit out, ")") } else { putAll(edit out, view names[0]) }
+        out.add(46)
+    } else if target.owner != 0 {
+        putAll(edit out, view target.ownerName)
+        out.add(46)
+    }
+    putAll(edit out, name)
+    out.add(40)
+    for i in first..target.parameters.length {
+        if i > first { put(edit out, ", ") }
+        let p = view target.parameters[i]
+        if p.way == 2 { put(edit out, "edit ") }
+        else if p.way == 1 { put(edit out, "view ") }
+        else if p.way == 0 && !starts(view p.ty, "ViewSlice<") && !says(view p.ty, "view str") && !says(view p.ty, "str") { put(edit out, "take ") }
+        putAll(edit out, view names[i])
+    }
+    put(edit out, ")\n")
+}
+func lends(ty: view List<u8>): bool { return starts(ty, "view ") || starts(ty, "ViewSlice<") || says(ty, "str") }
+
+// The function under another name, and one with its own name that keeps what it was given and gave.
+func wrap(w: edit World, target: view Target) {
+    let node = nodeOf(w, target.node)
+    let name = w.tree.tokens[node.a - 1]
+    let body = nodeOf(w, node.c)
+    let scope = Scope { host: target.unit, unit: target.unit, prefix: list[] }
+    var inside = bytes("kon_frozen_was_")
+    putAll(edit inside, view target.name)
+    w.edits.add(Change { start: name.start, end: name.end, text: inside.clone() })
+    callItself(edit w, target, view inside)
+    var names: List<List<u8>> = list[]
+    for i in 0..target.parameters.length { names.add(target.parameters[i].name.clone()) }
+    var out: List<u8> = list[]
+    if (node.flags & 1) != 0 { put(edit out, "pub ") }
+    put(edit out, "func ")
+    putAll(edit out, view target.name)
+    putAll(edit out, part(view w.program.bytes, name.end, body.start))
+    put(edit out, "{{\nlet kon_frozen_on = kon_frozen.begin()\nvar kf_o = kon_frozen.line()\nif kon_frozen_on {{\n")
+    writesArguments(edit w, view scope, target, view names, false, edit out)
+    put(edit out, "}}\nlet kon_frozen_given = kf_o.length\n")
+    let nothing = says(view target.result, "unit") || says(view target.result, "()")
+    if !nothing { put(edit out, "let kon_frozen_result = ") }
+    called(target, view inside, view names, edit out)
+    put(edit out, "if kon_frozen_on {{\n")
+    writesResult(edit w, view scope, target, view names, edit out)
+    put(edit out, "kon_frozen.end(view kf_o, kon_frozen_given)\n}}\n")
+    if !nothing {
+        put(edit out, "return ")
+        if !lends(view target.result) { put(edit out, "take ") }
+        put(edit out, "kon_frozen_result\n")
+    }
+    put(edit out, "}}\n")
+    if target.owner == 0 { putAll(edit w.added[target.unit - 1], view out) } else {
+        // Before the brace that ends its type. Lines behind it move, which only a trap's place would show.
+        let end = nodeOf(w, target.owner).end - 1
+        var text = bytes("\n")
+        putAll(edit text, view out)
+        w.edits.add(Change { start: end, end: end, text: take text })
+    }
+}
+
+// A function that calls itself goes on doing so: `@tailcall` holds for one and the same function, and a loop written as
+// calls takes no more stack than before. Left alone where the name is used in another way too.
+func callItself(w: edit World, target: view Target, inside: view List<u8>) {
+    if target.owner != 0 { return }
+    let body = nodeOf(w, nodeOf(w, target.node).c)
+    var calls: List<u64> = list[]
+    for t in body.first..body.last + 1 {
+        if w.tree.tokens[t - 1].kind != tok.Kind.Ident || !same(tokenText(w, t), view target.name) { continue }
+        if t < 2 || w.tree.tokens[t - 2].kind == tok.Kind.Dot || t >= w.tree.tokens.length || w.tree.tokens[t].kind != tok.Kind.LParen { return }
+        calls.add(t)
+    }
+    for i in 0..calls.length {
+        let token = w.tree.tokens[calls[i] - 1]
+        w.edits.add(Change { start: token.start, end: token.end, text: inside.clone() })
+    }
+}
+// The functions that may call the wrapper, by name, lose what they promise about their effects: it writes a file.
+func freeEffects(w: edit World, target: view Target) {
+    var names: List<List<u8>> = list[target.name.clone()]
+    var heads: List<u64> = list[nodeOf(w, w.tree.root).head]
+    var next = heads[0]
+    while next != 0 {
+        let entry = w.tree.edges[next - 1]
+        next = entry.next
+        let item = nodeOf(w, entry.value)
+        if item.kind == syn.Kind.Struct || item.kind == syn.Kind.Enum { heads.add(item.head) }
+    }
+    var freed: List<u64> = list[]
+    var busy = true
+    while busy {
+        busy = false
+        for h in 0..heads.length {
+            var at = heads[h]
+            var pending: List<u64> = list[]
+            while at != 0 {
+                let entry = w.tree.edges[at - 1]
+                at = entry.next
+                let item = nodeOf(w, entry.value)
+                if item.kind == syn.Kind.Attribute {
+                    pending.add(entry.value)
+                    continue
+                }
+                var held: List<u64> = list[]
+                for i in 0..pending.length { held.add(pending[i]) }
+                pending.clear()
+                if item.kind != syn.Kind.Function || item.c == 0 { continue }
+                var known = false
+                for i in 0..freed.length { if freed[i] == entry.value { known = true } }
+                if known || !mentions(w, nodeOf(w, item.c), view names) { continue }
+                freed.add(entry.value)
+                names.add(tokenText(w, item.a))
+                busy = true
+                for i in 0..held.length { blankOut(edit w, held[i]) }
+            }
+        }
+    }
+}
+func mentions(w: view World, body: syn.Node, names: view List<List<u8>>): bool {
+    for t in body.first..body.last + 1 {
+        let token = w.tree.tokens[t - 1]
+        if token.kind != tok.Kind.Ident { continue }
+        for i in 0..names.length {
+            if names[i].length != token.end - token.start { continue }
+            var all = true
+            for k in 0..names[i].length { if w.program.bytes[token.start + k] != names[i][k] { all = false } }
+            if all { return true }
+        }
+    }
+    return false
+}
+func blankOut(w: edit World, attribute: u64) {
+    let node = nodeOf(w, attribute)
+    let name = tokenText(w, node.a)
+    if !says(view name, "noalloc") && !says(view name, "pure") && !says(view name, "deterministic") && !says(view name, "cost") && !says(view name, "alloc_at_most") { return }
+    var text: List<u8> = list[]
+    for i in node.start..node.end { if w.program.bytes[i] == 10 { text.add(10) } else { text.add(32) } }
+    w.edits.add(Change { start: node.start, end: node.end, text: take text })
+}
+
+// A `main` that makes the kept calls again. The file's own main gets another name.
+func again(w: edit World, targets: view List<Target>) {
+    let unit = targets[0].unit
+    var owner: u64 = 0
+    let main_ = looked(w, unit, bytes("main"), edit owner)
+    if main_ != 0 {
+        let name = w.tree.tokens[nodeOf(w, main_).a - 1]
+        w.edits.add(Change { start: name.start, end: name.end, text: bytes("kon_frozen_main") })
+    }
+    let scope = Scope { host: unit, unit: unit, prefix: list[] }
+    var out: List<u8> = list[]
+    for t in 0..targets.length {
+        let target = view targets[t]
+        put(edit out, "func ")
+        putAll(edit out, numbered("kon_frozen_run_", t))
+        put(edit out, "(kf_r: edit kon_frozen.Reader): Result<List<u8>, kon_frozen.Unfit> {{\n")
+        asks(edit out, 123)
+        var names: List<List<u8>> = list[]
+        for i in 0..target.parameters.length {
+            let p = view target.parameters[i]
+            if i > 0 { asks(edit out, 44) }
+            put(edit out, "try kon_frozen.key(edit kf_r, \"")
+            putAll(edit out, view p.name)
+            put(edit out, "\")\n")
+            w.about = bytes("`")
+            putAll(edit w.about, view p.name)
+            put(edit w.about, "` of `")
+            putAll(edit w.about, fullName(target))
+            w.about.add(96)
+            var name = numbered("kon_frozen_a", i)
+            let slice = inner(view p.ty, "ViewSlice")
+            if says(view p.ty, "view str") {
+                reads(edit w, view scope, bytes("String"), view name, edit out)
+                putAll(edit name, bytes(".sliceBytes(0, "))
+                putAll(edit name, numbered("kon_frozen_a", i))
+                put(edit name, ".byteLength)")
+            } else if slice.length > 0 {
+                var held = bytes("List<")
+                putAll(edit held, view slice)
+                held.add(62)
+                reads(edit w, view scope, view held, view name, edit out)
+                put(edit name, ".slice(0, ")
+                putAll(edit name, numbered("kon_frozen_a", i))
+                put(edit name, ".length)")
+            } else { reads(edit w, view scope, view p.ty, view name, edit out) }
+            names.add(take name)
+        }
+        asks(edit out, 125)
+        put(edit out, "var kf_o = kon_frozen.line()\n")
+        if !says(view target.result, "unit") && !says(view target.result, "()") { put(edit out, "let kon_frozen_result = ") }
+        called(target, view target.name, view names, edit out)
+        writesResult(edit w, view scope, target, view names, edit out)
+        put(edit out, "return ok(take kf_o)\n}}\n")
+    }
+    put(edit out, "func main(): i32 {{\nlet all = kon_frozen.cases()\nfor i in 0..all.length {{\nvar kf_r = kon_frozen.reader(all[i].clone())\nlet which = kon_frozen.which(edit kf_r)\n")
+    for t in 0..targets.length {
+        put(edit out, "if which == ")
+        putNumber(edit out, t)
+        put(edit out, " {{\nmatch kon_frozen_run_")
+        putNumber(edit out, t)
+        put(edit out, "(edit kf_r) {{\nok(line) => {{ kon_frozen.answer(view line) }}\nerr(e) => {{ kon_frozen.misfit(view kf_r) }}\n}}\n}}\n")
+    }
+    put(edit out, "}}\nreturn 0\n}}\n")
+    putAll(edit w.added[unit - 1], view out)
+}
+
+// ---- the changed text of the files --------------------------------------------------------------------------------
+
+// The text of a unit with what is added to it and changed in it, or nothing when it stays as it is.
+func rewritten(w: view World, unit: u64): List<u8> {
+    let from = w.program.units[unit - 1].start
+    let to = w.program.units[unit - 1].end
+    var mine: List<u64> = list[]
+    for i in 0..w.edits.length { if w.edits[i].start >= from && w.edits[i].end <= to { mine.add(i) } }
+    if mine.length == 0 && w.added[unit - 1].length == 0 { return list[] }
+    var out: List<u8> = list[]
+    var at = from
+    while true {
+        var next = w.edits.length
+        for i in 0..mine.length {
+            let e = view w.edits[mine[i]]
+            if e.start >= at && e.end >= at && mine[i] != w.edits.length && (next == w.edits.length || e.start < w.edits[next].start) { next = mine[i] }
+        }
+        if next == w.edits.length { break }
+        for i in at..w.edits[next].start { out.add(w.program.bytes[i]) }
+        putAll(edit out, view w.edits[next].text)
+        at = w.edits[next].end
+        for i in 0..mine.length { if mine[i] == next { mine[i] = mine[mine.length - 1] } }
+        let gone = mine.pop()
+        if mine.length == 0 { break }
+    }
+    for i in at..to { out.add(w.program.bytes[i]) }
+    put(edit out, "\n")
+    putAll(edit out, view w.added[unit - 1])
+    put(edit out, "import \"std/freeze.kon\" as kon_frozen\n")
+    return take out
+}
+// A folder of this process alone.
+struct Work {
+    folder: List<u8>
+    files: List<List<u8>>
+    overlays: List<graph.Overlay>
+}
+func inWork(work: view Work, name: str): List<u8> { return joined(joined(view work.folder, "/"), name) }
+func setEnv(key: str, value: view List<u8>): bool {
+    let words = shown(value)
+    return host.set_env(key, words.sliceBytes(0, words.byteLength))
+}
+func begun(): Option<Work> {
+    var folder: List<u8> = list[]
+    if !sys.environment("TEMP", edit folder) && !sys.environment("TMPDIR", edit folder) { folder = bytes("/tmp") }
+    put(edit folder, "/kon-freeze-")
+    putNumber(edit folder, host.process_id())
+    let old = shown(view folder)
+    let gone = host.remove_tree(old.sliceBytes(0, old.byteLength))
+    if !sys.makeDirectoryAt(view folder) { return none }
+    return some(Work { folder: take folder, files: list[], overlays: list[] })
+}
+func ended(work: view Work) {
+    let folder = shown(view work.folder)
+    let gone = host.remove_tree(folder.sliceBytes(0, folder.byteLength))
+    let cleared = host.set_env("KON_SOURCE_OVERLAY", "")
+}
+// Writes the changed files, and makes every compiler started from now on read them.
+func lay(w: view World, work: edit Work): bool {
+    var words: List<u8> = list[]
+    work.overlays.clear()
+    for i in 0..w.program.units.length {
+        let text = rewritten(w, i + 1)
+        if text.length == 0 { continue }
+        var name = inWork(view work, "file")
+        putNumber(edit name, i)
+        put(edit name, ".kon")
+        if !sys.writeFileAt(view name, view text) { return false }
+        if words.length > 0 { words.add(42) }
+        putAll(edit words, view w.program.units[i].path)
+        words.add(124)
+        putAll(edit words, view name)
+        work.overlays.add(graph.Overlay { path: pathOf(w, i + 1), bytes: take text })
+    }
+    return setEnv("KON_SOURCE_OVERLAY", view words)
+}
+func compiled(root: view str, program: view List<u8>, links: view List<String>): i32 {
+    let me = host.executable()
+    if me.isErr() { return 6 }
+    let kon = (take me).unwrap()
+    var arguments: List<String> = list[String("build"), String(root), String("-o"), shown(program)]
+    if sys.isWindows() { arguments.add(String("--kon-opt")) }
+    overflow_words.hand_on(edit arguments)
+    if links.length > 0 { arguments.add(String("--link")) }
+    for i in 0..links.length { arguments.add(links[i].clone()) }
+    let done = host.run_process(kon.sliceBytes(0, kon.byteLength), take arguments)
+    if done.isErr() { return 6 }
+    return (take done).unwrap().code
+}
+func ran(program: view List<u8>, arguments: List<String>): i32 {
+    let words = shown(program)
+    let done = host.run_process(words.sliceBytes(0, words.byteLength), take arguments)
+    if done.isErr() { return -1 }
+    return (take done).unwrap().code
+}
+
+// ---- the file ----------------------------------------------------------------------------------------------------
+
+struct Case {
+    given: List<u8>
+    gives: List<u8>
+    leaves: List<u8>
+}
+func skip(b: view List<u8>, at: u64): u64 {
+    var i = at
+    while i < b.length && blank(b[i]) { i += 1 }
+    return i
+}
+// Where the JSON value that begins at `at` ends; past the end of the text when it does not.
+func valueEnd(b: view List<u8>, at: u64): u64 {
+    var i = at
+    var depth: u64 = 0
+    var quoted = false
+    while i < b.length {
+        let c = b[i]
+        if quoted {
+            if c == 92 { i += 1 } else if c == 34 {
+                quoted = false
+                if depth == 0 { return i + 1 }
+            }
+        } else if c == 34 { quoted = true }
+        else if c == 123 || c == 91 { depth += 1 }
+        else if c == 125 || c == 93 {
+            if depth == 0 { return i }
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        } else if depth == 0 && (c == 44 || c == 58 || blank(c)) { return i }
+        i += 1
+    }
+    if depth == 0 && !quoted { return b.length }
+    return b.length + 1
+}
+// The places of an object's names and values, or of an array's values: name start, name end, value start, value end.
+// Nothing when the text is not that.
+func members(b: view List<u8>, start: u64, places: edit List<u64>): bool {
+    var at = skip(b, start)
+    if at >= b.length { return false }
+    let object = b[at] == 123
+    if !object && b[at] != 91 { return false }
+    at = skip(b, at + 1)
+    if at < b.length && (b[at] == 125 || b[at] == 93) { return true }
+    while at < b.length {
+        var from: u64 = 0
+        var to: u64 = 0
+        if object {
+            from = at
+            to = valueEnd(b, at)
+            if to > b.length { return false }
+            at = skip(b, to)
+            if at >= b.length || b[at] != 58 { return false }
+            at = skip(b, at + 1)
+        }
+        let end = valueEnd(b, at)
+        if end > b.length || end == at { return false }
+        places.add(from)
+        places.add(to)
+        places.add(at)
+        places.add(end)
+        at = skip(b, end)
+        if at >= b.length { return false }
+        if b[at] == 125 || b[at] == 93 { return true }
+        if b[at] != 44 { return false }
+        at = skip(b, at + 1)
+    }
+    return false
+}
+func member(b: view List<u8>, start: u64, name: str): List<u8> {
+    var places: List<u64> = list[]
+    if !members(b, start, edit places) { return list[] }
+    var i: u64 = 0
+    while i < places.length {
+        if places[i + 1] > places[i] + 1 && says(part(b, places[i] + 1, places[i + 1] - 1), name) { return part(b, places[i + 2], places[i + 3]) }
+        i += 4
+    }
+    return list[]
+}
+// A value on one line, without the blanks between its parts.
+func flat(b: view List<u8>): List<u8> {
+    var out: List<u8> = list[]
+    var quoted = false
+    var i: u64 = 0
+    while i < b.length {
+        let c = b[i]
+        if quoted {
+            out.add(c)
+            if c == 92 && i + 1 < b.length {
+                i += 1
+                out.add(b[i])
+            } else if c == 34 { quoted = false }
+        } else if !blank(c) {
+            if c == 34 { quoted = true }
+            out.add(c)
+        }
+        i += 1
+    }
+    return take out
+}
+struct Kept {
+    function: List<u8>
+    cases: List<Case>
+}
+func keptIn(path: view List<u8>): Option<Kept> {
+    var data: List<u8> = list[]
+    if !sys.readFileAt(path, edit data) { return none }
+    let name = member(view data, 0, "function")
+    let all = member(view data, 0, "cases")
+    if name.length < 3 || name[0] != 34 || all.length == 0 { return none }
+    var places: List<u64> = list[]
+    if !members(view all, 0, edit places) { return none }
+    var out = Kept { function: part(view name, 1, name.length - 1), cases: list[] }
+    var i: u64 = 0
+    while i < places.length {
+        let given = member(view all, places[i + 2], "given")
+        let gives = member(view all, places[i + 2], "gives")
+        var leaves = member(view all, places[i + 2], "leaves")
+        if given.length == 0 || gives.length == 0 { return none }
+        if leaves.length == 0 { leaves = bytes("{{}}") }
+        let one = Case { given: flat(view given), gives: flat(view gives), leaves: flat(view leaves) }
+        // A line of its own for each: a text with a raw line break in it is no JSON.
+        for k in 0..one.given.length { if one.given[k] < 32 { return none } }
+        out.cases.add(take one)
+        i += 4
+    }
+    return some(take out)
+}
+func functionOf(path: view List<u8>): List<u8> {
+    let kept = keptIn(path)
+    if kept.isNone() { return list[] }
+    let whole = (take kept).unwrap()
+    return whole.function.clone()
+}
+func fileText(function: view List<u8>, cases: view List<Case>): List<u8> {
+    var out = bytes("{{\n  \"frozen\": 1,\n  \"function\": \"")
+    putAll(edit out, function)
+    put(edit out, "\",\n  \"cases\": [\n")
+    for i in 0..cases.length {
+        put(edit out, "    {{\n      \"given\": ")
+        putAll(edit out, view cases[i].given)
+        put(edit out, ",\n      \"gives\": ")
+        putAll(edit out, view cases[i].gives)
+        if !says(view cases[i].leaves, "{{}}") {
+            put(edit out, ",\n      \"leaves\": ")
+            putAll(edit out, view cases[i].leaves)
+        }
+        put(edit out, "\n    }}")
+        if i + 1 < cases.length { out.add(44) }
+        out.add(10)
+    }
+    put(edit out, "  ]\n}}\n")
+    return take out
+}
+
+// ---- what differs ------------------------------------------------------------------------------------------------
+
+func short(b: view List<u8>): List<u8> {
+    if b.length <= 120 { return b.clone() }
+    var end: u64 = 117
+    while end > 0 && (b[end] & 192) == 128 { end -= 1 }
+    return joined(part(b, 0, end), "...")
+}
+// Whether `now` is how std/freeze.kon writes the float `was` today. Before 2026-12-24 it wrote `1e+02` for 100, and a few powers of
+// two with a digit too many. A whole number is no float here: two of them may be one f64.
+func sameFloat(was: view List<u8>, now: view List<u8>): bool {
+    var float = false
+    for c in was { if c == 46 || c == 101 { float = true } }
+    if !float || was[0] == 34 { return false }
+    let value = decimal.readF64(was.slice(0, was.length)) ?: return false
+    var shown: List<u8> = list[]
+    decimal.addF64(edit shown, value)
+    return same(view shown, now)
+}
+// One line for each value that is another now, with its path; at most `room` lines.
+func differs(was: view List<u8>, now: view List<u8>, path: view List<u8>, out: edit List<List<u8>>, room: u64) {
+    if same(was, now) || out.length >= room { return }
+    var a: List<u64> = list[]
+    var b: List<u64> = list[]
+    let whole = was.length > 0 && now.length > 0 && was[0] == now[0] && members(was, 0, edit a) && members(now, 0, edit b)
+    if !whole {
+        if !sameFloat(was, now) { out.add(changedLine(path, was, now)) }
+        return
+    }
+    if was[0] == 123 {
+        // Fields by name: one that is gone or new is said as that.
+        var i: u64 = 0
+        while i < a.length {
+            let name = part(was, a[i], a[i + 1])
+            let place = under(path, view name)
+            let old = part(was, a[i + 2], a[i + 3])
+            let other = named(now, view b, view name)
+            i += 4
+            if other == b.length {
+                if out.length < room { out.add(changedLine(view place, view old, bytes("gone"))) }
+                continue
+            }
+            differs(view old, part(now, b[other + 2], b[other + 3]), view place, edit out, room)
+        }
+        i = 0
+        while i < b.length {
+            let name = part(now, b[i], b[i + 1])
+            if named(was, view a, view name) == a.length && out.length < room {
+                out.add(changedLine(under(path, view name), bytes("not there"), part(now, b[i + 2], b[i + 3])))
+            }
+            i += 4
+        }
+        return
+    }
+    if a.length != b.length {
+        out.add(changedLine(joined(path, ".length"), numbered("", a.length / 4), numbered("", b.length / 4)))
+    }
+    var i: u64 = 0
+    while i < a.length && i < b.length {
+        var place = path.clone()
+        place.add(91)
+        putNumber(edit place, i / 4)
+        place.add(93)
+        differs(part(was, a[i + 2], a[i + 3]), part(now, b[i + 2], b[i + 3]), view place, edit out, room)
+        i += 4
+    }
+}
+// `path.name` for a name that stands in quotes.
+func under(path: view List<u8>, name: view List<u8>): List<u8> {
+    var out = joined(path, ".")
+    putAll(edit out, part(name, 1, name.length - 1))
+    return take out
+}
+// Where the member with this quoted name begins among `places`; their length when there is none.
+func named(b: view List<u8>, places: view List<u64>, name: view List<u8>): u64 {
+    var i: u64 = 0
+    while i < places.length {
+        if same(part(b, places[i], places[i + 1]), name) { return i }
+        i += 4
+    }
+    return places.length
+}
+func changedLine(path: view List<u8>, was: view List<u8>, now: view List<u8>): List<u8> {
+    var line = path.clone()
+    put(edit line, ": was ")
+    putAll(edit line, short(was))
+    put(edit line, ", is ")
+    putAll(edit line, short(now))
+    return take line
+}
+func compared(was: view Case, now: view Case): List<List<u8>> {
+    var out: List<List<u8>> = list[]
+    differs(view was.gives, view now.gives, bytes("gives"), edit out, 8)
+    differs(view was.leaves, view now.leaves, bytes("leaves"), edit out, 8)
+    return take out
+}
+
+// ---- making the calls again ---------------------------------------------------------------------------------------
+
+// What came of one call: 0 an answer, 1 its arguments fit no more (`gives` is the name read last), 2 it stopped the
+// program (`gives` is the status).
+struct Answer {
+    way: u64
+    now: Case
+}
+func lines(data: view List<u8>): List<List<u8>> {
+    var out: List<List<u8>> = list[]
+    var one: List<u8> = list[]
+    for i in 0..data.length {
+        if data[i] == 10 {
+            out.add(take one)
+            one = list[]
+        } else { one.add(data[i]) }
+    }
+    return take out
+}
+func fields(line: view List<u8>): Case {
+    var out = Case { given: list[], gives: list[], leaves: list[] }
+    var at: u64 = 0
+    for i in 0..line.length {
+        if line[i] == 9 { at += 1 }
+        else if at == 0 { out.given.add(line[i]) }
+        else if at == 1 { out.gives.add(line[i]) }
+        else { out.leaves.add(line[i]) }
+    }
+    return take out
+}
+// Calls the functions of one file with the kept arguments of each; the answers in the same order, or the status of a
+// build that failed.
+func answers(path: view str, kept: view List<Kept>, work: edit Work, links: view List<String>): Result<List<Answer>, i32> {
+    let made = opened(path)
+    if made.isErr() { return err((take made).unwrapError()) }
+    var w = (take made).unwrap()
+    let unit = unitFor(view w, path)
+    if unit == 0 { return err(3) }
+    var targets: List<Target> = list[]
+    var asked: List<u8> = list[]
+    var count: u64 = 0
+    for t in 0..kept.length {
+        let target = found(edit w, unit, view kept[t].function)
+        if target.isNone() {
+            complain(view w.wrong)
+            return err(4)
+        }
+        targets.add((take target).unwrap())
+        for i in 0..kept[t].cases.length {
+            putNumber(edit asked, t)
+            asked.add(9)
+            putAll(edit asked, view kept[t].cases[i].given)
+            asked.add(10)
+            count += 1
+        }
+    }
+    again(edit w, view targets)
+    finish(edit w)
+    if w.wrong.length > 0 {
+        complain(view w.wrong)
+        return err(4)
+    }
+    let cases = inWork(view work, "cases")
+    let heard = inWork(view work, "answers")
+    let program = inWork(view work, "again.exe")
+    if !lay(view w, edit work) || !sys.writeFileAt(view cases, view asked) { return err(6) }
+    let built = compiled(path, view program, links)
+    if built != 0 { return err(built) }
+    if !setEnv("KON_FROZEN_CASES", view cases) || !setEnv("KON_FREEZE_OUT", view heard) { return err(6) }
+    var out: List<Answer> = list[]
+    while out.length < count {
+        let gone = sys.removeFileAt(view heard)
+        var from: List<u8> = list[]
+        putNumber(edit from, out.length)
+        if !setEnv("KON_FROZEN_FROM", view from) { return err(6) }
+        let status = ran(view program, list[])
+        var data: List<u8> = list[]
+        let any = sys.readFileAt(view heard, edit data)
+        let said = lines(view data)
+        for i in 0..said.length {
+            if out.length == count { break }
+            if said[i].length > 0 && said[i][0] == 33 {
+                out.add(Answer { way: 1, now: Case { given: list[], gives: part(view said[i], 1, said[i].length), leaves: list[] } })
+                continue
+            }
+            // The arguments are not said again: what stands before the first tab is nothing.
+            out.add(Answer { way: 0, now: fields(view said[i]) })
+        }
+        if status == 0 && out.length < count { return err(6) }
+        if status != 0 {
+            let words = "{status}"
+            var code: List<u8> = list[]
+            putView(edit code, words.sliceBytes(0, words.byteLength))
+            // One that answered everything and then failed: the last call is the one to look at.
+            if out.length == count { let last = out.pop() }
+            out.add(Answer { way: 2, now: Case { given: list[], gives: take code, leaves: list[] } })
+        }
+    }
+    return ok(take out)
+}
+
+// ---- the commands -------------------------------------------------------------------------------------------------
+
+func argumentAt(index: u64): Option<String> {
+    let asked = host.argument(index)
+    if asked.isErr() { return none }
+    return (take asked).unwrap()
+}
+func folderEnd(path: view List<u8>): u64 {
+    var end = path.length
+    while end > 0 && path[end - 1] != 47 && path[end - 1] != 92 { end -= 1 }
+    return end
+}
+// `folder/frozen` for `folder/file.kon`, and what the names of its files begin with: `file.`
+func frozenFolder(path: view List<u8>): List<u8> { return joined(part(path, 0, folderEnd(path)), "frozen") }
+func stem(path: view List<u8>): List<u8> {
+    let from = folderEnd(path)
+    var end = path.length
+    if end > from + 4 && says(part(path, end - 4, end), ".kon") { end -= 4 }
+    return joined(part(path, from, end), ".")
+}
+func usage(): i32 {
+    let _ = host.error_text("usage: kon freeze FILE.kon FUNCTION [--count N] [--program MAIN.kon] [--[no-]check-overflow] [--link ITEM]... [-- ARGUMENTS OF THE PROGRAM]\n")
+    return 2
+}
+
+pub func run(): i32 {
+    var names: List<String> = list[]
+    var links: List<String> = list[]
+    var passed: List<String> = list[]
+    var root = String("")
+    var count = bytes("20")
+    var i: u64 = 2
+    while true {
+        let next = argumentAt(i)
+        if next.isNone() { break }
+        let word = (take next).unwrap()
+        i += 1
+        if word == String("--") {
+            while true {
+                let more = argumentAt(i)
+                if more.isNone() { break }
+                passed.add((take more).unwrap())
+                i += 1
+            }
+            break
+        }
+        if word == String("--count") || word == String("--program") || word == String("--link") {
+            let value = argumentAt(i)
+            i += 1
+            if value.isNone() { return usage() }
+            let given = (take value).unwrap()
+            if word == String("--program") { root = take given } else if word == String("--link") { links.add(take given) } else {
+                count.clear()
+                putView(edit count, given.sliceBytes(0, given.byteLength))
+                if count.length == 0 || count.length > 4 || says(view count, "0") { return usage() }
+                for k in 0..count.length { if count[k] < 48 || count[k] > 57 { return usage() } }
+            }
+            continue
+        }
+        if overflow_words.word(word.sliceBytes(0, word.byteLength)) != 0 { continue }
+        if word.byteLength > 0 && word.byte(0) == 45 { return usage() }
+        names.add(take word)
+    }
+    if names.length != 2 { return usage() }
+    let file = names[0].clone()
+    if root.byteLength == 0 { root = file.clone() }
+    let path = file.sliceBytes(0, file.byteLength)
+    var wanted: List<u8> = list[]
+    putView(edit wanted, names[1].sliceBytes(0, names[1].byteLength))
+    let begun_ = begun()
+    if begun_.isNone() {
+        complain(bytes("kon freeze: cannot write in the temporary folder\n"))
+        return 6
+    }
+    var work = (take begun_).unwrap()
+    let code = freeze(path, root.sliceBytes(0, root.byteLength), view wanted, view count, view links, take passed, edit work)
+    ended(view work)
+    return code
+}
+
+func freeze(path: view str, root: view str, wanted: view List<u8>, count: view List<u8>, links: view List<String>, passed: List<String>, work: edit Work): i32 {
+    let made = opened(root)
+    if made.isErr() { return (take made).unwrapError() }
+    var w = (take made).unwrap()
+    let unit = unitFor(view w, path)
+    if unit == 0 || ofLibrary(view w, unit) {
+        var line = bytes("kon freeze: ")
+        putView(edit line, path)
+        if unit == 0 { put(edit line, " is not part of the program ") } else { put(edit line, " is a file of the library, not of the program ") }
+        putView(edit line, root)
+        line.add(10)
+        complain(view line)
+        return 2
+    }
+    let target_ = found(edit w, unit, wanted)
+    if target_.isNone() {
+        complain(view w.wrong)
+        return 4
+    }
+    let target = (take target_).unwrap()
+    wrap(edit w, view target)
+    freeEffects(edit w, view target)
+    finish(edit w)
+    if w.wrong.length > 0 {
+        complain(view w.wrong)
+        return 4
+    }
+    let out = inWork(view work, "calls")
+    let program = inWork(view work, "program.exe")
+    if !lay(view w, edit work) { return 6 }
+    let built = compiled(root, view program, links)
+    if built != 0 { return built }
+    let tainted = outside(root, view work.overlays, view target)
+    if tainted.length > 0 {
+        complain(view tainted)
+        return 4
+    }
+    if !setEnv("KON_FREEZE_OUT", view out) || !setEnv("KON_FREEZE_COUNT", count) { return 6 }
+    let status = ran(view program, take passed)
+    let full = shown(wanted)
+    if status != 0 {
+        let line = "kon freeze: the program ended with status {status}, so this run was not right: nothing is kept\n"
+        let _ = host.error_text(line.sliceBytes(0, line.byteLength))
+        return 1
+    }
+    var data: List<u8> = list[]
+    if !sys.readFileAt(view out, edit data) || data.length == 0 {
+        let line = "kon freeze: the program did not call {full}: nothing is kept\n"
+        let _ = host.error_text(line.sliceBytes(0, line.byteLength))
+        return 1
+    }
+    let calls = lines(view data)
+    var kept: List<Kept> = list[Kept { function: wanted.clone(), cases: list[] }]
+    for i in 0..calls.length { kept[0].cases.add(fields(view calls[i])) }
+    // Once more, away from the program: a call that then gives something else hangs on more than its arguments.
+    let second = answers(path, view kept, edit work, links)
+    if second.isErr() { return (take second).unwrapError() }
+    let told_again = (take second).unwrap()
+    var good: List<Case> = list[]
+    for i in 0..told_again.length {
+        let was = view kept[0].cases[i]
+        let how = view told_again[i]
+        if how.way == 0 && same(view was.gives, view how.now.gives) && same(view was.leaves, view how.now.leaves) {
+            good.add(Case { given: was.given.clone(), gives: was.gives.clone(), leaves: was.leaves.clone() })
+            continue
+        }
+        var line = bytes("not kept: ")
+        putAll(edit line, short(view was.given))
+        if how.way == 0 {
+            put(edit line, " gives something else when it is called again\n")
+            let what = compared(was, view how.now)
+            for k in 0..what.length {
+                put(edit line, "  ")
+                putAll(edit line, view what[k])
+                line.add(10)
+            }
+        } else if how.way == 1 { put(edit line, " cannot be read back\n") } else { put(edit line, " stops the program when it is called again\n") }
+        say(view line)
+    }
+    if good.length == 0 {
+        complain(bytes("kon freeze: no call gives the same when it is made again (a clock, a random number, a file?): nothing is kept\n"))
+        return 1
+    }
+    var file: List<u8> = list[]
+    putView(edit file, path)
+    let folder = frozenFolder(view file)
+    var name = joined(view folder, "/")
+    putAll(edit name, stem(view file))
+    putAll(edit name, wanted)
+    put(edit name, ".json")
+    let before = keptIn(view name)
+    if before.isSome() && !same(functionOf(view name), wanted) {
+        // Two names that differ in upper and lower case alone, where the files of the system do not.
+        complain(joined(view name, ": holds the calls of another function\n"))
+        return 2
+    }
+    if !sys.isDirectoryAt(view folder) && !sys.makeDirectoryAt(view folder) || !sys.writeFileAt(view name, fileText(wanted, view good)) {
+        complain(joined(view name, ": cannot be written\n"))
+        return 6
+    }
+    let place = shown(view name)
+    var calls_ = "calls"
+    if good.length == 1 { calls_ = "call" }
+    var line = "{place}: {good.length} {calls_} of {full} kept"
+    if before.isSome() {
+        let old = (take before).unwrap()
+        let before_ = " in place of {old.cases.length}"
+        line.append(before_.sliceBytes(0, before_.byteLength))
+    }
+    line.append("; kon test makes them again\n")
+    let _ = host.print_text(line.sliceBytes(0, line.byteLength))
+    return 0
+}
+
+// Why the arguments or the result may hold outside data, as a message; nothing when they cannot.
+func outside(root: view str, overlays: view List<graph.Overlay>, target: view Target): List<u8> {
+    let full = shown(fullName(target))
+    let unknown = "K2-FREEZE-004: cannot tell whether outside data reach `{full}`: nothing is kept\n"
+    var fail: List<u8> = list[]
+    putView(edit fail, unknown.sliceBytes(0, unknown.byteLength))
+    let loaded = passes.load_overlays(root, overlays, true)
+    if loaded.isErr() { return take fail }
+    let units = (take loaded).unwrap()
+    let made = passes.analyze_large(root, mcp.mcpProfile(), view units)
+    if made.isErr() { return take fail }
+    let analysis = (take made).unwrap()
+    let m = view analysis.module
+    var keep: u64 = 0
+    for d in 1..m.declarations.length + 1 {
+        let item = m.declarations[d - 1]
+        if item.kind != ir.DeclKind.Function || item.symbol == 0 || item.span == 0 || m.functions.length == 0 { continue }
+        let name = m.symbols[item.symbol - 1].name
+        if name == 0 { continue }
+        let range = m.names[name - 1]
+        var words: List<u8> = list[]
+        for i in 0..range.count { words.add(m.bytes[range.start + i]) }
+        if says(view words, "keep") && own_library.is_source(m, m.spans[item.span - 1].source, "std/freeze.kon") { keep = d }
+    }
+    if keep == 0 { return take fail }
+    let violation = taint.reaching(m, view analysis.attributes, keep)
+    if violation.isNone() { return list[] }
+    let from = m.spans[(take violation).unwrap().sourceSpan - 1]
+    var place = String("")
+    let uri = m.sources[from.source - 1].uri
+    if uri != 0 {
+        let range = m.names[uri - 1]
+        var words: List<u8> = list[]
+        for i in 0..range.count { words.add(m.bytes[range.start + i]) }
+        place = shown(view words)
+    }
+    var row: u64 = 1
+    for u in 0..units.units.length {
+        if pathOf_(view units, u) != place { continue }
+        for i in 0..from.start { if units.bytes[units.units[u].start + i] == 10 { row += 1 } }
+    }
+    let line = "K2-FREEZE-004: data from outside the program (from {place}:{row}) may reach `{full}`, and a file kept with the sources is no place for them. Pass them through a function marked `@sanitize`, or freeze a run on data the program holds itself\n"
+    var out: List<u8> = list[]
+    putView(edit out, line.sliceBytes(0, line.byteLength))
+    return take out
+}
+func pathOf_(units: view graph.Graph, unit: u64): String { return shown(view units.units[unit].path) }
+
+// ---- kon test ----------------------------------------------------------------------------------------------------
+
+// The files that hold kept calls of functions of `path`.
+func frozenFiles(path: view List<u8>): List<List<u8>> {
+    var out: List<List<u8>> = list[]
+    let folder = frozenFolder(path)
+    if !sys.isDirectoryAt(view folder) { return take out }
+    let head = stem(path)
+    let count = sys.listDirectoryAt(view folder)
+    for i in 0..count {
+        var name: List<u8> = list[]
+        if sys.entryIsDirectory(i) || !sys.entryName(i, edit name) { continue }
+        if name.length <= head.length + 5 || !same(part(view name, 0, head.length), view head) || !says(part(view name, name.length - 5, name.length), ".json") { continue }
+        var whole = joined(view folder, "/")
+        putAll(edit whole, view name)
+        // `a.b.f.json` is of a.b.kon when it says `f`. One that cannot be read is said to be damaged later.
+        let one = functionOf(view whole)
+        if one.length > 0 && !same(view one, part(view name, head.length, name.length - 5)) { continue }
+        out.add(take whole)
+    }
+    return take out
+}
+struct Asked {
+    file: List<u8>
+    accept: bool
+    links: List<String>
+}
+func testArguments(): Asked {
+    var out = Asked { file: list[], accept: false, links: list[] }
+    var i: u64 = 2
+    while true {
+        let next = argumentAt(i)
+        if next.isNone() { break }
+        let word = (take next).unwrap()
+        i += 1
+        if word == String("--accept") { out.accept = true }
+        else if word == String("--link") {
+            let value = argumentAt(i)
+            i += 1
+            if value.isSome() { out.links.add((take value).unwrap()) }
+        } else if word == String("--seed") || word == String("--runs") { i += 1 }
+        else if out.file.length == 0 && word.byteLength > 4 && word.byte(0) != 45 { putView(edit out.file, word.sliceBytes(0, word.byteLength)) }
+    }
+    return take out
+}
+/// Whether `kon test` has kept calls to make.
+pub func wanted(): bool {
+    let asked = testArguments()
+    return asked.accept || asked.file.length > 0 && frozenFiles(view asked.file).length > 0
+}
+/// Whether only this was asked for.
+pub func alone(): bool { return testArguments().accept }
+
+/// Makes the kept calls of a file again and says what differs; `--accept` takes what they give now. 0 when all is as it was
+/// or was taken.
+pub func test(): i32 {
+    let asked = testArguments()
+    let files = frozenFiles(view asked.file)
+    if files.length == 0 {
+        complain(bytes("kon test --accept: no calls of this file are kept; `kon freeze FILE FUNCTION` keeps some\n"))
+        return 2
+    }
+    var kept: List<Kept> = list[]
+    for i in 0..files.length {
+        let one = keptIn(view files[i])
+        if one.isNone() {
+            complain(joined(view files[i], ": is not a file of kon freeze, or was damaged\n"))
+            return 1
+        }
+        kept.add((take one).unwrap())
+    }
+    let begun_ = begun()
+    if begun_.isNone() {
+        complain(bytes("kon test: cannot write in the temporary folder\n"))
+        return 6
+    }
+    var work = (take begun_).unwrap()
+    let path = shown(view asked.file)
+    let said = answers(path.sliceBytes(0, path.byteLength), view kept, edit work, view asked.links)
+    ended(view work)
+    if said.isErr() { return (take said).unwrapError() }
+    let all = (take said).unwrap()
+    var code: i32 = 0
+    var at: u64 = 0
+    for t in 0..kept.length {
+        let function = shown(view kept[t].function)
+        let count = kept[t].cases.length
+        var changed: u64 = 0
+        var bad: u64 = 0
+        for i in 0..count {
+            let how = view all[at]
+            at += 1
+            var what: List<List<u8>> = list[]
+            if how.way == 0 { what = compared(view kept[t].cases[i], view how.now) }
+            if how.way == 0 && what.length == 0 { continue }
+            let number = i + 1
+            let title = "frozen: {function}, call {number}: "
+            var line: List<u8> = list[]
+            putView(edit line, title.sliceBytes(0, title.byteLength))
+            if how.way == 1 {
+                put(edit line, "what was kept fits its arguments no more, at `")
+                putAll(edit line, view how.now.gives)
+                put(edit line, "`; freeze it again\n")
+                bad += 1
+            } else if how.way == 2 {
+                put(edit line, "stopped the program with status ")
+                putAll(edit line, view how.now.gives)
+                line.add(10)
+                bad += 1
+            } else {
+                put(edit line, "differs\n")
+                for k in 0..what.length {
+                    put(edit line, "  ")
+                    putAll(edit line, view what[k])
+                    line.add(10)
+                }
+                changed += 1
+            }
+            put(edit line, "  given ")
+            putAll(edit line, short(view kept[t].cases[i].given))
+            line.add(10)
+            say(view line)
+            if how.way == 0 && asked.accept {
+                kept[t].cases[i].gives = how.now.gives.clone()
+                kept[t].cases[i].leaves = how.now.leaves.clone()
+            }
+        }
+        if bad > 0 { code = 1 }
+        if changed > 0 && asked.accept {
+            if !sys.writeFileAt(view files[t], fileText(view kept[t].function, view kept[t].cases)) {
+                complain(joined(view files[t], ": cannot be written\n"))
+                return 6
+            }
+            let line = "frozen: {function}: {changed} of {count} calls taken as they are now\n"
+            let _ = host.print_text(line.sliceBytes(0, line.byteLength))
+        } else if changed > 0 {
+            code = 1
+            let line = "frozen: {function}: {changed} of {count} calls differ; if that is right, kon test {path} --accept\n"
+            let _ = host.print_text(line.sliceBytes(0, line.byteLength))
+        } else if bad == 0 {
+            let line = "frozen: {function}: {count} calls give what they gave\n"
+            let _ = host.print_text(line.sliceBytes(0, line.byteLength))
+        }
+    }
+    return code
+}

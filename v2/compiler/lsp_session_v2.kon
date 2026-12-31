@@ -1,0 +1,516 @@
+// The editor server's warm program (docs/v3/roadmap/LSP_SESSIONS.md): one root module with everything it imports, kept
+// in memory between requests.
+//
+// The first check reads every function body, as `kon check` does, and keeps the facts other functions read about each
+// one (units_v2, the facts of a unit build). An edit puts the module's new text in its place and lowers the bodies of
+// that module only; the others keep their declarations and their facts. When the edit changed what importers can see,
+// the modules that import it, directly or through others, are lowered too, and the program's generic bodies are checked
+// again. When a lowered function's facts changed, the functions that call it follow, until nothing changes.
+import "source_ir_v2.kon" as front
+import "source_passes_v2.kon" as source_passes
+import "source_graph_v2.kon" as graph
+import "stable_names_v2.kon" as stable
+import "own_split_v2.kon" as split_own
+import "llvm_attrs_v2.kon" as llvm_attrs
+import "units_v2.kon" as units
+import "parser.kon" as parser
+import "cli_host_v2.kon" as host
+import "contracts_v2.kon" as contracts
+import "costs_v2.kon" as costs
+import "capabilities_v2.kon" as capabilities
+import "app_v2.kon" as app_sources
+import "taint_v2.kon" as taint
+import "attributes_v2.kon" as decl_attrs
+import "../ir/model_v2.kon" as ir
+import "../ownership/own_v2.kon" as own
+
+pub struct Session {
+    pub root: String
+    pub graph: graph.Graph
+    // The facts of the last check that was accepted, and the outline of each unit it read (made when first needed).
+    manifest: units.Manifest
+    pub known: bool
+    before: List<units.Outline>
+    // The outline of its text now, where `edits` says it was changed since.
+    after: List<units.Outline>
+    outlined: List<bool>
+    edits: List<units.Edit>
+    // Units whose text now is not in the graph: it does not parse, or it imports something else.
+    behind: List<bool>
+    // What the last check did, for tests and measurements.
+    pub lowered: u64
+    pub rounds: u64
+    // Milliseconds of the last check by phase: templates, plan, frontend, names and facts in, ownership, facts out.
+    pub times: List<i64>
+}
+
+pub struct Check {
+    pub session: Session
+    // `failed`: the frontend stopped at `failure`, whose path is empty when it has no place.
+    pub failed: bool
+    pub failure: front.Diagnostic
+    pub analysis: front.Analysis
+    pub outcome: own.Outcome
+    // `names` only: the unit's generic bodies as they are written, when it has any. The concrete program holds only
+    // the instances something calls.
+    pub generic: front.Analysis
+}
+
+func no_outline(): units.Outline { return units.Outline { rest: list[], templates: false, bodies: list[] } }
+
+pub func open(root: view String, loaded: graph.Graph): Session {
+    var before: List<units.Outline> = list[]
+    var after: List<units.Outline> = list[]
+    var outlined: List<bool> = list[]
+    var edits: List<units.Edit> = list[]
+    var behind: List<bool> = list[]
+    for i in 0..loaded.units.length {
+        before.add(no_outline())
+        after.add(no_outline())
+        outlined.add(false)
+        behind.add(false)
+        edits.add(units.Edit.None)
+    }
+    return Session { root: String(root.sliceBytes(0, root.byteLength)), graph: take loaded, manifest: units.empty(), known: false, before: take before, after: take after,
+        outlined: take outlined, edits: take edits, behind: take behind, lowered: 0, rounds: 0, times: list[0, 0, 0, 0, 0, 0] }
+}
+
+// The same program after its graph was loaded again (an import was added, a module appeared): facts stay with the
+// modules whose text is still the one they were made from.
+pub func reopen(old: Session, loaded: graph.Graph): Session {
+    var kept = take old
+    var next = open(view kept.root, take loaded)
+    if !kept.known { return take next }
+    for i in 0..next.graph.units.length {
+        var found = false
+        for j in 0..kept.graph.units.length {
+            if !units.same_bytes(view kept.graph.units[j].path, view next.graph.units[i].path) { continue }
+            found = true
+            let unchanged = kept.graph.units[j].hash.a == next.graph.units[i].hash.a && kept.graph.units[j].hash.b == next.graph.units[i].hash.b &&
+                kept.graph.units[j].hash.c == next.graph.units[i].hash.c && kept.graph.units[j].hash.d == next.graph.units[i].hash.d
+            if unchanged && kept.edits[j] == units.Edit.None {
+                if kept.outlined[j] {
+                    next.before[i] = copied(view kept.before[j])
+                    next.outlined[i] = true
+                }
+                break
+            }
+            if kept.outlined[j] {
+                next.before[i] = copied(view kept.before[j])
+                next.outlined[i] = true
+            } else if kept.edits[j] == units.Edit.None {
+                // Not edited since the check: its outline is that of the text the old graph holds.
+                let was = units.outline(kept.graph.bytes.slice(kept.graph.units[j].start, kept.graph.units[j].end))
+                if was.isSome() {
+                    next.before[i] = (take was).unwrap()
+                    next.outlined[i] = true
+                }
+            }
+            let now = units.outline(next.graph.bytes.slice(next.graph.units[i].start, next.graph.units[i].end))
+            next.edits[i] = units.Edit.Visible
+            if now.isSome() {
+                let after = (take now).unwrap()
+                if next.outlined[i] { next.edits[i] = units.edit_kind(view next.before[i], view after) }
+                next.after[i] = take after
+            }
+            break
+        }
+        if found { continue }
+        // A module the accepted program did not have: all of it is new to whoever imports it.
+        next.edits[i] = units.Edit.Visible
+        let now = units.outline(next.graph.bytes.slice(next.graph.units[i].start, next.graph.units[i].end))
+        if now.isSome() { next.after[i] = (take now).unwrap() }
+    }
+    next.manifest = units.realign(take kept.manifest, view next.graph)
+    next.known = true
+    return take next
+}
+// The program as `kon check` left it in a file (check_memory_v2.kon): the facts and outlines of the check that was
+// accepted, in the order of its units, and the texts as they are now.
+pub func restore(root: view String, loaded: graph.Graph, manifest: units.Manifest, outlines: view List<units.Outline>): Session {
+    var old = take manifest
+    var next = open(root, take loaded)
+    for i in 0..next.graph.units.length {
+        let path = units.path_text(view next.graph.units[i].path)
+        let now = units.fingerprint_bytes(next.graph.units[i].hash)
+        next.edits[i] = units.Edit.Visible
+        var found = false
+        // Mostly the same place.
+        for k in 0..old.units.length + 1 {
+            var j = i
+            if k > 0 { j = k - 1 }
+            if j >= old.units.length || j >= outlines.length || !units.same_text(view path, view old.units[j].path) { continue }
+            found = true
+            next.before[i] = copied(view outlines[j])
+            next.outlined[i] = true
+            if units.same_bytes(view now, view old.units[j].source) { next.edits[i] = units.Edit.None }
+            break
+        }
+        if found && next.edits[i] == units.Edit.None { continue }
+        let read = units.outline(next.graph.bytes.slice(next.graph.units[i].start, next.graph.units[i].end))
+        if read.isNone() { continue }
+        let after = (take read).unwrap()
+        if found { next.edits[i] = units.edit_kind(view next.before[i], view after) }
+        next.after[i] = take after
+    }
+    next.manifest = units.realign(take old, view next.graph)
+    next.known = true
+    return take next
+}
+// Whether no unit has another text than the accepted one, and none came or went.
+pub func untouched(s: view Session): bool {
+    if s.manifest.units.length != s.graph.units.length { return false }
+    for i in 0..s.edits.length { if s.edits[i] != units.Edit.None { return false } }
+    return true
+}
+// The facts and outlines of the last accepted check, to be kept in a file.
+pub struct Remembered {
+    pub manifest: units.Manifest
+    pub outlines: List<units.Outline>
+}
+pub func remember(given: Session, settings: view String): Remembered {
+    var s = take given
+    s.manifest.settings = String(settings.sliceBytes(0, settings.byteLength))
+    return Remembered { manifest: take s.manifest, outlines: take s.before }
+}
+pub func outlines(texts: view graph.Graph): List<units.Outline> {
+    var out: List<units.Outline> = list[]
+    for i in 0..texts.units.length {
+        let made = units.outline(texts.bytes.slice(texts.units[i].start, texts.units[i].end))
+        out.add(if made.isSome() { (take made).unwrap() } else { no_outline() })
+    }
+    return take out
+}
+func copied(value: view units.Outline): units.Outline {
+    return units.Outline { rest: value.rest.clone(), templates: value.templates, bodies: value.bodies.clone() }
+}
+
+// Puts new text in the place of a unit. Nothing changes when it does not parse or imports something else.
+pub func edit_unit(s: edit Session, unit: u64, text: ViewSlice<u8>): graph.Replaced {
+    // `before` is always of accepted text; a module the accepted program did not have keeps none, and stays Visible.
+    if !s.outlined[unit - 1] && s.edits[unit - 1] == units.Edit.None {
+        let was = units.outline(s.graph.bytes.slice(s.graph.units[unit - 1].start, s.graph.units[unit - 1].end))
+        if was.isSome() {
+            s.before[unit - 1] = (take was).unwrap()
+            s.outlined[unit - 1] = true
+        }
+    }
+    let replaced = graph.replace_unit(edit s.graph, unit, text)
+    match replaced {
+        graph.Replaced.Changed => {
+            if unit <= s.graph.skeletons.length { s.graph.skeletons[unit - 1] = list[] }
+            let now = units.outline(text)
+            var kind = units.Edit.Visible
+            if now.isSome() {
+                let after = (take now).unwrap()
+                if s.outlined[unit - 1] { kind = units.edit_kind(view s.before[unit - 1], view after) }
+                s.after[unit - 1] = take after
+            }
+            s.edits[unit - 1] = kind
+            s.behind[unit - 1] = false
+        }
+        graph.Replaced.Same => { s.behind[unit - 1] = false }
+        _ => { s.behind[unit - 1] = true }
+    }
+    return replaced
+}
+
+func clock(): i64 {
+    let now = host.monotonic_millis()
+    if now.isErr() { return 0 }
+    return (take now).unwrap()
+}
+func spent(s: edit Session, phase: u64, since: i64): i64 {
+    let now = clock()
+    s.times[phase] = s.times[phase] + now - since
+    return now
+}
+func no_failure(): front.Diagnostic { return front.Diagnostic { kind: front.Error.None, start: 0, end: 0, related: list[], path: list[], detail: list[], fix: list[] ,made:0,from:list[]} }
+func no_outcome(): own.Outcome {
+    let empty = front.empty_module()
+    return own.check(view empty)
+}
+
+// The functions of one edited unit that need not be lowered again, when only plain functions changed in it.
+func keep_bodies(s: edit Session, build: edit units.Build, reached: view units.Reach) {
+    for i in 0..s.graph.units.length { s.graph.units[i].kept = list[] }
+    // A changed type or constant may reach any body that did not change.
+    if build.all || units.templates_reached(reached) { return }
+    for i in 0..s.edits.length {
+        if s.edits[i] != units.Edit.Bodies && s.edits[i] != units.Edit.Names || !build.lower[i] { continue }
+        // One unit at a time: the facts of two half-lowered units could not be told apart from a changed cycle.
+        build.partial = i + 1
+        s.graph.units[i].kept = units.kept_bodies(s.graph.bytes.slice(s.graph.units[i].start, s.graph.units[i].end), view s.before[i], view s.after[i], view reached.names)
+        return
+    }
+}
+// The names of one unit, for what an editor asks about: only its bodies are lowered, and ownership is not checked.
+pub func names(given: Session, focus: u64, selected: front.Profile): Check {
+    var s = take given
+    let root_text = String(s.root.sliceBytes(0, s.root.byteLength))
+    let root = root_text.sliceBytes(0, root_text.byteLength)
+    s.graph.indexed = list[]
+    for i in 0..s.graph.units.length {
+        s.graph.indexed.add(i + 1 == focus)
+        // Without accepted facts nothing may be left out: the generic bodies have not been checked either.
+        s.graph.units[i].skip = s.known && i + 1 != focus
+        s.graph.units[i].kept = list[]
+    }
+    s.graph.templates_checked = s.known
+    if s.known { keep_skeletons(edit s) }
+    let produced = source_passes.analyze_large(root, selected, view s.graph)
+    if produced.isErr() { return Check { session: take s, failed: true, failure: (take produced).unwrapError(), analysis: front.empty_analysis(), outcome: no_outcome(), generic: front.empty_analysis() } }
+    var generic = front.empty_analysis()
+    let written = units.outline(s.graph.bytes.slice(s.graph.units[focus - 1].start, s.graph.units[focus - 1].end))
+    if s.known && written.isSome() {
+        let outline = (take written).unwrap()
+        if outline.templates {
+            let templates = source_passes.name_templates(root, selected, view s.graph)
+            if templates.isOk() { generic = (take templates).unwrap() }
+        }
+    }
+    return Check { session: take s, failed: false, failure: no_failure(), analysis: (take produced).unwrap(), outcome: no_outcome(), generic: take generic }
+}
+
+// Checks the program as it stands.
+pub func check(given: Session, selected: front.Profile): Check {
+    var s = take given
+    let root_text = String(s.root.sliceBytes(0, s.root.byteLength))
+    let root = root_text.sliceBytes(0, root_text.byteLength)
+    s.rounds = 0
+    s.times = list[0, 0, 0, 0, 0, 0]
+    var at = clock()
+    var manifest = take s.manifest
+    s.manifest = units.empty()
+    let reached = units.reach(view s.graph, view s.edits, view s.before, view s.after)
+    if s.known && units.templates_reached(view reached) {
+        for i in 0..s.graph.units.length {
+            s.graph.units[i].skip = false
+            s.graph.units[i].kept = list[]
+        }
+        s.graph.templates_checked = false
+        let generic = source_passes.analyze_templates(root, selected, view s.graph)
+        if generic.isErr() {
+            s.manifest = take manifest
+            return Check { session: take s, failed: true, failure: (take generic).unwrapError(), analysis: front.empty_analysis(), outcome: no_outcome(), generic: front.empty_analysis() }
+        }
+        var analysis = (take generic).unwrap()
+        if analysis.module.stage == ir.Stage.Templates {
+            var outcome = own.check_large(view analysis.module)
+            if outcome.status == own.Status.Rejected {
+                s.manifest = take manifest
+                return Check { session: take s, failed: false, failure: no_failure(), analysis: take analysis, outcome: take outcome, generic: front.empty_analysis() }
+            }
+        }
+    }
+    at = spent(edit s, 0, at)
+    var build = units.plan_editor(view s.graph, s.known, take manifest, view reached, 0)
+    keep_bodies(edit s, edit build, view reached)
+    at = spent(edit s, 1, at)
+    while true {
+        s.rounds += 1
+        s.lowered = units.lowered_count(view build)
+        for i in 0..s.graph.units.length { s.graph.units[i].skip = !build.lower[i] }
+        if build.partial == 0 { for i in 0..s.graph.units.length { s.graph.units[i].kept = list[] } }
+        if !build.all { keep_skeletons(edit s) }
+        s.graph.templates_checked = !build.all
+        let produced = source_passes.from_graph_for_build_large(root, selected, view s.graph, false)
+        if produced.isErr() {
+            s.manifest = units.give_back(take build)
+            return Check { session: take s, failed: true, failure: (take produced).unwrapError(), analysis: front.empty_analysis(), outcome: no_outcome(), generic: front.empty_analysis() }
+        }
+        var analysis = (take produced).unwrap()
+        at = spent(edit s, 2, at)
+        let names = stable.names(view analysis.module)
+        if !units.inject(edit analysis.module, edit analysis.attributes, view names, view build) {
+            if build.partial != 0 { build.partial = 0 } else { units.lower_all(edit build, view s.graph) }
+            continue
+        }
+        let seeds = units.seeds(view analysis.attributes)
+        at = spent(edit s, 3, at)
+        var both = split_own.check_editor(view analysis.module, 4, view seeds.effects)
+        at = spent(edit s, 4, at)
+        // Like all the frontend asks, before what the ownership check found.
+        if !units.workers_hold(view analysis.module, view names, view both.summaries, view build) {
+            units.lower_all(edit build, view s.graph)
+            build.partial = 0
+            continue
+        }
+        if both.outcome.status != own.Status.Checked || analysis.module.stage == ir.Stage.Templates {
+            s.manifest = units.give_back(take build)
+            return Check { session: take s, failed: false, failure: no_failure(), analysis: take analysis, outcome: take both.outcome, generic: front.empty_analysis() }
+        }
+        let module_attrs = llvm_attrs.analyze_seeded(view analysis.module, view both.outcome, view seeds.summaries, view seeds.effects, view analysis.attributes)
+        let copies = units.copied(view analysis.module, view analysis.instances)
+        let now = units.facts(view analysis.module, view names, view both.summaries, view module_attrs, view copies, view build)
+        let wider = units.expand(edit build, view now)
+        let reached = units.expand_seeded(edit build, view analysis.module, view names, view both.summaries, view module_attrs)
+        if wider || reached { continue }
+        let no_keys: List<u64> = list[]
+        let no_texts: List<String> = list[]
+        let none_settings = String("")
+        s.manifest = units.next(view build, view s.graph, view none_settings, take now, view no_keys, view no_texts, view no_texts, view none_settings, view none_settings)
+        s.known = true
+        for i in 0..s.edits.length {
+            if s.edits[i] == units.Edit.None { continue }
+            s.before[i] = copied(view s.after[i])
+            s.outlined[i] = true
+            s.edits[i] = units.Edit.None
+        }
+        at = spent(edit s, 5, at)
+        return Check { session: take s, failed: false, failure: no_failure(), analysis: take analysis, outcome: take both.outcome, generic: front.empty_analysis() }
+    }
+    return Check { session: take s, failed: true, failure: no_failure(), analysis: front.empty_analysis(), outcome: no_outcome(), generic: front.empty_analysis() }
+}
+
+// The tokens of every unit the next pass skips, made once for each text.
+func keep_skeletons(s: edit Session) {
+    while s.graph.skeletons.length < s.graph.units.length { s.graph.skeletons.add(list[]) }
+    for i in 0..s.graph.units.length {
+        if !s.graph.units[i].skip || s.graph.skeletons[i].length > 0 { continue }
+        s.graph.skeletons[i] = parser.skeleton(s.graph.bytes.slice(s.graph.units[i].start, s.graph.units[i].end))
+    }
+}
+
+// Whether the last accepted check read the unit, and every module it can reach, as they are now.
+pub func settled(s: view Session, unit: u64): bool {
+    if !s.known { return false }
+    var reached: List<bool> = list[]
+    for i in 0..s.graph.units.length { reached.add(i + 1 == unit) }
+    var grew = true
+    while grew {
+        grew = false
+        for i in 0..s.graph.links.length {
+            let link = s.graph.links[i]
+            if reached[link.source - 1] && !reached[link.target - 1] { reached.set(link.target - 1, true)
+                grew = true }
+        }
+    }
+    for i in 0..reached.length { if reached[i] && (s.behind[i] || s.edits[i] != units.Edit.None) { return false } }
+    return true
+}
+
+// ---- checks of the whole program ------------------------------------------------------------------------------
+// What `kon check` looks for after ownership: a contract (@noalloc, @pure, @deterministic) that a function's calls
+// break, and with `strictTaint` external input that reaches a sink. Both follow calls through every body, so they read
+// the whole program; the server runs them when a file is opened or saved, and at every edit of a small program.
+pub struct Finding {
+    pub code: str
+    pub message: String
+    pub span: u64
+    pub relatedSpan: u64
+    pub relatedText: String
+}
+pub struct Deep {
+    pub session: Session
+    pub analysis: front.Analysis
+    pub findings: List<Finding>
+}
+pub func wants_deep(analysis: view front.Analysis, strictTaint: bool, root: view str): bool {
+    if strictTaint || app_sources.wanted(root) || costs.states_cost(view analysis.attributes) { return true }
+    return decl_attrs.any(view analysis.attributes, "noalloc") || decl_attrs.any(view analysis.attributes, "pure") || decl_attrs.any(view analysis.attributes, "cached") || decl_attrs.any(view analysis.attributes, "deterministic")
+}
+func name_of(m: view ir.Module, declaration: u64): String {
+    let text = String.fromBytes(capabilities.declaration_name(view m, declaration))
+    if text.isNone() { return String("") }
+    return (take text).unwrap()
+}
+pub func deep(given: Session, selected: front.Profile, strictTaint: bool): Deep {
+    var s = take given
+    let root_text = String(s.root.sliceBytes(0, s.root.byteLength))
+    let root = root_text.sliceBytes(0, root_text.byteLength)
+    for i in 0..s.graph.units.length {
+        s.graph.units[i].skip = false
+        s.graph.units[i].kept = list[]
+    }
+    s.graph.templates_checked = true
+    var findings: List<Finding> = list[]
+    let produced = source_passes.from_graph_for_build_large(root, selected, view s.graph, false)
+    if produced.isErr() { return Deep { session: take s, analysis: front.empty_analysis(), findings: take findings } }
+    let analysis = (take produced).unwrap()
+    let m = view analysis.module
+    let breach = contracts.check(m, view analysis.attributes, false)
+    if breach.isSome() {
+        let found = (take breach).unwrap()
+        var message = String(contracts.contract_name(found.contract))
+        message.append(" function ")
+        let origin = name_of(m, found.origin)
+        message.append(origin.sliceBytes(0, origin.byteLength))
+        message.append(" reaches ")
+        message.append(contracts.effect_name(found.effect))
+        var span = found.span
+        if span == 0 { span = m.declarations[found.origin - 1].span }
+        var related: u64 = 0
+        var words = String("")
+        if found.hops.length > 0 {
+            related = found.hops[0].span
+            words.append("calls ")
+            let callee = name_of(m, found.hops[0].callee)
+            words.append(callee.sliceBytes(0, callee.byteLength))
+        }
+        findings.add(Finding { code: "K2-EFFECT-001", message: take message, span: span, relatedSpan: related, relatedText: take words })
+    }
+    let dear = costs.check(m, view analysis.attributes)
+    for i in 0..dear.length {
+        let one = view dear[i]
+        var code: str = "K2-COST-001"
+        if one.kind == costs.NotKnown { code = "K2-COST-002" }
+        if one.kind == costs.Unread { code = "K2-COST-003" }
+        var span = m.declarations[one.declaration - 1].span
+        if one.place != 0 && m.nodes[one.place - 1].span != 0 { span = m.nodes[one.place - 1].span }
+        var related: u64 = 0
+        var words = String("")
+        if one.loops.length > 0 {
+            related = m.nodes[one.loops[0] - 1].span
+            words.append("inside this loop")
+        } else if one.calls.length > 0 {
+            related = m.nodes[one.calls[0] - 1].span
+            words.append("reached through this call")
+        }
+        findings.add(Finding { code: code, message: costs.sentence(m, one), span: span, relatedSpan: related, relatedText: take words })
+    }
+    if strictTaint {
+        let leak = taint.check(m, view analysis.attributes)
+        if leak.isSome() {
+            let found = (take leak).unwrap()
+            findings.add(Finding { code: "K2-TAINT-001", message: String("tainted external input reaches sensitive sink without @sanitize"),
+                span: found.sinkSpan, relatedSpan: found.sourceSpan, relatedText: String("tainted source origin") })
+        }
+    }
+    // `[app]` in kon.toml (spec 26.63): what `kon check` says of it, at the text in the editor.
+    var places: List<ir.Span> = list[]
+    let app = app_sources.find(m, root)
+    if app_sources.any(view app) {
+        let reached = capabilities.outward(m, view analysis.attributes, view app.inside, view app.library)
+        if reached.isSome() {
+            let found = (take reached).unwrap()
+            let hops = found.hops.length
+            var message = String("app code may not use ")
+            message.append(capabilities.effect_name(found.effect))
+            var span = m.declarations[found.origin - 1].span
+            var related: u64 = 0
+            var words = String("")
+            if hops > 0 {
+                span = found.hops[0].span
+                if hops > 1 { related = found.hops[hops - 1].span }
+                words.append("calls ")
+                let callee = name_of(m, found.hops[hops - 1].callee)
+                words.append(callee.sliceBytes(0, callee.byteLength))
+            }
+            findings.add(Finding { code: "K2-APP-001", message: take message, span: span, relatedSpan: related, relatedText: take words })
+        }
+        for i in 0..s.graph.units.length {
+            if i >= app.inside.length || !app.inside[i] { continue }
+            var text: List<u8> = list[]
+            text.addAll(s.graph.bytes.slice(s.graph.units[i].start, s.graph.units[i].end))
+            for one in app_sources.natives(view text) {
+                places.add(ir.Span { source: i + 1, start: one.start, end: one.end })
+                let words = if one.exporting { "app code may not export a native symbol" } else { "app code may not use unsafe" }
+                findings.add(Finding { code: "K2-APP-001", message: String(words), span: m.spans.length + places.length, relatedSpan: 0, relatedText: String("") })
+            }
+        }
+    }
+    var whole = take analysis
+    for place in places { whole.module.spans.add(place) }
+    return Deep { session: take s, analysis: take whole, findings: take findings }
+}

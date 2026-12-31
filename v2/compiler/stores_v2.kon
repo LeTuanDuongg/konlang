@@ -1,0 +1,372 @@
+// Stores nobody sees, and numbers stored next to each other.
+//
+// A struct with an array in it is zeroed as a whole before it is given its fields: `Set { ids: [0; 64], count: 0 }` wrote 64
+// single zeros and then the 64 bytes of the array over them. What a later store of the same block covers before anybody can
+// read it goes, and what is left of numbers beside each other is stored in as few pieces as there are. So are the bytes of a
+// value that is taken apart, `out[at] = (x >> 24) as u8`, `out[at + 1] = (x >> 16) as u8` and so on, in either direction.
+import "ssa_v2.kon" as s
+
+struct Place implements Copy {
+    // What it is counted from: `base` and `by` times `index` (nothing when `by` is 0); the variable, parameter or other value that
+    // leads there; and how far it is behind them.
+    base: u64
+    index: u64
+    by: u64
+    root: u64
+    at: u64
+    size: u64
+}
+// Bytes that are written, `from_` to `to` behind `base` and `by` times `index`.
+struct Cover implements Copy {
+    base: u64
+    index: u64
+    by: u64
+    root: u64
+    from_: u64
+    to: u64
+}
+// Offsets in front of the base, as large numbers, are not told apart from others.
+const FAR: u64 = 1 << 40
+// How far a group of numbers reaches, in instructions.
+const NEAR: u64 = 192
+
+func root_of(g: view s.Graph, id: u64): u64 {
+    var at = id
+    while g.ins[at].op == s.Offset || g.ins[at].op == s.Index { at = g.ins[at].a }
+    return at
+}
+@wraps
+func place(g: view s.Graph, id: u64, more: u64, size: u64): Place {
+    var out = Place { base: id, index: 0, by: 0, root: root_of(g, id), at: more, size: size }
+    while g.ins[out.base].op == s.Offset || g.ins[out.base].op == s.Index && out.by == 0 {
+        let item = g.ins[out.base]
+        if item.op == s.Offset { out.at += item.imm } else {
+            // `p[i + 3]` is three behind `p[i]`, whether or not the sum wraps: so does the address.
+            out.index = item.b
+            out.by = item.imm
+            let sum = g.ins[item.b]
+            if sum.op == s.Add && sum.ty == 5 && g.ins[sum.b].op == s.Number && g.ins[sum.b].imm < 65536 {
+                out.index = sum.a
+                out.at += g.ins[sum.b].imm * item.imm
+            }
+        }
+        out.base = item.a
+    }
+    return out
+}
+func same_base(c: Cover, p: Place): bool { return c.base == p.base && c.index == p.index && c.by == p.by }
+// The variables whose address goes nowhere but into loads, stores and copies: no other value leads to them, and no call.
+func own(g: view s.Graph): List<bool> {
+    var out: List<bool> = list[]
+    for i in 0..g.ins.length { out.add(g.ins[i].op == s.Slot) }
+    for i in 0..g.order.length {
+        let items = view g.blocks[g.order[i]].items
+        for k in 0..items.length {
+            let item = g.ins[items[k]]
+            let op = item.op
+            if op == s.Load || op == s.Offset || op == s.Copy || op == s.Result { continue }
+            if op == s.Store || op == s.Index {
+                out[root_of(g, item.b)] = false
+                continue
+            }
+            if op != s.Phi { out[root_of(g, item.a)] = false }
+            if op != s.Phi && op != s.Call { out[root_of(g, item.b)] = false }
+            if op == s.Select || op == s.Lanes || op == s.Atomic { out[root_of(g, item.c)] = false }
+            for j in 0..item.count { if op != s.Phi || j & 1 == 1 { out[root_of(g, g.args[item.first + j])] = false } }
+        }
+    }
+    return take out
+}
+func object(op: u64): bool { return op == s.Slot || op == s.Symbol }
+// Whether some byte of `p` may be one of `c`.
+func meets(g: view s.Graph, own_: view List<bool>, c: Cover, p: Place): bool {
+    if same_base(c, p) { return p.at >= FAR || c.from_ < p.at + p.size && p.at < c.to }
+    if c.root == p.root { return true }
+    if own_[c.root] || own_[p.root] { return false }
+    return !object(g.ins[c.root].op) || !object(g.ins[p.root].op)
+}
+func covered(covers: view List<Cover>, p: Place): bool {
+    if p.at >= FAR { return false }
+    for i in 0..covers.length { if same_base(covers[i], p) && covers[i].from_ <= p.at && p.at + p.size <= covers[i].to { return true } }
+    return false
+}
+func cover(covers: edit List<Cover>, p: Place) {
+    if p.at >= FAR { return }
+    var new = Cover { base: p.base, index: p.index, by: p.by, root: p.root, from_: p.at, to: p.at + p.size }
+    var n: u64 = 0
+    for i in 0..covers.length {
+        let c = covers[i]
+        if same_base(c, p) && c.from_ <= new.to && new.from_ <= c.to {
+            if c.from_ < new.from_ { new.from_ = c.from_ }
+            if c.to > new.to { new.to = c.to }
+            continue
+        }
+        covers[n] = c
+        n += 1
+    }
+    while covers.length > n { let gone = covers.pop() }
+    covers.add(new)
+}
+func read(g: view s.Graph, own_: view List<bool>, covers: edit List<Cover>, p: Place) {
+    var n: u64 = 0
+    for i in 0..covers.length {
+        if meets(g, own_, covers[i], p) { continue }
+        covers[n] = covers[i]
+        n += 1
+    }
+    while covers.length > n { let gone = covers.pop() }
+}
+// Steps that come in front of what stands at `at` of their block.
+struct New {
+    ids: List<u64>
+    at: List<u64>
+}
+func put_back(g: edit s.Graph, b: u64, gone: view List<bool>, new: view New) {
+    var items: List<u64> = list[]
+    for k in 0..gone.length {
+        for n in 0..new.at.length { if new.at[n] == k { items.add(new.ids[n]) } }
+        if !gone[k] { items.add(g.blocks[b].items[k]) }
+    }
+    g.blocks[b].items = take items
+}
+// From the last to the first: what is written later, and read by nobody in between.
+func unseen(g: edit s.Graph, own_: view List<bool>, b: u64, fault: bool): bool {
+    var covers: List<Cover> = list[]
+    var gone: List<bool> = list[]
+    for k in 0..g.blocks[b].items.length { gone.add(false) }
+    var any = false
+    var k = gone.length
+    while k > 0 {
+        k -= 1
+        let item = g.ins[g.blocks[b].items[k]]
+        if item.op == s.Store || item.op == s.Copy {
+            let p = if item.op == s.Store { place(view g, item.a, item.imm, s.size_of(g.ins[item.b].ty)) } else { place(view g, item.a, 0, item.imm) }
+            if covered(view covers, p) {
+                gone[k] = true
+                any = true
+                continue
+            }
+            cover(edit covers, p)
+            if item.op == s.Copy && !fault { read(view g, own_, edit covers, place(view g, item.b, 0, item.imm)) }
+        } else if item.op == s.Load && !fault { read(view g, own_, edit covers, place(view g, item.a, item.imm, s.size_of(item.ty))) }
+        else if item.op == s.Call || item.op == s.Atomic {
+            var n: u64 = 0
+            for i in 0..covers.length {
+                if !own_[covers[i].root] { continue }
+                covers[n] = covers[i]
+                n += 1
+            }
+            while covers.length > n { let lost = covers.pop() }
+        }
+    }
+    let nothing = New { ids: list[], at: list[] }
+    if any { put_back(edit g, b, view gone, view nothing) }
+    return any
+}
+// What item `k` of the block stores: the number `value`, or, when `of` is not none_(), the bytes of `of` from number `value` on.
+struct Piece implements Copy {
+    k: u64
+    at: u64
+    size: u64
+    value: u64
+    of: u64
+    tag: u64
+}
+// A value as a part of a larger one: which, and from which byte on.
+struct Part implements Copy {
+    of: u64
+    low: u64
+}
+func part(g: view s.Graph, value: u64, size: u64): Part {
+    var out = Part { of: value, low: 0 }
+    for step in 0..(6 as u64) {
+        let item = g.ins[out.of]
+        if item.ty < 2 || item.ty > 5 { return out }
+        if item.op == s.Trunc { out.of = item.a }
+        else if item.op == s.Zext && out.low + size <= s.size_of(g.ins[item.a].ty) { out.of = item.a }
+        else if item.op == s.Lshr && g.ins[item.b].op == s.Number && g.ins[item.b].imm & 7 == 0 && g.ins[item.b].imm < 64 && out.low + size + g.ins[item.b].imm / 8 <= s.size_of(item.ty) {
+            out.low = out.low + g.ins[item.b].imm / 8
+            out.of = item.a
+        } else { return out }
+    }
+    return out
+}
+func piece(g: view s.Graph, b: u64, k: u64): Option<Piece> {
+    let item = g.ins[g.blocks[b].items[k]]
+    if item.op != s.Store { return none }
+    let what = g.ins[item.b]
+    let size = s.size_of(what.ty)
+    if size >= 8 || what.op != s.Number && (what.ty < 2 || what.ty > 4) { return none }
+    var from_ = Part { of: s.none_(), low: what.imm }
+    if what.op != s.Number {
+        from_ = part(g, item.b, size)
+        if s.size_of(g.ins[from_.of].ty) == size { return none }
+    }
+    let p = place(g, item.a, item.imm, size)
+    if p.at >= FAR { return none }
+    return some(Piece { k: k, at: p.at, size: size, value: from_.low, of: from_.of, tag: item.c })
+}
+// The numbers stored near item `first` counted from the same value as its own, by where they go. Nothing between two of them
+// reads or writes any of the bytes between the lowest and the highest.
+func group(g: view s.Graph, own_: view List<bool>, b: u64, first: u64, from_: Place): List<Piece> {
+    var out: List<Piece> = list[]
+    var all_ = Cover { base: from_.base, index: from_.index, by: from_.by, root: from_.root, from_: 0, to: 0 }
+    for k in first..g.blocks[b].items.length {
+        if k > first + NEAR { break }
+        let item = g.ins[g.blocks[b].items[k]]
+        if item.op == s.Call || item.op == s.Atomic { break }
+        if item.op == s.Load && out.length > 0 && meets(g, own_, all_, place(g, item.a, item.imm, s.size_of(item.ty))) { break }
+        if item.op == s.Copy && (meets(g, own_, all_, place(g, item.a, 0, item.imm)) || meets(g, own_, all_, place(g, item.b, 0, item.imm))) { break }
+        if item.op != s.Store { continue }
+        let p = place(g, item.a, item.imm, s.size_of(g.ins[item.b].ty))
+        var mine = false
+        if same_base(all_, p) {
+            match piece(g, b, k) {
+                some(new) => {
+                    var at = out.length
+                    while at > 0 && out[at - 1].at > new.at { at -= 1 }
+                    if at < out.length && out[at].at < new.at + new.size || at > 0 && out[at - 1].at + out[at - 1].size > new.at { return take out }
+                    out.insert(at, new)
+                    mine = true
+                    if out.length == 1 {
+                        all_.from_ = new.at
+                        all_.to = new.at + new.size
+                    }
+                    if new.at < all_.from_ { all_.from_ = new.at }
+                    if new.at + new.size > all_.to { all_.to = new.at + new.size }
+                }
+                none => { }
+            }
+        }
+        if !mine && meets(g, own_, all_, p) { break }
+    }
+    return take out
+}
+func short_(value: u64): bool { return value < 2147483648 || value >= 18446744071562067968 }
+// Whether the piece behind this one has the bytes below it: the highest comes first.
+func turned(all_: view List<Piece>, from_: u64): bool { return all_[from_].of != s.none_() && from_ + 1 < all_.length && all_[from_ + 1].value < all_[from_].value }
+// Pieces from `from_` on that are 8, 4 or 2 bytes together: how many, or 0.
+func together(all_: view List<Piece>, from_: u64, size: u64): u64 {
+    var have: u64 = 0
+    var n = from_
+    let first = all_[from_]
+    let down = turned(all_, from_)
+    while n < all_.length && have < size {
+        if all_[n].at != first.at + have || all_[n].of != first.of { return 0 }
+        if first.of != s.none_() && (if down { all_[n].size != 1 || have > first.value || all_[n].value != first.value - have } else { all_[n].value != first.value + have }) { return 0 }
+        have += all_[n].size
+        n += 1
+    }
+    if have != size || n < from_ + 2 { return 0 }
+    return n - from_
+}
+func value_of(all_: view List<Piece>, from_: u64, count: u64, fault: bool): u64 {
+    var out: u64 = 0
+    var up: u64 = 0
+    for n in from_..from_ + count {
+        let one = all_[if fault { from_ + from_ + count - 1 - n } else { n }]
+        out = out | (one.value & s.mask_of(if one.size == 1 { 2 } else if one.size == 2 { 3 } else { 4 })) << up
+        up += one.size * 8
+    }
+    return out
+}
+func step(g: edit s.Graph, more: edit New, b: u64, at: u64, op: u64, ty: u64, x: u64, y: u64): u64 {
+    var item = s.ins(op, ty)
+    item.a = x
+    item.b = y
+    item.block = b
+    g.ins.add(item)
+    more.ids.add(g.ins.length - 1)
+    more.at.add(at)
+    return g.ins.length - 1
+}
+func beside(g: edit s.Graph, own_: view List<bool>, b: u64, fault: bool): bool {
+    var gone: List<bool> = list[]
+    for k in 0..g.blocks[b].items.length { gone.add(false) }
+    var any = false
+    var more = New { ids: list[], at: list[] }
+    // Items up to here have been in a group.
+    var done: List<bool> = gone.clone()
+    for k in 0..gone.length {
+        if done[k] { continue }
+        let item = g.ins[g.blocks[b].items[k]]
+        if item.op != s.Store || piece(view g, b, k).isNone() { continue }
+        let all_ = group(view g, own_, b, k, place(view g, item.a, item.imm, 1))
+        for n in 0..all_.length { done[all_[n].k] = true }
+        var n: u64 = 0
+        while n < all_.length {
+            var count: u64 = 0
+            var size: u64 = 8
+            while size > 1 {
+                count = together(view all_, n, size)
+                // A number of 8 bytes that is none of 4 with a sign goes through a register, and two bytes are as soon stored as turned.
+                let number = all_[n].of == s.none_()
+                if count > 2 || count > 0 && (if number { size < 8 || short_(value_of(view all_, n, count, false)) } else { !turned(view all_, n) }) { break }
+                count = 0
+                size = size / 2
+            }
+            if count == 0 {
+                n += 1
+                continue
+            }
+            // Where the last of them stood; its address is that of the lowest.
+            var last = all_[n].k
+            var tag = all_[n].tag
+            for m in n..n + count {
+                gone[all_[m].k] = true
+                if all_[m].k > last { last = all_[m].k }
+                if all_[m].tag != tag { tag = 0 }
+            }
+            gone[last] = false
+            let low = g.ins[g.blocks[b].items[all_[n].k]]
+            let ty: u64 = if size == 8 { 5 } else if size == 4 { 4 } else { 3 }
+            let id = g.blocks[b].items[last]
+            var new = g.ins[id]
+            new.a = low.a
+            new.imm = low.imm
+            new.ty = ty
+            new.c = tag
+            if all_[n].of == s.none_() { new.b = s.constant(edit g, ty, value_of(view all_, n, count, fault)) } else {
+                let down = turned(view all_, n)
+                var whole = g.ins[all_[n].of].ty
+                new.b = all_[n].of
+                // The bytes of an address are those of a whole number.
+                if whole == 6 {
+                    whole = 5
+                    new.b = step(edit g, edit more, b, last, s.Bits, whole, new.b, 0)
+                }
+                let low_ = if down { all_[n].value + 1 - size } else { all_[n].value }
+                if low_ > 0 {
+                    let by = s.constant(edit g, whole, low_ * 8)
+                    new.b = step(edit g, edit more, b, last, s.Lshr, whole, new.b, by)
+                }
+                if ty != whole { new.b = step(edit g, edit more, b, last, s.Trunc, ty, new.b, 0) }
+                if down != fault { new.b = step(edit g, edit more, b, last, s.Swap, ty, new.b, 0) }
+            }
+            g.ins[id] = new
+            any = true
+            n += count
+        }
+    }
+    if any { put_back(edit g, b, view gone, view more) }
+    return any
+}
+/// True when a store went or several became one. `fault` (KON_OPT_FAULT=59) does not ask who reads in between, and puts the numbers
+/// together from the wrong end.
+pub func stores(g: edit s.Graph, fault: bool): bool {
+    var most: u64 = 0
+    for i in 0..g.order.length {
+        var count: u64 = 0
+        let items = view g.blocks[g.order[i]].items
+        for k in 0..items.length { if g.ins[items[k]].op == s.Store || g.ins[items[k]].op == s.Copy { count += 1 } }
+        if count > most { most = count }
+    }
+    if most < 2 { return false }
+    let own_ = own(view g)
+    var any = false
+    for i in 0..g.order.length {
+        if unseen(edit g, view own_, g.order[i], fault) { any = true }
+        if beside(edit g, view own_, g.order[i], fault) { any = true }
+    }
+    return any
+}

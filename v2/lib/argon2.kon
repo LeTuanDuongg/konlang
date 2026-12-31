@@ -1,0 +1,296 @@
+// Experimental, like crypto.kon: nobody outside has reviewed it, and no platform's timing is promised.
+//
+// Argon2 (RFC 9106): makes a key, or something to keep and compare, out of a password. It takes as much memory and time as
+// it is told, so that whoever stole the result pays that for each password they try.
+//
+//     let cost = argon2.Cost { kind: argon2.Kind.Id, memory: 65536, passes: 3, lanes: 1 }
+//     let key = argon2.hash(view password, view salt, cost, 32).unwrap()
+//
+// Keep the salt, 16 random bytes for each password, and the cost beside the result. Compare results with
+// `crypto.constantTimeEq`. All lanes are worked through one after the other here, so more than one makes nothing faster.
+//
+// Where `Kind.D` reads depends on the password, and with it how long it takes for who shares the machine; `Kind.I` never
+// does that, and `Kind.Id` not in the first half of its first pass.
+//
+// After Loup Vaillant's Monocypher (BSD-2-Clause, THIRD_PARTY_NOTICES.md); v2/absorb/monocypher compares the two.
+
+import "blake2b.kon" as blake2b
+import "bytes.kon" as bytes
+import "crypto.kon" as crypto
+import "simd.kon" as simd
+
+pub enum Kind derive(Copy, Show) {
+    D
+    I
+    /// The one to take.
+    Id
+}
+
+pub struct Cost implements Copy {
+    pub kind: Kind
+    /// Blocks of 1024 bytes, 8 or more for each lane.
+    pub memory: u64
+    /// How often the memory is gone through.
+    pub passes: u64
+    pub lanes: u64
+}
+
+// Words in a block, and pairs of them.
+const WORDS: u64 = 128
+const PAIRS: u64 = 64
+
+// Lengths are hashed as numbers of four bytes.
+const MOST: u64 = 0xffffffff
+
+// Two of the four columns of a square beside each other in each of eight pairs, as blake2b.kon has them.
+struct Square implements Copy {
+    a: simd.U64x2
+    e: simd.U64x2
+    b: simd.U64x2
+    f: simd.U64x2
+    c: simd.U64x2
+    g: simd.U64x2
+    d: simd.U64x2
+    h: simd.U64x2
+}
+
+struct Half implements Copy {
+    a: simd.U64x2
+    b: simd.U64x2
+    c: simd.U64x2
+    d: simd.U64x2
+}
+
+// x + y + 2 * the product of their lower halves.
+func joined(x: simd.U64x2, y: simd.U64x2): simd.U64x2 {
+    let p = x.mulLow(y)
+    return x + y + p + p
+}
+
+func mixed(q: Half): Half {
+    var a = joined(q.a, q.b)
+    var d = q.d.xor(a)
+    d = d.shr(32).or(d.shl(32))
+    var c = joined(q.c, d)
+    var b = q.b.xor(c)
+    b = b.shr(24).or(b.shl(40))
+    a = joined(a, b)
+    d = d.xor(a)
+    d = d.shr(16).or(d.shl(48))
+    c = joined(c, d)
+    b = b.xor(c)
+    return Half { a: a, b: b.shr(63).or(b + b), c: c, d: d }
+}
+
+// The upper half of one pair and the lower half of another.
+func across(x: simd.U64x2, y: simd.U64x2): simd.U64x2 { return simd.U64x2 { v: [x.v[2], x.v[3], y.v[0], y.v[1]] } }
+
+// The columns, then the diagonals.
+func round(x: Square): Square {
+    let p = mixed(Half { a: x.a, b: x.b, c: x.c, d: x.d })
+    let q = mixed(Half { a: x.e, b: x.f, c: x.g, d: x.h })
+    let r = mixed(Half { a: p.a, b: across(p.b, q.b), c: q.c, d: across(q.d, p.d) })
+    let s = mixed(Half { a: q.a, b: across(q.b, p.b), c: p.c, d: across(p.d, q.d) })
+    return Square {
+        a: r.a,
+        e: s.a,
+        b: across(s.b, r.b),
+        f: across(r.b, s.b),
+        c: s.c,
+        g: r.c,
+        d: across(r.d, s.d),
+        h: across(s.d, r.d)
+    }
+}
+
+// A square whose pairs are `step` apart.
+func turned(work: edit [simd.U64x2; 64], from: u64, step: u64) {
+    let x = round(Square {
+        a: work[from],
+        e: work[from + step],
+        b: work[from + step * 2],
+        f: work[from + step * 3],
+        c: work[from + step * 4],
+        g: work[from + step * 5],
+        d: work[from + step * 6],
+        h: work[from + step * 7]
+    })
+    work[from] = x.a
+    work[from + step] = x.e
+    work[from + step * 2] = x.b
+    work[from + step * 3] = x.f
+    work[from + step * 4] = x.c
+    work[from + step * 5] = x.g
+    work[from + step * 6] = x.d
+    work[from + step * 7] = x.h
+}
+
+func shuffled(work: edit [simd.U64x2; 64]) {
+    for i in 0..(8 as u64) { turned(edit work, i * 8, 1) }
+    for i in 0..(8 as u64) { turned(edit work, i, 8) }
+}
+
+func pairAt(blocks: view List<u64>, at: u64): simd.U64x2 { return simd.u64x2Load(blocks.slice(0, blocks.length), at) }
+
+// Block `to` out of the blocks `last` and `other`, on top of what it was when `again`.
+func fill(blocks: edit List<u64>, last: u64, other: u64, to: u64, again: bool) {
+    var work: [simd.U64x2; 64] = [simd.u64x2Of(0); 64]
+    var kept: [simd.U64x2; 64] = work
+    for i in 0..PAIRS {
+        work[i] = pairAt(view blocks, last * WORDS + i * 2).xor(pairAt(view blocks, other * WORDS + i * 2))
+        kept[i] = work[i]
+        if again { kept[i] = kept[i].xor(pairAt(view blocks, to * WORDS + i * 2)) }
+    }
+    shuffled(edit work)
+    var out = blocks.editSlice(to * WORDS, to * WORDS + WORDS)
+    for i in 0..PAIRS { out.simdStorePairs2(i * 2, work[i].xor(kept[i]).v) }
+}
+
+// 128 numbers that choose blocks without looking at any.
+func places(pass: u64, lane: u64, slice: u64, blocks: u64, cost: Cost, counter: u64): List<u64> {
+    var made = List<u64>.filled(WORDS, 0)
+    made[0] = pass
+    made[1] = lane
+    made[2] = slice
+    made[3] = blocks
+    made[4] = cost.passes
+    made[5] = kindNumber(cost.kind)
+    made[6] = counter
+    for twice in 0..2 {
+        var work: [simd.U64x2; 64] = [simd.u64x2Of(0); 64]
+        for i in 0..PAIRS { work[i] = pairAt(view made, i * 2) }
+        shuffled(edit work)
+        for i in 0..PAIRS {
+            let pair = work[i].xor(pairAt(view made, i * 2))
+            var out = made.editSlice(0, WORDS)
+            out.simdStorePairs2(i * 2, pair.v)
+        }
+    }
+    return made
+}
+
+func kindNumber(kind: Kind): u64 {
+    return match kind {
+        Kind.D => { 0 }
+        Kind.I => { 1 }
+        Kind.Id => { 2 }
+    }
+}
+
+func addNumber(parts: edit blake2b.Blake2b, value: u64) {
+    var four = List<u8>.filled(4, 0)
+    for i in 0..(4 as u64) { four[i] = (value >> (i * 8)) as u8 }
+    parts.add(four.slice(0, 4))
+}
+
+func addSized(parts: edit blake2b.Blake2b, data: view List<u8>) {
+    addNumber(edit parts, data.length)
+    parts.add(data.slice(0, data.length))
+}
+
+// A hash of any size: of all but the last of the 64 byte hashes the first half counts.
+func long(data: view List<u8>, size: u64): List<u8> {
+    var parts = blake2b.plain(if size < 64 { size } else { 64 })
+    addNumber(edit parts, size)
+    parts.add(data.slice(0, data.length))
+    var last = parts.digest()
+    if size <= 64 { return last }
+    var out: List<u8> = list[]
+    out.reserve(size)
+    while size - out.length > 64 {
+        for i in 0..(32 as u64) { out.add(last[i]) }
+        let left = size - out.length
+        var next = blake2b.plain(if left < 64 { left } else { 64 })
+        next.add(last.slice(0, 64))
+        last = next.digest()
+    }
+    for byte in last { out.add(byte) }
+    return out
+}
+
+/// `size` bytes for a password, 4 or more.
+pub func hash(password: view List<u8>, salt: view List<u8>, cost: Cost, size: u64): Result<List<u8>, crypto.CryptoError> {
+    let nothing: List<u8> = list[]
+    return hashWith(password, salt, view nothing, view nothing, cost, size)
+}
+
+/// The same with a `key` that is kept elsewhere than the results, and with `extra` bytes that stand for what it is for.
+pub func hashWith(password: view List<u8>, salt: view List<u8>, key: view List<u8>, extra: view List<u8>, cost: Cost, size: u64): Result<List<u8>, crypto.CryptoError> {
+    if size < 4 || size > MOST { return err(crypto.CryptoError.InvalidOutputLength) }
+    if cost.lanes == 0 || cost.lanes > 0xffffff || cost.memory < cost.lanes * 8 || cost.memory > MOST || cost.passes == 0 || cost.passes > MOST {
+        return err(crypto.CryptoError.InvalidCost)
+    }
+    if password.length > MOST || salt.length > MOST || key.length > MOST || extra.length > MOST { return err(crypto.CryptoError.InvalidKeyLength) }
+
+    var parts = blake2b.plain(64)
+    addNumber(edit parts, cost.lanes)
+    addNumber(edit parts, size)
+    addNumber(edit parts, cost.memory)
+    addNumber(edit parts, cost.passes)
+    addNumber(edit parts, 0x13)
+    addNumber(edit parts, kindNumber(cost.kind))
+    addSized(edit parts, password)
+    addSized(edit parts, salt)
+    addSized(edit parts, key)
+    addSized(edit parts, extra)
+    var first = parts.digest()
+    for i in 0..8 { first.add(0) }
+
+    // A lane is four segments long. Within a quarter of a pass no lane looks at what another one is writing.
+    let segment = cost.memory / cost.lanes / 4
+    let lane = segment * 4
+    let count = lane * cost.lanes
+    var blocks = List<u64>.filled(count * WORDS, 0)
+    for l in 0..cost.lanes {
+        for i in 0..(2 as u64) {
+            var tail = first.editSlice(64, 72)
+            bytes.setU32At(edit tail, 0, i as u32)
+            bytes.setU32At(edit tail, 4, l as u32)
+            let block = long(view first, 1024)
+            for k in 0..WORDS { blocks[(l * lane + i) * WORDS + k] = bytes.u64At(view block, k * 8) }
+        }
+    }
+
+    for pass in 0..cost.passes {
+        for slice in 0..(4 as u64) {
+            let blind = match cost.kind {
+                Kind.D => { false }
+                Kind.I => { true }
+                Kind.Id => { pass == 0 && slice < 2 }
+            }
+            for l in 0..cost.lanes {
+                let begin = if pass == 0 && slice == 0 { 2 as u64 } else { 0 as u64 }
+                var chosen: List<u64> = list[]
+                for at in begin..segment {
+                    let here = slice * segment + at
+                    let last = l * lane + (if here == 0 { lane - 1 } else { here - 1 })
+                    var seed = blocks[last * WORDS]
+                    if blind {
+                        if at == begin || at % WORDS == 0 { chosen = places(pass, l, slice, count, cost, at / WORDS + 1) }
+                        seed = chosen[at % WORDS]
+                    }
+                    // Which lane, and how many of its blocks may be taken: all that are done but the one just before.
+                    let other = if pass == 0 && slice == 0 { l } else { (seed >> 32) % cost.lanes }
+                    var ready = (if pass == 0 { slice } else { 3 as u64 }) * segment
+                    if other == l { ready += at }
+                    if other == l || at == 0 { ready -= 1 }
+                    // The later ones more often than the earlier ones.
+                    let low = seed & 0xffffffff
+                    let back = (ready * ((low * low) >> 32)) >> 32
+                    let oldest = if pass == 0 { 0 as u64 } else { (slice + 1) % 4 * segment }
+                    let from = other * lane + (oldest + ready - 1 - back) % lane
+                    fill(edit blocks, last, from, l * lane + here, pass != 0)
+                }
+            }
+        }
+    }
+
+    var end = List<u8>.filled(1024, 0)
+    var to = end.editSlice(0, 1024)
+    for k in 0..WORDS {
+        var all: u64 = 0
+        for l in 0..cost.lanes { all = all ^ blocks[(l * lane + lane - 1) * WORDS + k] }
+        bytes.setU64At(edit to, k * 8, all)
+    }
+    return ok(long(view end, size))
+}

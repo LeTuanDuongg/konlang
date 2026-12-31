@@ -1,0 +1,392 @@
+// KonRender-AAA M4: level-of-detail meshes by edge collapse with quadric error metrics (Garland and Heckbert 1997).
+//
+// simplify() takes one indexed triangle mesh (six floats per vertex: position, normal), welds vertices that share a
+// position, gives every vertex the sum of the plane quadrics of its triangles, and collapses edges cheapest first
+// (a binary heap with lazy invalidation by per-vertex versions) to the best of the two endpoints and the midpoint,
+// refusing collapses that would flip a triangle, until the triangle count reaches the target. Normals of the result
+// are the area-weighted face normals around each vertex. Pure CPU code with no shared state, so a TaskScope can run
+// one simplification per worker (streaming.kon).
+
+pub struct Lod {
+    pub vertices: List<f32>
+    pub indices: List<u32>
+    // The largest quadric error of the collapses made (squared world units).
+    pub error: f64
+}
+
+struct Heap {
+    cost: List<f64>
+    a: List<u32>
+    b: List<u32>
+    va: List<u32>
+    vb: List<u32>
+}
+
+func heap_push(h: edit Heap, cost: f64, a: u32, b: u32, va: u32, vb: u32) {
+    h.cost.add(cost)
+    h.a.add(a)
+    h.b.add(b)
+    h.va.add(va)
+    h.vb.add(vb)
+    var i = h.cost.length - 1
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if h.cost[parent] <= h.cost[i] { break }
+        swap(edit h, i, parent)
+        i = parent
+    }
+}
+
+func swap(h: edit Heap, i: u64, j: u64) {
+    let c = h.cost[i]
+    h.cost[i] = h.cost[j]
+    h.cost[j] = c
+    let a = h.a[i]
+    h.a[i] = h.a[j]
+    h.a[j] = a
+    let b = h.b[i]
+    h.b[i] = h.b[j]
+    h.b[j] = b
+    let va = h.va[i]
+    h.va[i] = h.va[j]
+    h.va[j] = va
+    let vb = h.vb[i]
+    h.vb[i] = h.vb[j]
+    h.vb[j] = vb
+}
+
+// Removes the cheapest entry (moved to the end, then dropped by the caller after reading it).
+func heap_pop(h: edit Heap) {
+    let last = h.cost.length - 1
+    swap(edit h, 0, last)
+    let dropped_cost = h.cost.pop()
+    let dropped_a = h.a.pop()
+    let dropped_b = h.b.pop()
+    let dropped_va = h.va.pop()
+    let dropped_vb = h.vb.pop()
+    var i: u64 = 0
+    let n = h.cost.length
+    while true {
+        let l = i * 2 + 1
+        let r = l + 1
+        var m = i
+        if l < n && h.cost[l] < h.cost[m] { m = l }
+        if r < n && h.cost[r] < h.cost[m] { m = r }
+        if m == i { break }
+        swap(edit h, i, m)
+        i = m
+    }
+}
+
+struct Work {
+    pos: List<f64>
+    q: List<f64>
+    tris: List<u32>
+    alive: List<bool>
+    vertex_alive: List<bool>
+    version: List<u32>
+    heads: List<i64>
+    tails: List<i64>
+    entry_tri: List<u32>
+    entry_next: List<i64>
+}
+
+func add_adjacent(w: edit Work, v: u64, t: u32) {
+    let e = w.entry_tri.length as i64
+    w.entry_tri.add(t)
+    w.entry_next.add(0 - 1)
+    if w.heads[v] < 0 { w.heads[v] = e } else { w.entry_next[w.tails[v] as u64] = e }
+    w.tails[v] = e
+}
+
+func merge_adjacent(w: edit Work, keep: u64, gone: u64) {
+    if w.heads[gone] < 0 { return }
+    if w.heads[keep] < 0 { w.heads[keep] = w.heads[gone] } else { w.entry_next[w.tails[keep] as u64] = w.heads[gone] }
+    w.tails[keep] = w.tails[gone]
+    w.heads[gone] = 0 - 1
+}
+
+// v^T Q v for the quadric of vertex sums `qa` + `qb` (10 coefficients each) at point (x, y, z).
+func error_at(w: view Work, a: u64, b: u64, x: f64, y: f64, z: f64): f64 {
+    let a0 = a * 10
+    let b0 = b * 10
+    let q0 = w.q[a0] + w.q[b0]
+    let q1 = w.q[a0 + 1] + w.q[b0 + 1]
+    let q2 = w.q[a0 + 2] + w.q[b0 + 2]
+    let q3 = w.q[a0 + 3] + w.q[b0 + 3]
+    let q4 = w.q[a0 + 4] + w.q[b0 + 4]
+    let q5 = w.q[a0 + 5] + w.q[b0 + 5]
+    let q6 = w.q[a0 + 6] + w.q[b0 + 6]
+    let q7 = w.q[a0 + 7] + w.q[b0 + 7]
+    let q8 = w.q[a0 + 8] + w.q[b0 + 8]
+    let q9 = w.q[a0 + 9] + w.q[b0 + 9]
+    return q0 * x * x + 2.0 * q1 * x * y + 2.0 * q2 * x * z + 2.0 * q3 * x + q4 * y * y + 2.0 * q5 * y * z + 2.0 * q6 * y + q7 * z * z + 2.0 * q8 * z + q9
+}
+
+// The cheapest of the two endpoints and the midpoint for collapsing edge (a, b): cost and position.
+struct Choice {
+    cost: f64
+    x: f64
+    y: f64
+    z: f64
+}
+
+func choose(w: view Work, a: u64, b: u64): Choice {
+    let ax = w.pos[a * 3]
+    let ay = w.pos[a * 3 + 1]
+    let az = w.pos[a * 3 + 2]
+    let bx = w.pos[b * 3]
+    let by = w.pos[b * 3 + 1]
+    let bz = w.pos[b * 3 + 2]
+    var best = Choice { cost: error_at(w, a, b, ax, ay, az), x: ax, y: ay, z: az }
+    let cb = error_at(w, a, b, bx, by, bz)
+    if cb < best.cost { best = Choice { cost: cb, x: bx, y: by, z: bz } }
+    let mx = (ax + bx) * 0.5
+    let my = (ay + by) * 0.5
+    let mz = (az + bz) * 0.5
+    let cm = error_at(w, a, b, mx, my, mz)
+    if cm < best.cost { best = Choice { cost: cm, x: mx, y: my, z: mz } }
+    if best.cost < 0.0 { best.cost = 0.0 }
+    return best
+}
+
+func corner(w: view Work, t: u64, k: u64, moved: u64, x: f64, y: f64, z: f64, axis: u64): f64 {
+    let v = w.tris[t * 3 + k] as u64
+    if v == moved {
+        if axis == 0 { return x }
+        if axis == 1 { return y }
+        return z
+    }
+    return w.pos[v * 3 + axis]
+}
+
+// Triangle t's (unnormalised) normal with vertex `moved` at (x, y, z), into nx[0..3]. Allocates nothing.
+func normal_of(w: view Work, t: u64, moved: u64, x: f64, y: f64, z: f64, nx: edit List<f64>) {
+    let ax = corner(w, t, 0, moved, x, y, z, 0)
+    let ay = corner(w, t, 0, moved, x, y, z, 1)
+    let az = corner(w, t, 0, moved, x, y, z, 2)
+    let e1x = corner(w, t, 1, moved, x, y, z, 0) - ax
+    let e1y = corner(w, t, 1, moved, x, y, z, 1) - ay
+    let e1z = corner(w, t, 1, moved, x, y, z, 2) - az
+    let e2x = corner(w, t, 2, moved, x, y, z, 0) - ax
+    let e2y = corner(w, t, 2, moved, x, y, z, 1) - ay
+    let e2z = corner(w, t, 2, moved, x, y, z, 2) - az
+    nx[0] = e1y * e2z - e1z * e2y
+    nx[1] = e1z * e2x - e1x * e2z
+    nx[2] = e1x * e2y - e1y * e2x
+}
+
+// Would moving vertex v to (x, y, z) flip (or collapse to nothing) a live triangle around it that does not contain
+// `other`?
+func flips(w: view Work, v: u64, other: u64, x: f64, y: f64, z: f64, before: edit List<f64>, after: edit List<f64>): bool {
+    var e = w.heads[v]
+    while e >= 0 {
+        let t = w.entry_tri[e as u64] as u64
+        e = w.entry_next[e as u64]
+        if !w.alive[t] { continue }
+        let a = w.tris[t * 3] as u64
+        let b = w.tris[t * 3 + 1] as u64
+        let c = w.tris[t * 3 + 2] as u64
+        if a == other || b == other || c == other { continue }
+        normal_of(w, t, v, w.pos[v * 3], w.pos[v * 3 + 1], w.pos[v * 3 + 2], edit before)
+        normal_of(w, t, v, x, y, z, edit after)
+        let d = before[0] * after[0] + before[1] * after[1] + before[2] * after[2]
+        let la = after[0] * after[0] + after[1] * after[1] + after[2] * after[2]
+        let lb = before[0] * before[0] + before[1] * before[1] + before[2] * before[2]
+        if d <= 0.0 || la < lb * 0.000001 { return true }
+    }
+    return false
+}
+
+func push_edges_of(w: view Work, h: edit Heap, v: u64) {
+    var e = w.heads[v]
+    while e >= 0 {
+        let t = w.entry_tri[e as u64] as u64
+        e = w.entry_next[e as u64]
+        if !w.alive[t] { continue }
+        for k in 0..(3 as u64) {
+            let o = w.tris[t * 3 + k] as u64
+            if o != v && w.vertex_alive[o] {
+                let c = choose(w, v, o)
+                heap_push(edit h, c.cost, v as u32, o as u32, w.version[v], w.version[o])
+            }
+        }
+    }
+}
+
+// The corners met so far by their place, each with its number from 1 (0: free). At least half of it stays free.
+// (A table of its own and not std/map.kon: this runs in workers.)
+struct Welds {
+    keys: List<i64>
+    ids: List<u32>
+
+    // Where the key stands, or the free place it would get.
+    @wraps
+    func place(view self, key: i64): u64 {
+        let mask = self.keys.length - 1
+        var at = (key as u64) * 11400714819323198485 >> 20 & mask
+        while self.ids[at] != 0 && self.keys[at] != key { at = at + 1 & mask }
+        return at
+    }
+}
+func weld_room(count: u64): u64 {
+    var room: u64 = 16
+    while room < count * 2 { room = room * 2 }
+    return room
+}
+
+@wraps
+func weld_key(x: i64, y: i64, z: i64): i64 { return (x * 73856093) ^ (y * 19349663) ^ (z * 83492791) }
+
+// The mesh of `indices` (into `vertices`, six floats each) simplified to at most `target` triangles.
+pub func simplify(vertices: view List<f32>, indices: view List<u32>, target: u64): Lod {
+    // Weld by position.
+    let vertex_count = vertices.length / 6
+    var welded = Welds { keys: List<i64>.filled(weld_room(vertex_count), 0), ids: List<u32>.filled(weld_room(vertex_count), 0) }
+    var remap: List<u32> = list[]
+    var w = Work { pos: list[], q: list[], tris: list[], alive: list[], vertex_alive: list[], version: list[], heads: list[], tails: list[],
+        entry_tri: list[], entry_next: list[] }
+    for i in 0..vertex_count {
+        let qx = (vertices[i * 6] * (4096.0 as f32)) as i64
+        let qy = (vertices[i * 6 + 1] * (4096.0 as f32)) as i64
+        let qz = (vertices[i * 6 + 2] * (4096.0 as f32)) as i64
+        let key = weld_key(qx, qy, qz)
+        let at = welded.place(key)
+        if welded.ids[at] != 0 { remap.add(welded.ids[at] - 1) } else {
+            let id = (w.pos.length / 3) as u32
+            welded.keys[at] = key
+            welded.ids[at] = id + 1
+            remap.add(id)
+            w.pos.add(vertices[i * 6] as f64)
+            w.pos.add(vertices[i * 6 + 1] as f64)
+            w.pos.add(vertices[i * 6 + 2] as f64)
+            for k in 0..(10 as u64) { w.q.add(0.0) }
+            w.vertex_alive.add(true)
+            w.version.add(0)
+            w.heads.add(0 - 1)
+            w.tails.add(0 - 1)
+        }
+    }
+    // Triangles (degenerate ones after welding dropped) and plane quadrics.
+    var live: u64 = 0
+    var n: List<f64> = list[0.0, 0.0, 0.0]
+    var t: u64 = 0
+    while t * 3 + 2 < indices.length {
+        let a = remap[indices[t * 3] as u64]
+        let b = remap[indices[t * 3 + 1] as u64]
+        let c = remap[indices[t * 3 + 2] as u64]
+        t += 1
+        if a == b || b == c || a == c { continue }
+        let id = (w.tris.length / 3) as u32
+        w.tris.add(a)
+        w.tris.add(b)
+        w.tris.add(c)
+        w.alive.add(true)
+        live += 1
+        add_adjacent(edit w, a as u64, id)
+        add_adjacent(edit w, b as u64, id)
+        add_adjacent(edit w, c as u64, id)
+        normal_of(view w, id as u64, 4294967295, 0.0, 0.0, 0.0, edit n)
+        let len = sqrt64(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+        if len <= 0.0 { continue }
+        let nx = n[0] / len
+        let ny = n[1] / len
+        let nz = n[2] / len
+        let d = 0.0 - (nx * w.pos[(a as u64) * 3] + ny * w.pos[(a as u64) * 3 + 1] + nz * w.pos[(a as u64) * 3 + 2])
+        // Area-weighted plane quadric.
+        let area = len * 0.5
+        let plane: List<f64> = list[nx * nx, nx * ny, nx * nz, nx * d, ny * ny, ny * nz, ny * d, nz * nz, nz * d, d * d]
+        let corners: List<u32> = list[a, b, c]
+        for k in 0..(3 as u64) {
+            let v = corners[k] as u64
+            for i in 0..(10 as u64) { w.q[v * 10 + i] = w.q[v * 10 + i] + plane[i] * area }
+        }
+    }
+    var h = Heap { cost: list[], a: list[], b: list[], va: list[], vb: list[] }
+    for v in 0..w.vertex_alive.length { push_edges_of(view w, edit h, v) }
+    var worst: f64 = 0.0
+    var before: List<f64> = list[0.0, 0.0, 0.0]
+    var after: List<f64> = list[0.0, 0.0, 0.0]
+    while live > target && h.cost.length > 0 {
+        let a = h.a[0] as u64
+        let b = h.b[0] as u64
+        let stale = h.va[0] != w.version[a] || h.vb[0] != w.version[b] || !w.vertex_alive[a] || !w.vertex_alive[b]
+        heap_pop(edit h)
+        if stale { continue }
+        let c = choose(view w, a, b)
+        if flips(view w, a, b, c.x, c.y, c.z, edit before, edit after) || flips(view w, b, a, c.x, c.y, c.z, edit before, edit after) { continue }
+        // Collapse b into a.
+        if c.cost > worst { worst = c.cost }
+        w.pos[a * 3] = c.x
+        w.pos[a * 3 + 1] = c.y
+        w.pos[a * 3 + 2] = c.z
+        for i in 0..(10 as u64) { w.q[a * 10 + i] = w.q[a * 10 + i] + w.q[b * 10 + i] }
+        var e = w.heads[b]
+        while e >= 0 {
+            let tri = w.entry_tri[e as u64] as u64
+            e = w.entry_next[e as u64]
+            if !w.alive[tri] { continue }
+            var has_a = false
+            for k in 0..(3 as u64) { if w.tris[tri * 3 + k] as u64 == a { has_a = true } }
+            if has_a {
+                w.alive[tri] = false
+                live -= 1
+            } else {
+                for k in 0..(3 as u64) { if w.tris[tri * 3 + k] as u64 == b { w.tris[tri * 3 + k] = a as u32 } }
+            }
+        }
+        merge_adjacent(edit w, a, b)
+        w.vertex_alive[b] = false
+        w.version[a] = w.version[a] + 1
+        w.version[b] = w.version[b] + 1
+        push_edges_of(view w, edit h, a)
+    }
+    // Compact: the live triangles and their vertices, with area-weighted normals.
+    var out = Lod { vertices: list[], indices: list[], error: worst }
+    var new_id: List<i64> = list[]
+    for v in 0..w.vertex_alive.length { new_id.add(0 - 1) }
+    var normals: List<f64> = list[]
+    for tri in 0..w.alive.length {
+        if !w.alive[tri] { continue }
+        normal_of(view w, tri, 4294967295, 0.0, 0.0, 0.0, edit n)
+        for k in 0..(3 as u64) {
+            let v = w.tris[tri * 3 + k] as u64
+            if new_id[v] < 0 {
+                new_id[v] = (out.vertices.length / 6) as i64
+                for q in 0..(3 as u64) { out.vertices.add(w.pos[v * 3 + q] as f32) }
+                for q in 0..(3 as u64) { out.vertices.add(0.0 as f32) }
+                for q in 0..(3 as u64) { normals.add(0.0) }
+            }
+            let id = new_id[v] as u64
+            normals[id * 3] = normals[id * 3] + n[0]
+            normals[id * 3 + 1] = normals[id * 3 + 1] + n[1]
+            normals[id * 3 + 2] = normals[id * 3 + 2] + n[2]
+            out.indices.add(id as u32)
+        }
+    }
+    let count = out.vertices.length / 6
+    for i in 0..count {
+        let x = normals[i * 3]
+        let y = normals[i * 3 + 1]
+        let z = normals[i * 3 + 2]
+        var len = sqrt64(x * x + y * y + z * z)
+        if len <= 0.0 { len = 1.0 }
+        out.vertices[i * 6 + 3] = (x / len) as f32
+        out.vertices[i * 6 + 4] = (y / len) as f32
+        out.vertices[i * 6 + 5] = (z / len) as f32
+    }
+    return out
+}
+
+// Square root by Newton's method in Kon (no C call, so worker threads may run it).
+func sqrt64(x: f64): f64 {
+    if x <= 0.0 { return 0.0 }
+    var r = x
+    if r < 1.0 { r = 1.0 }
+    for i in 0..(64 as u64) {
+        let next = (r + x / r) * 0.5
+        if next >= r { return r }
+        r = next
+    }
+    return r
+}

@@ -1,0 +1,1773 @@
+// Which values are in registers at each point of a function (docs/v3/research/KON_OPTIMIZER.md, "The register allocator").
+// The first half of the register allocator; allot_v2.kon then says which register.
+//
+// The blocks are walked in order with the set of values that are in some register, never more than there are. When there
+// are too many, the one whose next use is farthest leaves, where a way out of a loop or into a block that rarely runs
+// counts as far. A value that is needed again comes back under a new name (a `Keep`, or its load made again), and phis
+// join the names where ways meet, so that every value of the graph still has one place for its whole life.
+import "ssa_lanes_v2.kon" as lanes
+import "ssa_v2.kon" as s
+import "weigh_v2.kon" as weigh
+
+pub func zeros(size: u64): List<u64> {
+    var out: List<u64> = list[]
+    out.reserve(size)
+    for i in 0..size { out.add(0) }
+    return take out
+}
+pub func falses(size: u64): List<bool> {
+    var out: List<bool> = list[]
+    out.reserve(size)
+    for i in 0..size { out.add(false) }
+    return take out
+}
+// No use any more.
+func never(): u64 { return 4611686018427387904 }
+func far(): u64 { return 1099511627776 }
+func class_of(ty: u64): u64 {
+    if s.is_float(ty) { return 1 }
+    return 0
+}
+// How many registers there are, and how many of them a call leaves alone.
+func room_of(class: u64): u64 {
+    if class == 1 { return 14 }
+    return 13
+}
+func kept_of(class: u64): u64 {
+    if class == 1 { return 10 }
+    return 8
+}
+
+// ---------- what an instruction reads ----------
+
+// Operand `which` of instruction `ins` (0 a, 1 b, 2 c, 3 and more an argument) is `value`, whose next use after this
+// instruction is `next`.
+pub struct Use implements Copy {
+    ins: u64
+    which: u64
+    value: u64
+    next: u64
+}
+// What instruction `id` reads from places, its parts included.
+pub func each_use(g: view s.Graph, part: view List<bool>, id: u64, out: edit List<Use>) {
+    let item = g.ins[id]
+    // What asks for the flags of the calculation in front of it reads no place.
+    if item.op == s.Phi || item.op == s.Result || item.op == s.Over && item.imm >= 16 { return }
+    operand(g, part, id, 0, item.a, edit out)
+    if item.op == s.Keep { return }
+    if item.op != s.Call { operand(g, part, id, 1, item.b, edit out) }
+    if item.op == s.Select || item.op == s.Lanes || item.op == s.Atomic { operand(g, part, id, 2, item.c, edit out) }
+    for j in 0..item.count { operand(g, part, id, 3 + j, g.args[item.first + j], edit out) }
+}
+func operand(g: view s.Graph, part: view List<bool>, ins: u64, which: u64, value: u64, out: edit List<Use>) {
+    if value == 0 { return }
+    let op = g.ins[value].op
+    if !s.has_value(op) && op != s.Param { return }
+    if part[value] { each_use(g, part, value, edit out) } else { out.add(Use { ins: ins, which: which, value: value, next: 0 }) }
+}
+pub func calls_out(item: s.Ins): bool {
+    return item.op == s.Call || item.op == s.Copy && item.imm > 128 || item.op == s.Stop && item.trap != 0
+}
+// The name of a value in the frame.
+pub func in_memory(g: view s.Graph, id: u64): bool { return g.ins[id].op == s.Keep && g.ins[id].imm == 1 }
+// A Keep that puts a value in the frame: `a` to the place of `b`.
+pub func stores_it(item: s.Ins): bool { return item.op == s.Keep && item.imm == 3 }
+
+// ---------- loops and frequencies ----------
+
+pub struct Loops {
+    // The innermost loop each block is in, by its first block plus one, and the loop around each loop.
+    inner: List<u64>
+    around: List<u64>
+    // Each loop's blocks, by its first block: from first[b] on, size[b] of them.
+    first: List<u64>
+    size: List<u64>
+    blocks: List<u64>
+}
+pub func loops(g: view s.Graph): Loops {
+    let count = g.blocks.length
+    var l = Loops { inner: zeros(count), around: zeros(count), first: zeros(count), size: zeros(count), blocks: list[] }
+    var seen = zeros(count)
+    for i in 0..g.order.length {
+        let head = g.order[i]
+        let body = s.loop_blocks(g, head, edit seen, i + 1)
+        if body.length == 0 { continue }
+        l.around[head] = l.inner[head]
+        l.first[head] = l.blocks.length
+        l.size[head] = body.length
+        for k in 0..body.length {
+            l.inner[body[k]] = head + 1
+            l.blocks.add(body[k])
+        }
+    }
+    return take l
+}
+// Whether block `b` is in the loop `head` (plus one; 0 is the whole function).
+pub func within(l: view Loops, b: u64, head: u64): bool {
+    var at = l.inner[b]
+    while at != 0 {
+        if at == head { return true }
+        at = l.around[at - 1]
+    }
+    return head == 0
+}
+func last_op(g: view s.Graph, b: u64): u64 { return g.ins[g.blocks[b].items[g.blocks[b].items.length - 1]].op }
+// How often a question is answered yes, as `yes` to `no`.
+struct Odds implements Copy {
+    yes: u64
+    no: u64
+}
+func tilted(o: Odds, yes: u64, no: u64): Odds { return Odds { yes: o.yes * yes, no: o.no * no } }
+// What a comparison (by the processor's condition) says about its own answer: an index is mostly below its limit, a number is
+// seldom the one it is compared with, and seldom negative.
+func by_question(g: view s.Graph, b: u64, o: Odds): Odds {
+    let last = g.ins[g.blocks[b].items[g.blocks[b].items.length - 1]]
+    let item = g.ins[last.a]
+    if last.op != s.Branch || item.op != s.Compare { return o }
+    let limit = g.ins[item.b].op != s.Number
+    if limit {
+        if item.imm == 2 { return tilted(o, 3, 1) }
+        if item.imm == 3 { return tilted(o, 1, 4) }
+        if item.imm == 6 { return tilted(o, 2, 1) }
+        if item.imm == 12 { return tilted(o, 3, 1) }
+        return o
+    }
+    let than = g.ins[item.b].imm
+    if than == 0 {
+        if item.imm == 6 { return tilted(o, 1, 15) }
+        if item.imm == 12 { return tilted(o, 1, 5) }
+        if item.imm == 13 { return tilted(o, 5, 1) }
+        return o
+    }
+    if item.imm == 4 { return tilted(o, 1, 2) }
+    if item.imm == 5 { return tilted(o, 2, 1) }
+    return o
+}
+// How often each block runs, 65536 for once per call of the function: a loop goes round eight times, and a way that only leads
+// to a trap is never taken. The side of a question that makes a call where the other makes none, or that returns where the
+// other does not, is taken one time in four; `by_question` says what the question itself tells. These numbers were measured:
+// 60,000 branches of the compiler and of the bench programs with their run counts (KON_OPTIMIZER.md, "How often a block runs").
+pub func frequencies(g: view s.Graph, l: view Loops): List<u64> {
+    let count = g.blocks.length
+    var out = zeros(count)
+    var hopeless = falses(count)
+    var calling = falses(count)
+    var leaving = falses(count)
+    var i = g.order.length
+    while i > 0 {
+        i -= 1
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length { if g.ins[g.blocks[b].items[k]].op == s.Call { calling[b] = true } }
+        let yes = g.blocks[b].yes
+        let no = g.blocks[b].no
+        if yes == s.none_() {
+            hopeless[b] = last_op(g, b) == s.Stop
+            leaving[b] = last_op(g, b) == s.Return
+        }
+        else {
+            hopeless[b] = hopeless[yes] && (no == s.none_() || hopeless[no])
+            // Checks on the way to a call hide it from the question whether to make it.
+            var next = yes
+            if no != s.none_() {
+                if hopeless[yes] { next = no } else if !hopeless[no] { next = b }
+            }
+            if next != b && g.blocks[next].before.length == 1 && calling[next] { calling[b] = true }
+            if next != b && leaving[next] { leaving[b] = true }
+        }
+    }
+    // With a profile (weigh_v2.kon): what it says, and these guesses where it says nothing.
+    let told = weigh.known(g)
+    var shares: List<u64> = list[]
+    if told { shares = zeros(count) }
+    out[0] = 65536
+    for q in 0..g.order.length {
+        let b = g.order[q]
+        if l.size[b] != 0 { out[b] = out[b] * 8 }
+        if out[b] > 1099511627776 { out[b] = 1099511627776 }
+        if out[b] == 0 { out[b] = 1 }
+        let yes = g.blocks[b].yes
+        let no = g.blocks[b].no
+        if yes == s.none_() { continue }
+        if no == s.none_() {
+            out[yes] = out[yes] + out[b]
+            continue
+        }
+        var odds = Odds { yes: 1, no: 1 }
+        if hopeless[yes] != hopeless[no] { if hopeless[yes] { odds.yes = 0 } else { odds.no = 0 } }
+        else if l.inner[b] != 0 && within(l, yes, l.inner[b]) != within(l, no, l.inner[b]) { if within(l, yes, l.inner[b]) { odds.yes = 8 } else { odds.no = 8 } }
+        else {
+            if calling[yes] != calling[no] { if calling[yes] { odds.no = 3 } else { odds.yes = 3 } }
+            if leaving[yes] != leaving[no] { if leaving[yes] { odds.no = odds.no * 3 } else { odds.yes = odds.yes * 3 } }
+            odds = by_question(g, b, odds)
+        }
+        let a = odds.yes
+        let c = odds.no
+        if told { shares[b] = weigh.share(g, b, 65536 * a / (a + c)) }
+        out[yes] = out[yes] + out[b] / (a + c) * a
+        out[no] = out[no] + out[b] / (a + c) * c
+    }
+    if told { return weigh.flow(g, view l.inner, view l.around, view l.size, view shares) }
+    return take out
+}
+
+// ---------- which values each block begins with ----------
+
+// Per block the values that are needed when it begins, its phis not among them: vals[first[b]] to vals[first[b + 1]].
+pub struct Lives {
+    first: List<u64>
+    vals: List<u64>
+}
+// Values whose place is written in several blocks (`stores_it`) are needed back to those.
+pub func lives(g: view s.Graph, part: view List<bool>): Lives {
+    let count = g.ins.length
+    let blocks = g.blocks.length
+    var head = zeros(count)
+    var next: List<u64> = list[0]
+    var where_: List<u64> = list[0]
+    // Stores to a place, by value: block and item.
+    var stored = zeros(count)
+    var stored_next: List<u64> = list[0]
+    var stored_block: List<u64> = list[0]
+    var uses: List<Use> = list[]
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            let item = g.ins[id]
+            if item.op == s.Phi {
+                for j in 0..item.count / 2 {
+                    let value = g.args[item.first + j * 2 + 1]
+                    let op = g.ins[value].op
+                    if !s.has_value(op) && op != s.Param { continue }
+                    let from_ = g.args[item.first + j * 2]
+                    if !in_memory(g, value) && home_of(g, value) == from_ { continue }
+                    next.add(head[value])
+                    head[value] = next.length - 1
+                    where_.add(from_)
+                }
+                continue
+            }
+            if part[id] { continue }
+            if stores_it(item) {
+                stored_next.add(stored[item.b])
+                stored[item.b] = stored_next.length - 1
+                stored_block.add(b)
+            }
+            uses.clear()
+            each_use(g, part, id, edit uses)
+            for j in 0..uses.length {
+                let value = uses[j].value
+                let framed = in_memory(g, value)
+                if !framed && home_of(g, value) == b { continue }
+                // A use after a store in the same block is served by it.
+                if framed && stored[value] != 0 && stored_block[stored[value]] == b { continue }
+                next.add(head[value])
+                head[value] = next.length - 1
+                where_.add(b)
+            }
+        }
+    }
+    var seen = zeros(blocks)
+    var ends = zeros(blocks)
+    var pair_block: List<u64> = list[]
+    var pair_value: List<u64> = list[]
+    var work: List<u64> = list[]
+    for id in 1..count {
+        var use = head[id]
+        if use == 0 { continue }
+        let framed = in_memory(g, id)
+        var home = home_of(g, id)
+        if framed {
+            home = s.none_()
+            var q = stored[id]
+            while q != 0 {
+                ends[stored_block[q]] = id
+                q = stored_next[q]
+            }
+        }
+        while use != 0 {
+            let b = where_[use]
+            use = next[use]
+            if seen[b] == id { continue }
+            // A phi's argument is read at the end of this block: a store in it serves that.
+            if framed && ends[b] == id && !reads_before(g, part, b, id) { continue }
+            seen[b] = id
+            work.add(b)
+        }
+        while work.length > 0 {
+            let b = work.pop().unwrap()
+            pair_block.add(b)
+            pair_value.add(id)
+            for k in 0..g.blocks[b].before.length {
+                let p = g.blocks[b].before[k]
+                if p == home || seen[p] == id || framed && ends[p] == id { continue }
+                seen[p] = id
+                work.add(p)
+            }
+        }
+    }
+    var out = Lives { first: zeros(blocks + 1), vals: zeros(pair_block.length) }
+    for i in 0..pair_block.length { out.first[pair_block[i] + 1] = out.first[pair_block[i] + 1] + 1 }
+    for b in 0..blocks { out.first[b + 1] = out.first[b + 1] + out.first[b] }
+    var at = zeros(blocks)
+    for i in 0..pair_block.length {
+        let b = pair_block[i]
+        out.vals[out.first[b] + at[b]] = pair_value[i]
+        at[b] = at[b] + 1
+    }
+    return take out
+}
+// Whether block `b` reads the place of `id` before it stores to it.
+func reads_before(g: view s.Graph, part: view List<bool>, b: u64, id: u64): bool {
+    var uses: List<Use> = list[]
+    for k in 0..g.blocks[b].items.length {
+        let at = g.blocks[b].items[k]
+        if part[at] || g.ins[at].op == s.Phi { continue }
+        uses.clear()
+        each_use(g, part, at, edit uses)
+        for j in 0..uses.length { if uses[j].value == id { return true } }
+        if stores_it(g.ins[at]) && g.ins[at].b == id { return false }
+    }
+    return false
+}
+func home_of(g: view s.Graph, id: u64): u64 {
+    if g.ins[id].op == s.Param { return 0 }
+    return g.ins[id].block
+}
+
+// ---------- the walk ----------
+
+// Something to put into a block before its item `at`, by rank: 0 a phi, 1 a store of what makes room, 2 what comes back,
+// 3 a store of what leaves after that.
+struct Added implements Copy {
+    block: u64
+    at: u64
+    rank: u64
+    id: u64
+}
+// Value `value` left the registers in `block` before item `at`, where it was called `name`.
+struct Leaving implements Copy {
+    name: u64
+    block: u64
+    at: u64
+    rank: u64
+    next: u64
+}
+// A value in a register: under which name, when it is used next, and the item that has it now.
+struct Held implements Copy {
+    value: u64
+    name: u64
+    next: u64
+    pin: u64
+}
+// The name a value has from its load in `block` on.
+struct Came implements Copy {
+    block: u64
+    name: u64
+    next: u64
+}
+struct State {
+    part: List<bool>
+    freq: List<u64>
+    l: Loops
+    live: Lives
+    // For each entry of `live`: its first use in the block, or `never`, and the distance to the next use from there.
+    here: List<u64>
+    distance: List<u64>
+    // The distance to the next use of each value while a block is read backwards, valid where `mark` is `stamp`.
+    near: List<u64>
+    mark: List<u64>
+    stamp: u64
+    // The uses of the block at hand, those of item k from from_[k] on, and the next use of each value it makes.
+    uses: List<Use>
+    from_: List<u64>
+    ahead: List<u64>
+    // Per block and class: how many values are needed at once, at most, and across a call.
+    most: List<u64>
+    // What is in registers, and where each value is in that list, plus one.
+    held: List<Held>
+    at: List<u64>
+    // What was in registers when a block ended and when it began.
+    exit_first: List<u64>
+    exit_size: List<u64>
+    exit_value: List<u64>
+    exit_name: List<u64>
+    entry_first: List<u64>
+    entry_size: List<u64>
+    entry_value: List<u64>
+    entry_name: List<u64>
+    done: List<bool>
+    added: List<Added>
+    leaving: List<Leaving>
+    left: List<u64>
+    // Each value's name in the frame, whether it is made there, and whether it is read from there.
+    memory: List<u64>
+    born: List<bool>
+    wants: List<bool>
+    // Names that came from the frame.
+    loaded: List<bool>
+    // The phis made here, and which of them went to the frame after all (`later`), with where each is loaded instead.
+    phis: List<u64>
+    late: List<bool>
+    came: List<Came>
+    came_of: List<u64>
+    // What each value made here is a name of, from the first one on.
+    value_of: List<u64>
+    // Per block: 1 a write that may be anywhere, 2 to the head of a list, 4 to elements.
+    writes: List<u64>
+    visited: List<u64>
+    visit: u64
+    original: u64
+    careless: bool
+    no_again: bool
+    at_once: bool
+}
+pub struct Spilled {
+    part: List<bool>
+    // Values whose place is in the frame.
+    framed: List<bool>
+    freq: List<u64>
+    // For what was made here: the value of the function it is a name of, and for every value the one of its names that
+    // is in the frame, or 0.
+    value_of: List<u64>
+    home: List<u64>
+}
+
+// How much farther a use is for being on the other side of a jump: out of a loop, or into a block that rarely runs.
+func detour(z: view State, b: u64, to: u64): u64 {
+    var out: u64 = 0
+    var at = z.l.inner[b]
+    while at != 0 && !within(view z.l, to, at) {
+        out += 100000
+        at = z.l.around[at - 1]
+    }
+    let f = z.freq[b]
+    var t = z.freq[to]
+    if z.l.size[to] != 0 { t = t / 8 }
+    if t * 16 < f { return out + 1000000 }
+    if t * 5 < f * 2 { return out + 60 }
+    return out
+}
+// Sets `near` to the distances at the end of block `b`.
+func after_block(g: view s.Graph, z: edit State, b: u64) {
+    z.stamp += 1
+    let size = g.blocks[b].items.length
+    for way in 0..(2 as u64) {
+        var to = g.blocks[b].yes
+        if way == 1 { to = g.blocks[b].no }
+        if to == s.none_() || way == 1 && to == g.blocks[b].yes { continue }
+        let more = size + detour(view z, b, to)
+        // Back to a loop that has begun: what it did not take into registers has to come from the frame there anyway.
+        let back = z.done[to] && z.l.size[to] != 0
+        if back {
+            z.visit += 1
+            for i in z.entry_first[to]..z.entry_first[to] + z.entry_size[to] { z.visited[z.entry_value[i]] = z.visit }
+        }
+        for e in z.live.first[to]..z.live.first[to + 1] {
+            let v = z.live.vals[e]
+            var d = z.distance[e] + more
+            if back && z.visited[v] != z.visit { d += 1000000 }
+            if d > far() { d = far() }
+            if z.mark[v] != z.stamp || d < z.near[v] {
+                z.mark[v] = z.stamp
+                z.near[v] = d
+            }
+        }
+        for k in 0..g.blocks[to].items.length {
+            let item = g.ins[g.blocks[to].items[k]]
+            if item.op != s.Phi { break }
+            for j in 0..item.count / 2 {
+                if g.args[item.first + j * 2] != b { continue }
+                let v = g.args[item.first + j * 2 + 1]
+                if !s.has_value(g.ins[v].op) && g.ins[v].op != s.Param { continue }
+                z.mark[v] = z.stamp
+                z.near[v] = size
+            }
+        }
+    }
+}
+func near_of(z: view State, v: u64): u64 {
+    if z.mark[v] == z.stamp { return z.near[v] }
+    return never()
+}
+// The uses of block `b` and when each value is used next, from the end to the start.
+func prepare(g: view s.Graph, z: edit State, b: u64) {
+    after_block(g, edit z, b)
+    var uses: List<Use> = list[]
+    z.from_.clear()
+    let size = g.blocks[b].items.length
+    for k in 0..size {
+        z.from_.add(uses.length)
+        let id = g.blocks[b].items[k]
+        if z.part[id] || g.ins[id].op == s.Phi { continue }
+        each_use(g, view z.part, id, edit uses)
+    }
+    z.from_.add(uses.length)
+    z.uses = take uses
+    var k = size
+    while k > 0 {
+        k -= 1
+        let id = g.blocks[b].items[k]
+        if z.part[id] { continue }
+        if s.has_value(g.ins[id].op) { z.ahead[id] = near_of(view z, id) }
+        for o in z.from_[k]..z.from_[k + 1] {
+            var u = z.uses[o]
+            u.next = near_of(view z, u.value)
+            z.uses[o] = u
+        }
+        for o in z.from_[k]..z.from_[k + 1] {
+            let v = z.uses[o].value
+            z.near[v] = k
+            z.mark[v] = z.stamp
+        }
+    }
+}
+// Counts what is needed at once in block `b`.
+func pressure(g: view s.Graph, z: edit State, b: u64) {
+    var now: [u64; 2] = [0, 0]
+    // Alive at the end: what the next blocks need.
+    after_block(g, edit z, b)
+    var alive: List<u64> = list[]
+    for way in 0..(2 as u64) {
+        var to = g.blocks[b].yes
+        if way == 1 { to = g.blocks[b].no }
+        if to == s.none_() || way == 1 && to == g.blocks[b].yes { continue }
+        for e in z.live.first[to]..z.live.first[to + 1] { alive.add(z.live.vals[e]) }
+        for k in 0..g.blocks[to].items.length {
+            let item = g.ins[g.blocks[to].items[k]]
+            if item.op != s.Phi { break }
+            for j in 0..item.count / 2 {
+                let v = g.args[item.first + j * 2 + 1]
+                if g.args[item.first + j * 2] == b && (s.has_value(g.ins[v].op) || g.ins[v].op == s.Param) { alive.add(v) }
+            }
+        }
+    }
+    z.visit += 1
+    for i in 0..alive.length {
+        let v = alive[i]
+        if z.visited[v] == z.visit { continue }
+        z.visited[v] = z.visit
+        let c = class_of(g.ins[v].ty)
+        now[c] = now[c] + 1
+    }
+    var most: [u64; 4] = [now[0], now[1], 0, 0]
+    var uses: List<Use> = list[]
+    var k = g.blocks[b].items.length
+    while k > 0 {
+        k -= 1
+        let id = g.blocks[b].items[k]
+        if z.part[id] { continue }
+        let item = g.ins[id]
+        if s.has_value(item.op) && z.visited[id] == z.visit {
+            z.visited[id] = 0
+            let c = class_of(item.ty)
+            now[c] = now[c] - 1
+        }
+        if calls_out(item) {
+            for c in 0..(2 as u64) { if now[c] > most[c + 2] { most[c + 2] = now[c] } }
+        }
+        uses.clear()
+        each_use(g, view z.part, id, edit uses)
+        for j in 0..uses.length {
+            let v = uses[j].value
+            if z.visited[v] == z.visit { continue }
+            z.visited[v] = z.visit
+            let c = class_of(g.ins[v].ty)
+            now[c] = now[c] + 1
+        }
+        for c in 0..(2 as u64) { if now[c] > most[c] { most[c] = now[c] } }
+    }
+    for c in 0..(4 as u64) { z.most[b * 4 + c] = most[c] }
+}
+func distances(g: view s.Graph, z: edit State) {
+    // The first use of each value a block begins with, in that block.
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        z.stamp += 1
+        var uses: List<Use> = list[]
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            if z.part[id] || g.ins[id].op == s.Phi { continue }
+            uses.clear()
+            each_use(g, view z.part, id, edit uses)
+            for j in 0..uses.length {
+                let v = uses[j].value
+                if z.mark[v] == z.stamp { continue }
+                z.mark[v] = z.stamp
+                z.near[v] = k
+            }
+        }
+        for e in z.live.first[b]..z.live.first[b + 1] { z.here[e] = near_of(view z, z.live.vals[e]) }
+    }
+    for pass in 0..(3 as u64) {
+        var i = g.order.length
+        while i > 0 {
+            i -= 1
+            let b = g.order[i]
+            after_block(g, edit z, b)
+            for e in z.live.first[b]..z.live.first[b + 1] {
+                if z.here[e] != never() { z.distance[e] = z.here[e] } else {
+                    let d = near_of(view z, z.live.vals[e])
+                    if d < far() { z.distance[e] = d } else { z.distance[e] = far() }
+                }
+            }
+        }
+    }
+}
+
+// The distances inside the loop that begins at `head`, now that it is known what it keeps in registers.
+func again_distances(g: view s.Graph, z: edit State, head: u64) {
+    var last = g.blocks[head].place
+    for q in z.l.first[head]..z.l.first[head] + z.l.size[head] {
+        let p = g.blocks[z.l.blocks[q]].place
+        if p > last { last = p }
+    }
+    var i = last + 1
+    while i > g.blocks[head].place + 1 {
+        i -= 1
+        let b = g.order[i]
+        if !within(view z.l, b, head + 1) { continue }
+        after_block(g, edit z, b)
+        for e in z.live.first[b]..z.live.first[b + 1] {
+            if z.here[e] != never() { continue }
+            let d = near_of(view z, z.live.vals[e])
+            if d < far() { z.distance[e] = d } else { z.distance[e] = far() }
+        }
+    }
+}
+
+// ---------- the set of values in registers ----------
+
+func hold(z: edit State, value: u64, name: u64, next: u64, pin: u64) {
+    z.held.add(Held { value: value, name: name, next: next, pin: pin })
+    z.at[value] = z.held.length
+}
+func drop(z: edit State, i: u64) {
+    z.at[z.held[i].value] = 0
+    let last = z.held.length - 1
+    if i != last {
+        z.held[i] = z.held[last]
+        z.at[z.held[i].value] = i + 1
+    }
+    let gone = z.held.pop()
+}
+func clear_held(z: edit State) {
+    while z.held.length > 0 {
+        let last = z.held.length - 1
+        drop(edit z, last)
+    }
+}
+func count_held(g: view s.Graph, z: view State, class: u64): u64 {
+    var out: u64 = 0
+    for i in 0..z.held.length { if class_of(g.ins[z.held[i].value].ty) == class { out += 1 } }
+    return out
+}
+// How far away a value's use is, as a reason to let it go: one that needs no store for it counts as twice as far.
+func distance_of(z: view State, h: Held): u64 {
+    if z.loaded[h.name] || z.wants[h.value] { return h.next * 2 }
+    return h.next
+}
+// The one to let go: none of those the item `pin` reads. held.length when there is none.
+func farthest(g: view s.Graph, z: view State, class: u64, pin: u64): u64 {
+    var found = z.held.length
+    var most: u64 = 0
+    for i in 0..z.held.length {
+        let h = z.held[i]
+        if class_of(g.ins[h.value].ty) != class || h.pin == pin { continue }
+        let d = distance_of(z, h)
+        if found == z.held.length || d > most {
+            found = i
+            most = d
+        }
+    }
+    return found
+}
+func leave(z: edit State, i: u64, b: u64, at: u64, rank: u64) {
+    let h = z.held[i]
+    if !z.loaded[h.name] && !z.born[h.value] {
+        z.leaving.add(Leaving { name: h.name, block: b, at: at, rank: rank, next: z.left[h.value] })
+        z.left[h.value] = z.leaving.length - 1
+    }
+    drop(edit z, i)
+}
+// Lets values of a class go until `room` are left. `none` may be any of them.
+func limit(g: view s.Graph, z: edit State, class: u64, room: u64, b: u64, at: u64, made: u64) {
+    while count_held(g, view z, class) > room {
+        let i = farthest(g, view z, class, s.none_())
+        // One this very instruction makes is made in the frame.
+        if z.held[i].pin == made && made != 0 {
+            z.born[z.held[i].value] = true
+            drop(edit z, i)
+        } else { leave(edit z, i, b, at, 3) }
+    }
+}
+func grow(z: edit State) {
+    z.part.add(false)
+    z.loaded.add(false)
+    z.late.add(false)
+    z.came_of.add(0)
+    z.value_of.add(0)
+}
+func new_ins(g: edit s.Graph, z: edit State, item: s.Ins): u64 {
+    g.ins.add(item)
+    grow(edit z)
+    return g.ins.length - 1
+}
+// The name of a value where it is in the frame.
+func memory_of(g: edit s.Graph, z: edit State, v: u64): u64 {
+    z.wants[v] = true
+    if z.born[v] { return v }
+    if z.memory[v] == 0 {
+        var item = s.ins(s.Keep, g.ins[v].ty)
+        item.a = v
+        item.imm = 1
+        item.block = home_of(view g, v)
+        z.memory[v] = new_ins(edit g, edit z, item)
+        note_name(edit z, z.memory[v], v)
+    }
+    return z.memory[v]
+}
+// Operands that have to be in a register: `lanes_` in regalloc_v2.kon has no spare left for them.
+func has_to(item: s.Ins): bool {
+    if item.op != s.Lanes { return false }
+    let kind = item.imm & 255
+    return kind == lanes.Sha || kind == lanes.Pick
+}
+// Float and lane operations that read either operand from the frame in the same instruction, or load it where they would copy it.
+func straight(item: s.Ins): bool {
+    if item.op >= s.Fadd && item.op <= s.Fdiv { return true }
+    let kind = item.imm & 255
+    return item.op == s.Lanes && (kind == lanes.Packed || kind == lanes.Single || kind == lanes.Ask)
+}
+func set_operand(g: edit s.Graph, u: Use, value: u64) {
+    var item = g.ins[u.ins]
+    if u.which >= 3 {
+        g.args[item.first + u.which - 3] = value
+        return
+    }
+    if u.which == 0 { item.a = value }
+    if u.which == 1 { item.b = value }
+    if u.which == 2 { item.c = value }
+    g.ins[u.ins] = item
+}
+
+// ---------- loads made again ----------
+
+func write_kind(item: s.Ins): u64 {
+    if item.op == s.Store {
+        if item.c == 1 { return 2 }
+        if item.c == 2 { return 4 }
+        return 1
+    }
+    if item.op == s.Call && item.ty == 1 { return 0 }
+    if item.op == s.Call || item.op == s.Copy || item.op == s.Atomic { return 1 }
+    return 0
+}
+func base_of(g: view s.Graph, a: u64, by: u64): s.Ins {
+    var out = s.ins(s.Offset, 6)
+    out.a = a
+    out.imm = by
+    while g.ins[out.a].op == s.Offset {
+        out.imm = out.imm + g.ins[out.a].imm
+        out.a = g.ins[out.a].a
+    }
+    return out
+}
+// Whether instruction `item` may write what the load `load_` reads.
+@wraps
+func may_write(g: view s.Graph, item: s.Ins, load_: s.Ins): bool {
+    let kind = write_kind(item)
+    if kind == 0 { return false }
+    if kind == 1 && item.op != s.Store { return true }
+    if item.c != 0 && load_.c != 0 && item.c != load_.c { return false }
+    let x = base_of(g, item.a, item.imm)
+    let y = base_of(g, load_.a, load_.imm)
+    if x.a != y.a { return true }
+    return x.imm - y.imm < s.size_of(load_.ty) || y.imm - x.imm < s.size_of(g.ins[item.b].ty)
+}
+// Whether nothing on any way from the load `v` to item `at` of block `b` may write what it reads.
+func unchanged(g: view s.Graph, z: edit State, v: u64, b: u64, at: u64): bool {
+    if z.careless { return true }
+    let load_ = g.ins[v]
+    z.visit += 1
+    var work: List<u64> = list[]
+    var k = at
+    while k > 0 {
+        k -= 1
+        let id = g.blocks[b].items[k]
+        if id == v { return true }
+        if may_write(g, g.ins[id], load_) { return false }
+    }
+    for q in 0..g.blocks[b].before.length { work.add(g.blocks[b].before[q]) }
+    var steps: u64 = 0
+    while work.length > 0 {
+        let p = work.pop().unwrap()
+        if z.visited[p] == z.visit { continue }
+        z.visited[p] = z.visit
+        steps += 1
+        if steps > 48 { return false }
+        let bad = z.writes[p]
+        var clean = bad == 0
+        if !clean && load_.c == 1 && bad == 4 || load_.c == 2 && bad == 2 { clean = true }
+        let own = p == load_.block
+        if !clean || own {
+            k = g.blocks[p].items.length
+            var met = false
+            while k > 0 && !met {
+                k -= 1
+                let id = g.blocks[p].items[k]
+                if id == v { met = true }
+                else if may_write(g, g.ins[id], load_) { return false }
+            }
+        }
+        if own { continue }
+        for q in 0..g.blocks[p].before.length { work.add(g.blocks[p].before[q]) }
+    }
+    return true
+}
+// The value made again before item `at` of block `b` from what is in registers there, or 0.
+func again(g: edit s.Graph, z: edit State, v: u64, b: u64, at: u64): u64 {
+    if z.no_again { return 0 }
+    let item = g.ins[v]
+    // A number that is a value of its own (`opt_v2.constants`, held_v2.kon).
+    let long = (item.op == s.Or || item.op == s.Lanes) && g.ins[item.a].op == s.Number && g.ins[item.b].op == s.Number
+    if item.op != s.Load && item.op != s.Offset && !long { return 0 }
+    // The address: its parts, down to what they read.
+    var uses: List<Use> = list[]
+    each_use(view g, view z.part, v, edit uses)
+    // Operands of the original may have other names by now, so each is looked up as the value it was.
+    for j in 0..uses.length {
+        let value = z_value(view z, uses[j].value)
+        if value == 0 || z.at[value] == 0 { return 0 }
+    }
+    if item.op == s.Load {
+        var root = item.a
+        while g.ins[root].op == s.Offset || g.ins[root].op == s.Index { root = g.ins[root].a }
+        if g.ins[root].op == s.Slot { return 0 }
+        if !unchanged(view g, edit z, v, b, at) { return 0 }
+    }
+    return copy_of(edit g, edit z, v, b, at)
+}
+func copy_of(g: edit s.Graph, z: edit State, id: u64, b: u64, at: u64): u64 {
+    var item = g.ins[id]
+    item.block = b
+    for turn in 0..(2 as u64) {
+        var value = item.a
+        if turn == 1 { value = item.b }
+        if value == 0 || turn == 1 && item.op != s.Index && item.op != s.Add { continue }
+        let op = g.ins[value].op
+        if s.has_value(op) || op == s.Param {
+            if z.part[value] { value = copy_of(edit g, edit z, value, b, at) }
+            else { value = z.held[z.at[z_value(view z, value)] - 1].name }
+        }
+        if turn == 0 { item.a = value } else { item.b = value }
+    }
+    let was = z.part[id]
+    let made = new_ins(edit g, edit z, item)
+    z.part[made] = was
+    z.added.add(Added { block: b, at: at, rank: 2, id: made })
+    return made
+}
+// The value a name stands for (names are above the original values).
+func z_value(z: view State, name: u64): u64 {
+    if name < z.original { return name }
+    return z.value_of[name - z.original]
+}
+func note_name(z: edit State, name: u64, value: u64) { z.value_of[name - z.original] = value }
+// Brings value `v` back before item `at` of block `b`; its new name.
+func bring(g: edit s.Graph, z: edit State, v: u64, b: u64, at: u64): u64 {
+    let made = again(edit g, edit z, v, b, at)
+    if made != 0 {
+        note_name(edit z, made, v)
+        return made
+    }
+    var item = s.ins(s.Keep, g.ins[v].ty)
+    item.a = memory_of(edit g, edit z, v)
+    item.imm = 2
+    item.block = b
+    let name = new_ins(edit g, edit z, item)
+    note_name(edit z, name, v)
+    z.loaded[name] = true
+    z.added.add(Added { block: b, at: at, rank: 2, id: name })
+    return name
+}
+
+// ---------- where a block begins ----------
+
+struct Choice implements Copy {
+    value: u64
+    // The larger, the better.
+    worth: u64
+    next: u64
+}
+func order_choices(items: edit List<Choice>) {
+    for i in 1..items.length {
+        var k = i
+        while k > 0 && (items[k - 1].worth < items[k].worth || items[k - 1].worth == items[k].worth && items[k - 1].next > items[k].next) {
+            let t = items[k - 1]
+            items[k - 1] = items[k]
+            items[k] = t
+            k -= 1
+        }
+    }
+}
+func exit_name(z: view State, p: u64, v: u64): u64 {
+    for i in z.exit_first[p]..z.exit_first[p] + z.exit_size[p] { if z.exit_value[i] == v { return z.exit_name[i] } }
+    return 0
+}
+func join_name(g: edit s.Graph, z: edit State, b: u64, v: u64): u64 {
+    var item = s.ins(s.Phi, g.ins[v].ty)
+    item.block = b
+    let made = new_ins(edit g, edit z, item)
+    note_name(edit z, made, v)
+    z.phis.add(made)
+    z.added.add(Added { block: b, at: 0, rank: 0, id: made })
+    return made
+}
+func enter(g: edit s.Graph, z: edit State, b: u64) {
+    clear_held(edit z)
+    let before = g.blocks[b].before.length
+    // Phis of the block that something uses.
+    var own: List<u64> = list[]
+    for k in 0..g.blocks[b].items.length {
+        let id = g.blocks[b].items[k]
+        if g.ins[id].op != s.Phi { break }
+        if z.ahead[id] != never() { own.add(id) }
+    }
+    if before == 0 {
+        for i in 0..g.params.length {
+            let p = g.params[i]
+            let next = near_of(view z, p)
+            if next != never() { hold(edit z, p, p, next, 0) }
+        }
+        return
+    }
+    if before == 1 && own.length == 0 {
+        let p = g.blocks[b].before[0]
+        for i in z.exit_first[p]..z.exit_first[p] + z.exit_size[p] {
+            let next = near_of(view z, z.exit_value[i])
+            if next != never() { hold(edit z, z.exit_value[i], z.exit_name[i], next, 0) }
+        }
+        return
+    }
+    var ready = true
+    for k in 0..before { if !z.done[g.blocks[b].before[k]] { ready = false } }
+    var weight: List<u64> = list[]
+    if !ready && z.l.size[b] != 0 { weight = loop_weights(view g, view z, b) }
+    for class in 0..(2 as u64) {
+        var choices: List<Choice> = list[]
+        var space = room_of(class)
+        if ready {
+            // Ways that meet: what most of them have in registers already.
+            for e in z.live.first[b]..z.live.first[b + 1] {
+                let v = z.live.vals[e]
+                if class_of(g.ins[v].ty) != class { continue }
+                var have: u64 = 0
+                var all: u64 = 0
+                for k in 0..before {
+                    let p = g.blocks[b].before[k]
+                    all += z.freq[p]
+                    if exit_name(view z, p, v) != 0 { have += z.freq[p] }
+                }
+                if have == 0 || have * 2 < all { continue }
+                let next = near_of(view z, v)
+                if have != all && next >= 100000 { continue }
+                choices.add(Choice { value: v, worth: 0, next: next })
+            }
+            for i in 0..own.length {
+                let id = own[i]
+                if class_of(g.ins[id].ty) != class { continue }
+                // One whose values come from the frame on most ways stays there, unless it is used soon: then it has
+                // their place, and nothing moves.
+                if z.ahead[id] >= 40 {
+                    var have: u64 = 0
+                    var all: u64 = 0
+                    let item = g.ins[id]
+                    for j in 0..item.count / 2 {
+                        let p = g.args[item.first + j * 2]
+                        let v = g.args[item.first + j * 2 + 1]
+                        if !s.has_value(g.ins[v].op) && g.ins[v].op != s.Param { continue }
+                        all += z.freq[p]
+                        if exit_name(view z, p, v) != 0 { have += z.freq[p] }
+                    }
+                    if have * 2 < all { continue }
+                }
+                choices.add(Choice { value: id, worth: 0, next: z.ahead[id] })
+            }
+        } else {
+            // A loop: what it uses most. What stays the same in it is needed all the way round, so as many of those go
+            // to the frame as there are too few registers for at the fullest point of its usual way.
+            var steady: u64 = 0
+            var full: u64 = 0
+            var over_call: u64 = 0
+            for e in z.live.first[b]..z.live.first[b + 1] { if class_of(g.ins[z.live.vals[e]].ty) == class { steady += 1 } }
+            for q in z.l.first[b]..z.l.first[b] + z.l.size[b] {
+                let at = z.l.blocks[q]
+                if z.l.inner[at] != b + 1 || z.freq[at] * 16 < z.freq[b] { continue }
+                if z.most[at * 4 + class] > full { full = z.most[at * 4 + class] }
+                if z.freq[at] * 2 < z.freq[b] { continue }
+                if z.most[at * 4 + 2 + class] > over_call { over_call = z.most[at * 4 + 2 + class] }
+            }
+            var stay = steady
+            if full > room_of(class) {
+                let less = full - room_of(class)
+                if less < stay { stay -= less } else { stay = 0 }
+            }
+            if over_call > kept_of(class) {
+                let less = over_call - kept_of(class)
+                var other: u64 = 0
+                if less < steady { other = steady - less }
+                if other < stay { stay = other }
+            }
+            if stay < 2 { stay = 2 }
+            for e in z.live.first[b]..z.live.first[b + 1] {
+                let v = z.live.vals[e]
+                if class_of(g.ins[v].ty) != class { continue }
+                var there = false
+                for k in 0..before { if z.done[g.blocks[b].before[k]] && exit_name(view z, g.blocks[b].before[k], v) != 0 { there = true } }
+                var worth: u64 = 0
+                if weight.length > 0 { worth = weight[v] }
+                // Not worth a load before the loop.
+                if !there && worth * 4 < z.freq[b] { continue }
+                choices.add(Choice { value: v, worth: worth, next: near_of(view z, v) })
+            }
+            order_choices(edit choices)
+            while choices.length > stay { let gone = choices.pop() }
+            for i in 0..own.length {
+                if class_of(g.ins[own[i]].ty) != class { continue }
+                var worth: u64 = 0
+                if weight.length > 0 { worth = weight[own[i]] + z.freq[b] }
+                choices.add(Choice { value: own[i], worth: worth, next: z.ahead[own[i]] })
+            }
+        }
+        order_choices(edit choices)
+        while choices.length > space { let gone = choices.pop() }
+        for i in 0..choices.length {
+            let v = choices[i].value
+            var name = v
+            if g.ins[v].op != s.Phi || g.ins[v].block != b {
+                // The same name on every way, or a phi.
+                name = 0
+                for k in 0..before {
+                    let p = g.blocks[b].before[k]
+                    var there: u64 = 0
+                    if z.done[p] { there = exit_name(view z, p, v) }
+                    if there == 0 || k > 0 && there != name {
+                        name = 0
+                        break
+                    }
+                    name = there
+                }
+                if name == 0 { name = join_name(edit g, edit z, b, v) }
+            }
+            hold(edit z, v, name, choices[i].next, 0)
+        }
+    }
+    for i in 0..own.length { if z.at[own[i]] == 0 { z.born[own[i]] = true } }
+}
+// How often the loop that begins at `b` uses each value.
+func loop_weights(g: view s.Graph, z: view State, b: u64): List<u64> {
+    var out = zeros(z.original)
+    var uses: List<Use> = list[]
+    for q in z.l.first[b]..z.l.first[b] + z.l.size[b] {
+        let at = z.l.blocks[q]
+        let f = z.freq[at]
+        for k in 0..g.blocks[at].items.length {
+            let id = g.blocks[at].items[k]
+            if z.part[id] { continue }
+            let item = g.ins[id]
+            if item.op == s.Phi {
+                for j in 0..item.count / 2 {
+                    let p = g.args[item.first + j * 2]
+                    let v = z_value(z, g.args[item.first + j * 2 + 1])
+                    if v != 0 && within(view z.l, p, b + 1) { out[v] = out[v] + z.freq[p] }
+                }
+                continue
+            }
+            uses.clear()
+            each_use(g, view z.part, id, edit uses)
+            for j in 0..uses.length {
+                let v = z_value(z, uses[j].value)
+                if v != 0 { out[v] = out[v] + f }
+            }
+        }
+    }
+    return take out
+}
+
+// ---------- one block ----------
+
+func walk_block(g: edit s.Graph, z: edit State, b: u64) {
+    prepare(view g, edit z, b)
+    enter(edit g, edit z, b)
+    z.entry_first[b] = z.entry_value.length
+    z.entry_size[b] = z.held.length
+    for i in 0..z.held.length {
+        z.entry_value.add(z.held[i].value)
+        z.entry_name.add(z.held[i].name)
+    }
+    let size = g.blocks[b].items.length
+    // The next call after each item.
+    var next_call = zeros(size + 1)
+    next_call[size] = never()
+    var k = size
+    while k > 0 {
+        k -= 1
+        next_call[k] = next_call[k + 1]
+        if calls_out(g.ins[g.blocks[b].items[k]]) { next_call[k] = k }
+    }
+    k = 0
+    while k < size {
+        let id = g.blocks[b].items[k]
+        let item = g.ins[id]
+        if z.part[id] || item.op == s.Phi || item.op == s.Result {
+            k += 1
+            continue
+        }
+        let pin = id
+        for o in z.from_[k]..z.from_[k + 1] {
+            let u = z.uses[o]
+            if z.at[u.value] == 0 { continue }
+            var h = z.held[z.at[u.value] - 1]
+            h.pin = pin
+            h.next = u.next
+            z.held[z.at[u.value] - 1] = h
+        }
+        for o in z.from_[k]..z.from_[k + 1] {
+            let u = z.uses[o]
+            if z.at[u.value] != 0 { continue }
+            let class = class_of(g.ins[u.value].ty)
+            var twice = false
+            for other in o + 1..z.from_[k + 1] { if z.uses[other].value == u.value { twice = true } }
+            var come = has_to(item)
+            if !come && !calls_out(item) && (u.next < 100000 || twice) {
+                // Another use soon: back into a register, if there is one until then.
+                come = true
+                if u.next > next_call[k + 1] {
+                    var over: u64 = 0
+                    for i in 0..z.held.length { if class_of(g.ins[z.held[i].value].ty) == class && z.held[i].next > next_call[k + 1] && z.held[i].next < never() { over += 1 } }
+                    if over >= kept_of(class) { come = false }
+                }
+                if come && count_held(view g, view z, class) >= room_of(class) {
+                    let i = farthest(view g, view z, class, pin)
+                    // Another one leaves for it, which is no gain where it can be read from the frame as well.
+                    if i == z.held.length || distance_of(view z, z.held[i]) <= u.next * 2 { come = false }
+                }
+            }
+            if !come { continue }
+            while count_held(view g, view z, class) >= room_of(class) {
+                let i = farthest(view g, view z, class, pin)
+                if i == z.held.length { break }
+                leave(edit z, i, b, k, 1)
+            }
+            let name = bring(edit g, edit z, u.value, b, k)
+            hold(edit z, u.value, name, u.next, pin)
+        }
+        for o in z.from_[k]..z.from_[k + 1] {
+            let u = z.uses[o]
+            if z.at[u.value] != 0 { set_operand(edit g, u, z.held[z.at[u.value] - 1].name) }
+            else {
+                let there = memory_of(edit g, edit z, u.value)
+                set_operand(edit g, u, there)
+            }
+        }
+        // What nothing uses any more is gone before the instruction writes.
+        var i: u64 = 0
+        while i < z.held.length { if z.held[i].next == never() { drop(edit z, i) } else { i += 1 } }
+        if calls_out(item) {
+            limit(view g, edit z, 0, kept_of(0), b, k, 0)
+            limit(view g, edit z, 1, kept_of(1), b, k, 0)
+        } else if s.takes_ax_dx(item.op) { limit(view g, edit z, 0, room_of(0) - 2, b, k, 0) }
+        else if item.op >= s.Shl && item.op <= s.Ashr && g.ins[item.b].op != s.Number || item.op == s.Atomic && item.imm == 6 { limit(view g, edit z, 0, room_of(0) - 1, b, k, 0) }
+        // What it makes; for a call, the results behind it.
+        var last = k
+        let fresh = s.none_() - 1
+        if item.op == s.Call { while last + 1 < size && g.ins[g.blocks[b].items[last + 1]].op == s.Result { last += 1 } }
+        for m in k..last + 1 {
+            let made = g.blocks[b].items[m]
+            if !s.has_value(g.ins[made].op) || z.ahead[made] == never() { continue }
+            hold(edit z, made, made, z.ahead[made], fresh)
+        }
+        limit(view g, edit z, 0, room_of(0), b, k, fresh)
+        limit(view g, edit z, 1, room_of(1), b, k, fresh)
+        for q in 0..z.held.length {
+            var h = z.held[q]
+            if h.pin != fresh { continue }
+            h.pin = 0
+            z.held[q] = h
+        }
+        k = last + 1
+    }
+    z.exit_first[b] = z.exit_value.length
+    z.exit_size[b] = z.held.length
+    for i in 0..z.held.length {
+        z.exit_value.add(z.held[i].value)
+        z.exit_name.add(z.held[i].name)
+    }
+    z.done[b] = true
+}
+
+// ---------- afterwards ----------
+
+// What a block had in registers at its end, as `held` again.
+func hold_exit(z: edit State, p: u64) {
+    clear_held(edit z)
+    for i in z.exit_first[p]..z.exit_first[p] + z.exit_size[p] { if !z.late[z.exit_name[i]] { hold(edit z, z.exit_value[i], z.exit_name[i], 0, 0) } }
+}
+// Where a phi made here is read: by item `at` of `block`, or on the way out of it.
+struct Read implements Copy {
+    block: u64
+    at: u64
+    use_: Use
+    out: bool
+    next: u64
+}
+// A value that a loop has in a register when it begins, but not when it goes round, comes back on every round. Where
+// what reads it runs less often than that, it is not in a register at the beginning but loaded where it is read: it had
+// a register up to there, so there is one.
+func later(g: edit s.Graph, z: edit State) {
+    if z.phis.length == 0 { return }
+    let names = g.ins.length
+    let blocks = g.blocks.length
+    var reads: List<Read> = list[Read { block: 0, at: 0, use_: Use { ins: 0, which: 0, value: 0, next: 0 }, out: false, next: 0 }]
+    var last = zeros(names)
+    var made = falses(names)
+    for i in 0..z.phis.length { made[z.phis[i]] = true }
+    var uses: List<Use> = list[]
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            if z.part[id] { continue }
+            let item = g.ins[id]
+            if item.op == s.Phi {
+                for j in 0..item.count / 2 {
+                    let name = g.args[item.first + j * 2 + 1]
+                    if !made[name] { continue }
+                    reads.add(Read { block: g.args[item.first + j * 2], at: 0, use_: Use { ins: id, which: item.first + j * 2 + 1, value: name, next: 0 }, out: true, next: last[name] })
+                    last[name] = reads.length - 1
+                }
+                continue
+            }
+            uses.clear()
+            each_use(view g, view z.part, id, edit uses)
+            for j in 0..uses.length {
+                let name = uses[j].value
+                if !made[name] { continue }
+                reads.add(Read { block: b, at: k, use_: uses[j], out: false, next: last[name] })
+                last[name] = reads.length - 1
+            }
+        }
+    }
+    // What was loaded again reads them in the middle of a walk that is over.
+    var fixed = falses(names)
+    for i in 0..z.added.length {
+        let id = z.added[i].id
+        if g.ins[id].op == s.Phi || z.part[id] { continue }
+        uses.clear()
+        each_use(view g, view z.part, id, edit uses)
+        for j in 0..uses.length { fixed[uses[j].value] = true }
+    }
+    // What each way brings; and the phis made here that read one.
+    var first = zeros(z.phis.length + 1)
+    var brings: List<u64> = list[]
+    for i in 0..z.phis.length {
+        let b = g.ins[z.phis[i]].block
+        let v = z_value(view z, z.phis[i])
+        for k in 0..g.blocks[b].before.length {
+            let from_ = g.blocks[b].before[k]
+            let name = exit_name(view z, from_, v)
+            brings.add(name)
+            if name == 0 || !made[name] || name == z.phis[i] { continue }
+            reads.add(Read { block: from_, at: 0, use_: Use { ins: z.phis[i], which: 0, value: name, next: 0 }, out: true, next: last[name] })
+            last[name] = reads.length - 1
+        }
+        first[i + 1] = brings.length
+    }
+    var seen = zeros(blocks)
+    var stamp: u64 = 0
+    var changed = true
+    var any = false
+    while changed {
+        changed = false
+        for i in 0..z.phis.length {
+            let id = z.phis[i]
+            if z.late[id] || fixed[id] { continue }
+            let b = g.ins[id].block
+            var missing: u64 = 0
+            for k in 0..g.blocks[b].before.length {
+                let name = brings[first[i] + k]
+                if name == 0 || z.late[name] { missing += z.freq[g.blocks[b].before[k]] }
+            }
+            if missing == 0 { continue }
+            stamp += 1
+            var cost: u64 = 0
+            var q = last[id]
+            while q != 0 && cost < missing {
+                let read = reads[q]
+                q = read.next
+                if seen[read.block] == stamp || z.late[read.use_.ins] { continue }
+                seen[read.block] = stamp
+                cost += z.freq[read.block]
+            }
+            if cost >= missing { continue }
+            z.late[id] = true
+            z.loaded[id] = true
+            changed = true
+            any = true
+        }
+    }
+    if !any { return }
+    for i in 0..z.phis.length {
+        let id = z.phis[i]
+        if !z.late[id] { continue }
+        let b = g.ins[id].block
+        let v = z_value(view z, id)
+        // It leaves on the ways in, not where it was let go in the loop.
+        var kept: u64 = 0
+        var q = z.left[v]
+        while q != 0 {
+            var e = z.leaving[q]
+            let next = e.next
+            if !z.late[e.name] {
+                e.next = kept
+                z.leaving[q] = e
+                kept = q
+            }
+            q = next
+        }
+        z.left[v] = kept
+        for k in 0..g.blocks[b].before.length {
+            let from_ = g.blocks[b].before[k]
+            let name = brings[first[i] + k]
+            if name == 0 || z.loaded[name] || z.born[v] { continue }
+            z.leaving.add(Leaving { name: name, block: from_, at: g.blocks[from_].items.length - 1, rank: 3, next: z.left[v] })
+            z.left[v] = z.leaving.length - 1
+        }
+        // One load in each block that reads it, before the first item that does.
+        stamp += 1
+        q = last[id]
+        while q != 0 {
+            let read = reads[q]
+            q = read.next
+            if read.out { continue }
+            if seen[read.block] == stamp { continue }
+            seen[read.block] = stamp
+            var at = read.at
+            var o = q
+            while o != 0 {
+                if !reads[o].out && reads[o].block == read.block && reads[o].at < at { at = reads[o].at }
+                o = reads[o].next
+            }
+            load_late(edit g, edit z, id, read.block, at)
+        }
+        q = last[id]
+        while q != 0 {
+            let read = reads[q]
+            q = read.next
+            if read.out {
+                // The phis made here take theirs when they are filled in.
+                if read.use_.which != 0 { g.args[read.use_.which] = late_name(edit g, edit z, id, read.block) }
+                continue
+            }
+            let name = late_name(edit g, edit z, id, read.block)
+            set_operand(edit g, read.use_, name)
+        }
+    }
+}
+func load_late(g: edit s.Graph, z: edit State, id: u64, b: u64, at: u64): u64 {
+    let v = z_value(view z, id)
+    var item = s.ins(s.Keep, g.ins[v].ty)
+    item.a = memory_of(edit g, edit z, v)
+    item.imm = 2
+    item.block = b
+    let name = new_ins(edit g, edit z, item)
+    note_name(edit z, name, v)
+    z.loaded[name] = true
+    z.added.add(Added { block: b, at: at, rank: 2, id: name })
+    z.came.add(Came { block: b, name: name, next: z.came_of[id] })
+    z.came_of[id] = z.came.length - 1
+    return name
+}
+// What `id` is called at the end of `b`, loaded there if it was not before.
+func late_name(g: edit s.Graph, z: edit State, id: u64, b: u64): u64 {
+    var q = z.came_of[id]
+    while q != 0 {
+        if z.came[q].block == b { return z.came[q].name }
+        q = z.came[q].next
+    }
+    let last = g.blocks[b].items.length - 1
+    return load_late(edit g, edit z, id, b, last)
+}
+func connect(g: edit s.Graph, z: edit State) {
+    let count = z.original
+    // The arguments of the function's own phis.
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            let item = g.ins[id]
+            if item.op != s.Phi { break }
+            if z.ahead[id] == never() {
+                // Nothing uses it: nor does it use anything.
+                var gone = item
+                gone.count = 0
+                g.ins[id] = gone
+                continue
+            }
+            for j in 0..item.count / 2 {
+                let v = g.args[item.first + j * 2 + 1]
+                if !s.has_value(g.ins[v].op) && g.ins[v].op != s.Param { continue }
+                var name = exit_name(view z, g.args[item.first + j * 2], v)
+                if name == 0 { name = memory_of(edit g, edit z, v) }
+                g.args[item.first + j * 2 + 1] = name
+            }
+        }
+    }
+    if !z.at_once { later(edit g, edit z) }
+    // Those of the phis made here; where a way does not have the value, it comes back at its end.
+    for i in 0..z.phis.length {
+        let id = z.phis[i]
+        var item = g.ins[id]
+        if z.late[id] { continue }
+        let v = z_value(view z, id)
+        let b = item.block
+        var names: List<u64> = list[]
+        for k in 0..g.blocks[b].before.length {
+            let p = g.blocks[b].before[k]
+            var name = exit_name(view z, p, v)
+            if name != 0 && z.late[name] { name = late_name(edit g, edit z, name, p) }
+            if name == 0 {
+                hold_exit(edit z, p)
+                let last = g.blocks[p].items.length - 1
+                name = bring(edit g, edit z, v, p, last)
+            }
+            names.add(p)
+            names.add(name)
+        }
+        item.first = g.args.length
+        item.count = names.length
+        for k in 0..names.length { g.args.add(names[k]) }
+        g.ins[id] = item
+    }
+    clear_held(edit z)
+    // Values that are in a register at the end of one block and not where the next begins left on the way.
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        if g.blocks[b].before.length < 2 { continue }
+        for e in z.live.first[b]..z.live.first[b + 1] {
+            let v = z.live.vals[e]
+            if !z.wants[v] || z.born[v] { continue }
+            var stays = false
+            for q in z.entry_first[b]..z.entry_first[b] + z.entry_size[b] { if z.entry_value[q] == v { stays = true } }
+            if stays { continue }
+            for k in 0..g.blocks[b].before.length {
+                let p = g.blocks[b].before[k]
+                let name = exit_name(view z, p, v)
+                if name == 0 || z.loaded[name] { continue }
+                z.leaving.add(Leaving { name: name, block: p, at: g.blocks[p].items.length - 1, rank: 3, next: z.left[v] })
+                z.left[v] = z.leaving.length - 1
+            }
+        }
+    }
+    // The stores.
+    var index = zeros(count)
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length { index[g.blocks[b].items[k]] = k }
+    }
+    for v in 1..count {
+        if !z.wants[v] || z.born[v] || z.memory[v] == 0 { continue }
+        let home = home_of(view g, v)
+        var cost: u64 = 0
+        var q = z.left[v]
+        while q != 0 {
+            cost += paid(g, view z, z.leaving[q].block)
+            q = z.leaving[q].next
+        }
+        // Or in one block between: every way from the value to where it leaves goes through each block above all of those.
+        var least = paid(g, view z, home)
+        if cost != 0 && cost < least { least = cost }
+        var there = s.none_()
+        var its: u64 = 0
+        var above = common(g, view z, z.left[v], home)
+        while above != home && above != s.none_() {
+            if paid(g, view z, above) < least {
+                let name = entry_name(view z, above, v)
+                if name != 0 && !z.loaded[name] {
+                    least = paid(g, view z, above)
+                    there = above
+                    its = name
+                }
+            }
+            if above == 0 { above = s.none_() } else { above = g.blocks[above].parent }
+        }
+        if there != s.none_() {
+            var at: u64 = 0
+            while at < g.blocks[there].items.length && g.ins[g.blocks[there].items[at]].op == s.Phi { at += 1 }
+            put_away(edit g, edit z, v, its, there, at, 1)
+        } else if cost == 0 || cost >= paid(g, view z, home) {
+            var at: u64 = 0
+            if g.ins[v].op != s.Param { at = index[v] + 1 }
+            while at < g.blocks[home].items.length && (g.ins[g.blocks[home].items[at]].op == s.Phi || g.ins[g.blocks[home].items[at]].op == s.Result) { at += 1 }
+            put_away(edit g, edit z, v, v, home, at, 1)
+        } else {
+            q = z.left[v]
+            while q != 0 {
+                let e = z.leaving[q]
+                put_away(edit g, edit z, v, e.name, e.block, e.at, e.rank)
+                q = e.next
+            }
+        }
+    }
+}
+// What a store in block `b` costs. How often a block in a loop runs is a guess that halves at each question, so a place outside
+// the loop is taken unless the one inside runs much less often.
+func paid(g: view s.Graph, z: view State, b: u64): u64 {
+    var depth = g.blocks[b].depth
+    if depth > 8 { depth = 8 }
+    return z.freq[b] << depth * 2
+}
+func entry_name(z: view State, b: u64, v: u64): u64 {
+    for i in z.entry_first[b]..z.entry_first[b] + z.entry_size[b] { if z.entry_value[i] == v { return z.entry_name[i] } }
+    return 0
+}
+// The last block that every way to the places of `left` goes through, at or below `home`.
+func common(g: view s.Graph, z: view State, left: u64, home: u64): u64 {
+    if left == 0 { return home }
+    var out = z.leaving[left].block
+    var q = z.leaving[left].next
+    while q != 0 && out != home {
+        // Blocks are in an order where what every way to one goes through is before it.
+        var other = z.leaving[q].block
+        while out != other {
+            if g.blocks[out].place > g.blocks[other].place { out = g.blocks[out].parent } else { other = g.blocks[other].parent }
+        }
+        q = z.leaving[q].next
+    }
+    return out
+}
+func put_away(g: edit s.Graph, z: edit State, v: u64, name: u64, b: u64, at: u64, rank: u64) {
+    var item = s.ins(s.Keep, g.ins[v].ty)
+    item.a = name
+    item.b = z.memory[v]
+    item.imm = 3
+    item.block = b
+    let made = new_ins(edit g, edit z, item)
+    z.added.add(Added { block: b, at: at, rank: rank, id: made })
+}
+// Phis that only ever bring one name are that name.
+func simplify_phis(g: edit s.Graph, z: view State) {
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..z.phis.length {
+            let id = z.phis[i]
+            var item = g.ins[id]
+            if item.op != s.Phi { continue }
+            var one: u64 = 0
+            var many = false
+            for j in 0..item.count / 2 {
+                let v = s.meant(view g, g.args[item.first + j * 2 + 1])
+                if v == id || v == one { continue }
+                if one != 0 { many = true }
+                one = v
+            }
+            if many || one == 0 { continue }
+            item.op = s.Same
+            item.a = one
+            item.count = 0
+            g.ins[id] = item
+            changed = true
+        }
+    }
+}
+// Puts what was made into the blocks.
+func insert(g: edit s.Graph, z: view State) {
+    let blocks = g.blocks.length
+    var head = zeros(blocks)
+    var next = zeros(z.added.length + 1)
+    var i = z.added.length
+    while i > 0 {
+        i -= 1
+        next[i + 1] = head[z.added[i].block]
+        head[z.added[i].block] = i + 1
+    }
+    for b in 0..blocks {
+        if head[b] == 0 { continue }
+        var mine: List<Added> = list[]
+        var q = head[b]
+        while q != 0 {
+            mine.add(z.added[q - 1])
+            // By place, then rank, otherwise as they were made.
+            var k = mine.length - 1
+            while k > 0 && (mine[k - 1].at > mine[k].at || mine[k - 1].at == mine[k].at && mine[k - 1].rank > mine[k].rank) {
+                let t = mine[k - 1]
+                mine[k - 1] = mine[k]
+                mine[k] = t
+                k -= 1
+            }
+            q = next[q]
+        }
+        var items: List<u64> = list[]
+        var m: u64 = 0
+        for k in 0..g.blocks[b].items.length + 1 {
+            while m < mine.length && mine[m].at == k {
+                items.add(mine[m].id)
+                m += 1
+            }
+            if k < g.blocks[b].items.length { items.add(g.blocks[b].items[k]) }
+        }
+        g.blocks[b].items = take items
+    }
+}
+// Takes out names that nothing uses, also those that only use one another around a loop.
+func sweep(g: edit s.Graph, z: view State) {
+    let count = g.ins.length
+    var wanted = falses(count)
+    var work: List<u64> = list[]
+    var uses: List<Use> = list[]
+    // The stores of each name in the frame: they are needed when it is read.
+    var stores = zeros(count)
+    var next = zeros(count)
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            let item = g.ins[id]
+            if z.part[id] { continue }
+            if stores_it(item) {
+                next[id] = stores[item.b]
+                stores[item.b] = id
+            }
+            if id >= z.original { continue }
+            needs(view g, view z, id, edit uses, edit work)
+        }
+    }
+    while work.length > 0 {
+        let id = work.pop().unwrap()
+        if wanted[id] { continue }
+        wanted[id] = true
+        if id < z.original { continue }
+        if !in_memory(view g, id) {
+            needs(view g, view z, id, edit uses, edit work)
+            continue
+        }
+        var q = stores[id]
+        while q != 0 {
+            work.add(g.ins[q].a)
+            q = next[q]
+        }
+    }
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        var kept: u64 = 0
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            if id >= z.original && !z.part[id] {
+                if stores_it(g.ins[id]) { if !wanted[g.ins[id].b] { continue } } else if !wanted[id] { continue }
+            }
+            g.blocks[b].items[kept] = id
+            kept += 1
+        }
+        while g.blocks[b].items.length > kept { let gone = g.blocks[b].items.pop() }
+    }
+}
+// What came back into a register for one reader that can take it from the frame stays there.
+func at_hand(g: edit s.Graph, z: view State) {
+    var any = false
+    for one in z.added {
+        let item = g.ins[one.id]
+        if item.op == s.Keep && item.imm == 2 && class_of(item.ty) == 1 { any = true }
+    }
+    if !any { return }
+    var readers = zeros(g.ins.length)
+    var uses: List<Use> = list[]
+    for b in g.order {
+        for id in g.blocks[b].items {
+            if z.part[id] { continue }
+            if g.ins[id].op == s.Phi {
+                let item = g.ins[id]
+                for j in 0..item.count / 2 { readers[g.args[item.first + j * 2 + 1]] = 2 }
+                continue
+            }
+            uses.clear()
+            each_use(view g, view z.part, id, edit uses)
+            for use_ in uses { readers[use_.value] = readers[use_.value] + 1 }
+        }
+    }
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            if z.part[id] || !straight(g.ins[id]) { continue }
+            uses.clear()
+            each_use(view g, view z.part, id, edit uses)
+            for use_ in uses {
+                let came = g.ins[use_.value]
+                if came.op == s.Keep && came.imm == 2 && readers[use_.value] == 1 { set_operand(edit g, use_, came.a) }
+            }
+        }
+    }
+}
+func needs(g: view s.Graph, z: view State, id: u64, uses: edit List<Use>, work: edit List<u64>) {
+    let item = g.ins[id]
+    if item.op == s.Phi {
+        for j in 0..item.count / 2 { work.add(g.args[item.first + j * 2 + 1]) }
+        return
+    }
+    uses.clear()
+    each_use(g, view z.part, id, edit uses)
+    for j in 0..uses.length { work.add(uses[j].value) }
+}
+
+// Every edge from a block with two ways out to one with two ways in needs a block of its own (`split_edges`).
+// `no_again`: nothing is loaded again from where it came. `at_once`: without `later`. `no_hand`: without `at_hand`. `careless` (a planted fault): also past a write.
+pub func run(g: edit s.Graph, part: view List<bool>, no_again: bool, careless: bool, at_once: bool, no_hand: bool): Spilled {
+    let count = g.ins.length
+    let blocks = g.blocks.length
+    let l = loops(view g)
+    let freq = frequencies(view g, view l)
+    let live = lives(view g, part)
+    let entries = live.vals.length
+    var z = State { part: list[], freq: take freq, l: take l, live: take live, here: zeros(entries), distance: zeros(entries), near: zeros(count), mark: zeros(count), stamp: 0,
+        uses: list[], from_: list[], ahead: zeros(count), most: zeros(blocks * 4), held: list[], at: zeros(count), exit_first: zeros(blocks), exit_size: zeros(blocks),
+        exit_value: list[], exit_name: list[], entry_first: zeros(blocks), entry_size: zeros(blocks), entry_value: list[], entry_name: list[], done: falses(blocks), added: list[],
+        leaving: list[Leaving { name: 0, block: 0, at: 0, rank: 0, next: 0 }], left: zeros(count), memory: zeros(count), born: falses(count), wants: falses(count), loaded: falses(count),
+        phis: list[], late: falses(count), came: list[Came { block: 0, name: 0, next: 0 }], came_of: zeros(count), value_of: list[], writes: zeros(blocks), visited: zeros(count + blocks), visit: 0, original: count, careless: careless, no_again: no_again, at_once: at_once }
+    for i in 0..count { z.part.add(part[i]) }
+    for e in 0..entries { z.distance[e] = far() }
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length { z.writes[b] = z.writes[b] | write_kind(g.ins[g.blocks[b].items[k]]) }
+    }
+    distances(view g, edit z)
+    for i in 0..g.order.length { pressure(view g, edit z, g.order[i]) }
+    for i in 0..g.order.length {
+        walk_block(edit g, edit z, g.order[i])
+        if z.l.size[g.order[i]] != 0 { again_distances(view g, edit z, g.order[i]) }
+    }
+    connect(edit g, edit z)
+    simplify_phis(edit g, view z)
+    insert(edit g, view z)
+    s.resolve(edit g)
+    if !no_hand { at_hand(edit g, view z) }
+    sweep(edit g, view z)
+    var framed = falses(g.ins.length)
+    for v in 0..count {
+        if z.born[v] { framed[v] = true }
+        if z.memory[v] != 0 { framed[z.memory[v]] = true }
+    }
+    var value_of = zeros(g.ins.length)
+    var home = zeros(g.ins.length)
+    for i in 1..g.ins.length {
+        var v = i
+        if i >= count {
+            v = z.value_of[i - count]
+            value_of[i] = v
+        }
+        if v == 0 { continue }
+        if z.born[v] { home[i] = v } else { home[i] = z.memory[v] }
+    }
+    return Spilled { part: take z.part, framed: take framed, freq: take z.freq, value_of: take value_of, home: take home }
+}

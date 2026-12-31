@@ -1,0 +1,373 @@
+// link: v2/gpu/vulkan-1.def
+// link: -luser32
+// link: v2/lib/sys.c
+// Track G4: the Kon-only toon voxel demo (README.md). Host, vertex, fragment and compute code are all Kon; the
+// shaders are lowered from the typed IR (shaders_spirv.kon is generated from them).
+//
+//   demo [--png OUT.png]   renders one 160 x 120 frame on the GPU and the same frame on the CPU with the same Kon
+//                          functions, and exits 0 only when the terrain, the ray-cast frame (RGBA32F) and the
+//                          outlined frame (RGBA8) all match bit for bit; OUT.png gets the GPU's frame
+//   demo --window N        shows the scene turning, scaled up in a 640 x 480 window, for N frames (0: until the
+//                          window is closed or Escape is pressed); --hidden keeps the window hidden
+// Prints VK_SKIPPED without a Vulkan device.
+import "../../gpu/vk_compute.kon" as vk
+import "../../gpu/vk_render.kon" as render
+import "../../gpu/vk_window.kon" as window
+import "../../gpu/shader.kon" as s
+import "../../lib/image.kon" as im
+import "../../lib/sys.kon" as sys
+import "scene.kon" as scene
+import "present_frag.kon" as present
+import "shaders_spirv.kon" as spirv
+
+extern "C" func sin(x: f64): f64
+extern "C" func cos(x: f64): f64
+
+const WIDTH: u32 = 160
+const HEIGHT: u32 = 120
+const GRID: u32 = 24
+const LEVELS: u32 = 8
+const SEED: u32 = 20261215
+
+func f32_of(v: f64): f32 { return v as f32 }
+
+// The orthographic camera looking at the middle of the terrain from `angle` around it, 35 degrees above.
+func camera(angle: f64): scene.Scene {
+    var sa: f64 = 0.0
+    var ca: f64 = 1.0
+    var se: f64 = 0.0
+    var ce: f64 = 1.0
+    unsafe {
+        sa = sin(angle)
+        ca = cos(angle)
+        se = sin(0.62)
+        ce = cos(0.62)
+    }
+    // Looking along d; right is d x up normalized; screen up is right x d.
+    let dx = ca * ce
+    let dy = 0.0 - se
+    let dz = sa * ce
+    let rx = 0.0 - sa
+    let rz = ca
+    let ux = 0.0 - rz * dy
+    let uy = rz * dx - rx * dz
+    let uz = rx * dy
+    let half = (GRID as f64) / 2.0
+    let span = 29.0
+    let k = span / (WIDTH as f64)
+    let back = 40.0
+    let w2 = (WIDTH as f64) / 2.0
+    let h2 = (HEIGHT as f64) / 2.0
+    let cx = half - dx * back - rx * w2 * k + ux * h2 * k
+    let cy = 2.0 - dy * back + uy * h2 * k
+    let cz = half - dz * back - rz * w2 * k + uz * h2 * k
+    let zero: f32 = 0.0
+    return scene.Scene {
+        origin: s.vec4(f32_of(cx), f32_of(cy), f32_of(cz), zero),
+        right: s.vec4(f32_of(rx * k), zero, f32_of(rz * k), zero),
+        down: s.vec4(f32_of(0.0 - ux * k), f32_of(0.0 - uy * k), f32_of(0.0 - uz * k), zero),
+        dir: s.vec4(f32_of(dx), f32_of(dy), f32_of(dz), zero),
+        inv: s.vec4(f32_of(1.0 / dx), f32_of(1.0 / dy), f32_of(1.0 / dz), zero),
+        sun: s.vec4(0.45, 0.8, 0.35, zero),
+        size: s.vec4(GRID as f32, LEVELS as f32, 96.0, f32_of(1.0 / (HEIGHT as f64)))
+    }
+}
+
+// The bytes of a Scene and of a Present block as the CPU holds them: the uniform buffers' contents.
+func scene_bytes(value: scene.Scene): List<u8> {
+    var cell: List<scene.Scene> = list[value]
+    var out: List<u8> = list[]
+    unsafe {
+        let base = cell.data() as u64
+        for i in 0..(sizeOf<scene.Scene>() as u64) { out.add(*((base + i) as *u8)) }
+    }
+    return out
+}
+func present_bytes(value: present.Present): List<u8> {
+    var cell: List<present.Present> = list[value]
+    var out: List<u8> = list[]
+    unsafe {
+        let base = cell.data() as u64
+        for i in 0..(sizeOf<present.Present>() as u64) { out.add(*((base + i) as *u8)) }
+    }
+    return out
+}
+
+func add_u32(out: edit List<u8>, v: u32) {
+    out.add((v & 255) as u8)
+    out.add(((v >> 8) & 255) as u8)
+    out.add(((v >> 16) & 255) as u8)
+    out.add(((v >> 24) & 255) as u8)
+}
+func u32_at(bytes: view List<u8>, at: u64): u32 {
+    return (bytes[at] as u32) | ((bytes[at + 1] as u32) << 8) | ((bytes[at + 2] as u32) << 16) | ((bytes[at + 3] as u32) << 24)
+}
+
+// The world texture from the terrain's cells: red the height, green the material.
+func world_texels(cells: view List<u32>): List<u8> {
+    var out: List<u8> = list[]
+    for cell in cells {
+        out.add((cell & 255) as u8)
+        out.add(((cell >> 8) & 255) as u8)
+        out.add(0)
+        out.add(255)
+    }
+    return out
+}
+
+// One triangle over the whole target.
+func cover(): List<f32> {
+    return list[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]
+}
+
+func groups(count: u64): u32 { return ((count + 63) / 64) as u32 }
+
+// The GPU's terrain cells, from terrain.kon.
+func gpu_terrain(gpu: view vk.Gpu): Result<List<u32>, i32> {
+    var params: List<u8> = list[]
+    add_u32(edit params, GRID)
+    add_u32(edit params, SEED)
+    var inputs: List<List<u8>> = list[]
+    inputs.add(take params)
+    let count = (GRID as u64) * (GRID as u64)
+    let shader = spirv.terrain()
+    let bytes = try vk.run_bytes(gpu, shader, inputs, count * 4, groups(count))
+    var cells: List<u32> = list[]
+    for i in 0..count { cells.add(u32_at(bytes, i * 4)) }
+    return ok(take cells)
+}
+
+// The GPU's ray-cast frame (RGBA32F bytes) for `view_of`, with the world and atlas textures made on `gpu`.
+func gpu_frame(gpu: view vk.Gpu, view_of: scene.Scene, textures: view List<render.Texture>): Result<List<u8>, i32> {
+    let vert = spirv.voxel_vert()
+    let frag = spirv.voxel_frag()
+    let vertices = cover()
+    let floats: List<u32> = list[2]
+    let uniforms = scene_bytes(view_of)
+    return render.render_for(gpu, vert, frag, vertices, floats, uniforms, textures, WIDTH, HEIGHT, 109)
+}
+
+// The GPU's outlined frame (RGBA8 bytes) from a ray-cast frame, from outline.kon.
+func gpu_outline(gpu: view vk.Gpu, frame: view List<u8>): Result<List<u8>, i32> {
+    var size: List<u8> = list[]
+    add_u32(edit size, WIDTH)
+    add_u32(edit size, HEIGHT)
+    var inputs: List<List<u8>> = list[]
+    inputs.add(frame.clone())
+    inputs.add(take size)
+    let count = (WIDTH as u64) * (HEIGHT as u64)
+    let shader = spirv.outline()
+    return vk.run_bytes(gpu, shader, inputs, count * 4, groups(count))
+}
+
+// The frame on the GPU, both passes: the outlined RGBA8 pixels.
+func gpu_pixels(gpu: view vk.Gpu, view_of: scene.Scene, textures: view List<render.Texture>): Result<List<u8>, i32> {
+    let floats = try gpu_frame(gpu, view_of, textures)
+    return gpu_outline(gpu, floats)
+}
+
+func atlas_image(): Result<im.Image, i32> {
+    var bytes: List<u8> = list[]
+    if !sys.readFile("v2/engine/pure_kon_3d/assets/atlas.png", edit bytes) { return err(2) }
+    let ok(img) = im.pngDecode(bytes, 1024) else { return err(3) }
+    if img.width != 32 || img.height != 8 { return err(4) }
+    return ok(take img)
+}
+
+// Renders on both processors and compares. 0 when everything matches.
+func check(png: view List<u8>): i32 {
+    let loaded = atlas_image()
+    if loaded.isErr() {
+        let code = (take loaded).unwrapError()
+        print("PURE_KON_3D FAIL: cannot load v2/engine/pure_kon_3d/assets/atlas.png ({code})")
+        return 2
+    }
+    let atlas = (take loaded).unwrap()
+    let count = (GRID as u64) * (GRID as u64)
+    var cells: List<u32> = list[]
+    for i in 0..count { cells.add(scene.cell(i as u32, GRID, SEED)) }
+    let world = world_texels(cells)
+    let view_of = camera(0.7)
+    let ok(gpu) = vk.open() else {
+        print("VK_SKIPPED no device")
+        return 0
+    }
+    print("VK_DEVICE {gpu.name}")
+    var failure: i32 = 0
+    var terrain_same: u64 = 0
+    if ok(got) = gpu_terrain(gpu) {
+        for i in 0..count { if got[i] == cells[i] { terrain_same += 1 } }
+    } else {
+        failure = 10
+    }
+    var textures: List<render.Texture> = list[]
+    textures.add(render.texture(gpu, world, GRID, GRID))
+    textures.add(render.texture(gpu, atlas.pixels, atlas.width, atlas.height))
+    if textures[0].sampler == 0 || textures[1].sampler == 0 { failure = 11 }
+    var frame: List<u8> = list[]
+    var pixels: List<u8> = list[]
+    if failure == 0 {
+        match gpu_frame(gpu, view_of, textures) {
+            ok(drawn) => { frame = take drawn }
+            err(code) => { failure = 20 + code }
+        }
+    }
+    if failure == 0 {
+        match gpu_outline(gpu, frame) {
+            ok(outlined) => { pixels = take outlined }
+            err(code) => { failure = 60 + code }
+        }
+    }
+    for texture in textures { render.free_texture(gpu, texture) }
+    vk.close(take gpu)
+    if failure != 0 {
+        print("PURE_KON_3D FAIL: GPU step {failure}")
+        return 3
+    }
+    // The same functions on the CPU, over the same bytes.
+    let world_cpu = s.texture2d(world, GRID, GRID)
+    let atlas_cpu = s.texture2d(atlas.pixels, atlas.width, atlas.height)
+    var cpu: List<f32> = list[]
+    var frame_same: u64 = 0
+    var sky: u64 = 0
+    for y in 0..(HEIGHT as u64) {
+        for x in 0..(WIDTH as u64) {
+            let pos = s.FragCoord { x: (x as f32) + 0.5, y: (y as f32) + 0.5, z: 0.5, w: 1.0 }
+            let c = scene.shade(pos, view_of, world_cpu, atlas_cpu)
+            let at = (y * (WIDTH as u64) + x) * 16
+            if u32_at(frame, at) == c.x.bits() && u32_at(frame, at + 4) == c.y.bits() && u32_at(frame, at + 8) == c.z.bits() &&
+                u32_at(frame, at + 12) == c.w.bits() { frame_same += 1 }
+            if c.w == 0.0 { sky += 1 }
+            cpu.add(c.x)
+            cpu.add(c.y)
+            cpu.add(c.z)
+            cpu.add(c.w)
+        }
+    }
+    var outline_same: u64 = 0
+    var ink: u64 = 0
+    let total = (WIDTH as u64) * (HEIGHT as u64)
+    for i in 0..total {
+        let x = i % (WIDTH as u64)
+        let y = i / (WIDTH as u64)
+        let at = i * 4
+        let here = s.vec4(cpu[at], cpu[at + 1], cpu[at + 2], cpu[at + 3])
+        let right = if x + 1 < (WIDTH as u64) { cpu[at + 7] } else { here.w }
+        let below = if y + 1 < (HEIGHT as u64) { cpu[at + (WIDTH as u64) * 4 + 3] } else { here.w }
+        let want = scene.ink_or_pixel(here, right, below)
+        if u32_at(pixels, at) == want { outline_same += 1 }
+        if want == 0xff1c100e { ink += 1 }
+    }
+    if png.length > 0 {
+        let img = im.Image { width: WIDTH, height: HEIGHT, pixels: pixels.clone() }
+        if ok(bytes) = im.pngEncode(img) {
+            if !sys.writeFileAt(png, bytes) { print("PURE_KON_3D: cannot write the PNG") }
+        }
+    }
+    let land = total - sky
+    if terrain_same != count || frame_same != total || outline_same != total || land == 0 || ink == 0 {
+        print("PURE_KON_3D FAIL: terrain={terrain_same}/{count} frame={frame_same}/{total} outline={outline_same}/{total} land={land} ink={ink}")
+        return 1
+    }
+    print("PURE_KON_3D PASS: terrain={terrain_same}/{count} frame={frame_same}/{total} outline={outline_same}/{total} land={land} sky={sky} ink={ink}")
+    return 0
+}
+
+// Shows the scene turning in a window for `limit` frames (0: until closed). 0 on success.
+func show(limit: u64, visible: bool): i32 {
+    let ok(atlas) = atlas_image() else { return 2 }
+    let count = (GRID as u64) * (GRID as u64)
+    var cells: List<u32> = list[]
+    for i in 0..count { cells.add(scene.cell(i as u32, GRID, SEED)) }
+    let world = world_texels(cells)
+    var blank: List<u8> = list[]
+    for i in 0..((WIDTH as u64) * (HEIGHT as u64) * 4) { blank.add(0) }
+    var images: List<List<u8>> = list[]
+    images.add(take blank)
+    let sizes: List<u32> = list[WIDTH, HEIGHT]
+    let first = present_bytes(present.Present { scale: s.vec4((1.0 as f32) / 640.0, (1.0 as f32) / 480.0, 0.0, 0.0) })
+    let opened = window.open_window_for("Kon voxels", 640, 480, spirv.voxel_vert(), spirv.present_frag(), cover(), list[2 as u32], take first,
+        images, sizes, visible)
+    if opened.isErr() {
+        let code = (take opened).unwrapError()
+        print("PURE_KON_3D window failed {code}")
+        return 3
+    }
+    var w = (take opened).unwrap()
+    print("VK_DEVICE {w.presenter.gpu.name}")
+    var textures: List<render.Texture> = list[]
+    textures.add(render.texture(w.presenter.gpu, world, GRID, GRID))
+    textures.add(render.texture(w.presenter.gpu, atlas.pixels, atlas.width, atlas.height))
+    var failure: i32 = 0
+    if textures[0].sampler == 0 || textures[1].sampler == 0 { failure = 11 }
+    var frame: u64 = 0
+    while failure == 0 && window.alive(w) && (limit == 0 || frame < limit) {
+        let view_of = camera(0.7 + (frame as f64) * 0.015)
+        let drawn = gpu_pixels(w.presenter.gpu, view_of, textures)
+        if drawn.isErr() {
+            failure = 20 + (take drawn).unwrapError()
+            break
+        }
+        let pixels = (take drawn).unwrap()
+        failure = window.update_texture(w, 0, pixels)
+        if failure != 0 { break }
+        let size = window.client_size(w.handle)
+        var sx: f32 = 1.0
+        var sy: f32 = 1.0
+        if size[0] != 0 && size[1] != 0 {
+            sx = (1.0 as f32) / (size[0] as f32)
+            sy = (1.0 as f32) / (size[1] as f32)
+        }
+        let uniforms = present_bytes(present.Present { scale: s.vec4(sx, sy, 0.0, 0.0) })
+        failure = window.draw(edit w, uniforms)
+        frame += 1
+    }
+    for texture in textures { render.free_texture(w.presenter.gpu, texture) }
+    let presented = w.presented
+    let images_count = w.images
+    window.close_window(take w)
+    if failure != 0 {
+        print("PURE_KON_3D window frame failed {failure}")
+        return 4
+    }
+    print("PURE_KON_3D WINDOW presented={presented} swapImages={images_count}")
+    return 0
+}
+
+func argument(index: i32): String {
+    var name: List<u8> = list[]
+    if !sys.argument(index, edit name) { return String("") }
+    return String.fromBytes(take name).unwrap()
+}
+
+func number(text: view String): u64 {
+    var value: u64 = 0
+    for i in 0..text.byteLength {
+        let digit = text.byte(i)
+        if 48 <= digit <= 57 { value = value * 10 + ((digit - 48) as u64) }
+    }
+    return value
+}
+
+func main(): i32 {
+    var png: List<u8> = list[]
+    var frames: u64 = 0
+    var windowed = false
+    var visible = true
+    var i: i32 = 1
+    while i < sys.argumentCount() {
+        let a = argument(i)
+        if a == "--png" {
+            let found = sys.argument(i + 1, edit png)
+            i += 1
+        } else if a == "--window" {
+            windowed = true
+            let n = argument(i + 1)
+            frames = number(n)
+            i += 1
+        } else if a == "--hidden" { visible = false }
+        i += 1
+    }
+    if windowed { return show(frames, visible) }
+    return check(png)
+}

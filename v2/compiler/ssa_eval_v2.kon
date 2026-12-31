@@ -1,0 +1,1140 @@
+// The SSA semantics that tv_v2.kon gives Z3, as a program that runs (docs/v3/research/TRUSTED_BASE.md): a small
+// interpreter of the optimizer's graphs. KON_SSA_RUN=FILE makes a --kon-opt build run the module's `main` this way,
+// once on the graphs as read and once as optimized, and write what each printed and how it ended; tests compare that
+// with the compiled program (tests/ssa_eval.js). A difference means the written semantics, or the compiler, is wrong.
+//
+// It follows tv_v2.kon's choices: integers wrap; division by zero and the most negative number by -1 trap; floats are
+// IEEE 754 round to nearest with the x86 NaN rules (a NaN operand gives itself made quiet, the first for every
+// operation here, an invalid operation the default NaN); float to integer saturates with 0 for a NaN; memory is
+// bytes, little-endian. Where the written semantics leaves a choice (a shift by the width or more), it does what x86
+// does. Calls of the module run its graphs; a few runtime functions are written here; any other call stops it.
+import "checks_v2.kon" as checks
+import "cli_host_v2.kon" as host
+import "fast_dev_v2.kon" as fd
+import "ssa_v2.kon" as s
+import "../lib/number.kon" as decimal
+
+// Lowered to the processor's square root (`@llvm.sqrt.f64`), not a C call.
+extern "C" func sqrt(x: f64): f64
+func root(x: f64): f64 {
+    unsafe { return sqrt(x) }
+}
+
+pub struct Run {
+    // What was printed, then how it ended: "exit N", "trap", or "unsupported: why".
+    out: List<u8>
+    end: String
+}
+struct Machine {
+    mem: List<u8>
+    base: u64
+    // Sizes of what the allocator handed out, by address, for realloc.
+    blocks: List<u64>
+    sizes: List<u64>
+    out: List<u8>
+    steps: u64
+    limit: u64
+    bad: String
+    trapped: bool
+    // Symbol by index: its address (a function's is outside memory), and its name.
+    addr: List<u64>
+    names: List<String>
+    depth: u64
+    // The upper halves of the vectors that a call or a return hands over.
+    upper: List<u64>
+}
+
+func mask(w: u64): u64 {
+    if w >= 64 { return 18446744073709551615 }
+    var one: u64 = 1
+    return (one << w) - 1
+}
+func width(ty: u64): u64 {
+    if ty == 1 { return 1 }
+    if ty == 2 { return 8 }
+    if ty == 3 { return 16 }
+    if ty == 4 || ty == 7 { return 32 }
+    return 64
+}
+func signed_of(v: u64, w: u64): i64 {
+    if w >= 64 { return v as i64 }
+    var top: u64 = 1
+    top = top << (w - 1)
+    if v & top != 0 { return (v | (18446744073709551615 ^ mask(w))) as i64 }
+    return v as i64
+}
+
+// ---------- memory ----------
+
+func fail(m: edit Machine, why: str) { if m.bad.byteLength == 0 { m.bad = String(why) } }
+func alloc(m: edit Machine, size: u64, align: u64): u64 {
+    var a = align
+    if a < 16 { a = 16 }
+    var at = m.mem.length
+    while (m.base + at) % a != 0 { at += 1 }
+    let end = at + size + 16
+    if end > 1073741824 {
+        fail(edit m, "more than a gigabyte of memory")
+        return 0
+    }
+    while m.mem.length < end { m.mem.add(0) }
+    m.blocks.add(m.base + at)
+    m.sizes.add(size)
+    return m.base + at
+}
+func ok_range(m: view Machine, addr: u64, n: u64): bool { return addr >= m.base && addr - m.base <= m.mem.length && n <= m.mem.length - (addr - m.base) }
+func load(m: edit Machine, addr: u64, n: u64): u64 {
+    if !ok_range(m, addr, n) {
+        m.trapped = true
+        fail(edit m, "an access outside memory")
+        return 0
+    }
+    var v: u64 = 0
+    var k = n
+    while k > 0 {
+        k -= 1
+        v = v << 8 | (m.mem[addr - m.base + k] as u64)
+    }
+    return v
+}
+func store(m: edit Machine, addr: u64, n: u64, value: u64) {
+    if !ok_range(m, addr, n) {
+        m.trapped = true
+        fail(edit m, "an access outside memory")
+        return
+    }
+    for k in 0..n { m.mem[addr - m.base + k] = ((value >> (k * 8)) & 255) as u8 }
+}
+func move_bytes(m: edit Machine, to: u64, from_: u64, n: u64) {
+    if n == 0 { return }
+    if !ok_range(m, to, n) || !ok_range(m, from_, n) {
+        m.trapped = true
+        fail(edit m, "a copy outside memory")
+        return
+    }
+    var held: List<u8> = list[]
+    for k in 0..n { held.add(m.mem[from_ - m.base + k]) }
+    for k in 0..n { m.mem[to - m.base + k] = held[k] }
+}
+
+// ---------- floats ----------
+
+func is_nan64(b: u64): bool { return b & 0x7ff0000000000000 == 0x7ff0000000000000 && b & 0x000fffffffffffff != 0 }
+func is_nan32(b: u64): bool { return b & 0x7f800000 == 0x7f800000 && b & 0x007fffff != 0 }
+func is_nan(b: u64, w: u64): bool {
+    if w == 32 { return is_nan32(b) }
+    return is_nan64(b)
+}
+func quiet(b: u64, w: u64): u64 {
+    if w == 32 { return b | 0x00400000 }
+    return b | 0x0008000000000000
+}
+func default_nan(w: u64): u64 {
+    if w == 32 { return 0xffc00000 }
+    return 0xfff8000000000000
+}
+func to_f(b: u64, w: u64): f64 {
+    if w == 32 { return f32.fromBits(b as u32) as f64 }
+    return f64.fromBits(b)
+}
+func from_f(x: f64, w: u64): u64 {
+    if w == 32 { return (x as f32).bits() as u64 }
+    return x.bits()
+}
+// An arithmetic result: NaN operands first, then the operation, whose own NaN is the default one.
+func float_op(op: u64, a: u64, b: u64, w: u64): u64 {
+    if is_nan(a, w) { return quiet(a, w) }
+    if op != s.Fsqrt && is_nan(b, w) { return quiet(b, w) }
+    var r: u64 = 0
+    if w == 32 {
+        let x = f32.fromBits(a as u32)
+        let y = f32.fromBits(b as u32)
+        var z: f32 = 0.0
+        if op == s.Fadd { z = x + y }
+        if op == s.Fsub { z = x - y }
+        if op == s.Fmul { z = x * y }
+        if op == s.Fdiv { z = x / y }
+        if op == s.Fsqrt { z = root(x as f64) as f32 }
+        r = z.bits() as u64
+    } else {
+        let x = f64.fromBits(a)
+        let y = f64.fromBits(b)
+        var z: f64 = 0.0
+        if op == s.Fadd { z = x + y }
+        if op == s.Fsub { z = x - y }
+        if op == s.Fmul { z = x * y }
+        if op == s.Fdiv { z = x / y }
+        if op == s.Fsqrt { z = root(x) }
+        r = z.bits()
+    }
+    if is_nan(r, w) { return default_nan(w) }
+    return r
+}
+// After ucomis, as tv_v2.kon's fcmp: a NaN makes below and equal hold.
+func float_compare(code: u64, a: u64, b: u64, w: u64): bool {
+    let u = is_nan(a, w) || is_nan(b, w)
+    let x = to_f(a, w)
+    let y = to_f(b, w)
+    let lt = !u && x < y
+    let eq = !u && x == y
+    if code == 2 { return u || lt }
+    if code == 3 { return !(u || lt) }
+    if code == 4 { return u || eq }
+    if code == 5 { return !(u || eq) }
+    if code == 6 { return u || lt || eq }
+    if code == 7 { return !(u || lt || eq) }
+    if code == 10 { return u }
+    if code == 11 { return !u }
+    if code == 16 { return !u && eq }
+    return !(!u && eq)
+}
+func to_int(a: u64, wa: u64, w: u64, signed: bool): u64 {
+    if is_nan(a, wa) { return 0 }
+    let x = to_f(a, wa)
+    if signed {
+        var top: u64 = 1
+        top = top << (w - 1)
+        let limit = top as f64
+        if x >= limit { return top - 1 }
+        if x < -limit { return top }
+        return (x as i64) as u64 & mask(w)
+    }
+    if x <= 0.0 { return 0 }
+    var limit = 18446744073709551616.0
+    if w < 64 {
+        var one: u64 = 1
+        limit = (one << w) as f64
+    }
+    if x >= limit { return mask(w) }
+    return (x as u64) & mask(w)
+}
+
+// ---------- printf's %.Ng, exactly ----------
+
+func add_byte(out: edit String, c: u8) {
+    let one: List<u8> = list[c]
+    let piece = String.fromBytes(take one).unwrap()
+    out.append(piece.sliceBytes(0, piece.byteLength))
+}
+
+
+// ---------- the program ----------
+
+pub func symbol_name(t: view str, x: view fd.State, k: u64): String {
+    let sym = x.symbols[k]
+    if sym.end <= sym.start || sym.end > t.byteLength { return String("") }
+    var start = sym.start
+    if t.byte(start) == 64 { start += 1 }
+    if t.byte(start) != 34 { return String(t.sliceBytes(start, sym.end)) }
+    // @"\6C\6C\61\62\73": the name in hex.
+    var out: List<u8> = list[]
+    var k = start + 1
+    while k < sym.end && t.byte(k) != 34 {
+        if t.byte(k) == 92 && k + 2 < sym.end {
+            out.add((hex(t.byte(k + 1)) * 16 + hex(t.byte(k + 2))) as u8)
+            k += 3
+        } else {
+            out.add(t.byte(k))
+            k += 1
+        }
+    }
+    let named = String.fromBytes(take out)
+    if named.isNone() { return String("") }
+    return (take named).unwrap()
+}
+// A global's bytes from `@name = ... constant TYPE VALUE`: text in c"…", zeroinitializer, or one integer.
+func global_bytes(t: view str, name: view String, out: edit List<u8>): bool {
+    var at: u64 = 0
+    while at < t.byteLength {
+        var end = at
+        while end < t.byteLength && t.byte(end) != 10 { end += 1 }
+        if end - at > name.byteLength + 2 && t.byte(at) == 64 {
+            var same = true
+            for k in 0..name.byteLength { if t.byte(at + 1 + k) != name.byte(k) { same = false } }
+            if same && t.byte(at + 1 + name.byteLength) == 32 {
+                let line = t.sliceBytes(at, end)
+                return parse_initializer(line, edit out)
+            }
+        }
+        at = end + 1
+    }
+    return false
+}
+pub func parse_initializer(line: view str, out: edit List<u8>): bool {
+    // [N x i8] c"…"
+    var q: u64 = 0
+    while q + 1 < line.byteLength {
+        if line.byte(q) == 99 && line.byte(q + 1) == 34 && q > 0 && line.byte(q - 1) == 32 {
+            var k = q + 2
+            while k < line.byteLength && line.byte(k) != 34 {
+                if line.byte(k) == 92 && k + 2 < line.byteLength {
+                    out.add((hex(line.byte(k + 1)) * 16 + hex(line.byte(k + 2))) as u8)
+                    k += 3
+                } else {
+                    out.add(line.byte(k))
+                    k += 1
+                }
+            }
+            return true
+        }
+        q += 1
+    }
+    // [N x T] zeroinitializer
+    var lb: u64 = 0
+    while lb < line.byteLength && line.byte(lb) != 91 { lb += 1 }
+    var has_zero = false
+    for k in 0..line.byteLength {
+        if k + 15 <= line.byteLength && line.byte(k) == 122 && line.byte(k + 1) == 101 && line.byte(k + 4) == 105 && line.byte(k + 5) == 110 { has_zero = true }
+    }
+    if has_zero && lb < line.byteLength {
+        var n: u64 = 0
+        var k = lb + 1
+        while k < line.byteLength && line.byte(k) >= 48 && line.byte(k) <= 57 {
+            n = n * 10 + ((line.byte(k) - 48) as u64)
+            k += 1
+        }
+        // " x i8" / " x i64": the element size.
+        var size: u64 = 8
+        while k < line.byteLength && line.byte(k) != 105 { k += 1 }
+        if k + 2 < line.byteLength && line.byte(k + 1) == 56 { size = 1 }
+        if k + 3 < line.byteLength && line.byte(k + 1) == 51 { size = 4 }
+        if k + 3 < line.byteLength && line.byte(k + 1) == 49 && line.byte(k + 2) == 54 { size = 2 }
+        for i in 0..n * size { out.add(0) }
+        return n > 0
+    }
+    return false
+}
+func hex(c: u8): u64 {
+    if c >= 48 && c <= 57 { return (c - 48) as u64 }
+    if c >= 65 && c <= 70 { return (c - 55) as u64 }
+    if c >= 97 && c <= 102 { return (c - 87) as u64 }
+    return 0
+}
+
+// Runs `main` over `graphs` (one per function of `x`; `ready[f]` false where the reader did not understand it).
+pub func run_main(t: view str, x: view fd.State, graphs: view List<s.Graph>, ready: view List<bool>, function: view List<u64>): Run {
+    var m = Machine { mem: list[], base: 65536, blocks: list[], sizes: list[], out: list[], steps: 0, limit: 400000000, bad: String(""), trapped: false, addr: list[], names: list[], depth: 0, upper: list[] }
+    for k in 0..x.symbols.length {
+        m.names.add(symbol_name(t, x, k))
+        m.addr.add(0)
+    }
+    var main_ = s.none_()
+    for f in 0..x.functions.length {
+        let named = view m.names[x.functions[f].symbol]
+        if named.byteLength == 4 && named.byte(0) == 109 && named.byte(1) == 97 && named.byte(2) == 105 && named.byte(3) == 110 { main_ = f }
+    }
+    if main_ == s.none_() { return Run { out: list[], end: String("unsupported: no main") } }
+    // Functions get addresses outside memory; globals get their bytes in it.
+    for k in 0..x.symbols.length {
+        if k < function.length && function[k] != 0 {
+            m.addr[k] = 4096 + k * 16
+            continue
+        }
+        var bytes: List<u8> = list[]
+        if global_bytes(t, view m.names[k], edit bytes) {
+            let at = alloc(edit m, bytes.length, 16)
+            for i in 0..bytes.length { m.mem[at - m.base + i] = bytes[i] }
+            m.addr[k] = at
+        } else { m.addr[k] = 4096 + k * 16 }
+    }
+    let args: List<u64> = list[]
+    let back = call_graph(edit m, t, x, graphs, ready, function, main_, view args)
+    var end = String("")
+    if m.trapped && m.bad.byteLength > 0 { end = "invalid: {m.bad}" }
+    else if m.bad.byteLength > 0 { end = "unsupported: {m.bad}" }
+    else if m.trapped { end = String("trap") }
+    else {
+        var code: u64 = 0
+        if back.length > 0 { code = back[0] & 0xffffffff }
+        end = "exit {code}"
+    }
+    return Run { out: take m.out, end: take end }
+}
+// A machine to run functions of the program many times (law_try_v2.kon): set up once, with the globals that `graphs` name.
+pub struct Bench {
+    machine: Machine
+    // Its memory and what is allocated there before a run.
+    memory: List<u8>
+    steps: u64
+}
+pub func bench(t: view str, x: view fd.State, graphs: view List<s.Graph>, ready: view List<bool>, function: view List<u64>): Bench {
+    var m = Machine { mem: list[], base: 65536, blocks: list[], sizes: list[], out: list[], steps: 0, limit: 2000000, bad: String(""), trapped: false, addr: list[], names: list[], depth: 0, upper: list[] }
+    var wanted: List<bool> = list[]
+    for k in 0..x.symbols.length {
+        m.names.add(symbol_name(t, x, k))
+        m.addr.add(4096 + k * 16)
+        wanted.add(false)
+    }
+    for f in 0..graphs.length {
+        if !ready[f] { continue }
+        for i in 0..graphs[f].ins.length {
+            let item = graphs[f].ins[i]
+            if item.op == s.Symbol && item.imm < wanted.length && !(item.imm < function.length && function[item.imm] != 0) { wanted[item.imm] = true }
+        }
+    }
+    // One reading of the module for all of them.
+    var at: u64 = 0
+    while at < t.byteLength {
+        var end = at
+        while end < t.byteLength && t.byte(end) != 10 { end += 1 }
+        if t.byte(at) == 64 {
+            var stop = at
+            while stop < end && t.byte(stop) != 32 { stop += 1 }
+            for k in 0..wanted.length {
+                if !wanted[k] || m.names[k].byteLength != stop - at - 1 { continue }
+                var same = true
+                for q in 0..m.names[k].byteLength { if t.byte(at + 1 + q) != m.names[k].byte(q) { same = false } }
+                if !same { continue }
+                var bytes: List<u8> = list[]
+                if parse_initializer(t.sliceBytes(at, end), edit bytes) {
+                    let place = alloc(edit m, bytes.length, 16)
+                    for i in 0..bytes.length { m.mem[place - m.base + i] = bytes[i] }
+                    m.addr[k] = place
+                }
+            }
+        }
+        at = end + 1
+    }
+    let memory = m.mem.clone()
+    return Bench { machine: take m, memory: take memory, steps: 0 }
+}
+pub func steps(b: view Bench): u64 { return b.steps }
+// Runs function `f` once on scalar arguments: "return N" for what it gives back, or how it stopped.
+pub func run_on(b: edit Bench, t: view str, x: view fd.State, graphs: view List<s.Graph>, ready: view List<bool>, function: view List<u64>, f: u64, args: List<u64>): Run {
+    b.machine.mem = b.memory.clone()
+    b.machine.blocks = list[]
+    b.machine.sizes = list[]
+    b.machine.out = list[]
+    b.machine.steps = 0
+    b.machine.depth = 0
+    b.machine.trapped = false
+    b.machine.bad = String("")
+    let back = call_graph(edit b.machine, t, x, graphs, ready, function, f, view args)
+    b.steps += b.machine.steps
+    var end = String("return")
+    if b.machine.bad.byteLength > 0 { end = b.machine.bad.clone() }
+    else if b.machine.trapped { end = String("trap") }
+    else if back.length > 0 {
+        let low = back[0] & 1
+        end = "return {low}"
+    }
+    return Run { out: b.machine.out.clone(), end: take end }
+}
+// An address so many bytes on; the bytes may be fewer than none.
+@wraps
+func moved(a: u64, by: u64): u64 { return a + by }
+func call_graph(m: edit Machine, t: view str, x: view fd.State, graphs: view List<s.Graph>, ready: view List<bool>, function: view List<u64>, f: u64, args: view List<u64>): List<u64> {
+    var none_: List<u64> = list[]
+    if !ready[f] {
+        fail(edit m, "a function the optimizer does not read")
+        return take none_
+    }
+    m.depth += 1
+    // Each takes a frame of this program too, whose stack has 8 MB.
+    if m.depth > 1500 {
+        fail(edit m, "calls nested too deep")
+        return take none_
+    }
+    let g = view graphs[f]
+    var v: List<u64> = list[]
+    for i in 0..g.ins.length { v.add(0) }
+    // The upper halves of vectors, for functions that have any.
+    var high: List<u64> = list[]
+    for i in 0..g.ins.length {
+        let item = g.ins[i]
+        if item.op == s.Number {
+            v[i] = item.imm
+            if item.ty >= 11 {
+                v[i] = g.wides[item.imm]
+                set_high(edit high, i, g.wides[item.imm + 1])
+            }
+        }
+        if item.op == s.Symbol {
+            if item.imm < m.addr.length { v[i] = m.addr[item.imm] } else { fail(edit m, "a global of the module") }
+        }
+        if item.op == s.Param && item.imm < args.length {
+            v[i] = args[item.imm] & mask(width(item.ty))
+            if item.ty >= 11 { set_high(edit high, i, high_of(view m.upper, item.imm)) }
+        }
+        if item.op == s.Slot { v[i] = alloc(edit m, item.imm, item.b) }
+    }
+    var b: u64 = 0
+    var prev = s.none_()
+    var result: List<u64> = list[]
+    while m.bad.byteLength == 0 && !m.trapped {
+        let items = view g.blocks[b].items
+        // Phis all at once, from the way in.
+        var phi_values: List<u64> = list[]
+        var phi_uppers: List<u64> = list[]
+        var k: u64 = 0
+        while k < items.length && g.ins[items[k]].op == s.Phi {
+            let item = g.ins[items[k]]
+            var found = false
+            for j in 0..item.count / 2 {
+                if g.args[item.first + j * 2] == prev {
+                    phi_values.add(v[s.meant(g, g.args[item.first + j * 2 + 1])])
+                    if high.length > 0 { phi_uppers.add(high_of(view high, s.meant(g, g.args[item.first + j * 2 + 1]))) }
+                    found = true
+                    break
+                }
+            }
+            if !found { fail(edit m, "a phi without a way in") }
+            k += 1
+        }
+        for j in 0..phi_values.length {
+            v[items[j]] = phi_values[j]
+            if g.ins[items[j]].ty >= 11 { set_high(edit high, items[j], high_of(view phi_uppers, j)) }
+        }
+        var next = s.none_()
+        while k < items.length {
+            let id = items[k]
+            k += 1
+            m.steps += 1
+            if m.steps > m.limit {
+                fail(edit m, "too many steps")
+                break
+            }
+            let item = g.ins[id]
+            let op = item.op
+            let w = width(item.ty)
+            let a = v[s.meant(g, item.a)]
+            let bb = v[s.meant(g, item.b)]
+            if op == s.Jump {
+                next = g.blocks[b].yes
+                break
+            }
+            if op == s.Branch {
+                if a & 1 == 1 { next = g.blocks[b].yes } else { next = g.blocks[b].no }
+                break
+            }
+            if op == s.Return {
+                for j in 0..item.count { result.add(v[s.meant(g, g.args[item.first + j])]) }
+                m.upper = uppers(g, view high, item)
+                m.depth -= 1
+                return take result
+            }
+            if op == s.Stop {
+                m.trapped = true
+                break
+            }
+            if op == s.Load && item.ty >= 11 {
+                v[id] = load(edit m, moved(a, item.imm), 8)
+                set_high(edit high, id, load(edit m, moved(moved(a, item.imm), 8), 8))
+                continue
+            }
+            if op == s.Lanes {
+                let x = Vector { low: a, high: high_of(view high, s.meant(g, item.a)) }
+                let y = Vector { low: bb, high: high_of(view high, s.meant(g, item.b)) }
+                let z_ = Vector { low: v[s.meant(g, item.c)], high: high_of(view high, s.meant(g, item.c)) }
+                let made = in_lanes(item, x, y, z_)
+                if made.isNone() {
+                    var what = "step {item.imm} of vectors"
+                    if m.bad.byteLength == 0 { m.bad = take what }
+                    break
+                }
+                let z = made.unwrap()
+                v[id] = z.low & mask(w)
+                if item.ty >= 11 {
+                    v[id] = z.low
+                    set_high(edit high, id, z.high)
+                }
+                continue
+            }
+            if item.ty == 11 && op >= s.Fadd && op <= s.Fsqrt {
+                // Four floats, each on its own.
+                let up = high_of(view high, s.meant(g, item.a))
+                let other = high_of(view high, s.meant(g, item.b))
+                v[id] = two_floats(op, a, bb)
+                set_high(edit high, id, two_floats(op, up, other))
+                continue
+            }
+            if op == s.Load {
+                v[id] = load(edit m, moved(a, item.imm), s.size_of(item.ty)) & mask(w)
+                continue
+            }
+            if op == s.Store {
+                let ty = g.ins[s.meant(g, item.b)].ty
+                if ty >= 11 {
+                    store(edit m, moved(a, item.imm), 8, bb)
+                    store(edit m, moved(moved(a, item.imm), 8), 8, high_of(view high, s.meant(g, item.b)))
+                    continue
+                }
+                store(edit m, moved(a, item.imm), s.size_of(ty), bb)
+                continue
+            }
+            if op == s.Copy {
+                move_bytes(edit m, a, bb, item.imm)
+                continue
+            }
+            if op == s.Call {
+                var given: List<u64> = list[]
+                for j in 0..item.count { given.add(v[s.meant(g, g.args[item.first + j])]) }
+                var callee_symbol = item.imm
+                if callee_symbol == s.none_() {
+                    callee_symbol = s.none_()
+                    for q in 0..m.addr.length { if m.addr[q] == a && q < function.length && function[q] != 0 { callee_symbol = q } }
+                    if callee_symbol == s.none_() {
+                        fail(edit m, "a call through an unknown pointer")
+                        break
+                    }
+                }
+                // The report of an `assert` that does not hold: the program stops after it, whatever it writes.
+                if reports(m, callee_symbol) {
+                    m.trapped = true
+                    break
+                }
+                m.upper = uppers(g, view high, item)
+                var back: List<u64> = list[]
+                if callee_symbol < function.length && function[callee_symbol] != 0 {
+                    back = call_graph(edit m, t, x, graphs, ready, function, function[callee_symbol] - 1, view given)
+                } else { back = outside(edit m, callee_symbol, view given) }
+                // Results, by field: they come right after the call.
+                while k < items.length && g.ins[items[k]].op == s.Result {
+                    let r = g.ins[items[k]]
+                    if r.a == id && r.imm < back.length {
+                        v[items[k]] = back[r.imm]
+                        if r.ty >= 11 { set_high(edit high, items[k], high_of(view m.upper, r.imm)) }
+                    }
+                    k += 1
+                }
+                continue
+            }
+            if op == s.Result { continue }
+            if op == s.Atomic || op == s.Keep || item.ty >= 11 {
+                fail(edit m, "atomics, kept values or a vector it does not know")
+                break
+            }
+            v[id] = calculate(edit m, g, item, a, bb, v[s.meant(g, item.c)]) & mask(w)
+        }
+        if next == s.none_() { break }
+        prev = b
+        b = next
+    }
+    m.depth -= 1
+    return take result
+}
+// ---------- vectors ----------
+// Numbers in lanes, as abreast_v2.kon, rows_v2.kon and SIMD code have them: calculated, moved about and read. What is not here ends
+// a run.
+
+pub struct Vector implements Copy {
+    low: u64
+    high: u64
+}
+// The upper halves of what a call or a return hands over, where the function has vectors.
+func uppers(g: view s.Graph, high: view List<u64>, item: s.Ins): List<u64> {
+    var out: List<u64> = list[]
+    if high.length > 0 { for j in 0..item.count { out.add(high_of(high, s.meant(g, g.args[item.first + j]))) } }
+    return take out
+}
+func set_high(high: edit List<u64>, id: u64, value: u64) {
+    while high.length <= id { high.add(0) }
+    high[id] = value
+}
+func high_of(high: view List<u64>, id: u64): u64 {
+    if id < high.length { return high[id] }
+    return 0
+}
+func lane(x: Vector, y: Vector, n: u64): u64 {
+    var half = x.low
+    if n & 7 >= 6 { half = y.high } else if n & 7 >= 4 { half = y.low } else if n & 7 >= 2 { half = x.high }
+    if n & 1 == 1 { return half >> 32 }
+    return half & mask(32)
+}
+@wraps
+func both_added(a: u64, b: u64): u64 { return (a + b) & mask(32) | (a >> 32) + (b >> 32) << 32 }
+@wraps
+func eight_apart(a: u64, b: u64): u64 {
+    var sum: u64 = 0
+    for k in 0..(8 as u64) {
+        let x = a >> (k * 8) & 255
+        let y = b >> (k * 8) & 255
+        if x > y { sum = sum + (x - y) } else { sum = sum + (y - x) }
+    }
+    return sum
+}
+// Four bytes of `x`, from the lowest of `half`, each beside the one of `y`: punpcklbw and punpckhbw.
+func woven(x: u64, y: u64, half: u64): u64 {
+    var out: u64 = 0
+    for k in 0..(4 as u64) {
+        let at = half + k * 8
+        out = out | (x >> at & 255) << k * 16 | (y >> at & 255) << k * 16 + 8
+    }
+    return out
+}
+// pmaddwd on two lanes of 32 bits: words with their signs multiplied, neighbours added.
+@wraps
+func two_products(x: u64, y: u64): u64 {
+    var out: u64 = 0
+    for k in 0..(2 as u64) {
+        var sum: u64 = 0
+        for j in 0..(2 as u64) {
+            let at = k * 32 + j * 16
+            let a = (x >> at & 65535 ^ 32768) - 32768
+            let c = (y >> at & 65535 ^ 32768) - 32768
+            sum += a * c
+        }
+        out = out | (sum & mask(32)) << k * 32
+    }
+    return out
+}
+// The scalar step `66 0F detail` does on each lane, and the lanes' type; 0 for others.
+func lane_step(detail: u64): s.Ins {
+    let codes: [u64; 13] = [252, 253, 248, 249, 250, 251, 213, 88, 92, 89, 94, 81, 0]
+    let ops: [u64; 13] = [s.Add, s.Add, s.Sub, s.Sub, s.Sub, s.Sub, s.Mul, s.Fadd, s.Fsub, s.Fmul, s.Fdiv, s.Fsqrt, 0]
+    let types: [u64; 13] = [2, 3, 2, 3, 4, 5, 3, 8, 8, 8, 8, 8, 0]
+    for k in 0..(12 as u64) { if codes[k] == detail { return s.ins(ops[k], types[k]) } }
+    return s.ins(0, 0)
+}
+// `op` on each lane of type `ty` in 64 bits. The root is taken of the second one, as the instruction does.
+func each_lane(op: u64, ty: u64, a: u64, b: u64): u64 {
+    let w = s.size_of(ty) * 8
+    if w == 64 && op == s.Fsqrt { return value_of(op, w, w, 0, b, 0) }
+    if w == 64 { return value_of(op, w, w, 0, a, b) }
+    var out: u64 = 0
+    for k in 0..64 / w { out = out | (value_of(op, w, w, 0, a >> (k * w) & mask(w), b >> (k * w) & mask(w)) & mask(w)) << (k * w) }
+    return out
+}
+// Ones in each float of `w` bits where cmpps says yes to (a, b).
+func compared(how: u64, w: u64, a: u64, b: u64): u64 {
+    // As conditions after ucomis: equal, b above a, b not below a, unordered.
+    let codes: [u64; 4] = [16, 7, 3, 10]
+    var out: u64 = 0
+    for k in 0..64 / w {
+        let x = a >> (k * w) & mask(w)
+        let y = b >> (k * w) & mask(w)
+        var yes: u64 = 0
+        if how & 3 == 1 || how & 3 == 2 { yes = value_of(s.Fcompare, 1, w, codes[how & 3], y, x) & 1 } else { yes = value_of(s.Fcompare, 1, w, codes[how & 3], x, y) & 1 }
+        if yes ^ how >> 2 == 1 { out = out | mask(w) << (k * w) }
+    }
+    return out
+}
+func by_each(by: u64, ty: u64): u64 {
+    if ty == 4 { return by | by << 32 }
+    return by
+}
+// All ones in each lane of 32 bits where the two numbers are equal, or the first is greater as one with a sign.
+func answered(greater: bool, a: u64, b: u64): u64 {
+    var out: u64 = 0
+    for k in 0..(2 as u64) {
+        let x = a >> (k * 32) & mask(32)
+        let y = b >> (k * 32) & mask(32)
+        if greater && (x ^ 2147483648) > (y ^ 2147483648) || !greater && x == y { out = out | mask(32) << (k * 32) }
+    }
+    return out
+}
+func two_floats(op: u64, a: u64, b: u64): u64 { return value_of(op, 32, 32, 0, a & mask(32), b & mask(32)) & mask(32) | (value_of(op, 32, 32, 0, a >> 32, b >> 32) & mask(32)) << 32 }
+@wraps
+// The highest bits: of four lanes, or with detail 1 of sixteen.
+func signs(detail: u64, x: Vector): u64 {
+    var out: u64 = 0
+    if detail == 1 {
+        for k in 0..(8 as u64) { out = out | (x.low >> (k * 8 + 7) & 1) << k | (x.high >> (k * 8 + 7) & 1) << (k + 8) }
+        return out
+    }
+    for k in 0..(2 as u64) { out = out | (x.low >> (k * 32 + 31) & 1) << k | (x.high >> (k * 32 + 31) & 1) << (k + 2) }
+    return out
+}
+// pcmpeqb, pminub, pmaxub on the eight bytes of a number.
+func each_byte(detail: u64, a: u64, b: u64): u64 {
+    var out: u64 = 0
+    for k in 0..(8 as u64) {
+        let x = a >> (k * 8) & 255
+        let y = b >> (k * 8) & 255
+        var one: u64 = 0
+        if detail == 116 { if x == y { one = 255 } }
+        else if (x < y) == (detail == 218) { one = x }
+        else { one = y }
+        out = out | one << (k * 8)
+    }
+    return out
+}
+/// What a step on vectors gives, for who checks a pass by trying all values; none for one the interpreter does not know.
+pub func vector_of(item: s.Ins, x: Vector, y: Vector, z: Vector): Option<Vector> { return in_lanes(item, x, y, z) }
+@wraps
+func in_lanes(item: s.Ins, x: Vector, y: Vector, z: Vector): Option<Vector> {
+    let kind = item.imm & 255
+    let detail = item.imm >> 8
+    if kind == 13 { return some(Vector { low: signs(detail, x), high: 0 }) }
+    if kind == 14 {
+        for k in 0..(32 as u64) { if x.low >> k & 1 == 1 { return some(Vector { low: k, high: 0 }) } }
+        return none
+    }
+    if kind == 15 && detail == 4 { return some(Vector { low: x.low & mask(32) | (y.low & mask(32)) << 32, high: x.low >> 32 | y.low >> 32 << 32 }) }
+    if kind == 15 && detail == 8 { return some(Vector { low: x.low, high: y.low }) }
+    if kind == 1 && (detail == 116 || detail == 218 || detail == 222) { return some(Vector { low: each_byte(detail, x.low, y.low), high: each_byte(detail, x.high, y.high) }) }
+    if kind == 7 { return some(Vector { low: x.low & y.low | z.low & (x.low ^ mask(64)), high: x.high & y.high | z.high & (x.high ^ mask(64)) }) }
+    if kind == 3 {
+        var w: u64 = 32
+        if detail & 256 != 0 { w = 64 }
+        return some(Vector { low: compared(detail & 255, w, x.low, y.low), high: compared(detail & 255, w, x.high, y.high) })
+    }
+    if (kind == 1 || kind == 2) && (detail == 93 || detail == 95) {
+        // The first when it is less (or greater), or else the second.
+        var w: u64 = 64
+        if kind == 2 { w = 32 }
+        var low = compared(1, w, x.low, y.low)
+        var high = compared(1, w, x.high, y.high)
+        if detail == 95 {
+            low = compared(1, w, y.low, x.low)
+            high = compared(1, w, y.high, x.high)
+        }
+        return some(Vector { low: x.low & low | y.low & (low ^ mask(64)), high: x.high & high | y.high & (high ^ mask(64)) })
+    }
+    // paddq, paddd, psadbw.
+    if kind == 1 && detail == 212 { return some(Vector { low: x.low + y.low, high: x.high + y.high }) }
+    if kind == 1 && detail == 254 { return some(Vector { low: both_added(x.low, y.low), high: both_added(x.high, y.high) }) }
+    if kind == 1 && (detail == 219 || detail == 235 || detail == 239) {
+        var op = s.And
+        if detail == 235 { op = s.Or } else if detail == 239 { op = s.Xor }
+        return some(Vector { low: value_of(op, 64, 64, 0, x.low, y.low), high: value_of(op, 64, 64, 0, x.high, y.high) })
+    }
+    if kind == 1 {
+        let to = lane_step(detail)
+        if to.op != 0 { return some(Vector { low: each_lane(to.op, to.ty, x.low, y.low), high: each_lane(to.op, to.ty, x.high, y.high) }) }
+    }
+    if kind == 1 && detail == 244 { return some(Vector { low: (x.low & mask(32)) * (y.low & mask(32)), high: (x.high & mask(32)) * (y.high & mask(32)) }) }
+    if kind == 1 && (detail == 118 || detail == 102) { return some(Vector { low: answered(detail == 102, x.low, y.low), high: answered(detail == 102, x.high, y.high) }) }
+    if kind == 5 && detail < 4 {
+        let up = (detail & 1) * 32
+        let there = mask(32) << up
+        let value = (y.low & mask(32)) << up
+        if detail < 2 { return some(Vector { low: x.low & (there ^ mask(64)) | value, high: x.high }) }
+        return some(Vector { low: x.low, high: x.high & (there ^ mask(64)) | value })
+    }
+    if kind == 8 {
+        var op = s.Shl
+        if detail & 7 == 2 { op = s.Lshr } else if detail & 7 == 4 { op = s.Ashr }
+        var ty: u64 = 4
+        if detail & 16 != 0 { ty = 5 }
+        return some(Vector { low: each_lane(op, ty, x.low, by_each(detail >> 8, ty)), high: each_lane(op, ty, x.high, by_each(detail >> 8, ty)) })
+    }
+    // psrld, psrad, pslld: by the number in the first 64 bits of the other. By too many, nothing is left, or the sign.
+    if kind == 1 && (detail == 210 || detail == 226 || detail == 242) {
+        if detail != 226 && y.low > 31 { return some(Vector { low: 0, high: 0 }) }
+        let op = if detail == 210 { s.Lshr } else if detail == 226 { s.Ashr } else { s.Shl }
+        let by = by_each(if y.low > 31 { 31 } else { y.low }, 4)
+        return some(Vector { low: each_lane(op, 4, x.low, by), high: each_lane(op, 4, x.high, by) })
+    }
+    // psrlq and psllq: the same with lanes of 64 bits.
+    if kind == 1 && (detail == 211 || detail == 243) {
+        if y.low > 63 { return some(Vector { low: 0, high: 0 }) }
+        if detail == 211 { return some(Vector { low: x.low >> y.low, high: x.high >> y.low }) }
+        return some(Vector { low: x.low << y.low, high: x.high << y.low })
+    }
+    if kind == 1 && detail == 246 { return some(Vector { low: eight_apart(x.low, y.low), high: eight_apart(x.high, y.high) }) }
+    if kind == 1 && detail == 96 { return some(Vector { low: woven(x.low, y.low, 0), high: woven(x.low, y.low, 32) }) }
+    if kind == 1 && detail == 104 { return some(Vector { low: woven(x.high, y.high, 0), high: woven(x.high, y.high, 32) }) }
+    if kind == 1 && detail == 245 { return some(Vector { low: two_products(x.low, y.low), high: two_products(x.high, y.high) }) }
+    if kind == 4 {
+        let low = lane(x, y, detail) | lane(x, y, detail >> 3) << 32
+        return some(Vector { low: low, high: lane(x, y, detail >> 6) | lane(x, y, detail >> 9) << 32 })
+    }
+    if kind == 6 {
+        if item.ty == 5 && detail < 3 { return some(Vector { low: lane(x, x, detail) | lane(x, x, detail + 1) << 32, high: 0 }) }
+        return some(Vector { low: lane(x, x, detail & 3), high: 0 })
+    }
+    return none
+}
+
+func calculate(m: edit Machine, g: view s.Graph, item: s.Ins, a: u64, b: u64, c: u64): u64 {
+    if item.op == s.Select {
+        if a & 1 == 1 { return b }
+        return c
+    }
+    let w = width(item.ty)
+    if stops(item.op, w, a, b) {
+        m.trapped = true
+        return 0
+    }
+    if item.op == s.Over {
+        if checks.wraps(item.imm, a, b, g.ins[s.meant(g, item.a)].ty) { return 1 }
+        return 0
+    }
+    let made = result_of(item.op, w, width(g.ins[s.meant(g, item.a)].ty), item.imm, a, b)
+    if made.isSome() { return made.unwrap() }
+    fail(edit m, "an operation it does not know")
+    return 0
+}
+// Whether a division stops the program.
+func stops(op: u64, w: u64, a: u64, b: u64): bool {
+    if !s.divides(op) { return false }
+    var lowest: u64 = 1
+    lowest = lowest << (w - 1)
+    let y = b & mask(w)
+    return y == 0 || (op == s.Sdiv || op == s.Srem) && a & mask(w) == lowest && y == mask(w)
+}
+/// What an operation gives in `w` bits for `a`, which has `wa`, and `b`: the written semantics in one place, for this
+/// interpreter and for ticks_exec_v2.kon. None for one it does not know; 0 for a division that stops the program.
+pub func result_of(op: u64, w: u64, wa: u64, imm: u64, a: u64, b: u64): Option<u64> {
+    if op < s.Offset || op > s.Swap || op == s.Select || op == s.Over { return none }
+    return some(value_of(op, w, wa, imm, a, b))
+}
+@wraps
+func value_of(op: u64, w: u64, wa: u64, imm: u64, a: u64, b: u64): u64 {
+    if op == s.Offset { return a + imm }
+    if op == s.Index { return a + b * imm }
+    if op == s.Add { return a + b }
+    if op == s.Sub { return a - b }
+    if op == s.Mul { return a * b }
+    if op == s.And { return a & b }
+    if op == s.Or { return a | b }
+    if op == s.Xor { return a ^ b }
+    if op == s.Shl || op == s.Lshr || op == s.Ashr {
+        // x86: the count masked to 5 bits, 6 for 64-bit values.
+        var n = b & 31
+        if w == 64 { n = b & 63 }
+        if op == s.Shl { return a << n }
+        if op == s.Lshr { return (a & mask(w)) >> n }
+        return ((signed_of(a & mask(w), w) >> (n as i64)) as u64)
+    }
+    if op == s.Mulh && imm == 1 { return s.high_product_signed(a, b) }
+    if op == s.Mulh { return s.high_product(a, b) }
+    if op == s.Udiv || op == s.Urem || op == s.Sdiv || op == s.Srem {
+        let x = a & mask(w)
+        let y = b & mask(w)
+        if stops(op, w, a, b) { return 0 }
+        if op == s.Udiv { return x / y }
+        if op == s.Urem { return x % y }
+        let sx = signed_of(x, w)
+        let sy = signed_of(y, w)
+        if op == s.Sdiv { return (sx / sy) as u64 }
+        return (sx % sy) as u64
+    }
+    if op == s.Compare {
+        let x = a & mask(wa)
+        let y = b & mask(wa)
+        let sx = signed_of(x, wa)
+        let sy = signed_of(y, wa)
+        let code = imm
+        var r = false
+        if code == 4 { r = x == y }
+        if code == 5 { r = x != y }
+        if code == 2 { r = x < y }
+        if code == 3 { r = x >= y }
+        if code == 6 { r = x <= y }
+        if code == 7 { r = x > y }
+        if code == 12 { r = sx < sy }
+        if code == 13 { r = sx >= sy }
+        if code == 14 { r = sx <= sy }
+        if code == 15 { r = sx > sy }
+        if r { return 1 }
+        return 0
+    }
+    if op == s.Fcompare {
+        if float_compare(imm, a, b, wa) { return 1 }
+        return 0
+    }
+    if op >= s.Fadd && op <= s.Fdiv || op == s.Fsqrt { return float_op(op, a, b, w) }
+    if op == s.Fneg {
+        if w == 32 { return a ^ 0x80000000 }
+        return a ^ 0x8000000000000000
+    }
+    if op == s.Fabs {
+        if w == 32 { return a & 0x7fffffff }
+        return a & 0x7fffffffffffffff
+    }
+    if op == s.Zext || op == s.Trunc || op == s.Bits { return a }
+    if op == s.Swap { return s.swapped(a, w / 8) }
+    if op == s.Sext { return signed_of(a & mask(wa), wa) as u64 }
+    if op == s.Fpext {
+        if is_nan32(a) { return (a >> 31) << 63 | 0x7ff0000000000000 | ((a & 0x007fffff) << 29) | 0x0008000000000000 }
+        return (f32.fromBits(a as u32) as f64).bits()
+    }
+    if op == s.Fptrunc {
+        if is_nan64(a) { return (a >> 63) << 31 | 0x7f800000 | ((a >> 29) & 0x007fffff) | 0x00400000 }
+        return (f64.fromBits(a) as f32).bits() as u64
+    }
+    // One rounding, straight to the width asked for.
+    if op == s.Sitofp {
+        let x = signed_of(a & mask(wa), wa)
+        if w == 32 { return (x as f32).bits() as u64 }
+        return (x as f64).bits()
+    }
+    if op == s.Uitofp {
+        let x = a & mask(wa)
+        if w == 32 { return (x as f32).bits() as u64 }
+        return (x as f64).bits()
+    }
+    if op == s.Fptosi { return to_int(a, wa, w, true) }
+    if op == s.Fptoui { return to_int(a, wa, w, false) }
+    return 0
+}
+func add_text(out: edit List<u8>, t: str) { out.addAll(t) }
+func add_string(out: edit List<u8>, t: view String) { for i in 0..t.byteLength { out.add(t.byte(i)) } }
+// Runs one function on scalar arguments, with no globals and no calls but memcpy, memmove and memset: what it gives
+// back, and how it ended. For re-running z3's counterexamples (tv_v2.kon) on the graphs before and after a pass.
+pub func run_function(g: view s.Graph, args: view List<u64>): Run {
+    var m = Machine { mem: list[], base: 65536, blocks: list[], sizes: list[], out: list[], steps: 0, limit: 50000000, bad: String(""), trapped: false, addr: list[], names: list[], depth: 0, upper: list[] }
+    var graphs: List<s.Graph> = list[]
+    graphs.add(copy_of(g))
+    let ready: List<bool> = list[true]
+    let function: List<u64> = list[]
+    // Pointer arguments point at memory of their own, zeroed: 4 KiB each.
+    var given = args.clone()
+    for i in 0..g.params.length {
+        if i < given.length && g.ins[g.params[i]].ty == 6 && s.solid(g.ins[g.params[i]]) > 0 { given[i] = alloc(edit m, 4096, 16) }
+    }
+    let state = fd.new_state()
+    let back = call_graph(edit m, "", view state, view graphs, view ready, view function, 0, view given)
+    var end = String("")
+    if m.trapped && m.bad.byteLength > 0 { end = "invalid: {m.bad}" }
+    else if m.bad.byteLength > 0 { end = "unsupported: {m.bad}" }
+    else if m.trapped { end = String("trap") }
+    else {
+        end = String("return")
+        for i in 0..back.length {
+            let piece = " {back[i]}"
+            end.append(piece.sliceBytes(0, piece.byteLength))
+        }
+    }
+    return Run { out: take m.out, end: take end }
+}
+func copy_of(g: view s.Graph): s.Graph {
+    var blocks: List<s.Block> = list[]
+    for b in 0..g.blocks.length {
+        let k = view g.blocks[b]
+        blocks.add(s.Block { items: k.items.clone(), before: k.before.clone(), yes: k.yes, no: k.no, reached: k.reached, place: k.place, parent: k.parent, depth: k.depth })
+    }
+    return s.Graph { ins: g.ins.clone(), args: g.args.clone(), blocks: take blocks, order: g.order.clone(), table: g.table.clone(), known: g.known, params: g.params.clone(), result: g.result.clone(), hidden: g.hidden, returns: g.returns.clone(), wides: g.wides.clone(), marks: g.marks.clone(), posts: g.posts.clone(), ghosts: g.ghosts.clone(), facts: g.facts.clone(), said: g.said.clone(), told: g.told.clone(), owns: g.owns.clone(), peeks: g.peeks.clone(), plain: g.plain }
+}
+func named_is(m: view Machine, k: u64, word: str): bool {
+    if k >= m.names.length { return false }
+    let n = view m.names[k]
+    if n.byteLength != word.byteLength { return false }
+    for i in 0..n.byteLength { if n.byte(i) != word.byte(i) { return false } }
+    return true
+}
+func reports(m: view Machine, k: u64): bool {
+    return k < m.names.length && fd.begins(m.names[k].sliceBytes(0, m.names[k].byteLength), 0, "kon.assert.")
+}
+// The runtime functions programs call, written as the runtime does them.
+@wraps
+func outside(m: edit Machine, k: u64, a: view List<u64>): List<u64> {
+    var back: List<u64> = list[]
+    let n = a.length
+    if k <= 2 && n == 3 {
+        // memcpy, memmove, memset
+        if k == 2 {
+            if a[2] != 0 && !ok_range(m, a[0], a[2]) {
+                m.trapped = true
+                let top = m.base + m.mem.length
+                m.bad = "memset outside memory: {a[0]} for {a[2]} bytes, memory {m.base} to {top}"
+            } else { for i in 0..a[2] { m.mem[a[0] - m.base + i] = (a[1] & 255) as u8 } }
+        } else { move_bytes(edit m, a[0], a[1], a[2]) }
+        back.add(a[0])
+        return take back
+    }
+    // fmod, fmodf, fmaf: the module's own symbols 6, 7 and 8 (fast_dev_v2.kon), which have no text.
+    if k == 6 && n == 2 {
+        let x = f64.fromBits(a[0])
+        let y = f64.fromBits(a[1])
+        back.add((x % y).bits())
+        return take back
+    }
+    if k == 7 && n == 2 {
+        let x = f32.fromBits(a[0] as u32)
+        let y = f32.fromBits(a[1] as u32)
+        back.add((x % y).bits() as u64)
+        return take back
+    }
+    if k == 8 && n == 3 {
+        // Exact product in double, then one rounding to float for the sum: as fmaf, but for a sum that rounds twice.
+        let x = f32.fromBits(a[0] as u32) as f64
+        let y = f32.fromBits(a[1] as u32) as f64
+        let z = f32.fromBits(a[2] as u32) as f64
+        back.add(((x * y + z) as f32).bits() as u64)
+        return take back
+    }
+    if named_is(m, k, "kon_v2_alloc") && n == 1 {
+        back.add(alloc(edit m, a[0], 16))
+        return take back
+    }
+    if named_is(m, k, "kon_v2_realloc") && n == 2 {
+        var old: u64 = 0
+        for i in 0..m.blocks.length { if m.blocks[i] == a[0] { old = m.sizes[i] } }
+        let at = alloc(edit m, a[1], 16)
+        var keep = old
+        if a[1] < keep { keep = a[1] }
+        if a[0] != 0 { move_bytes(edit m, at, a[0], keep) }
+        back.add(at)
+        return take back
+    }
+    if named_is(m, k, "kon_v2_free") { return take back }
+    if named_is(m, k, "kon_v2_print_text") && n == 2 {
+        for i in 0..a[1] {
+            let c = load(edit m, a[0] + i, 1) as u8
+            m.out.add(c)
+        }
+        add_text(edit m.out, "\n")
+        return take back
+    }
+    if named_is(m, k, "kon_v2_print_signed") && n == 1 {
+        let text_ = host.format_u64(a[0])
+        if (a[0] as i64) < 0 {
+            let magnitude = host.format_u64(0 - a[0])
+            add_text(edit m.out, "-")
+            add_string(edit m.out, view magnitude)
+        } else { add_string(edit m.out, view text_) }
+        add_text(edit m.out, "\n")
+        return take back
+    }
+    if named_is(m, k, "kon_v2_print_unsigned") && n == 1 {
+        let text_ = host.format_u64(a[0])
+        add_string(edit m.out, view text_)
+        add_text(edit m.out, "\n")
+        return take back
+    }
+    if named_is(m, k, "kon_v2_print_float") && n == 2 {
+        var shown = String("")
+        if a[1] & 0xffffffff == 32 { shown = decimal.shortestF32(f64.fromBits(a[0]) as f32) } else { shown = decimal.shortest(f64.fromBits(a[0])) }
+        add_string(edit m.out, view shown)
+        add_text(edit m.out, "\n")
+        return take back
+    }
+    if named_is(m, k, "kon_v2_print_bool") && n == 1 {
+        if a[0] & 0xffffffff != 0 { add_text(edit m.out, "true\n") } else { add_text(edit m.out, "false\n") }
+        return take back
+    }
+    if named_is(m, k, "kon_v2_float_text") && n == 3 {
+        let value = f64.fromBits(a[1])
+        let shown = if a[2] & 0xffffffff == 32 { decimal.shortestF32(value as f32) } else { decimal.shortest(value) }
+        for i in 0..shown.byteLength { store(edit m, a[0] + i, 1, shown.byte(i) as u64) }
+        back.add(shown.byteLength)
+        return take back
+    }
+    if named_is(m, k, "kon_v2_text_count") && n == 3 && a[2] & 0xffffffff == 0 {
+        var count: u64 = 0
+        for i in 0..a[1] { if load(edit m, a[0] + i, 1) & 0xc0 != 0x80 { count += 1 } }
+        back.add(count)
+        return take back
+    }
+    if named_is(m, k, "kon_v2_text_equal") && n == 4 {
+        var same: u64 = 1
+        if a[1] != a[3] { same = 0 } else { for i in 0..a[1] { if load(edit m, a[0] + i, 1) != load(edit m, a[2] + i, 1) { same = 0 } } }
+        back.add(same)
+        return take back
+    }
+    if named_is(m, k, "fflush") || named_is(m, k, "_flushall") {
+        back.add(0)
+        return take back
+    }
+    // What a program does so that a full stack is reported (`@kon.stack.guard`); there is no such stack here.
+    if named_is(m, k, "SetThreadStackGuarantee") || named_is(m, k, "AddVectoredExceptionHandler") {
+        back.add(1)
+        return take back
+    }
+    if named_is(m, k, "putchar") && n == 1 {
+        m.out.add((a[0] & 255) as u8)
+        back.add(a[0] & 255)
+        return take back
+    }
+    if named_is(m, k, "llabs") && n == 1 {
+        if (a[0] as i64) < 0 { back.add(0 - a[0]) } else { back.add(a[0]) }
+        return take back
+    }
+    var named = String("an unknown function")
+    if k < m.names.length { named = m.names[k].clone() }
+    m.bad = "a call of {named}"
+    return take back
+}

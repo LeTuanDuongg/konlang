@@ -1,0 +1,180 @@
+import "../ir/model_v2.kon" as ir
+import "async_lower_v2.kon" as async_lower
+import "async_frame_verify_v2.kon" as frame
+
+// Turns a lowered frame shape into a suspension-verifier plan (docs/v3/language/ASYNC_MODEL.md). The shape's states and
+// the ways between them become the verifier's: a state is a fork over the ways out of it, and each way is a state of its
+// own that declares, drops and hands on. A place that waits is a fork first, between a child that is not ready, which
+// suspends again, and one that is. The head of a loop can suspend too, when the frame has had its share of a poll.
+
+func fail(problem:frame.Problem):frame.Failure {
+    return frame.Failure{problem:problem,state:0,item:0}
+}
+
+// The unique enum type named `name`, or 0.
+pub func enum_named(module:view ir.Module, name:view List<u8>):u64 {
+    var found:u64=0
+    for i in 0..module.types.length {
+        let ty=module.types[i]
+        if (ty.kind!=ir.TypeKind.Enum && ty.kind!=ir.TypeKind.Struct) || ty.symbol==0 || ty.symbol>module.symbols.length { continue }
+        let symbol=module.symbols[ty.symbol-1]
+        if symbol.name==0 || symbol.name>module.names.length { continue }
+        let range=module.names[symbol.name-1]
+        if range.count!=name.length { continue }
+        var same=true
+        for j in 0..range.count { if module.bytes[range.start+j]!=name[j] { same=false } }
+        if !same { continue }
+        if found!=0 { return 0 }
+        found=i+1
+    }
+    return found
+}
+
+// The type of field `field` of variant `variant` of enum `owner`, or 0.
+pub func field_type(module:view ir.Module, owner:u64, variant:u64, field:u64):u64 {
+    let variants=module.types[owner-1].variants
+    if variant>=variants.count { return 0 }
+    let fields=module.variants[variants.start+variant].fields
+    if field>=fields.count { return 0 }
+    return module.fields[fields.start+field].ty
+}
+
+func range(plan:edit frame.Plan, slots:view List<u64>):ir.Range {
+    let start=plan.slots.length
+    for i in 0..slots.length { plan.slots.add(slots[i]) }
+    return span(start,slots.length)
+}
+
+// The verifier requires an empty range to start at zero.
+func span(start:u64, count:u64):ir.Range {
+    if count==0 { return ir.empty_range() }
+    return ir.Range{start:start,count:count}
+}
+
+// Non-trivial slots of `live`, last initialized first.
+func cancellation(module:view ir.Module, plan:edit frame.Plan, live:view List<u64>):ir.Range {
+    var order:List<u64> =list[]
+    var i=live.length
+    while i!=0 {
+        i-=1
+        let ty=plan.types[live[i]-1]
+        if module.types[ty-1].drop!=ir.DropState.Trivial { order.add(live[i]) }
+    }
+    return range(edit plan,view order)
+}
+
+func operation(plan:edit frame.Plan, kind:frame.OperationKind, slot:u64) {
+    plan.operations.add(frame.Operation{kind:kind,slot:slot})
+}
+
+func contains(items:view List<u64>, value:u64):bool {
+    for i in 0..items.length { if items[i]==value { return true } }
+    return false
+}
+
+// What a state keeps: its slots, then its child's.
+func kept(shape: view async_lower.Frame, state: u64): List<u64> {
+    var slots: List<u64> = list[]
+    for i in 0..shape.live[state].length { slots.add(shape.live[state][i]) }
+    if shape.child[state] != 0 { slots.add(shape.child[state]) }
+    return take slots
+}
+
+pub func plan(module: view ir.Module, shape: view async_lower.Frame): Result<frame.Plan, frame.Failure> {
+    let owner = enum_named(module, view shape.name)
+    let count = shape.live.length
+    if owner == 0 || count == 0 || shape.variant.length != shape.field.length || shape.child.length != count || shape.born.length != count ||
+        shape.next.length != count || shape.ends.length != count || shape.heads.length != count {
+        return err(fail(frame.Problem.Shape))
+    }
+    var result = frame.Plan { types: list[], slots: list[], operations: list[], states: list[], unpolledCancellation: ir.empty_range(), crossesThreads: false }
+    for i in 0..shape.variant.length {
+        let ty = field_type(module, owner, shape.variant[i], shape.field[i])
+        if ty == 0 { return err(fail(frame.Problem.Type)) }
+        result.types.add(ty)
+    }
+    // Every variant must carry exactly the slots this shape saves there.
+    let variants = module.types[owner - 1].variants
+    if variants.count != count { return err(fail(frame.Problem.Type)) }
+    for s in 0..count {
+        let slots = kept(shape, s)
+        if module.variants[variants.start + s].fields.count != slots.length { return err(fail(frame.Problem.Type)) }
+        for j in 0..slots.length {
+            let slot = slots[j]
+            if slot == 0 || slot > result.types.length || field_type(module, owner, s, j) != result.types[slot - 1] {
+                return err(fail(frame.Problem.Type))
+            }
+        }
+        for j in 0..shape.next[s].length { if shape.next[s][j] >= count { return err(fail(frame.Problem.Shape)) } }
+        if shape.next[s].length == 0 && !shape.ends[s] { return err(fail(frame.Problem.Shape)) }
+    }
+    // The frame starts with its parameters, in order.
+    if shape.live[0].length != shape.parameters || shape.child[0] != 0 || shape.heads[0] { return err(fail(frame.Problem.Shape)) }
+    for i in 0..shape.parameters { if shape.live[0][i] != i + 1 { return err(fail(frame.Problem.Shape)) } }
+    result.unpolledCancellation = cancellation(module, edit result, view shape.live[0])
+
+    // `first[s]` is where the states of s begin. For each: a fork that waits and its suspension, or a head's; then for each
+    // way out but the last a fork, and the way itself.
+    var first: List<u64> = list[]
+    var at: u64 = 1
+    for s in 0..count {
+        first.add(at)
+        var ways = shape.next[s].length
+        if shape.ends[s] { ways += 1 }
+        at += ways * 2 - 1
+        if shape.child[s] != 0 || shape.heads[s] { at += 2 }
+    }
+    let empty = ir.empty_range()
+    for s in 0..count {
+        let slots = kept(shape, s)
+        let inputs = range(edit result, view slots)
+        var here = first[s]
+        if shape.child[s] != 0 || shape.heads[s] {
+            // Back to itself with a new child, or with nothing changed.
+            result.states.add(frame.State { inputs: inputs, operations: empty, saved: empty, cancellation: empty, exit: frame.Exit.Branch, next: here + 1, alternate: here + 2 })
+            let begun = result.operations.length
+            if shape.child[s] != 0 {
+                operation(edit result, frame.OperationKind.Move, shape.child[s])
+                operation(edit result, frame.OperationKind.Initialize, shape.child[s])
+            }
+            let cleanup = cancellation(module, edit result, view slots)
+            result.states.add(frame.State { inputs: inputs, operations: span(begun, result.operations.length - begun), saved: inputs, cancellation: cleanup, exit: frame.Exit.Suspend, next: here, alternate: 0 })
+            here += 2
+        }
+        var ways = shape.next[s].length
+        if shape.ends[s] { ways += 1 }
+        for k in 0..ways {
+            if k + 1 < ways {
+                result.states.add(frame.State { inputs: inputs, operations: empty, saved: empty, cancellation: empty, exit: frame.Exit.Branch, next: here + 1, alternate: here + 2 })
+                here += 1
+            }
+            let begun = result.operations.length
+            if shape.child[s] != 0 { operation(edit result, frame.OperationKind.Move, shape.child[s]) }
+            if k == shape.next[s].length {
+                for i in 0..shape.live[s].length { operation(edit result, frame.OperationKind.Drop, shape.live[s][i]) }
+                result.states.add(frame.State { inputs: inputs, operations: span(begun, result.operations.length - begun), saved: empty, cancellation: empty, exit: frame.Exit.Complete, next: 0, alternate: 0 })
+                here += 1
+                continue
+            }
+            let target = shape.next[s][k]
+            let wanted = view shape.live[target]
+            for i in 0..shape.live[s].length { if !contains(wanted, shape.live[s][i]) { operation(edit result, frame.OperationKind.Drop, shape.live[s][i]) } }
+            for i in 0..shape.born[s].length { if contains(wanted, shape.born[s][i]) { operation(edit result, frame.OperationKind.Initialize, shape.born[s][i]) } }
+            if shape.child[target] != 0 { operation(edit result, frame.OperationKind.Initialize, shape.child[target]) }
+            result.states.add(frame.State { inputs: inputs, operations: span(begun, result.operations.length - begun), saved: empty, cancellation: empty, exit: frame.Exit.Jump, next: first[target], alternate: 0 })
+            here += 1
+        }
+    }
+    return ok(take result)
+}
+
+// Builds and verifies the plan of every lowered frame. Returns the first failing frame index.
+pub func check(module:view ir.Module, shapes:view List<async_lower.Frame>):Result<unit,u64> {
+    for i in 0..shapes.length {
+        let built=plan(module,view shapes[i])
+        if built.isErr() { return err(i) }
+        let candidate=(take built).unwrap()
+        if frame.verify(module,view candidate).isErr() { return err(i) }
+    }
+    return ok(())
+}

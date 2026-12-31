@@ -1,0 +1,920 @@
+// A KonEngine game driven by `kon mcp` instead of a player: KonLive GAME_FOLDER --session DIR --dll GAME.dll.
+// The host polls DIR for cmd-N.json and answers in res-N.json (the protocol of std/play_host.kon): step (fixed ticks
+// of 1/60 s with scripted keys, buttons and mouse), screenshot (the game's next present writes
+// target/konengine/shot.ppm, turned into a PNG here), inspect (rows the game published, @tweak values, draws,
+// mesh pages, frame times), tweak, reload (swap in a game.dll that kon mcp rebuilt) and stop. The game does not move
+// between commands. Input goes through the live channel (live_channel.kon), so app.kon never touches the real mouse.
+import "../lib/hot_reload.kon" as hot
+import "senses/pace.kon" as pace
+import "../lib/image.kon" as im
+import "../lib/json.kon" as json
+import "live_hands.kon" as hands
+import "live_window.kon" as window
+import "../lib/sys.kon" as sys
+import "../lib/tweak.kon" as tweak
+
+extern "C" func kon_live_script(on: i32)
+extern "C" func kon_live_script_clear()
+extern "C" func kon_live_script_key(code: i32, down: i32)
+extern "C" func kon_live_script_button(which: i32, down: i32)
+extern "C" func kon_live_script_mouse(x: f64, y: f64)
+extern "C" func kon_live_row_count(): u64
+extern "C" func kon_live_row_at(at: u64): Row
+extern "C" func kon_live_number(which: i32): f64
+extern "C" func kon_live_set_number(which: i32, value: f64)
+extern "C" func kon_live_set_status(status: i32, text: ViewSlice<u8>)
+extern "C" func QueryPerformanceCounter(count: *i64): i32
+extern "C" func QueryPerformanceFrequency(frequency: *i64): i32
+extern "C" func GetCurrentProcessId(): u32
+extern "C" func CreateFileA(name: *u8, access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64): u64
+extern "C" func _flushall(): i32
+extern "C" func SetEnvironmentVariableA(name: *u8, value: *u8): i32
+
+const TICK: f64 = 0.016666666666666666
+
+/// app.kon's Row: one inspector row.
+pub struct Row implements Copy {
+    pub entityId: u32
+    pub generation: u32
+    pub kind: u32
+    pub hp: i32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub tag: u32
+}
+
+/// One input held for `repeat` ticks.
+struct Frame {
+    repeat: u64
+    buttons: u64
+    moveX: f64
+    moveY: f64
+    lookDx: f64
+    lookDy: f64
+    mouse: u64
+    keys: List<u64>
+    /// Where the player's figure is to walk, in metres (x, z), or nothing.
+    goal: List<f64>
+}
+
+struct Session {
+    folder: List<u8>
+    dll: List<u8>
+    tick: u64
+    command: u64
+    shots: u64
+    reloads: u64
+    times: List<f64>
+    allocsAtReport: u64
+    ticksAtReport: u64
+    /// The game has a window of its own and tells its state itself.
+    own: bool
+    hands: hands.Hands
+    frequency: f64
+}
+
+func bytes(text: view str): List<u8> {
+    var out: List<u8> = list[]
+    for i in 0..text.byteLength { out.add(text.byte(i)) }
+    return out
+}
+
+func add(out: edit List<u8>, text: view str) {
+    for i in 0..text.byteLength { out.add(text.byte(i)) }
+}
+
+func addBytes(out: edit List<u8>, more: view List<u8>) {
+    for i in 0..more.length { out.add(more[i]) }
+}
+
+func addUint(out: edit List<u8>, value: u64) {
+    if value == 0 {
+        out.add(48)
+        return
+    }
+    var digits: List<u8> = list[]
+    var v = value
+    while v > 0 {
+        let d: u64 = v % 10 + 48
+        digits.add(d as u8)
+        v = v / 10
+    }
+    var i = digits.length
+    while i > 0 {
+        i -= 1
+        out.add(digits[i])
+    }
+}
+
+@wraps
+func addInt(out: edit List<u8>, value: i64) {
+    if value < 0 {
+        out.add(45)
+        addUint(edit out, (0 - value) as u64)
+    } else {
+        addUint(edit out, value as u64)
+    }
+}
+
+func addNumber(out: edit List<u8>, value: f64) {
+    if value != value || value > 1e300 || value < -1e300 {
+        out.add(48)
+        return
+    }
+    sys.addFloat(edit out, value)
+}
+
+func addQuoted(out: edit List<u8>, text: view List<u8>) {
+    out.add(34)
+    for i in 0..text.length {
+        let b = text[i]
+        if b == 34 || b == 92 {
+            out.add(92)
+            out.add(b)
+        } else if b == 10 {
+            add(edit out, "\\n")
+        } else if b == 13 {
+            add(edit out, "\\r")
+        } else if b < 32 {
+            out.add(32)
+        } else {
+            out.add(b)
+        }
+    }
+    out.add(34)
+}
+
+func addKey(out: edit List<u8>, key: view str) {
+    out.add(34)
+    add(edit out, key)
+    add(edit out, "\":")
+}
+
+func text(data: view List<u8>): String {
+    var copy: List<u8> = list[]
+    for i in 0..data.length { copy.add(data[i]) }
+    let made = String.fromBytes(take copy)
+    if made.isNone() { return String("") }
+    return (take made).unwrap()
+}
+
+func same(word: view List<u8>, wanted: view str): bool {
+    if word.length != wanted.byteLength { return false }
+    for i in 0..word.length { if word[i] != wanted.byte(i) { return false } }
+    return true
+}
+
+func joined(folder: view List<u8>, name: view str): List<u8> {
+    var out: List<u8> = list[]
+    addBytes(edit out, folder)
+    if out.length > 0 && out[out.length - 1] != 47 && out[out.length - 1] != 92 { out.add(47) }
+    add(edit out, name)
+    return out
+}
+
+func numbered(folder: view List<u8>, stem: view str, n: u64, tail: view str): List<u8> {
+    var out = joined(folder, stem)
+    addUint(edit out, n)
+    add(edit out, tail)
+    return out
+}
+
+func now(s: view Session): f64 {
+    var count: List<i64> = list[0]
+    unsafe { let got = QueryPerformanceCounter(count.data()) }
+    return (count[0] as f64) * 1000.0 / s.frequency
+}
+
+func number(which: i32): f64 {
+    unsafe { return kon_live_number(which) }
+}
+
+/// Frames from a step command's "inputs": repeat, buttons, jump/fire/alt/use/run/menu, moveX, moveY, lookDx, lookDy,
+/// mouseBtn, keys (Windows key codes held, for anything the mapping below does not name), and walkTo [x, z] for a game whose
+/// figure goes by game3d.kon's walk().
+func parseInputs(doc: view json.Document, list_: u64): List<Frame> {
+    var frames: List<Frame> = list[]
+    if !doc.isArray(list_) { return frames }
+    let n = doc.count(list_)
+    for i in 0..n {
+        let item = doc.item(list_, i)
+        var repeat = doc.intOr(doc.get(item, "repeat"), 1) as u64
+        if repeat == 0 { repeat = 1 }
+        var buttons = doc.intOr(doc.get(item, "buttons"), 0) as u64
+        let names: List<str> = list["jump", "fire", "alt", "use", "run", "menu"]
+        for k in 0..names.length {
+            if doc.boolOr(doc.get(item, names[k]), false) {
+                let bit: u64 = 1 << (k as u64)
+                buttons = buttons | bit
+            }
+        }
+        var keys: List<u64> = list[]
+        let listed = doc.get(item, "keys")
+        if doc.isArray(listed) {
+            let kn = doc.count(listed)
+            for k in 0..kn { keys.add(doc.intOr(doc.item(listed, k), 0) as u64) }
+        }
+        let place = doc.get(item, "walkTo")
+        var goal: List<f64> = list[]
+        if doc.count(place) == 2 { goal = list[doc.numberOr(doc.item(place, 0), 0.0), doc.numberOr(doc.item(place, 1), 0.0)] }
+        frames.add(Frame { repeat: repeat, buttons: buttons, moveX: doc.numberOr(doc.get(item, "moveX"), 0.0),
+            moveY: doc.numberOr(doc.get(item, "moveY"), 0.0), lookDx: doc.numberOr(doc.get(item, "lookDx"), 0.0),
+            lookDy: doc.numberOr(doc.get(item, "lookDy"), 0.0), mouse: doc.intOr(doc.get(item, "mouseBtn"), 0) as u64, keys: take keys, goal: take goal })
+    }
+    return frames
+}
+
+func key(code: i32, down: bool) {
+    var d: i32 = 0
+    if down { d = 1 }
+    unsafe { kon_live_script_key(code, d) }
+}
+
+/// Puts a frame on the live channel: W A S D from move, Space jump, left button fire, right button alt, E use,
+/// Shift run, Tab menu, its listed keys, and look as mouse movement (1.0 = 100 points a tick).
+func script(f: view Frame) {
+    unsafe { kon_live_script_clear() }
+    if f.moveY > 0.3 { key(87, true) }
+    if f.moveY < -0.3 { key(83, true) }
+    if f.moveX > 0.3 { key(68, true) }
+    if f.moveX < -0.3 { key(65, true) }
+    if (f.buttons & 1) != 0 { key(32, true) }
+    if (f.buttons & 8) != 0 { key(69, true) }
+    if (f.buttons & 16) != 0 { key(16, true) }
+    if (f.buttons & 32) != 0 { key(9, true) }
+    for k in 0..f.keys.length { key(f.keys[k] as i32, true) }
+    unsafe {
+        if (f.buttons & 2) != 0 || (f.mouse & 1) != 0 { kon_live_script_button(1, 1) }
+        if (f.buttons & 4) != 0 || (f.mouse & 2) != 0 { kon_live_script_button(2, 1) }
+        // Button 0, which no mouse has: the pointer is a place on the ground (game3d.kon's walk).
+        if f.goal.length == 2 {
+            kon_live_script_button(0, 1)
+            kon_live_script_mouse(f.goal[0], f.goal[1])
+        } else { kon_live_script_mouse(f.lookDx * 100.0, f.lookDy * 100.0) }
+    }
+}
+
+/// A frame of the current state with the current code and tweaks: a KonEngine game prepares its draws in step, so a
+/// step of dt 0 (time does not move) comes before the picture.
+func redraw() {
+    let idle = Frame { repeat: 1, buttons: 0, moveX: 0.0, moveY: 0.0, lookDx: 0.0, lookDy: 0.0, mouse: 0, keys: list[], goal: list[] }
+    script(view idle)
+    hot.step(0.0)
+    show()
+}
+
+/// Shows the last frame: a hidden window must be paced, or the GL driver's queue fills and stalls.
+func show() {
+    hot.render()
+    sys.sleepMillis(4)
+}
+
+/// What the senses write, in the session's folder (senses/nerve.kon, senses/pace.kon).
+func sensesOf(folder: view List<u8>): List<u8> { return joined(folder, "senses") }
+
+/// The game that is loaded after this lets kon_sense hear it.
+pub func listen(folder: view List<u8>) {
+    var place = sensesOf(folder)
+    let made = sys.makeDirectoryAt(view place)
+    var name = bytes("KON_SENSE")
+    name.add(0)
+    place.add(0)
+    unsafe { let set = SetEnvironmentVariableA(name.data(), place.data()) }
+}
+
+/// Adds the frames of one step command to those written down.
+func addTimes(s: view Session, lines: view String) {
+    let kept = sys.appendFileAt(joined(sensesOf(view s.folder), "time.txt"), bytes(lines.sliceBytes(0, lines.byteLength)))
+}
+
+func step(s: edit Session, frames: view List<Frame>, ticks: u64) {
+    var index: u64 = 0
+    var left: u64 = 0
+    if frames.length > 0 { left = frames[0].repeat }
+    let idle = Frame { repeat: 1, buttons: 0, moveX: 0.0, moveY: 0.0, lookDx: 0.0, lookDy: 0.0, mouse: 0, keys: list[], goal: list[] }
+    var lines = String("")
+    for n in 0..ticks {
+        let allocations = hot.allocations()
+        if index < frames.length { script(view frames[index]) } else { script(view idle) }
+        hands.before(edit s.hands, s.tick)
+        let begun = now(s)
+        hot.step(TICK)
+        let ms = now(s) - begun
+        s.times.add(ms)
+        let line = pace.written(pace.Frame { at: (s.tick as f64)*TICK, ms: ms, allocations: hot.allocations()-allocations, models: number(11) as u64, pages: number(9) as u64, swaps: s.reloads, building: 0, pictures: 0 })
+        lines.append(line)
+        hands.after(edit s.hands)
+        s.tick += 1
+        if index < frames.length {
+            left -= 1
+            if left == 0 {
+                index += 1
+                if index < frames.length { left = frames[index].repeat }
+            }
+        }
+    }
+    script(view idle)
+    addTimes(s, view lines)
+    show()
+}
+
+func sorted(times: view List<f64>): List<f64> {
+    var out: List<f64> = list[]
+    for i in 0..times.length { out.add(times[i]) }
+    var i: u64 = 1
+    while i < out.length {
+        let v = out[i]
+        var j = i
+        while j > 0 && out[j - 1] > v {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = v
+        i += 1
+    }
+    return out
+}
+
+func addNumbers(out: edit List<u8>) {
+    let names: List<str> = list["buildMs", "swapMs", "swaps", "builds", "slowestMs", "rehearsal", "audio", "shot", "draws",
+        "meshPages", "meshCorners", "models", "frames", "clock"]
+    add(edit out, "{{")
+    for i in 0..names.length {
+        if i > 0 { add(edit out, ",") }
+        addKey(edit out, names[i])
+        addNumber(edit out, number(i as i32))
+    }
+    add(edit out, "}}")
+}
+
+func addReport(out: edit List<u8>, s: edit Session) {
+    let t = sorted(view s.times)
+    var mean = 0.0
+    var p99 = 0.0
+    var worst = 0.0
+    if t.length > 0 {
+        var sum = 0.0
+        for i in 0..t.length { sum += t[i] }
+        mean = sum / (t.length as f64)
+        var at = (t.length * 99) / 100
+        if at >= t.length { at = t.length - 1 }
+        p99 = t[at]
+        worst = t[t.length - 1]
+    }
+    let allocs = hot.allocations()
+    let ticks = s.tick - s.ticksAtReport
+    let fresh = allocs - s.allocsAtReport
+    var perFrame = 0.0
+    if ticks > 0 { perFrame = (fresh as f64) / (ticks as f64) }
+    addKey(edit out, "tick")
+    addUint(edit out, s.tick)
+    add(edit out, ",")
+    addKey(edit out, "ticks")
+    addUint(edit out, ticks)
+    add(edit out, ",")
+    addKey(edit out, "meanMs")
+    addNumber(edit out, mean)
+    add(edit out, ",")
+    addKey(edit out, "p99Ms")
+    addNumber(edit out, p99)
+    add(edit out, ",")
+    addKey(edit out, "worstMs")
+    addNumber(edit out, worst)
+    add(edit out, ",")
+    addKey(edit out, "allocsPerFrame")
+    addNumber(edit out, perFrame)
+    add(edit out, ",")
+    addKey(edit out, "allocs")
+    addUint(edit out, fresh)
+    add(edit out, ",")
+    addKey(edit out, "liveBlocks")
+    addUint(edit out, hot.liveBlocks())
+    add(edit out, ",")
+    addKey(edit out, "stateHash")
+    add(edit out, "\"")
+    addUint(edit out, hot.stateChecksum())
+    add(edit out, "\"")
+    add(edit out, ",")
+    addKey(edit out, "checkpointChecksum")
+    addUint(edit out, hot.stateChecksum())
+    add(edit out, ",\"events\":[],")
+    addKey(edit out, "numbers")
+    addNumbers(edit out)
+    s.times.clear()
+    s.allocsAtReport = allocs
+    s.ticksAtReport = s.tick
+}
+
+@wraps
+func fold(hash: u64, byte: u8): u64 { return (hash ^ (byte as u64)) * 1099511628211 }
+
+/// A picture the game wrote: RGB from `at` on.
+struct Picture {
+    data: List<u8>
+    at: u64
+    wide: u64
+    high: u64
+}
+
+/// Draws the state as it is and gives that picture, from the PPM the game's present writes when asked (live channel
+/// number 7); or why there is none.
+func draw(): Result<Picture, String> {
+    let ppm = bytes("target/konengine/shot.ppm")
+    let gone = sys.removeFileAt(view ppm)
+    unsafe { kon_live_set_number(7, 1.0) }
+    redraw()
+    var data: List<u8> = list[]
+    if !sys.readFileAt(view ppm, edit data) { return err(String("the game wrote no picture (does it call app.present?)")) }
+    // "P6 W H 255\n" then RGB.
+    var fields: List<u64> = list[]
+    var at: u64 = 2
+    while fields.length < 3 && at < data.length {
+        while at < data.length && (data[at] == 32 || data[at] == 10 || data[at] == 13) { at += 1 }
+        var v: u64 = 0
+        while at < data.length && data[at] >= 48 && data[at] <= 57 {
+            v = v * 10 + ((data[at] - 48) as u64)
+            at += 1
+        }
+        fields.add(v)
+    }
+    at += 1
+    if fields.length < 3 || data.length < 2 || data[0] != 80 || data[1] != 54 { return err(String("the picture is not a PPM")) }
+    if at + fields[0] * fields[1] * 3 > data.length { return err(String("the picture is cut short")) }
+    return ok(Picture { data: take data, at: at, wide: fields[0], high: fields[1] })
+}
+
+/// How many of its points are not black, in hundredths.
+func litShare(p: view Picture): f64 {
+    var lit: u64 = 0
+    let points = p.wide * p.high
+    for i in 0..points {
+        let o = p.at + i * 3
+        if (p.data[o] as u64) + (p.data[o + 1] as u64) + (p.data[o + 2] as u64) > 24 { lit += 1 }
+    }
+    return if points > 0 { (lit as f64) * 100.0 / (points as f64) } else { 0.0 }
+}
+
+/// The game's picture as a PNG at `path`, and what it is like.
+func writeShot(out: edit List<u8>, s: edit Session, path: view List<u8>) {
+    let drawn = draw()
+    if drawn.isErr() {
+        let why = (take drawn).unwrapError()
+        add(edit out, "\"ok\":false,")
+        addKey(edit out, "error")
+        addQuoted(edit out, bytes(why.sliceBytes(0, why.byteLength)))
+        return
+    }
+    let picture = (take drawn).unwrap()
+    let data = view picture.data
+    let at = picture.at
+    let w = picture.wide
+    let h = picture.high
+    var image = im.imageNew(w as u32, h as u32)
+    var bins: List<u64> = list[0, 0, 0, 0, 0, 0, 0, 0]
+    var lit: u64 = 0
+    var sum: u64 = 0
+    var hash: u64 = 14695981039346656037
+    for p in 0..(w * h) {
+        let r = data[at + p * 3]
+        let g = data[at + p * 3 + 1]
+        let b = data[at + p * 3 + 2]
+        image.pixels[p * 4] = r
+        image.pixels[p * 4 + 1] = g
+        image.pixels[p * 4 + 2] = b
+        image.pixels[p * 4 + 3] = 255
+        let luma = ((r as u64) * 299 + (g as u64) * 587 + (b as u64) * 114) / 1000
+        bins[luma / 32] = bins[luma / 32] + 1
+        sum += luma
+        if (r as u64) + (g as u64) + (b as u64) > 24 { lit += 1 }
+        hash = fold(fold(fold(hash, r), g), b)
+    }
+    let encoded = im.pngEncode(view image)
+    if encoded.isErr() {
+        add(edit out, "\"ok\":false,\"error\":\"png encoding failed\"")
+        return
+    }
+    let png = (take encoded).unwrap()
+    if !sys.writeFileAt(path, view png) {
+        add(edit out, "\"ok\":false,\"error\":\"cannot write the png there; is there such a folder?\"")
+        return
+    }
+    add(edit out, "\"ok\":true,")
+    addKey(edit out, "path")
+    addQuoted(edit out, path)
+    add(edit out, ",")
+    addKey(edit out, "bytes")
+    addUint(edit out, png.length)
+    add(edit out, ",")
+    addKey(edit out, "width")
+    addUint(edit out, w)
+    add(edit out, ",")
+    addKey(edit out, "height")
+    addUint(edit out, h)
+    add(edit out, ",\"histogram\":[")
+    for i in 0..bins.length {
+        if i > 0 { add(edit out, ",") }
+        addUint(edit out, bins[i])
+    }
+    add(edit out, "],")
+    var mean = 0.0
+    var share = 0.0
+    if w * h > 0 {
+        mean = (sum as f64) / ((w * h) as f64)
+        share = (lit as f64) * 100.0 / ((w * h) as f64)
+    }
+    addKey(edit out, "meanLuma")
+    addNumber(edit out, mean)
+    add(edit out, ",")
+    addKey(edit out, "nonBlackPct")
+    addNumber(edit out, share)
+    add(edit out, ",")
+    addKey(edit out, "pixelHash")
+    addUint(edit out, hash)
+}
+
+func addTweaks(out: edit List<u8>) {
+    add(edit out, "[")
+    let n = tweak.count()
+    for i in 0..n {
+        if i > 0 { add(edit out, ",") }
+        let name = tweak.nameAt(i)
+        let nb = bytes(name.sliceBytes(0, name.byteLength))
+        add(edit out, "{{")
+        addKey(edit out, "name")
+        addQuoted(edit out, view nb)
+        if some(value) = tweak.valueAt(i) {
+            match value {
+                tweak.TweakValue.Number(low, high, first, current) => {
+                    add(edit out, ",\"kind\":\"number\",\"min\":")
+                    addNumber(edit out, low)
+                    add(edit out, ",\"max\":")
+                    addNumber(edit out, high)
+                    add(edit out, ",\"default\":")
+                    addNumber(edit out, first)
+                    add(edit out, ",\"value\":")
+                    addNumber(edit out, current)
+                }
+                tweak.TweakValue.Integer(low, high, first, current) => {
+                    add(edit out, ",\"kind\":\"integer\",\"min\":")
+                    addInt(edit out, low)
+                    add(edit out, ",\"max\":")
+                    addInt(edit out, high)
+                    add(edit out, ",\"default\":")
+                    addInt(edit out, first)
+                    add(edit out, ",\"value\":")
+                    addInt(edit out, current)
+                }
+                tweak.TweakValue.Unsigned(low, high, first, current) => {
+                    add(edit out, ",\"kind\":\"unsigned\",\"min\":")
+                    addUint(edit out, low)
+                    add(edit out, ",\"max\":")
+                    addUint(edit out, high)
+                    add(edit out, ",\"default\":")
+                    addUint(edit out, first)
+                    add(edit out, ",\"value\":")
+                    addUint(edit out, current)
+                }
+                tweak.TweakValue.Flag(first, current) => {
+                    add(edit out, ",\"kind\":\"flag\",\"default\":")
+                    if first { add(edit out, "true") } else { add(edit out, "false") }
+                    add(edit out, ",\"value\":")
+                    if current { add(edit out, "true") } else { add(edit out, "false") }
+                }
+            }
+        }
+        add(edit out, "}}")
+    }
+    add(edit out, "]")
+}
+
+/// Asks a game with a window of its own for its report (game3d.kon) and puts it into the answer as `game`.
+func addGame(out: edit List<u8>) {
+    var path = bytes("target/konengine/state-")
+    unsafe { addUint(edit path, GetCurrentProcessId() as u64) }
+    add(edit path, ".json")
+    unsafe { kon_live_set_number(7, 2.0) }
+    redraw()
+    unsafe { kon_live_set_number(7, 0.0) }
+    var data: List<u8> = list[]
+    if !sys.readFileAt(view path, edit data) || data.length == 0 { return }
+    let gone = sys.removeFileAt(view path)
+    addKey(edit out, "game")
+    addBytes(edit out, view data)
+    add(edit out, ",")
+}
+
+/// A file in the session's folder that Windows takes away when this process ends, also by a trap: so kon mcp need not wait
+/// for an answer that cannot come.
+func markAlive(folder: view List<u8>) {
+    var name = joined(folder, "alive")
+    name.add(0)
+    // To write, shared with nobody, made anew, gone when it is closed.
+    unsafe { let held = CreateFileA(name.data(), 1073741824, 0, 0, 2, 67108864, 0) }
+}
+
+/// What the game and this host printed goes into the log now, so an answer can hand it on.
+func printNow() { unsafe { let done = _flushall() } }
+
+func addInspect(out: edit List<u8>, s: view Session) {
+    addKey(edit out, "tick")
+    addUint(edit out, s.tick)
+    add(edit out, ",\"engine\":\"konengine\",\"entities\":[")
+    var rows: u64 = 0
+    unsafe { rows = kon_live_row_count() }
+    for i in 0..rows {
+        if i > 0 { add(edit out, ",") }
+        var row = Row { entityId: 0, generation: 0, kind: 0, hp: 0, x: 0.0, y: 0.0, z: 0.0, tag: 0 }
+        unsafe { row = kon_live_row_at(i) }
+        add(edit out, "{{\"id\":")
+        addUint(edit out, row.entityId as u64)
+        add(edit out, ",\"gen\":")
+        addUint(edit out, row.generation as u64)
+        add(edit out, ",\"kind\":")
+        addUint(edit out, row.kind as u64)
+        add(edit out, ",\"hp\":")
+        addInt(edit out, row.hp as i64)
+        add(edit out, ",\"x\":")
+        addNumber(edit out, row.x as f64)
+        add(edit out, ",\"y\":")
+        addNumber(edit out, row.y as f64)
+        add(edit out, ",\"z\":")
+        addNumber(edit out, row.z as f64)
+        add(edit out, ",\"tag\":")
+        addUint(edit out, row.tag as u64)
+        add(edit out, "}}")
+    }
+    add(edit out, "],")
+    if s.own { addGame(edit out) }
+    addKey(edit out, "tweaks")
+    addTweaks(edit out)
+    add(edit out, ",")
+    addKey(edit out, "numbers")
+    addNumbers(edit out)
+    add(edit out, ",")
+    addKey(edit out, "draws")
+    addNumber(edit out, number(8))
+    add(edit out, ",")
+    addKey(edit out, "meshPages")
+    addNumber(edit out, number(9))
+    add(edit out, ",")
+    addKey(edit out, "stateHash")
+    add(edit out, "\"")
+    addUint(edit out, hot.stateChecksum())
+    add(edit out, "\"")
+    add(edit out, ",")
+    addKey(edit out, "checkpointChecksum")
+    addUint(edit out, hot.stateChecksum())
+    add(edit out, ",")
+    addKey(edit out, "liveBlocks")
+    addUint(edit out, hot.liveBlocks())
+    add(edit out, ",")
+    addKey(edit out, "reloads")
+    addUint(edit out, s.reloads)
+}
+
+func tweakError(e: tweak.TweakError): str {
+    match e {
+        tweak.TweakError.Unknown => { return "unknown tweak (the game has not read it yet)" }
+        tweak.TweakError.WrongType => { return "wrong type for this tweak" }
+        tweak.TweakError.OutOfRange => { return "value outside the tweak's declared bounds" }
+    }
+}
+
+func setTweak(out: edit List<u8>, name: view String, value: f64) {
+    let wanted: view str = name.sliceBytes(0, name.byteLength)
+    var found: u64 = 0xffffffffffffffff
+    let n = tweak.count()
+    for i in 0..n {
+        let at = tweak.nameAt(i)
+        if at == name { found = i }
+    }
+    var result: Result<unit, tweak.TweakError> = err(tweak.TweakError.Unknown)
+    if found != 0xffffffffffffffff {
+        if some(kind) = tweak.valueAt(found) {
+            match kind {
+                tweak.TweakValue.Number(low, high, first, current) => { result = tweak.setNumber(wanted, value) }
+                tweak.TweakValue.Integer(low, high, first, current) => { result = tweak.setInteger(wanted, value as i64) }
+                tweak.TweakValue.Unsigned(low, high, first, current) => { result = tweak.setUnsigned(wanted, value as u64) }
+                tweak.TweakValue.Flag(first, current) => { result = tweak.setFlag(wanted, value != 0.0) }
+            }
+        }
+    }
+    let nb = bytes(wanted)
+    if result.isOk() {
+        add(edit out, "\"ok\":true,\"name\":")
+        addQuoted(edit out, view nb)
+        add(edit out, ",\"value\":")
+        addNumber(edit out, value)
+    } else {
+        let why = bytes(tweakError((take result).unwrapError()))
+        add(edit out, "\"ok\":false,\"name\":")
+        addQuoted(edit out, view nb)
+        add(edit out, ",\"error\":")
+        addQuoted(edit out, view why)
+    }
+}
+
+func say(status: i32, words: view str) {
+    let b = bytes(words)
+    unsafe { kon_live_set_status(status, b.slice(0, b.length)) }
+}
+
+func reload(out: edit List<u8>, s: edit Session) {
+    let before = hot.stateChecksum()
+    let tickBefore = s.tick
+    let begun = now(s)
+    var outcome = bytes("unchanged")
+    var reloaded = false
+    if some(result) = hot.reloadLive() {
+        if result.isOk() {
+            reloaded = true
+            s.reloads += 1
+            unsafe { kon_live_set_number(2, number(2) + 1.0) }
+            if (take result).unwrap() == hot.ReloadOutcome.Migrated {
+                outcome = bytes("migrated")
+                say(4, "")
+            } else {
+                outcome = bytes("inPlace")
+                say(3, "")
+            }
+        } else {
+            let why = (take result).unwrapError()
+            let said = "refused: {why}"
+            outcome = bytes(said.sliceBytes(0, said.byteLength))
+            say(5, said.sliceBytes(0, said.byteLength))
+        }
+    }
+    let took = now(s) - begun
+    unsafe { kon_live_set_number(1, took) }
+    let after = hot.stateChecksum()
+    // A frame with the new code, so the window shows it at once; it is looked at, for nothing black may flash up.
+    if reloaded {
+        let drawn = draw()
+        if drawn.isOk() {
+            let first = (take drawn).unwrap()
+            addKey(edit out, "firstPictureNonBlackPct")
+            addNumber(edit out, litShare(view first))
+            add(edit out, ",")
+        }
+    }
+    if reloaded { add(edit out, "\"reloaded\":true,") } else { add(edit out, "\"reloaded\":false,") }
+    addKey(edit out, "outcome")
+    addQuoted(edit out, view outcome)
+    add(edit out, ",")
+    addKey(edit out, "swapMs")
+    addNumber(edit out, took)
+    add(edit out, ",")
+    addKey(edit out, "tickBefore")
+    addUint(edit out, tickBefore)
+    add(edit out, ",")
+    addKey(edit out, "tickAfter")
+    addUint(edit out, s.tick)
+    add(edit out, ",")
+    addKey(edit out, "checksumBefore")
+    addUint(edit out, before)
+    add(edit out, ",")
+    addKey(edit out, "checksumAfter")
+    addUint(edit out, after)
+    add(edit out, ",")
+    if before == after && tickBefore == s.tick { add(edit out, "\"preservedState\":true") }
+    else { add(edit out, "\"preservedState\":false") }
+}
+
+/// One command; true for stop.
+func command(s: edit Session, request: view String, out: edit List<u8>): bool {
+    let doc = json.parse(request)
+    add(edit out, "{{")
+    if !doc.isValid() || !doc.isObject(doc.root()) {
+        add(edit out, "\"ok\":false,\"error\":\"the command is not a JSON object\"}}")
+        return false
+    }
+    let root = doc.root()
+    let op = doc.textOr(doc.get(root, "op"), "")
+    let ob = bytes(op.sliceBytes(0, op.byteLength))
+    addKey(edit out, "op")
+    addQuoted(edit out, view ob)
+    add(edit out, ",")
+    var stop = false
+    if same(view ob, "step") {
+        let frames = parseInputs(view doc, doc.get(root, "inputs"))
+        var ticks = doc.intOr(doc.get(root, "ticks"), 0) as u64
+        if ticks == 0 {
+            for i in 0..frames.length { ticks += frames[i].repeat }
+        }
+        step(edit s, view frames, ticks)
+        add(edit out, "\"ok\":true,")
+        addReport(edit out, edit s)
+        add(edit out, ",\"shots\":[]")
+    } else if same(view ob, "screenshot") {
+        var path = numbered(view s.folder, "shot-", s.shots, ".png")
+        let given = doc.textOr(doc.get(root, "path"), "")
+        if given.byteLength > 0 { path = bytes(given.sliceBytes(0, given.byteLength)) }
+        s.shots += 1
+        addKey(edit out, "tick")
+        addUint(edit out, s.tick)
+        add(edit out, ",")
+        writeShot(edit out, edit s, view path)
+    } else if same(view ob, "inspect") {
+        add(edit out, "\"ok\":true,")
+        addInspect(edit out, view s)
+    } else if same(view ob, "tweak") {
+        let name = doc.textOr(doc.get(root, "name"), "")
+        setTweak(edit out, view name, doc.numberOr(doc.get(root, "value"), 0.0))
+        hands.forget(edit s.hands)
+    } else if same(view ob, "reload") {
+        add(edit out, "\"ok\":true,")
+        reload(edit out, edit s)
+        hands.forget(edit s.hands)
+    } else if hands.knows(op) {
+        let said = hands.command(edit s.hands, edit s.tick, op, view doc)
+        // The answer is an object of its own; the brace is there already.
+        for i in 1..(said.byteLength - 1) { out.add(said.byte(i)) }
+    } else if same(view ob, "stop") {
+        add(edit out, "\"ok\":true,")
+        addKey(edit out, "tick")
+        addUint(edit out, s.tick)
+        stop = true
+    } else {
+        add(edit out, "\"ok\":false,\"error\":\"unknown op (step, screenshot, inspect, tweak, reload, see, play, try, back, stop)\"")
+    }
+    add(edit out, "}}")
+    return stop
+}
+
+func serveOnce(s: edit Session): bool {
+    while true {
+        let path = numbered(view s.folder, "cmd-", s.command, ".json")
+        if !sys.existsAt(view path) { return false }
+        var data: List<u8> = list[]
+        if !sys.readFileAt(view path, edit data) { return false }
+        let request = text(view data)
+        var out: List<u8> = list[]
+        let stop = command(edit s, view request, edit out)
+        let partial = numbered(view s.folder, "res-", s.command, ".tmp")
+        let done = numbered(view s.folder, "res-", s.command, ".json")
+        printNow()
+        let wrote = sys.writeFileAt(view partial, view out) && sys.renameAt(view partial, view done)
+        let gone = sys.removeFileAt(view path)
+        s.command += 1
+        if stop { return true }
+    }
+    return false
+}
+
+// How long a session that nobody sees waits for its next command, in milliseconds.
+const UNASKED: i64 = 3600000
+
+/// Serves the session folder until stop or the window closes; the game library is already running.
+pub func serve(folder: view List<u8>, dll: view List<u8>, shownIn: view window.Window, own: bool): i32 {
+    var frequency: List<i64> = list[1]
+    unsafe {
+        let got = QueryPerformanceFrequency(frequency.data())
+        kon_live_script(1)
+        kon_live_script_clear()
+    }
+    var s = Session { folder: list[], dll: list[], tick: 0, command: 0, shots: 0, reloads: 0, times: list[],
+        allocsAtReport: hot.allocations(), ticksAtReport: 0, frequency: frequency[0] as f64, own: own, hands: hands.hands() }
+    addBytes(edit s.folder, folder)
+    addBytes(edit s.dll, dll)
+    markAlive(folder)
+    // A first frame, so a screenshot before any step shows the game.
+    if own {
+        redraw()
+        // Without a card or its files the game leaves at once; what it said is in the log.
+        if shownIn.closed() {
+            printNow()
+            return 3
+        }
+    } else { show() }
+    var ready = bytes("{{\"pid\":")
+    unsafe { addUint(edit ready, GetCurrentProcessId() as u64) }
+    add(edit ready, ",\"mode\":\"konengine\",\"alive\":true,\"tick\":0,\"dll\":")
+    addQuoted(edit ready, dll)
+    add(edit ready, "}}")
+    let partial = joined(folder, "ready.tmp")
+    let done = joined(folder, "ready.json")
+    let wrote = sys.writeFileAt(view partial, view ready) && sys.renameAt(view partial, view done)
+    var idle: u64 = 0
+    var asked = sys.monotonicMillis()
+    var before = s.command
+    while true {
+        if serveOnce(edit s) { break }
+        // Nobody may be left to ask: the server that started it can have been stopped. A window that a person sees stays.
+        if s.command != before {
+            before = s.command
+            asked = sys.monotonicMillis()
+        } else if number(15) != -1.0 && sys.monotonicMillis() - asked > UNASKED {
+            print("kon play: nothing was asked for an hour, so the session ends")
+            printNow()
+            break
+        }
+        // A shown window goes on reading its messages while whoever plays thinks; no time passes in it.
+        idle += 1
+        if number(15) == -1.0 && idle % 60 == 0 { hot.step(0.0) }
+        if shownIn.closed() { break }
+        sys.sleepMillis(1)
+    }
+    unsafe { kon_live_script(0) }
+    return 0
+}

@@ -1,0 +1,248 @@
+// A work-stealing scheduler for many small jobs on all cores (queued specs 1 phase 4 and 3 phase 2).
+//
+// Jobs are u64 values: an index, a packed range, a handle into data the caller owns. Each worker has its own
+// Chase-Lev deque: it pushes and pops new jobs at the bottom, newest first, and idle workers steal the oldest job
+// from the top of someone else's. Roots and overflow go through one shared MPMC ring. Everything shared is atomics,
+// so the pool is shared by `view` and no job ever runs twice or is lost (see steal_test.kon).
+//
+// The threads are `parallelFor`'s (spec 26.35): on Windows the process's own pool, kept between calls. A program
+// writes one line to start the workers, because a thread can only be started from code that is not generic:
+//
+//     func work(w: edit steal.Worker<Fib>, pool: view steal.Pool<Input>) { steal.work(edit w, view pool) }
+//     ...
+//     var workers = steal.workers(take states)          // one per state: List<Fib>
+//     let pool = steal.pool(workers.length, 4096, take input)
+//     pool.add(rootJob)
+//     parallelFor(edit workers, workers.length, work, view pool)
+//     let states = steal.states(take workers)
+//
+// Each worker's state `W` is edited only by the thread that runs it; the input `S` is read by all of them. The
+// checker proves both are `Send` and that nothing else is shared, exactly as for any parallelFor.
+//
+// A worker never waits for another one to start: if the system gives fewer threads, the ones that run do all the
+// work. An idle worker spins (there is no blocking call a worker may make), so keep a pool for a batch of work, not
+// for waiting on input.
+//
+// Cancellation is cooperative: `cancel` stops new jobs from running; jobs already queued are drained without
+// running and counted by `dropped`, and a running job may look at `cancelled` and return early.
+import "ring.kon" as ring
+import "sync.kon" as sync
+import "cancel.kon" as cancel
+
+// Chase-Lev deque of u64 with a fixed capacity. One owner pushes and pops at the bottom; any thread steals at the
+// top. Slots are atomics and every index is taken modulo the capacity, so even a misuse cannot reach outside it.
+pub opaque struct StealDeque {
+    slots: List<sync.AtomicU64>
+    top: sync.AtomicU64
+    bottom: sync.AtomicU64
+
+    // Owner only. False when full.
+    @noalloc
+    pub func push(view self, job: u64): bool {
+        let size = self.slots.length
+        let b = self.bottom.load(MemoryOrder.Relaxed)
+        let t = self.top.load(MemoryOrder.Acquire)
+        if b - t >= size { return false }
+        self.slots[b % size].store(job, MemoryOrder.Relaxed)
+        self.bottom.store(b + 1, MemoryOrder.Release)
+        return true
+    }
+
+    // Owner only: the newest job.
+    @noalloc
+    pub func pop(view self): Option<u64> {
+        let size = self.slots.length
+        let b = self.bottom.load(MemoryOrder.Relaxed)
+        if b == self.top.load(MemoryOrder.Acquire) { return none }
+        let below = b - 1
+        // The store of `bottom` and the load of `top` must not pass each other: both sequentially consistent.
+        self.bottom.store(below, MemoryOrder.SeqCst)
+        let t = self.top.load(MemoryOrder.SeqCst)
+        if t > below {
+            // A thief took the last one first.
+            self.bottom.store(b, MemoryOrder.SeqCst)
+            return none
+        }
+        let job = self.slots[below % size].load(MemoryOrder.Relaxed)
+        if t < below { return some(job) }
+        // The last job: the owner and the thieves race for it on `top`.
+        let won = self.top.compareExchange(t, t + 1, MemoryOrder.SeqCst) == t
+        self.bottom.store(b, MemoryOrder.SeqCst)
+        if won { return some(job) }
+        return none
+    }
+
+    // Any thread: the oldest job, or none when empty or when another thread won it.
+    @noalloc
+    pub func steal(view self): Option<u64> {
+        let size = self.slots.length
+        let t = self.top.load(MemoryOrder.SeqCst)
+        let b = self.bottom.load(MemoryOrder.SeqCst)
+        if t >= b { return none }
+        let job = self.slots[t % size].load(MemoryOrder.Relaxed)
+        if self.top.compareExchange(t, t + 1, MemoryOrder.SeqCst) == t { return some(job) }
+        return none
+    }
+
+    // As last seen; other threads may change it at once.
+    pub func length(view self): u64 {
+        let b = self.bottom.load(MemoryOrder.SeqCst)
+        let t = self.top.load(MemoryOrder.SeqCst)
+        if b <= t { return 0 }
+        return b - t
+    }
+
+    pub func capacity(view self): u64 { return self.slots.length }
+}
+
+pub func stealDeque(capacity: u64): StealDeque {
+    let size: u64 = if capacity == 0 { 1 } else { capacity }
+    var slots: List<sync.AtomicU64> = list[]
+    slots.reserve(size)
+    for i in 0..size { slots.add(sync.atomicU64(0)) }
+    return StealDeque { slots: take slots, top: sync.atomicU64(0), bottom: sync.atomicU64(0) }
+}
+
+// Which worker is running a job. Only this module makes one, and each job gets the one of the thread running it,
+// so `spawn` always pushes onto the deque its owner thread is using.
+pub opaque struct Here implements Copy {
+    index: u64
+
+    pub func worker(view self): u64 { return self.index }
+}
+
+// What a worker's state does with a job. `pool.spawn(here, job)` queues more work; `pool.input` is the shared input.
+pub interface Work<S> {
+    func run(edit self, job: u64, here: Here, pool: view Pool<S>)
+}
+
+// The shared side: deques, the injector ring, counters, the cancel flag and the read-only input.
+pub opaque struct Pool<S> {
+    deques: List<StealDeque>
+    injector: ring.MpmcRing
+    // Jobs queued or running. Workers stop when it reaches zero.
+    pending: sync.AtomicI64
+    ran: sync.AtomicU64
+    stolen: sync.AtomicU64
+    dropped: sync.AtomicU64
+    stop: cancel.CancelToken
+    input: S
+
+    // Queue a job from outside the workers (the injector); false when it is full.
+    pub func add(view self, job: u64): bool {
+        self.pending.fetchAdd(1, MemoryOrder.SeqCst)
+        if self.injector.push(job) { return true }
+        self.pending.fetchAdd(-1, MemoryOrder.SeqCst)
+        return false
+    }
+
+    // Queue a job from inside `run`, onto the running worker's own deque, or the injector when that is full. False
+    // when both are full: then run the job yourself.
+    @noalloc
+    pub func spawn(view self, here: Here, job: u64): bool {
+        self.pending.fetchAdd(1, MemoryOrder.SeqCst)
+        if here.index < self.deques.length && self.deques[here.index].push(job) { return true }
+        if self.injector.push(job) { return true }
+        self.pending.fetchAdd(-1, MemoryOrder.SeqCst)
+        return false
+    }
+
+    // The input every job reads.
+    pub func shared(view self): view S from self { return view self.input }
+
+    pub func cancel(view self) { self.stop.cancel() }
+    pub func cancelled(view self): bool { return self.stop.isCancelled() }
+    // Jobs run, jobs taken from another worker's deque, jobs drained without running after `cancel`.
+    pub func ran(view self): u64 { return self.ran.load(MemoryOrder.Acquire) }
+    pub func stolen(view self): u64 { return self.stolen.load(MemoryOrder.Acquire) }
+    pub func dropped(view self): u64 { return self.dropped.load(MemoryOrder.Acquire) }
+    pub func pending(view self): i64 { return self.pending.load(MemoryOrder.Acquire) }
+    pub func workers(view self): u64 { return self.deques.length }
+}
+
+// A pool for `workers` workers, each deque holding `capacity` jobs (the injector too).
+pub func pool<S>(workers: u64, capacity: u64, input: S): Pool<S> {
+    var deques: List<StealDeque> = list[]
+    for i in 0..workers { deques.add(stealDeque(capacity)) }
+    return Pool<S> {
+        deques: take deques, injector: ring.mpmcRing(capacity), pending: sync.atomicI64(0), ran: sync.atomicU64(0),
+        stolen: sync.atomicU64(0), dropped: sync.atomicU64(0), stop: cancel.cancelToken(), input: take input
+    }
+}
+
+// One element of the list given to parallelFor. Its index picks its deque.
+pub opaque struct Worker<W> {
+    index: u64
+    state: W
+    seed: u64
+}
+
+@wraps
+pub func workers<W>(var states: List<W>): List<Worker<W>> {
+    var out: List<Worker<W>> = list[]
+    var index: u64 = 0
+    while states.length > 0 {
+        let state = states.remove(0)
+        out.add(Worker<W> { index: index, state: take state, seed: index * 0x9E3779B97F4A7C15 + 0x2545F4914F6CDD1D })
+        index += 1
+    }
+    return take out
+}
+
+// The states back, in worker order.
+pub func states<W>(var workers: List<Worker<W>>): List<W> {
+    var out: List<W> = list[]
+    while workers.length > 0 {
+        let worker = workers.remove(0)
+        out.add(take worker.state)
+    }
+    return take out
+}
+
+func find<S>(worker: u64, seed: edit u64, pool: view Pool<S>): Option<u64> {
+    let count = pool.deques.length
+    if worker < count {
+        if some(own) = pool.deques[worker].pop() { return some(own) }
+    }
+    if some(shared) = pool.injector.pop() { return some(shared) }
+    if count == 0 { return none }
+    // xorshift: a different first victim each time, so thieves spread out.
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    let start = seed % count
+    for k in 0..count {
+        let victim = (start + k) % count
+        if victim == worker { continue }
+        if some(task) = pool.deques[victim].steal() {
+            pool.stolen.fetchAdd(1, MemoryOrder.Relaxed)
+            return some(task)
+        }
+    }
+    return none
+}
+
+// The worker loop: run jobs until none is queued or running anywhere.
+pub func work<W, S>(worker: edit Worker<W>, pool: view Pool<S>) where W: Work<S> + Send, S: Send {
+    let here = Here { index: worker.index }
+    var idle: u64 = 0
+    while true {
+        let next = find(worker.index, edit worker.seed, view pool)
+        if some(job) = next {
+            if pool.stop.isCancelled() {
+                pool.dropped.fetchAdd(1, MemoryOrder.Relaxed)
+            } else {
+                worker.state.run(job, here, view pool)
+                pool.ran.fetchAdd(1, MemoryOrder.Relaxed)
+            }
+            pool.pending.fetchAdd(-1, MemoryOrder.SeqCst)
+            idle = 0
+            continue
+        }
+        if pool.pending.load(MemoryOrder.SeqCst) <= 0 { return }
+        // Nothing to take, but jobs are still running elsewhere and may spawn more: back off a little.
+        idle += 1
+        var spins: u64 = 1 << (idle % 8)
+        while spins > 0 && pool.pending.load(MemoryOrder.Relaxed) > 0 { spins -= 1 }
+    }
+}

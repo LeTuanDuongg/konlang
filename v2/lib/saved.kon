@@ -1,0 +1,1111 @@
+// A program's state in bytes and back, also when it was saved by an older version of the program (extra roadmap X4.20, spec
+// 26.96, docs/v3/language/SAVED_STATE.md).
+//
+//     import saved
+//
+//     struct State1 { gold: i64 }                              // as it was; kept, because old saves still are
+//     @saved(renamed)
+//     struct State { coins: i64 }                              // as it is
+//     func renamed(old: State1): State { return State { coins: old.gold } }
+//
+//     let file = keepState(view state)                         // Result<List<u8>, saved.Refused>
+//     let state = openState(view bytes)                        // Result<State, saved.Refused>, from any of the versions
+//
+// `keepState` and `openState` are written by the compiler for the struct after `@saved` (v2/compiler/saved_v2.kon). A save holds
+// the table of the type it was made from, the one a hot reload compares (v2/compiler/hot_reload_v2.kon, `schema`): every field
+// by name and type, at any depth. A save is opened as the version whose table it has, and then taken through the steps
+// from there; one with another table is refused and never guessed at.
+//
+// The walks over a value are shared with hot_image.kon. A function here that reaches memory takes a raw pointer, which
+// only `unsafe` code can make.
+import "hash.kon" as hash
+
+extern "C" func memmove(to: *u8, from: *u8, size: u64): *u8
+extern "C" func memset(to: *u8, value: i32, size: u64): *u8
+
+pub enum Refused derive(Copy, Show, Order) {
+    // Not made by `keep...`.
+    NotASave
+    // Cut short or changed.
+    Damaged
+    // From a version of the program that has more steps than this one.
+    Newer
+    // From a version none of the steps starts at.
+    Unknown
+    // To be saved: values nested deeper than 64.
+    TooDeep
+}
+/// What to tell the player.
+pub func why(refused: Refused): str {
+    match refused {
+        Refused.NotASave => { return "this is not a save of this program" }
+        Refused.Damaged => { return "the save is damaged" }
+        Refused.Newer => { return "the save is from a newer version of this program" }
+        Refused.Unknown => { return "the save is from a version this program does not know" }
+        Refused.TooDeep => { return "the state is nested too deep to be saved" }
+    }
+}
+
+const UNIT: u64 = 1
+const BOOL: u64 = 2
+const INT: u64 = 3
+const FLOAT: u64 = 4
+const STRING: u64 = 5
+const LIST: u64 = 6
+const BOX: u64 = 9
+const ARRAY: u64 = 10
+const STRUCT: u64 = 11
+const ENUM: u64 = 12
+const NONE_: u64 = 4294967295
+const DEPTH: u64 = 64
+// What the lists and texts of one save may take together: a file from elsewhere names any size it likes.
+const BUDGET: u64 = 4294967296
+// What lists may keep beyond their elements, all together. The file does not have to hold any of it.
+const SPARE: u64 = 268435456
+// What an element of no size is charged: it takes no byte of the file, and a program goes through it all the same.
+const NOTHING: u64 = 256
+// The SHA-256 as hex digits.
+const DIGEST: u64 = 64
+
+pub struct Field derive(Copy) {
+    offset: u64
+    ty: u64
+    // Its name in Schema.names; a field of a variant has none.
+    name: u64
+    letters: u64
+}
+pub struct Kind derive(Copy) {
+    pub kind: u64
+    pub size: u64
+    pub align: u64
+    pub count: u64
+    pub elem: u64
+    // Its fields in Schema.fields, or its variants in Schema.variants.
+    pub first: u64
+    pub parts: u64
+    // Numbers only, without a gap between them: copied whole.
+    pub flat: bool
+    // A range type's first and last value, in 64 bits by its sign.
+    pub ranged: bool
+    pub signed: bool
+    pub low: u64
+    pub last: u64
+}
+pub struct Variant derive(Copy) {
+    first: u64
+    parts: u64
+    name: u64
+    letters: u64
+}
+pub struct Schema {
+    pub types: List<Kind>
+    pub fields: List<Field>
+    pub variants: List<Variant>
+    pub names: List<u8>
+    pub root: u64
+}
+
+// ---- reading bytes: past the end, or once something was wrong, everything reads as 0 and `good` is false ----
+pub struct Cursor {
+    pub at: u64
+    pub end: u64
+    pub good: bool
+    pub budget: u64
+    pub spare: u64
+}
+// Whether the file may still ask for `many` elements of no size.
+func go_through(c: edit Cursor, many: u64): bool {
+    if many > c.budget / NOTHING {
+        c.good = false
+        return false
+    }
+    c.budget -= many * NOTHING
+    return true
+}
+pub func skip(c: edit Cursor, n: u64): u64 {
+    let from_ = c.at
+    if !c.good || n > c.end - c.at {
+        c.good = false
+        return from_
+    }
+    c.at += n
+    return from_
+}
+pub func number(data: view List<u8>, c: edit Cursor, width: u64): u64 {
+    let from_ = skip(edit c, width)
+    if !c.good { return 0 }
+    var value: u64 = 0
+    for i in 0..width { value = value | (data[from_ + i] as u64) << (i * 8) }
+    return value
+}
+// Where a value is written; `counting` only counts, so that the bytes are asked for once.
+pub opaque struct Writer {
+    at: u64
+    used: u64
+
+    pub func used(view self): u64 { return self.used }
+}
+pub func counting(): Writer { return Writer { at: 0, used: 0 } }
+/// `to` has room for all that will be written, which `counting` found out.
+pub func writer(to: *u8): Writer {
+    unsafe { return Writer { at: to as u64, used: 0 } }
+}
+pub func put(out: edit Writer, value: u64, width: u64) {
+    if out.at != 0 { for i in 0..width { unsafe { *((out.at + out.used + i) as *u8) = (value >> (i * 8) & 255) as u8 } } }
+    out.used += width
+}
+func put_bytes(out: edit Writer, address: u64, count: u64) {
+    if out.at != 0 && count > 0 { unsafe { let done = memmove((out.at + out.used) as *u8, address as *u8, count) } }
+    out.used += count
+}
+pub func put_list(out: edit Writer, data: view List<u8>) {
+    if data.length > 0 { unsafe { put_bytes(edit out, data.data() as u64, data.length) } }
+}
+
+// The compiler's KHSM table (v2/compiler/hot_reload_v2.kon, `schema`). In an image it is as little to be trusted as
+// the rest: every part of a type has to lie inside it.
+pub func schema_of(data: view List<u8>, start: u64, end: u64): Option<Schema> {
+    var c = Cursor { at: start, end: end, good: true, budget: BUDGET, spare: SPARE }
+    let magic = number(data, edit c, 4)
+    let version = number(data, edit c, 4)
+    let count = number(data, edit c, 4)
+    let root = number(data, edit c, 4)
+    if !c.good || magic != 1297303627 || version != 1 || count == 0 || count > 65536 || root >= count { return none }
+    var s = Schema { types: list[], fields: list[], variants: list[], names: list[], root: root }
+    for i in 0..count {
+        let kind = number(data, edit c, 1)
+        let rest = number(data, edit c, 3)
+        let size = number(data, edit c, 4)
+        let align = number(data, edit c, 4)
+        let many = number(data, edit c, 4)
+        let elem = number(data, edit c, 4)
+        var t = Kind { kind: kind, size: size, align: align, count: many, elem: elem, first: s.fields.length, parts: 0, flat: false, ranged: false, signed: rest & 1 != 0, low: 0, last: 0 }
+        let fields = number(data, edit c, 4)
+        if !c.good || elem != NONE_ && elem >= count || fields > 65536 { return none }
+        for f in 0..fields {
+            let letters = number(data, edit c, 4)
+            let name = skip(edit c, letters)
+            // The bounds of a range type stand where a struct has the name of a field.
+            if kind == INT && fields == 1 && letters == 16 && c.good {
+                var bounds = Cursor { at: name, end: end, good: true, budget: BUDGET, spare: SPARE }
+                t.ranged = true
+                t.low = number(data, edit bounds, 8)
+                t.last = number(data, edit bounds, 8)
+            }
+            let offset = number(data, edit c, 4)
+            let ty = number(data, edit c, 4)
+            if !c.good || ty >= count { return none }
+            // `points|score`: the name and the one it had (`@renamedFrom`). The host reads no other place of a bar, and refuses
+            // such a table only when the state is there already, so it is refused here.
+            if kind == STRUCT {
+                var bars: u64 = 0
+                for k in 0..letters {
+                    if data[name + k] != 124 { continue }
+                    bars += 1
+                    if k == 0 || k + 1 == letters || bars > 1 { return none }
+                }
+            }
+            s.fields.add(Field { offset: offset, ty: ty, name: s.names.length, letters: letters })
+            for k in 0..letters { s.names.add(data[name + k]) }
+        }
+        if kind == STRUCT { t.parts = fields }
+        let variants = number(data, edit c, 4)
+        if !c.good || variants > 65536 { return none }
+        if kind == ENUM {
+            t.first = s.variants.length
+            t.parts = variants
+        }
+        for v in 0..variants {
+            let letters = number(data, edit c, 4)
+            let name = skip(edit c, letters)
+            let parts = number(data, edit c, 4)
+            if !c.good || parts > 65536 { return none }
+            s.variants.add(Variant { first: s.fields.length, parts: parts, name: s.names.length, letters: letters })
+            for k in 0..letters { s.names.add(data[name + k]) }
+            for f in 0..parts {
+                let offset = number(data, edit c, 4)
+                let ty = number(data, edit c, 4)
+                if !c.good || ty >= count { return none }
+                s.fields.add(Field { offset: offset, ty: ty, name: 0, letters: 0 })
+            }
+        }
+        s.types.add(t)
+    }
+    if c.at != end { return none }
+    for i in 0..s.types.length { if !fits(view s, s.types[i]) { return none } }
+    // A type is flat when its parts are; they may come later in the table.
+    var more = true
+    while more {
+        more = false
+        for i in 0..s.types.length {
+            var t = s.types[i]
+            if !t.flat && flat_now(view s, t) {
+                t.flat = true
+                s.types[i] = t
+                more = true
+            }
+        }
+    }
+    return some(take s)
+}
+// The parts lie one after another, as the compiler puts them: two at one place would own the same block twice.
+func inside(s: view Schema, t: Kind, first: u64, parts: u64, from_: u64): bool {
+    var free = from_
+    for f in first..first + parts {
+        let field = s.fields[f]
+        if field.offset < free { return false }
+        free = field.offset + s.types[field.ty].size
+        if free > t.size { return false }
+    }
+    return true
+}
+func flat_now(s: view Schema, t: Kind): bool {
+    if t.kind == INT || t.kind == FLOAT { return !t.ranged }
+    if t.kind == ARRAY { return s.types[t.elem].flat && s.types[t.elem].size * t.count == t.size }
+    if t.kind != STRUCT { return false }
+    var size: u64 = 0
+    for f in t.first..t.first + t.parts {
+        let field = s.fields[f]
+        if !s.types[field.ty].flat || field.offset != size { return false }
+        size += s.types[field.ty].size
+    }
+    return size == t.size
+}
+// Whether the parts of a value of this type lie inside its size.
+func fits(s: view Schema, t: Kind): bool {
+    if t.align == 0 || t.align > 4096 || t.align & (t.align - 1) != 0 { return false }
+    if t.kind == UNIT { return true }
+    if t.kind == BOOL { return t.size == 1 }
+    if t.kind == INT || t.kind == FLOAT { return t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8 || t.size == 16 }
+    if t.kind == STRING { return t.size == 24 }
+    if t.kind == LIST { return t.size == 24 && t.elem != NONE_ }
+    if t.kind == BOX { return t.size == 8 && t.elem != NONE_ }
+    if t.kind == ARRAY { return t.elem != NONE_ && s.types[t.elem].size * t.count <= t.size }
+    if t.kind == STRUCT { return inside(s, t, t.first, t.parts, 0) }
+    if t.kind == ENUM {
+        if t.size < 8 { return false }
+        for v in t.first..t.first + t.parts { if !inside(s, t, s.variants[v].first, s.variants[v].parts, 8) { return false } }
+        return true
+    }
+    // A type the state can have but no image: refused where a value of it is met.
+    return true
+}
+
+// ---- memory ----
+func word(address: u64): u64 {
+    unsafe { return *(address as *u64) }
+}
+func set_word(address: u64, value: u64) {
+    unsafe { *(address as *u64) = value }
+}
+func write_bytes(address: u64, data: view List<u8>, from_: u64, count: u64) {
+    if count > 0 { unsafe { let done = memmove(address as *u8, (data.data() as u64 + from_) as *u8, count) } }
+}
+func zero(address: u64, count: u64) {
+    unsafe { let done = memset(address as *u8, 0, count) }
+}
+
+// ---- a value to bytes ----
+// Numbers as they lie in memory; a text as its length and bytes; a list as its length, its room and its elements; a
+// box as 1 and its content, or 0; an enum as its tag and the fields of that variant. False: no image can keep it.
+func save(s: view Schema, ty: u64, at: u64, out: edit Writer, depth: u64): bool {
+    if depth >= DEPTH { return false }
+    let t = s.types[ty]
+    if t.kind == UNIT { return true }
+    if t.flat || t.kind == BOOL || t.kind == INT {
+        put_bytes(edit out, at, t.size)
+        return true
+    }
+    if t.kind == STRING {
+        let length = word(at + 8)
+        put(edit out, length, 8)
+        put_bytes(edit out, word(at), length)
+        return true
+    }
+    if t.kind == LIST {
+        let length = word(at + 8)
+        put(edit out, length, 8)
+        put(edit out, word(at + 16), 8)
+        let e = s.types[t.elem]
+        if e.size == 0 { return true }
+        if e.flat {
+            put_bytes(edit out, word(at), length * e.size)
+            return true
+        }
+        for i in 0..length { if !save(s, t.elem, word(at) + i * e.size, edit out, depth + 1) { return false } }
+        return true
+    }
+    if t.kind == BOX {
+        if word(at) == 0 {
+            put(edit out, 0, 1)
+            return true
+        }
+        put(edit out, 1, 1)
+        return save(s, t.elem, word(at), edit out, depth + 1)
+    }
+    if t.kind == ARRAY {
+        for i in 0..t.count { if !save(s, t.elem, at + i * s.types[t.elem].size, edit out, depth + 1) { return false } }
+        return true
+    }
+    if t.kind == STRUCT { return save_fields(s, t.first, t.parts, at, edit out, depth) }
+    if t.kind == ENUM {
+        let tag = word(at)
+        if tag >= t.parts { return false }
+        put(edit out, tag, 8)
+        let v = s.variants[t.first + tag]
+        return save_fields(s, v.first, v.parts, at, edit out, depth)
+    }
+    return false
+}
+func save_fields(s: view Schema, first: u64, parts: u64, at: u64, out: edit Writer, depth: u64): bool {
+    for f in first..first + parts { if !save(s, s.fields[f].ty, at + s.fields[f].offset, edit out, depth + 1) { return false } }
+    return true
+}
+
+// ---- bytes to a value ----
+// `at` 0 only reads and judges; otherwise the value is made there, out of bytes that were judged before. The bytes are a value of the
+// type `ty` of `s`, and what is made is one of the type `now` of `n`. Those are the same, unless `changed`: then each part is
+// looked at, and `good` is false where the value has none in the other type.
+func load(s: view Schema, ty: u64, n: view Schema, now: u64, changed: bool, data: view List<u8>, c: edit Cursor, at: u64, depth: u64, block_of: Func<u64, *u8>) {
+    if depth >= DEPTH { c.good = false }
+    if !c.good { return }
+    let t = s.types[ty]
+    let own = n.types[now]
+    if changed && !alike(t, own) {
+        c.good = false
+        return
+    }
+    if t.kind == UNIT { return }
+    if t.kind == BOOL {
+        let value = number(data, edit c, 1)
+        if value > 1 { c.good = false }
+        if c.good && at != 0 { write_bytes(at, data, c.at - 1, 1) }
+        return
+    }
+    if t.flat && (!changed || same_parts(s, ty, n, now)) {
+        let from_ = skip(edit c, t.size)
+        if c.good && at != 0 { write_bytes(at, data, from_, t.size) }
+        return
+    }
+    if t.kind == INT {
+        // A range type: the program may count on its bounds.
+        let from_ = c.at
+        let value = number(data, edit c, t.size)
+        if c.good && t.size <= 8 {
+            var wide = value
+            let shift = 64 - t.size * 8
+            if t.signed && shift != 0 { wide = ((value << shift) as i64 >> (shift as i64)) as u64 }
+            if t.signed { if (wide as i64) < (t.low as i64) || (wide as i64) > (t.last as i64) { c.good = false } }
+            else if wide < t.low || wide > t.last { c.good = false }
+        }
+        if c.good && at != 0 { write_bytes(at, data, from_, t.size) }
+        return
+    }
+    if t.kind == STRING {
+        let length = number(data, edit c, 8)
+        let from_ = skip(edit c, length)
+        if at == 0 {
+            if c.good && length < c.budget { c.budget -= length } else { c.good = false }
+            if c.good && !utf8(data, from_, length) { c.good = false }
+            return
+        }
+        set_word(at + 8, length)
+        if length == 0 {
+            set_word(at, 0)
+            set_word(at + 16, 0)
+            return
+        }
+        let block = made(block_of, length + 1)
+        write_bytes(block, data, from_, length)
+        zero(block + length, 1)
+        set_word(at, block)
+        set_word(at + 16, length + 1)
+        return
+    }
+    if t.kind == LIST {
+        let length = number(data, edit c, 8)
+        var room = number(data, edit c, 8)
+        let size = n.types[own.elem].size
+        // An element of any size takes a byte or more, which bounds the length; the room may be larger, within reason.
+        if !c.good || room < length || size > 0 && (length > c.end - c.at || room > c.budget / size) {
+            c.good = false
+            return
+        }
+        // Elements of no size take no bytes at all, so nothing in the file bounds how many a program would go through.
+        if size == 0 && !go_through(edit c, length) { return }
+        if size > 0 && room - length > c.spare / size { room = length }
+        c.spare -= (room - length) * size
+        c.budget -= room * size
+        var block: u64 = 0
+        if at != 0 {
+            if room > 0 { block = made(block_of, room * size) }
+            set_word(at, block)
+            set_word(at + 8, length)
+            set_word(at + 16, room)
+        }
+        if size == 0 { return }
+        if s.types[t.elem].flat && (!changed || same_parts(s, t.elem, n, own.elem)) {
+            let from_ = skip(edit c, length * size)
+            if c.good && at != 0 { write_bytes(block, data, from_, length * size) }
+            return
+        }
+        for i in 0..length {
+            var place: u64 = 0
+            if at != 0 {
+                place = block + i * size
+                zero(place, size)
+            }
+            load(s, t.elem, n, own.elem, changed, data, edit c, place, depth + 1, block_of)
+            if !c.good { return }
+        }
+        return
+    }
+    if t.kind == BOX {
+        let held = number(data, edit c, 1)
+        if held > 1 { c.good = false }
+        let size = n.types[own.elem].size
+        // A Box always has a value, and the program reads it without asking. Only one of no size has no place for it.
+        if held == 0 && size > 0 || size > c.budget { c.good = false }
+        if !c.good { return }
+        c.budget -= held * size
+        var block: u64 = 0
+        if held == 1 && at != 0 {
+            block = made(block_of, size)
+            zero(block, size)
+        }
+        if at != 0 { set_word(at, block) }
+        if held == 1 { load(s, t.elem, n, own.elem, changed, data, edit c, block, depth + 1, block_of) }
+        return
+    }
+    if t.kind == ARRAY {
+        if n.types[own.elem].size == 0 && !go_through(edit c, t.count) { return }
+        for i in 0..t.count {
+            var place: u64 = 0
+            if at != 0 { place = at + i * n.types[own.elem].size }
+            load(s, t.elem, n, own.elem, changed, data, edit c, place, depth + 1, block_of)
+            if !c.good { return }
+        }
+        return
+    }
+    if t.kind == STRUCT {
+        // Both ways: a table from elsewhere may have one name twice, and then a field here would get nothing.
+        for f in 0..own.parts {
+            if changed && field_named(n, n.fields[own.first + f], s, t) == t.first + t.parts {
+                c.good = false
+                return
+            }
+        }
+        for f in 0..t.parts {
+            let field = s.fields[t.first + f]
+            var other = own.first + f
+            if changed { other = field_named(s, field, n, own) }
+            if other == own.first + own.parts {
+                c.good = false
+                return
+            }
+            load_part(s, field, n, n.fields[other], changed, data, edit c, at, depth, block_of)
+            if !c.good { return }
+        }
+        return
+    }
+    if t.kind == ENUM {
+        let tag = number(data, edit c, 8)
+        if tag >= t.parts { c.good = false }
+        if !c.good { return }
+        let v = s.variants[t.first + tag]
+        var other = tag
+        if changed {
+            other = 0
+            while other < own.parts && !same_name(s, v.name, v.letters, n, n.variants[own.first + other].name, n.variants[own.first + other].letters) { other += 1 }
+            if other == own.parts || n.variants[own.first + other].parts != v.parts {
+                c.good = false
+                return
+            }
+        }
+        if at != 0 { set_word(at, other) }
+        let first = n.variants[own.first + other].first
+        for f in 0..v.parts {
+            load_part(s, s.fields[v.first + f], n, n.fields[first + f], changed, data, edit c, at, depth, block_of)
+            if !c.good { return }
+        }
+        return
+    }
+    c.good = false
+}
+func load_part(s: view Schema, field: Field, n: view Schema, own: Field, changed: bool, data: view List<u8>, c: edit Cursor, at: u64, depth: u64, block_of: Func<u64, *u8>) {
+    let place: u64 = if at != 0 { at + own.offset } else { 0 }
+    load(s, field.ty, n, own.ty, changed, data, edit c, place, depth + 1, block_of)
+}
+// ---- two types of two programs ----
+// Of one kind, with the same bounds and as many elements; what they are made of is not looked at. A struct counts nothing, and what
+// its invariants say stands there.
+func alike(a: Kind, b: Kind): bool {
+    if a.kind != b.kind || a.signed != b.signed || a.ranged != b.ranged || a.low != b.low || a.last != b.last || a.count != b.count { return false }
+    if a.kind == STRUCT || a.kind == ENUM { return a.kind == ENUM || a.parts == b.parts }
+    return a.kind == ARRAY || a.size == b.size
+}
+func same_name(s: view Schema, a: u64, letters: u64, n: view Schema, b: u64, others: u64): bool {
+    if letters != others { return false }
+    for i in 0..letters { if s.names[a + i] != n.names[b + i] { return false } }
+    return true
+}
+// The field of `own` with this field's name; one past its last when there is none.
+func field_named(s: view Schema, field: Field, n: view Schema, own: Kind): u64 {
+    var at = own.first
+    while at < own.first + own.parts && !same_name(s, field.name, field.letters, n, n.fields[at].name, n.fields[at].letters) { at += 1 }
+    return at
+}
+// Two flat types with the same bytes: the same parts at the same places.
+func same_parts(s: view Schema, a: u64, n: view Schema, b: u64): bool {
+    let one = s.types[a]
+    let two = n.types[b]
+    if !two.flat || one.size != two.size || !alike(one, two) { return false }
+    if one.kind == ARRAY { return same_parts(s, one.elem, n, two.elem) }
+    if one.kind != STRUCT { return true }
+    for f in 0..one.parts {
+        let first = s.fields[one.first + f]
+        let second = n.fields[two.first + f]
+        if first.offset != second.offset || !same_name(s, first.name, first.letters, n, second.name, second.letters) || !same_parts(s, first.ty, n, second.ty) { return false }
+    }
+    return true
+}
+func utf8(data: view List<u8>, from_: u64, length: u64): bool {
+    var i: u64 = 0
+    while i < length {
+        let b = data[from_ + i] as u64
+        if b < 128 {
+            i += 1
+            continue
+        }
+        var more: u64 = 0
+        var value: u64 = 0
+        var least: u64 = 0
+        if 194 <= b < 224 {
+            more = 1
+            value = b & 31
+            least = 128
+        } else if 224 <= b < 240 {
+            more = 2
+            value = b & 15
+            least = 2048
+        } else if 240 <= b < 245 {
+            more = 3
+            value = b & 7
+            least = 65536
+        } else { return false }
+        if i + more >= length { return false }
+        for k in 1..more + 1 {
+            let next = data[from_ + i + k] as u64
+            if next & 192 != 128 { return false }
+            value = value << 6 | next & 63
+        }
+        if value < least || value > 1114111 || 55296 <= value < 57344 { return false }
+        i += more + 1
+    }
+    return true
+}
+
+
+// ---- for hot_image.kon ----
+pub func write_value(s: view Schema, from_: *u8, out: edit Writer): bool {
+    unsafe { return save(s, s.root, from_ as u64, edit out, 0) }
+}
+/// Reads the root's value and judges it; nothing is made. The cursor's `good` is the answer.
+pub func judge_value(s: view Schema, data: view List<u8>, c: edit Cursor) { load(s, s.root, s, s.root, false, data, edit c, 0, 0, own_block) }
+/// Makes at `to`, which holds zeros, the value that was judged before. Its blocks come from `block_of`.
+pub func read_value(s: view Schema, data: view List<u8>, c: edit Cursor, to: *u8, block_of: Func<u64, *u8>) {
+    unsafe { load(s, s.root, s, s.root, false, data, edit c, to as u64, 0, block_of) }
+}
+func made(block_of: Func<u64, *u8>, bytes: u64): u64 {
+    let block = block_of(bytes)
+    unsafe { return block as u64 }
+}
+// A block as the program's own lists and texts have them.
+func own_block(bytes: u64): *u8 {
+    var room: List<u8> = list[]
+    room.reserve(bytes)
+    unsafe {
+        let parts = (take room).intoRawParts()
+        return parts.data as *u8
+    }
+}
+
+// ---- a save ----
+// "KONSAVED", the format's number, the number of steps the program had, the table and its length, the value, and the
+// SHA-256 of all that.
+const FORMAT: u64 = 1
+const HEAD: u64 = 32
+
+/// A save that was found whole: its table, and a value that fits the table.
+pub opaque struct Old {
+    data: view List<u8>
+    schema: Schema
+    table: u64
+    value: u64
+    end: u64
+    steps: u64
+}
+
+func hex(digit: u8): u64 {
+    if digit >= 97 { return (digit as u64) - 87 }
+    return (digit as u64) - 48
+}
+// The table of T: the compiler gives it as hex digits, so that it is a text.
+func table_of<T>(): List<u8> {
+    let digits = savedSchema<T>()
+    var out: List<u8> = list[]
+    out.reserve(digits.byteLength / 2)
+    for i in 0..digits.byteLength / 2 { out.add((hex(digits.byte(i * 2)) * 16 + hex(digits.byte(i * 2 + 1))) as u8) }
+    return take out
+}
+func written(s: view Schema, table: view List<u8>, steps: u64, from_: *u8): Result<List<u8>, Refused> {
+    var counted = counting()
+    if !write_save(s, table, steps, from_, edit counted) { return err(Refused.TooDeep) }
+    var out: List<u8> = list[]
+    out.reserve(counted.used + DIGEST)
+    unsafe {
+        var parts = (take out).intoRawParts()
+        var filled = writer(parts.data as *u8)
+        let same_ = write_save(s, table, steps, from_, edit filled)
+        parts.len = filled.used
+        let done: List<u8> = List.fromRawParts(parts)
+        return ok(take done)
+    }
+}
+func write_save(s: view Schema, table: view List<u8>, steps: u64, from_: *u8, out: edit Writer): bool {
+    let magic = "KONSAVED"
+    for i in 0..magic.byteLength { put(edit out, magic.byte(i) as u64, 1) }
+    put(edit out, FORMAT, 8)
+    put(edit out, steps, 8)
+    put(edit out, table.length, 8)
+    put_list(edit out, table)
+    return write_value(s, from_, edit out)
+}
+
+/// The bytes of a save. `keepState` calls it with the number of steps after `@saved`.
+pub func keep<T>(value: view T, steps: u64): Result<List<u8>, Refused> {
+    let table = table_of<T>()
+    let s = schema_of(view table, 0, table.length) ?: return err(Refused.TooDeep)
+    unsafe {
+        var out = try written(view s, view table, steps, value as *T as *u8)
+        let digest = hash.sha256(view out)
+        for i in 0..DIGEST { out.add(digest.byte(i)) }
+        return ok(take out)
+    }
+}
+
+/// Looks at all of a save before anything is made of it.
+pub func open(data: view List<u8>): Result<Old, Refused> from data {
+    let magic = "KONSAVED"
+    if data.length < magic.byteLength { return err(Refused.NotASave) }
+    for i in 0..magic.byteLength { if data[i] != magic.byte(i) { return err(Refused.NotASave) } }
+    if data.length < HEAD + DIGEST { return err(Refused.Damaged) }
+    let end = data.length - DIGEST
+    var body: List<u8> = list[]
+    body.reserve(end)
+    for i in 0..end { body.add(data[i]) }
+    let digest = hash.sha256(view body)
+    for i in 0..DIGEST { if digest.byte(i) != data[end + i] { return err(Refused.Damaged) } }
+    return opened(data, end)
+}
+/// As `open`, for what `copied` gave in this process.
+pub func openHeld(data: view List<u8>): Result<Old, Refused> from data {
+    if data.length < HEAD { return err(Refused.Damaged) }
+    return opened(data, data.length)
+}
+func opened(data: view List<u8>, end: u64): Result<Old, Refused> from data {
+    var c = Cursor { at: 8, end: end, good: true, budget: BUDGET, spare: SPARE }
+    let format = number(data, edit c, 8)
+    if format > FORMAT { return err(Refused.Newer) }
+    let steps = number(data, edit c, 8)
+    let long = number(data, edit c, 8)
+    let table = skip(edit c, long)
+    if !c.good || format != FORMAT { return err(Refused.Damaged) }
+    let s = schema_of(data, table, table + long) ?: return err(Refused.Damaged)
+    let value = c.at
+    judge_value(view s, data, edit c)
+    if !c.good || c.at != end { return err(Refused.Damaged) }
+    return ok(Old { data: data, schema: take s, table: table, value: value, end: end, steps: steps })
+}
+/// Whether the save was made from a value of exactly this type.
+pub func holds<T>(old: view Old): bool {
+    let mine = table_of<T>()
+    if mine.length != old.value - old.table { return false }
+    for i in 0..mine.length { if mine[i] != old.data[old.table + i] { return false } }
+    return true
+}
+/// The value, which `holds<T>` said is one of T; another type stops the program.
+pub func value<T>(old: view Old): T {
+    let sure: List<u8> = list[0]
+    if !holds<T>(old) { let stop = sure[1] }
+    return made_as<T>(old, view old.schema, false)
+}
+/// The value as one of T, which is not quite the type it was saved from, or none when it has no place there. Fields are found
+/// by their names and every one has to be there, in both; an enum may have other variants, as long as it has the one this value is.
+/// For the frames of kept runs (std/kept.kon). For a state there are the steps of `@saved`, since here nothing says what a change meant.
+pub func fitted<T>(old: view Old): Option<T> {
+    let mine = table_of<T>()
+    let now = try schema_of(view mine, 0, mine.length)
+    var c = Cursor { at: old.value, end: old.end, good: true, budget: BUDGET, spare: SPARE }
+    // Nothing is made in this round.
+    load(view old.schema, old.schema.root, view now, now.root, true, old.data, edit c, 0, 0, own_block)
+    if !c.good || c.at != old.end { return none }
+    return some(made_as<T>(old, view now, true))
+}
+struct Only<F> {
+    it: List<F>
+}
+/// The name of the first variant of F, "" when F is no enum. That of a `@saved` async function's frame stands for the function.
+pub func firstVariant<F>(): String {
+    let table = table_of<Only<F>>()
+    let s = schema_of(view table, 0, table.length) ?: return String("")
+    let it = s.types[s.fields[s.types[s.root].first].ty]
+    let one = s.types[it.elem]
+    if one.kind != ENUM || one.parts == 0 { return String("") }
+    let first = s.variants[one.first]
+    var name: List<u8> = list[]
+    for i in 0..first.letters { name.add(s.names[first.name + i]) }
+    return String.fromBytes(take name).unwrap()
+}
+func made_as<T>(old: view Old, now: view Schema, changed: bool): T {
+    var c = Cursor { at: old.value, end: old.end, good: true, budget: BUDGET, spare: SPARE }
+    var place: List<T> = list[]
+    place.reserve(1)
+    unsafe {
+        var parts = (take place).intoRawParts()
+        zero(parts.data as u64, sizeOf<T>())
+        load(view old.schema, old.schema.root, now, now.root, changed, old.data, edit c, parts.data as u64, 0, own_block)
+        parts.len = 1
+        var one: List<T> = List.fromRawParts(parts)
+        return (one.pop()).unwrap()
+    }
+}
+/// One step of a chain: what came from an older save, or the save itself if it is of this step's version, taken through
+/// `step`.
+pub func through<A, B>(old: view Old, earlier: Option<A>, step: Func<A, B>): Option<B> {
+    if some(value_) = take earlier { return some(step(take value_)) }
+    if holds<A>(old) { return some(step(value<A>(old))) }
+    return none
+}
+/// Why a save none of the versions fits is refused.
+pub func unknown(old: view Old, steps: u64): Refused {
+    if old.steps > steps { return Refused.Newer }
+    return Refused.Unknown
+}
+
+// ---- for a hot reload: the old library's state is read where it lies and stays as it is ----
+/// Whether the table at `table` is that of T.
+pub func same<T>(table: *u8, length: u64): bool {
+    let mine = table_of<T>()
+    if mine.length != length { return false }
+    unsafe { for i in 0..length { if *((table as u64 + i) as *u8) != mine[i] { return false } } }
+    return true
+}
+/// The state at `from_`, of the type that table describes, in bytes for `openHeld`.
+pub func copied(table: *u8, length: u64, from_: *u8): Result<List<u8>, Refused> {
+    var bytes: List<u8> = list[]
+    bytes.reserve(length)
+    unsafe { for i in 0..length { bytes.add(*((table as u64 + i) as *u8)) } }
+    let s = schema_of(view bytes, 0, length) ?: return err(Refused.Damaged)
+    return written(view s, view bytes, 0, from_)
+}
+/// Moves the value to `to`, which holds none.
+pub func place<T>(value: T, to: *u8) {
+    var one: List<T> = list[take value]
+    unsafe {
+        var parts = (take one).intoRawParts()
+        let done = memmove(to, parts.data as *u8, sizeOf<T>())
+        parts.len = 0
+        let empty: List<T> = List.fromRawParts(parts)
+    }
+}
+
+// ---- values kept in memory, many times a second (std/together.kon) ----
+/// What T is made of, read once. The bytes it writes have no head and are for this program alone.
+pub opaque struct Form<T> {
+    schema: Schema
+    like: List<T>
+
+    /// The value in bytes; empty when it is nested too deep.
+    pub func bytes(view self, value: view T): List<u8> {
+        unsafe {
+            let from_ = value as *T as *u8
+            var counted = counting()
+            var out: List<u8> = list[]
+            if !write_value(view self.schema, from_, edit counted) { return take out }
+            // One more, so that a value of no size is not an empty answer.
+            out.reserve(counted.used + 1)
+            var parts = (take out).intoRawParts()
+            var filled = writer(parts.data as *u8)
+            let same_ = write_value(view self.schema, from_, edit filled)
+            put(edit filled, 1, 1)
+            parts.len = filled.used
+            let done: List<u8> = List.fromRawParts(parts)
+            return take done
+        }
+    }
+    /// The value those bytes were made from. None when they hold no value of T.
+    pub func value(view self, data: view List<u8>): Option<T> {
+        if data.length == 0 { return none }
+        let end = data.length - 1
+        var judged = cursor(end)
+        judge_value(view self.schema, data, edit judged)
+        if !judged.good || judged.at != end { return none }
+        var c = cursor(end)
+        var place: List<T> = list[]
+        place.reserve(1)
+        unsafe {
+            var parts = (take place).intoRawParts()
+            zero(parts.data as u64, sizeOf<T>())
+            read_value(view self.schema, data, edit c, parts.data as *u8, own_block)
+            parts.len = 1
+            var one: List<T> = List.fromRawParts(parts)
+            return one.pop()
+        }
+    }
+    /// Bytes that stand in the order of the values: numbers by size, texts by their letters, a struct by its fields one after
+    /// another. No value's bytes begin with those of another one. Empty when it is nested too deep.
+    pub func key(view self, value: view T): List<u8> {
+        var out: List<u8> = list[]
+        unsafe { if !ordered(view self.schema, self.schema.root, value as *T as u64, edit out, 0) { return list[] } }
+        return take out
+    }
+    /// A number for the value. Two values that are the same have the same one, whatever room their lists keep.
+    pub func number(view self, data: view List<u8>): u64 {
+        if data.length == 0 { return 0 }
+        var c = cursor(data.length - 1)
+        var sum: u64 = 14695981039346656037
+        blend(view self.schema, self.schema.root, data, edit c, edit sum)
+        return sum
+    }
+    /// The name of the first part in which two values differ, as `monsters[3].hp`; none when they are the same.
+    pub func difference(view self, a: view List<u8>, b: view List<u8>): Option<String> {
+        if a.length == 0 || b.length == 0 { return none }
+        var at = cursor(a.length - 1)
+        var other = cursor(b.length - 1)
+        var path = String("")
+        if !parted(view self.schema, self.schema.root, a, edit at, b, edit other, edit path) { return none }
+        return some(take path)
+    }
+}
+/// What T is made of, by names and types: the same bytes in every build in which T is the same.
+pub func shape<T>(): List<u8> { return table_of<T>() }
+/// None for a type that cannot be saved, as `@saved` refuses it.
+pub func form<T>(): Option<Form<T>> {
+    let table = table_of<T>()
+    let s = try schema_of(view table, 0, table.length)
+    return some(Form<T> { schema: take s, like: list[] })
+}
+func cursor(end: u64): Cursor { return Cursor { at: 0, end: end, good: true, budget: BUDGET, spare: SPARE } }
+
+func add_ordered(out: edit List<u8>, value: u64, width: u64) {
+    var i = width
+    while i > 0 {
+        i -= 1
+        out.add((value >> (i * 8) & 255) as u8)
+    }
+}
+func ordered(s: view Schema, ty: u64, at: u64, out: edit List<u8>, depth: u64): bool {
+    if depth >= DEPTH { return false }
+    let t = s.types[ty]
+    if t.kind == UNIT { return true }
+    if t.kind == BOOL || t.kind == INT || t.kind == FLOAT {
+        // From the highest byte down, with the sign turned round, so that -1 stands before 0.
+        for i in 0..t.size { unsafe { out.add(*((at + t.size - 1 - i) as *u8)) } }
+        let first = out.length - t.size
+        if t.kind == INT && t.signed { out[first] = out[first] ^ 128 }
+        if t.kind != FLOAT { return true }
+        if out[first] < 128 {
+            out[first] = out[first] ^ 128
+            return true
+        }
+        // -0.0 is 0.0; of the others below 0 the larger number comes first.
+        var zero_ = out[first] == 128
+        for i in first + 1..out.length { if out[i] != 0 { zero_ = false } }
+        if !zero_ { for i in first..out.length { out[i] = out[i] ^ 255 } }
+        return true
+    }
+    if t.kind == STRING {
+        let from_ = word(at)
+        for i in 0..word(at + 8) {
+            unsafe {
+                let letter = *((from_ + i) as *u8)
+                out.add(letter)
+                if letter == 0 { out.add(255) }
+            }
+        }
+        out.add(0)
+        out.add(1)
+        return true
+    }
+    if t.kind == LIST {
+        for i in 0..word(at + 8) {
+            out.add(1)
+            if !ordered(s, t.elem, word(at) + i * s.types[t.elem].size, edit out, depth + 1) { return false }
+        }
+        out.add(0)
+        return true
+    }
+    if t.kind == BOX {
+        out.add(if word(at) == 0 { 0 } else { 1 })
+        return word(at) == 0 || ordered(s, t.elem, word(at), edit out, depth + 1)
+    }
+    if t.kind == ARRAY {
+        for i in 0..t.count { if !ordered(s, t.elem, at + i * s.types[t.elem].size, edit out, depth + 1) { return false } }
+        return true
+    }
+    var first = t.first
+    var parts = t.parts
+    if t.kind == ENUM {
+        let tag = word(at)
+        if tag >= t.parts { return false }
+        add_ordered(edit out, tag, if t.parts > 255 { 4 } else { 1 })
+        first = s.variants[t.first + tag].first
+        parts = s.variants[t.first + tag].parts
+    } else if t.kind != STRUCT { return false }
+    for f in first..first + parts { if !ordered(s, s.fields[f].ty, at + s.fields[f].offset, edit out, depth + 1) { return false } }
+    return true
+}
+
+// How many bytes of a value come next that are nothing but numbers, or none for one with parts.
+func plain(t: Kind): Option<u64> {
+    if t.kind == UNIT { return some(0) }
+    if t.flat || t.kind == BOOL || t.kind == INT { return some(t.size) }
+    return none
+}
+@wraps
+func blend_bytes(data: view List<u8>, c: edit Cursor, count: u64, sum: edit u64) {
+    let from_ = skip(edit c, count)
+    if !c.good { return }
+    var i: u64 = 0
+    while i < count {
+        var word_: u64 = 0
+        var k: u64 = 0
+        while k < 8 && i < count {
+            word_ = word_ | (data[from_ + i] as u64) << (k * 8)
+            i += 1
+            k += 1
+        }
+        sum = (sum ^ word_) * 0x9E3779B97F4A7C15
+        sum = sum ^ (sum >> 32)
+    }
+}
+@wraps
+func blend_number(value: u64, sum: edit u64) {
+    sum = (sum ^ value) * 0x9E3779B97F4A7C15
+    sum = sum ^ (sum >> 32)
+}
+func blend(s: view Schema, ty: u64, data: view List<u8>, c: edit Cursor, sum: edit u64) {
+    if !c.good { return }
+    let t = s.types[ty]
+    if some(size) = plain(t) {
+        blend_bytes(data, edit c, size, edit sum)
+        return
+    }
+    if t.kind == STRING || t.kind == LIST {
+        let length = number(data, edit c, 8)
+        blend_number(length, edit sum)
+        if t.kind == STRING {
+            blend_bytes(data, edit c, length, edit sum)
+            return
+        }
+        let room = number(data, edit c, 8)
+        let e = s.types[t.elem]
+        if e.size == 0 { return }
+        if e.flat {
+            blend_bytes(data, edit c, length * e.size, edit sum)
+            return
+        }
+        for i in 0..length { blend(s, t.elem, data, edit c, edit sum) }
+        return
+    }
+    if t.kind == BOX {
+        let there = number(data, edit c, 1)
+        blend_number(there, edit sum)
+        if there == 1 { blend(s, t.elem, data, edit c, edit sum) }
+        return
+    }
+    if t.kind == ARRAY { for i in 0..t.count { blend(s, t.elem, data, edit c, edit sum) } }
+    if t.kind == STRUCT { for f in t.first..t.first + t.parts { blend(s, s.fields[f].ty, data, edit c, edit sum) } }
+    if t.kind == ENUM {
+        let tag = number(data, edit c, 8)
+        blend_number(tag, edit sum)
+        if tag >= t.parts { return }
+        let v = s.variants[t.first + tag]
+        for f in v.first..v.first + v.parts { blend(s, s.fields[f].ty, data, edit c, edit sum) }
+    }
+}
+
+// Whether the two values at the cursors differ; then `path` says where, written from its end, and the cursors stand anywhere.
+func parted(s: view Schema, ty: u64, a: view List<u8>, at: edit Cursor, b: view List<u8>, other: edit Cursor, path: edit String): bool {
+    let t = s.types[ty]
+    if t.kind == STRUCT {
+        for f in t.first..t.first + t.parts {
+            let field = s.fields[f]
+            if !parted(s, field.ty, a, edit at, b, edit other, edit path) { continue }
+            // The name it has today, without the one it had.
+            var name: List<u8> = list[]
+            for k in 0..field.letters {
+                let letter = s.names[field.name + k]
+                if letter == 124 { break }
+                name.add(letter)
+            }
+            let some(own) = String.fromBytes(take name) else { return true }
+            let joint = if path.byteLength == 0 || path.byte(0) == 91 || path.byte(0) == 46 { "" } else { "." }
+            path = "{own}{joint}{path}"
+            return true
+        }
+        return false
+    }
+    if some(size) = plain(t) {
+        // A list of numbers is told apart by its elements; a flat array too.
+        if t.kind == ARRAY && t.count > 0 { return parted_all(s, t.elem, t.count, t.count, a, edit at, b, edit other, edit path) }
+        let mine = skip(edit at, size)
+        let theirs = skip(edit other, size)
+        if !at.good || !other.good { return true }
+        for i in 0..size { if a[mine + i] != b[theirs + i] { return true } }
+        return false
+    }
+    if t.kind == STRING {
+        let mine = number(a, edit at, 8)
+        let theirs = number(b, edit other, 8)
+        let from_ = skip(edit at, mine)
+        let to = skip(edit other, theirs)
+        if mine != theirs || !at.good || !other.good { return true }
+        for i in 0..mine { if a[from_ + i] != b[to + i] { return true } }
+        return false
+    }
+    if t.kind == LIST {
+        let mine = number(a, edit at, 8)
+        let theirs = number(b, edit other, 8)
+        let room = number(a, edit at, 8)
+        let otherRoom = number(b, edit other, 8)
+        if s.types[t.elem].size == 0 { return mine != theirs }
+        return parted_all(s, t.elem, mine, theirs, a, edit at, b, edit other, edit path)
+    }
+    if t.kind == ARRAY { return parted_all(s, t.elem, t.count, t.count, a, edit at, b, edit other, edit path) }
+    if t.kind == BOX {
+        let mine = number(a, edit at, 1)
+        if mine != number(b, edit other, 1) || !at.good || !other.good { return true }
+        return mine == 1 && parted(s, t.elem, a, edit at, b, edit other, edit path)
+    }
+    if t.kind == ENUM {
+        let tag = number(a, edit at, 8)
+        if tag != number(b, edit other, 8) || tag >= t.parts || !at.good || !other.good { return true }
+        let v = s.variants[t.first + tag]
+        for f in v.first..v.first + v.parts { if parted(s, s.fields[f].ty, a, edit at, b, edit other, edit path) { return true } }
+    }
+    return false
+}
+// Two lists: the first element that differs, or `.length` when one only goes on longer.
+func parted_all(s: view Schema, elem: u64, mine: u64, theirs: u64, a: view List<u8>, at: edit Cursor, b: view List<u8>, other: edit Cursor, path: edit String): bool {
+    for i in 0..if mine < theirs { mine } else { theirs } {
+        if !parted(s, elem, a, edit at, b, edit other, edit path) { continue }
+        let joint = if path.byteLength == 0 || path.byte(0) == 91 || path.byte(0) == 46 { "" } else { "." }
+        path = "[{i}]{joint}{path}"
+        return true
+    }
+    if mine == theirs { return false }
+    path = String(".length")
+    return true
+}

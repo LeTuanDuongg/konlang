@@ -1,0 +1,816 @@
+// Compression and checksums in Kon alone: CRC32, Adler32, LZ4 raw blocks, reading deflate (RFC 1951), and zlib around it (RFC
+// 1950). What writes deflate is std/deflate.
+import "bytes.kon" as bytes
+import "crc.kon" as crc
+import "deflate.kon" as deflate
+
+pub enum CompressError derive(Copy, Show, Order) {
+    Empty
+    InvalidHeader
+    Truncated
+    CorruptTree
+    BadOffset
+    Overflow
+    BadChecksum
+}
+
+// ---- Checksums --------------------------------------------------------------
+
+pub func crc32(data: view List<u8>): u32 {
+    return crc.crc32(data.slice(0, data.length))
+}
+
+@wraps
+pub func adler32(data: view List<u8>): u32 {
+    let all = data.slice(0, data.length)
+    var low: u64 = 1
+    var high: u64 = 0
+    var i: u64 = 0
+    while i < all.length {
+        // Both sums stay below 2^56 in as many bytes.
+        let end = if all.length - i > 16777216 { i + 16777216 } else { all.length }
+        while end - i >= 8 {
+            // Eight bytes in four pairs. Of these the first counts eight times in the higher sum and the last once.
+            let word = bytes.u64At(all, i)
+            let even = word & 0x00ff00ff00ff00ff
+            let odd = word >> 8 & 0x00ff00ff00ff00ff
+            high += low * 8 + (even * 0x0008000600040002 >> 48) + (odd * 0x0007000500030001 >> 48)
+            low += (even + odd) * 0x0001000100010001 >> 48
+            i += 8
+        }
+        while i < end {
+            low += all[i] as u64
+            high += low
+            i += 1
+        }
+        low = low % 65521
+        high = high % 65521
+    }
+    return (high << 16 | low) as u32
+}
+
+// ---- LZ4 Raw Block Codec ----------------------------------------------------
+
+func lz4Hash(src: view List<u8>, at: u64): u64 {
+    let v = (src[at] as u64) | ((src[at + 1] as u64) << 8) | ((src[at + 2] as u64) << 16) | ((src[at + 3] as u64) << 24)
+    return ((v * 2654435761) >> 20) & 4095
+}
+
+func emitLz4Len(out: edit List<u8>, len: u64) {
+    var rem = len
+    while rem >= 255 {
+        out.add(255 as u8)
+        rem -= 255
+    }
+    out.add(rem as u8)
+}
+
+func emitLz4Literals(
+    out: edit List<u8>,
+    src: view List<u8>,
+    start: u64,
+    litLen: u64,
+    matchMinus4: u64,
+    hasMatch: bool
+) {
+    var hi: u64 = litLen
+    if hi > 15 {
+        hi = 15
+    }
+    var lo: u64 = 0
+    if hasMatch {
+        lo = matchMinus4
+        if lo > 15 {
+            lo = 15
+        }
+    }
+    out.add(((hi << 4) | lo) as u8)
+    if litLen >= 15 {
+        emitLz4Len(edit out, litLen - 15)
+    }
+    out.addAll(src.slice(start, start + litLen))
+}
+
+pub func lz4Compress(src: view List<u8>): List<u8> {
+    var out: List<u8> = list[]
+    let n = src.length
+    if n == 0 {
+        out.add(0 as u8)
+        return take out
+    }
+    if n < 13 {
+        emitLz4Literals(edit out, src, 0, n, 0, false)
+        return take out
+    }
+    var table: List<i64> = List<i64>.filled(4096, -1)
+    var anchor: u64 = 0
+    var pos: u64 = 0
+    let mflimit = n - 12
+    let matchLimit = n - 5
+    while pos <= mflimit {
+        let h = lz4Hash(src, pos)
+        let prev = table[h]
+        table[h] = pos as i64
+        var matched = false
+        var refPos: u64 = 0
+        if prev >= 0 {
+            refPos = prev as u64
+            let dist = pos - refPos
+            if dist > 0 && dist <= 65535 {
+                if src[refPos] == src[pos] && src[refPos + 1] == src[pos + 1] && src[refPos + 2] == src[pos + 2] && src[refPos + 3] == src[pos + 3] {
+                    matched = true
+                }
+            }
+        }
+        if !matched {
+            pos += 1
+        } else {
+            var mlen: u64 = 4
+            while pos + mlen < matchLimit && src[refPos + mlen] == src[pos + mlen] {
+                mlen += 1
+            }
+            let litLen = pos - anchor
+            emitLz4Literals(edit out, src, anchor, litLen, mlen - 4, true)
+            let offset = pos - refPos
+            out.add((offset & 255) as u8)
+            out.add(((offset >> 8) & 255) as u8)
+            if mlen - 4 >= 15 {
+                emitLz4Len(edit out, (mlen - 4) - 15)
+            }
+            pos += mlen
+            anchor = pos
+        }
+    }
+    emitLz4Literals(edit out, src, anchor, n - anchor, 0, false)
+    return take out
+}
+
+pub func lz4Decompress(src: view List<u8>, maxOutput: u64): Result<List<u8>, CompressError> {
+    // Even nothing takes one byte.
+    if src.length == 0 {
+        return err(CompressError.Empty)
+    }
+    var out: List<u8> = list[]
+    var ip: u64 = 0
+    var lastMatch: u64 = 0
+    let n = src.length
+    while ip < n {
+        let token = src[ip] as u64
+        ip += 1
+        var litLen = (token >> 4) & 15
+        if litLen == 15 {
+            var more: u64 = 255
+            while more == 255 {
+                if ip >= n {
+                    return err(CompressError.Truncated)
+                }
+                more = src[ip] as u64
+                ip += 1
+                if litLen > maxOutput - out.length {
+                    return err(CompressError.Overflow)
+                }
+                litLen += more
+            }
+        }
+        if litLen > n - ip {
+            return err(CompressError.Truncated)
+        }
+        if litLen > maxOutput - out.length {
+            return err(CompressError.Overflow)
+        }
+        out.addAll(src.slice(ip, ip + litLen))
+        ip += litLen
+        if ip >= n {
+            if lastMatch != 0 && (litLen < 5 || out.length - lastMatch < 12) {
+                return err(CompressError.Truncated)
+            }
+            break
+        }
+        lastMatch = out.length
+        if ip + 2 > n {
+            return err(CompressError.Truncated)
+        }
+        let offset = (src[ip] as u64) | ((src[ip + 1] as u64) << 8)
+        ip += 2
+        if offset == 0 || offset > out.length {
+            return err(CompressError.BadOffset)
+        }
+        var matchLen = (token & 15) + 4
+        if (token & 15) == 15 {
+            var moreM: u64 = 255
+            while moreM == 255 {
+                if ip >= n {
+                    return err(CompressError.Truncated)
+                }
+                moreM = src[ip] as u64
+                ip += 1
+                if matchLen > maxOutput - out.length {
+                    return err(CompressError.Overflow)
+                }
+                matchLen += moreM
+            }
+        }
+        if matchLen > maxOutput - out.length {
+            return err(CompressError.Overflow)
+        }
+        if ip == n { return err(CompressError.Truncated) }
+        for i in 0..matchLen {
+            let b = out[out.length - offset]
+            out.add(b)
+        }
+    }
+    return ok(take out)
+}
+
+// ---- RFC 1951 DEFLATE / RFC 1950 Zlib ---------------------------------------
+//
+// Reading follows libdeflate (THIRD_PARTY_NOTICES.md): a table answers the next 11 or 12 bits with a whole symbol, or with two literals,
+// and the base of a length or distance lies beside it. What is refused is what zlib refuses; v2/absorb/zlib and
+// v2/absorb/libdeflate compare both.
+
+// An entry of a table. The low 6 bits say how many bits it takes, extra ones included, bits 8 to 11 how many of them are the
+// code. Above bit 16 are a literal, two literals, the base of a length or distance, or where a second table starts.
+const LITERAL: u32 = 0x8000
+const TWO: u32 = 0x4000
+const SPECIAL: u32 = 0x2000
+const END: u32 = 0x1000
+// Special entries that are not the end of a block: a code nobody gave a meaning (upper half 0), or a second table.
+const FAULT: u32 = 0x2000
+// The first table of literals and lengths asks for as many bits, or for one more where literals join what follows them.
+const LIT_BITS: u64 = 11
+const DIST_BITS: u64 = 8
+const LIT_SIZE: u64 = 4382
+const DIST_SIZE: u64 = 402
+
+// The last length whose base and extra bits fit beside a literal: 115 and up to 4 bits.
+const JOINED: u64 = 280
+
+const PRE: u8 = 0
+const LIT: u8 = 1
+const DIST: u8 = 2
+
+const LENGTH_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+const PRE_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+// What a symbol means, without its code.
+func meaning(kind: u8, symbol: u64): u32 {
+    if kind == PRE { return (symbol as u32) << 16 }
+    if kind == DIST {
+        if symbol >= 30 { return FAULT }
+        return (DIST_BASE[symbol] as u32) << 16 | DIST_EXTRA[symbol] as u32
+    }
+    if symbol < 256 { return LITERAL | (symbol as u32) << 16 }
+    if symbol == 256 { return SPECIAL | END }
+    if symbol >= 286 { return FAULT }
+    return (LENGTH_BASE[symbol - 257] as u32) << 16 | LENGTH_EXTRA[symbol - 257] as u32
+}
+
+// Fills `table` for the codes whose lengths are given and says how many bits it is asked with, 0 when they are no code.
+// `most` is the widest the first table may be. Longer codes go through a second table behind it. With `join`, an
+// entry holds two literals or a literal and a length where both fit.
+func codes(table: edit List<u32>, lengths: ViewSlice<u8>, kind: u8, most: u64, join: bool): u64 {
+    var counts: [u32; 16] = [0; 16]
+    for i in 0..lengths.length { counts[(lengths[i] & 15) as u64] += 1 }
+    let unused = counts[0] as u64
+    var longest: u64 = 15
+    while longest > 0 && counts[longest] == 0 { longest -= 1 }
+    if longest == 0 {
+        // No code at all, so any bit is a fault.
+        table[0] = FAULT | 0x101
+        table[1] = FAULT | 0x101
+        return 1
+    }
+    var starts: [u32; 16] = [0; 16]
+    var firsts: [u32; 16] = [0; 16]
+    var left: i64 = 1
+    var total: u32 = 0
+    for length in 1..(16 as u64) {
+        left = left * 2 - counts[length] as i64
+        if left < 0 { return 0 }
+        starts[length] = total
+        firsts[length] = total
+        total += counts[length]
+    }
+    if left > 0 {
+        // One code of one bit may stand alone. zlib refuses that for the code of the lengths; here the lengths that come out of it
+        // are refused, because no 257 to 286 equal ones make a code.
+        if counts[1] != 1 || unused + 1 != lengths.length { return 0 }
+        var only: u64 = 0
+        while lengths[only] == 0 { only += 1 }
+        table[0] = meaning(kind, only) + 0x101
+        table[1] = FAULT | 0x101
+        return 1
+    }
+    var sorted: [u16; 288] = [0; 288]
+    for i in 0..lengths.length {
+        let length = (lengths[i] & 15) as u64
+        if length != 0 {
+            sorted[starts[length] as u64] = i as u16
+            starts[length] += 1
+        }
+    }
+    let bits = if longest < most { longest } else { most }
+    // The codes in order, each with its bits turned round, which is how they stand in the stream. A shorter code's entries
+    // repeat, so the table grows by a copy of itself for each further bit.
+    var turned: [u16; 288] = [0; 288]
+    var code: u64 = 0
+    var size: u64 = 1
+    var next: u64 = 0
+    for length in 1..(bits + 1) {
+        for i in 0..size { table[size + i] = table[i] }
+        size = size * 2
+        for i in 0..(counts[length] as u64) {
+            table[code] = meaning(kind, sorted[next] as u64) + (length as u32) * 0x101
+            turned[next] = code as u16
+            next += 1
+            code = after(code, length)
+        }
+        if !join { continue }
+        // Literals with what follows them, where both together have this length.
+        for one in 1..length {
+            let other = length - one
+            if counts[other] == 0 { continue }
+            var i = firsts[one] as u64
+            let end = i + counts[one] as u64
+            while i < end && sorted[i] < 256 {
+                let begins = turned[i] as u64
+                let literal = sorted[i] as u32
+                let last = firsts[other] as u64 + counts[other] as u64
+                for j in (firsts[other] as u64)..last {
+                    let symbol = sorted[j] as u64
+                    if symbol < 256 {
+                        table[begins | (turned[j] as u64) << one] = LITERAL | TWO | (symbol as u32) << 24 | literal << 16 | length as u32
+                    } else if symbol > JOINED {
+                        break
+                    } else if symbol > 256 {
+                        table[begins | (turned[j] as u64) << one] = TWO | literal << 24 | meaning(LIT, symbol) + (length as u32) * 0x101
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    var second = size
+    var group = size
+    var width: u64 = 0
+    for length in (bits + 1)..(longest + 1) {
+        for i in 0..(counts[length] as u64) {
+            if code & (size - 1) != group {
+                // As wide as the codes that share this beginning need.
+                group = code & (size - 1)
+                second += if width == 0 { 0 } else { 1 << width }
+                width = length - bits
+                var used = (counts[length] as u64) - i
+                while used < 1 << width {
+                    width += 1
+                    used = used * 2 + counts[bits + width] as u64
+                }
+                table[group] = SPECIAL | (second as u32) << 16 | (width as u32) << 8 | bits as u32
+            }
+            let entry = meaning(kind, sorted[next] as u64) + ((length - bits) as u32) * 0x101
+            var at = code >> bits
+            while at < 1 << width {
+                table[second + at] = entry
+                at += 1 << (length - bits)
+            }
+            next += 1
+            code = after(code, length)
+        }
+    }
+    return bits
+}
+// The code after `code` of `length` bits, both with their bits turned round: the highest bits that are 1 go, and the next
+// one is set. After the last one it is 0.
+func after(code: u64, length: u64): u64 {
+    var bit = (1 << length) >> 1
+    while code & bit != 0 { bit = bit >> 1 }
+    if bit == 0 { return 0 }
+    return code & (bit - 1) | bit
+}
+struct Tables {
+    lit: List<u32>
+    litBits: u64
+    dist: List<u32>
+    distBits: u64
+    // Whether they are those of the fixed codes.
+    fixed: bool
+}
+
+struct Inflater {
+    // Where the next byte is, the bits read before it, and how many of them count.
+    at: u64
+    bits: u64
+    left: u64
+    // How far back a match may reach.
+    window: u64
+    // The most bytes there may be, how many there are, and room for them with some to spare.
+    most: u64
+    to: u64
+
+    // At least `count` bits, of at most 48; false when the data ends before.
+    func need(edit self, data: ViewSlice<u8>, count: u64): bool {
+        while self.left < count {
+            if self.at >= data.length { return false }
+            self.bits = self.bits | (data[self.at] as u64) << self.left
+            self.at += 1
+            self.left += 8
+        }
+        return true
+    }
+    func drop(edit self, count: u64) {
+        self.bits = self.bits >> count
+        self.left -= count
+    }
+    // Back to whole bytes: what is left of the byte that is begun goes, and whole bytes read ahead are not read yet.
+    func align(edit self) {
+        self.at -= self.left >> 3
+        self.bits = 0
+        self.left = 0
+    }
+}
+
+// More room: the first `length` bytes of `out`, space for `wanted` in all, and the spare ones.
+func grown(out: List<u8>, length: u64, wanted: u64): List<u8> {
+    var room: List<u8> = list[]
+    room.reserve(wanted + SPARE)
+    room.addAll(out.slice(0, length))
+    let zeros = List<u8>.filled(4096, 0)
+    while room.length < wanted + SPARE {
+        let rest = wanted + SPARE - room.length
+        room.addAll(zeros.slice(0, if rest < 4096 { rest } else { 4096 }))
+    }
+    return take room
+}
+// Bytes behind the most that may be written: a round of the fast loop writes at most 6 literals and a match, and copies whole
+// words.
+const SPARE: u64 = 320
+// Bytes of input that a round of the fast loop may look at.
+const AHEAD: u64 = 32
+
+// The symbols of a block as long as there are `AHEAD` bytes of input and there is room. 0 to go on slowly, 1 at the end of
+// the block, 2 for a fault.
+func fast(s: edit Inflater, t: view Tables, data: ViewSlice<u8>, room: edit List<u8>): u8 {
+    var out = room.editSlice(0, room.length)
+    if data.length < AHEAD || out.length < SPARE { return 0 }
+    let last = data.length - AHEAD
+    let full = out.length - SPARE
+    let lit = t.lit.slice(0, t.lit.length)
+    let dist = t.dist.slice(0, t.dist.length)
+    let litMask = (1 << t.litBits) - 1
+    let distMask = (1 << t.distBits) - 1
+    let window = s.window
+    var at = s.at
+    var bits = s.bits
+    var left = s.left
+    var to = s.to
+    var end: u8 = 0
+    if at > last || to >= full { return 0 }
+    // The next entry is always looked up before the bytes of this one are written, so that the two overlap in time.
+    bits = bits | bytes.u64At(data, at) << left
+    at += (63 - left) >> 3
+    left = left | 56
+    var entry = lit[bits & litMask]
+    while at <= last && to < full {
+        var before = bits
+        bits = bits >> (entry & 63) as u64
+        left -= (entry & 63) as u64
+        if entry & LITERAL != 0 {
+            bytes.setU16At(edit out, to, (entry >> 16) as u16)
+            to += 1 + (entry >> 14 & 1) as u64
+            entry = lit[bits & litMask]
+            before = bits
+            bits = bits >> (entry & 63) as u64
+            left -= (entry & 63) as u64
+            if entry & LITERAL != 0 {
+                bytes.setU16At(edit out, to, (entry >> 16) as u16)
+                to += 1 + (entry >> 14 & 1) as u64
+                entry = lit[bits & litMask]
+                before = bits
+                bits = bits >> (entry & 63) as u64
+                left -= (entry & 63) as u64
+                if entry & LITERAL != 0 {
+                    bytes.setU16At(edit out, to, (entry >> 16) as u16)
+                    to += 1 + (entry >> 14 & 1) as u64
+                    entry = lit[bits & litMask]
+                    bits = bits | bytes.u64At(data, at) << left
+                    at += (63 - left) >> 3
+                    left = left | 56
+                    continue
+                }
+            }
+        }
+        if entry & SPECIAL != 0 {
+            if entry & END != 0 {
+                end = 1
+                break
+            }
+            if entry >> 16 == 0 {
+                end = 2
+                break
+            }
+            before = bits
+            entry = lit[(entry >> 16) as u64 + (bits & ((1 << (entry >> 8 & 15) as u64) - 1))]
+            bits = bits >> (entry & 63) as u64
+            left -= (entry & 63) as u64
+            if entry & LITERAL != 0 {
+                out[to] = (entry >> 16) as u8
+                to += 1
+                entry = lit[bits & litMask]
+                bits = bits | bytes.u64At(data, at) << left
+                at += (63 - left) >> 3
+                left = left | 56
+                continue
+            }
+            if entry & SPECIAL != 0 {
+                end = if entry & END != 0 { 1 } else { 2 }
+                break
+            }
+        }
+        // A literal may stand before the length. Its place is written in any case.
+        let one = (entry >> 14 & 1) as u64
+        out[to] = (entry >> 24) as u8
+        to += one
+        let count = ((entry >> 16) as u64 & (511 >> (one * 2))) + ((before & ((1 << (entry & 63) as u64) - 1)) >> (entry >> 8 & 15) as u64)
+        // A distance takes up to 28 bits, and the next entry is looked up with 12.
+        if left < 40 {
+            bits = bits | bytes.u64At(data, at) << left
+            at += (63 - left) >> 3
+            left = left | 56
+        }
+        entry = dist[bits & distMask]
+        if entry & SPECIAL != 0 {
+            if entry >> 16 == 0 {
+                end = 2
+                break
+            }
+            bits = bits >> (entry & 63) as u64
+            left -= (entry & 63) as u64
+            entry = dist[(entry >> 16) as u64 + (bits & ((1 << (entry >> 8 & 15) as u64) - 1))]
+            if entry & SPECIAL != 0 {
+                end = 2
+                break
+            }
+        }
+        let back = (entry >> 16) as u64 + ((bits & ((1 << (entry & 63) as u64) - 1)) >> (entry >> 8 & 15) as u64)
+        bits = bits >> (entry & 63) as u64
+        left -= (entry & 63) as u64
+        if back > to || back > window {
+            end = 2
+            break
+        }
+        entry = lit[bits & litMask]
+        bits = bits | bytes.u64At(data, at) << left
+        at += (63 - left) >> 3
+        left = left | 56
+        bytes.repeatAt(edit out, to, back, count)
+        to += count
+    }
+    s.at = at
+    s.bits = bits
+    s.left = left
+    s.to = to
+    return end
+}
+
+// One entry for the next symbol, with its bits still there. A symbol the data does not hold whole is an error.
+func entryOf(s: edit Inflater, data: ViewSlice<u8>, table: ViewSlice<u32>, bits: u64): Result<u32, CompressError> {
+    // Fewer bits than asked for are fine as long as the symbol needs no more.
+    let enough = s.need(data, 48)
+    var entry = table[s.bits & ((1 << bits) - 1)]
+    if entry & (SPECIAL | END) == SPECIAL && entry >> 16 != 0 {
+        if s.left < bits { return err(CompressError.Truncated) }
+        s.drop(bits)
+        entry = table[(entry >> 16) as u64 + (s.bits & ((1 << (entry >> 8 & 15) as u64) - 1))]
+    }
+    if s.left < (entry & 63) as u64 { return err(CompressError.Truncated) }
+    if entry & (SPECIAL | END) == SPECIAL { return err(CompressError.CorruptTree) }
+    return ok(entry)
+}
+
+// The symbols of a block to its end.
+func block(s: edit Inflater, t: view Tables, data: ViewSlice<u8>, room: List<u8>): Result<List<u8>, CompressError> {
+    var out = take room
+    while true {
+        let done = fast(edit s, t, data, edit out)
+        if s.to > s.most { return err(CompressError.Overflow) }
+        if done == 1 { return ok(take out) }
+        if done == 2 { return err(CompressError.CorruptTree) }
+        if out.length - SPARE <= s.to && s.to < s.most {
+            let wanted = if s.most / 2 < s.to { s.most } else { s.to * 2 }
+            out = grown(take out, s.to, wanted)
+            continue
+        }
+        let entry = try entryOf(edit s, data, t.lit.slice(0, t.lit.length), t.litBits)
+        let taken = s.bits & ((1 << (entry & 63) as u64) - 1)
+        s.drop((entry & 63) as u64)
+        if entry & LITERAL != 0 {
+            out[s.to] = (entry >> 16) as u8
+            s.to += 1
+            if entry & TWO != 0 {
+                out[s.to] = (entry >> 24) as u8
+                s.to += 1
+            }
+            continue
+        }
+        if entry & END != 0 { return ok(take out) }
+        let one = (entry >> 14 & 1) as u64
+        if one != 0 {
+            out[s.to] = (entry >> 24) as u8
+            s.to += 1
+            if s.to > s.most { return err(CompressError.Overflow) }
+        }
+        let count = ((entry >> 16) as u64 & (511 >> (one * 2))) + (taken >> (entry >> 8 & 15) as u64)
+        let far = try entryOf(edit s, data, t.dist.slice(0, t.dist.length), t.distBits)
+        let back = (far >> 16) as u64 + ((s.bits & ((1 << (far & 63) as u64) - 1)) >> (far >> 8 & 15) as u64)
+        s.drop((far & 63) as u64)
+        if back > s.to || back > s.window { return err(CompressError.BadOffset) }
+        if count > s.most - s.to { return err(CompressError.Overflow) }
+        var all = out.editSlice(0, out.length)
+        bytes.repeatAt(edit all, s.to, back, count)
+        s.to += count
+    }
+    return ok(take out)
+}
+
+// The tables of a block that brings its own codes.
+func ownCodes(s: edit Inflater, t: edit Tables, data: ViewSlice<u8>, lengths: edit List<u8>): Result<unit, CompressError> {
+    if !s.need(data, 14) { return err(CompressError.Truncated) }
+    let literals = (s.bits & 31) + 257
+    let distances = (s.bits >> 5 & 31) + 1
+    let given = (s.bits >> 10 & 15) + 4
+    s.drop(14)
+    if literals > 286 || distances > 30 { return err(CompressError.CorruptTree) }
+    for i in 0..(19 as u64) { lengths[i] = 0 }
+    for i in 0..given {
+        if !s.need(data, 3) { return err(CompressError.Truncated) }
+        lengths[PRE_ORDER[i] as u64] = (s.bits & 7) as u8
+        s.drop(3)
+    }
+    // The table of the lengths lies where the distances' comes after it.
+    let preBits = codes(edit t.dist, lengths.slice(0, 19), PRE, 7, false)
+    if preBits == 0 { return err(CompressError.CorruptTree) }
+    let total = literals + distances
+    var at: u64 = 0
+    while at < total {
+        let entry = try entryOf(edit s, data, t.dist.slice(0, t.dist.length), preBits)
+        s.drop((entry & 63) as u64)
+        let symbol = entry >> 16
+        if symbol < 16 {
+            lengths[at] = symbol as u8
+            at += 1
+            continue
+        }
+        var extra: u64 = 7
+        var times: u64 = 11
+        var value: u8 = 0
+        if symbol == 16 {
+            if at == 0 { return err(CompressError.CorruptTree) }
+            extra = 2
+            times = 3
+            value = lengths[at - 1]
+        } else if symbol == 17 {
+            extra = 3
+            times = 3
+        }
+        if !s.need(data, extra) { return err(CompressError.Truncated) }
+        times += s.bits & ((1 << extra) - 1)
+        s.drop(extra)
+        if times > total - at { return err(CompressError.CorruptTree) }
+        for i in 0..times { lengths[at + i] = value }
+        at += times
+    }
+    if lengths[256] == 0 { return err(CompressError.CorruptTree) }
+    // Making the joined entries pays where there is much to read.
+    let join = data.length - s.at >= 2048
+    let litBits = codes(edit t.lit, lengths.slice(0, literals), LIT, if join { LIT_BITS + 1 } else { LIT_BITS }, join)
+    if litBits == 0 { return err(CompressError.CorruptTree) }
+    let distBits = codes(edit t.dist, lengths.slice(literals, total), DIST, DIST_BITS, false)
+    if distBits == 0 { return err(CompressError.CorruptTree) }
+    t.litBits = litBits
+    t.distBits = distBits
+    return ok(())
+}
+func fixedCodes(t: edit Tables, lengths: edit List<u8>) {
+    for i in 0..(288 as u64) { lengths[i] = if i < 144 || i >= 280 { 8 } else if i < 256 { 9 } else { 7 } }
+    t.litBits = codes(edit t.lit, lengths.slice(0, 288), LIT, LIT_BITS, false)
+    for i in 0..(32 as u64) { lengths[i] = 5 }
+    t.distBits = codes(edit t.dist, lengths.slice(0, 32), DIST, DIST_BITS, false)
+}
+
+// One stream from `from` on: what it holds, and where it ends.
+struct Inflated {
+    out: List<u8>
+    end: u64
+}
+func inflateStream(data: ViewSlice<u8>, from: u64, window: u64, most: u64): Result<Inflated, CompressError> {
+    // Most callers know the size, and then there is room at once. When `most` is only a limit, four bytes for each are a guess,
+    // and there is never more than twice the room that is needed.
+    let guess = if (data.length - from) / 2 < most / 32 { (data.length - from) * 4 + 256 } else { most }
+    var s = Inflater { at: from, bits: 0, left: 0, window: window, most: most, to: 0 }
+    var t = Tables { lit: List<u32>.filled(LIT_SIZE, 0), litBits: 0, dist: List<u32>.filled(DIST_SIZE, 0), distBits: 0, fixed: false }
+    var out = List<u8>.filled((if guess < most { guess } else { most }) + SPARE, 0)
+    // Of the codes of a block, those of the distances behind those of the literals.
+    var lengths = List<u8>.filled(316, 0)
+    var last = false
+    while !last {
+        if !s.need(data, 3) { return err(CompressError.Truncated) }
+        last = s.bits & 1 != 0
+        let kind = s.bits >> 1 & 3
+        s.drop(3)
+        if kind == 3 { return err(CompressError.InvalidHeader) }
+        if kind == 0 {
+            s.align()
+            if data.length - s.at < 4 { return err(CompressError.Truncated) }
+            let size = bytes.u16At(data, s.at) as u64
+            if size ^ bytes.u16At(data, s.at + 2) as u64 != 65535 { return err(CompressError.InvalidHeader) }
+            s.at += 4
+            if size > most - s.to { return err(CompressError.Overflow) }
+            if size > data.length - s.at { return err(CompressError.Truncated) }
+            if out.length - SPARE < s.to + size { out = grown(take out, s.to, if most / 2 < s.to + size { most } else { (s.to + size) * 2 }) }
+            var i: u64 = 0
+            // Whole words where the input has them, and there is room to spare behind the output.
+            var to = out.editSlice(s.to, out.length)
+            while i < size && data.length - s.at - i >= 8 {
+                bytes.setU64At(edit to, i, bytes.u64At(data, s.at + i))
+                i += 8
+            }
+            while i < size {
+                to[i] = data[s.at + i]
+                i += 1
+            }
+            s.at += size
+            s.to += size
+            continue
+        }
+        if kind == 2 {
+            t.fixed = false
+            try ownCodes(edit s, edit t, data, edit lengths)
+        } else if !t.fixed {
+            t.fixed = true
+            fixedCodes(edit t, edit lengths)
+        }
+        out = try block(edit s, view t, data, take out)
+    }
+    s.align()
+    return ok(Inflated { out: bytes.cut(take out, s.to), end: s.at })
+}
+
+pub func inflate(src: view List<u8>, maxOutput: u64): Result<List<u8>, CompressError> {
+    if src.length == 0 { return err(CompressError.Empty) }
+    var made = try inflateStream(src.slice(0, src.length), 0, 32768, maxOutput)
+    return ok(take made.out)
+}
+
+/// Like `inflate`, and `src` must end where the stream does.
+pub func inflateWhole(src: view List<u8>, maxOutput: u64): Result<List<u8>, CompressError> {
+    if src.length == 0 { return err(CompressError.Empty) }
+    var made = try inflateStream(src.slice(0, src.length), 0, 32768, maxOutput)
+    if made.end != src.length { return err(CompressError.InvalidHeader) }
+    return ok(take made.out)
+}
+
+/// Decodes one zlib stream and validates its Adler32 checksum.
+/// The output limit is checked before expanding literals and matches.
+/// ```kon
+/// import "compress.kon" as cmp
+/// func main(): i32 {
+///     let input: List<u8> = list[97, 98, 99]
+///     let packed = cmp.zlibCompress(view input)
+///     let back = cmp.zlibDecompress(view packed, 3).unwrap()
+///     if back.length != 3 || cmp.zlibDecompress(view packed, 2).isOk() { return 1 }
+///     return 0
+/// }
+/// ```
+pub func zlibDecompress(src: view List<u8>, maxOutput: u64): Result<List<u8>, CompressError> {
+    if src.length < 6 { return err(CompressError.Truncated) }
+    let method = src[0] as u32
+    let flags = src[1] as u32
+    if method > 127 || method & 15 != 8 || (method * 256 + flags) % 31 != 0 || flags & 32 != 0 { return err(CompressError.InvalidHeader) }
+    var made = try inflateStream(src.slice(0, src.length), 2, 256 << (method >> 4) as u64, maxOutput)
+    if src.length - made.end < 4 { return err(CompressError.Truncated) }
+    var expected: u32 = 0
+    for i in 0..(4 as u64) { expected = expected << 8 | src[made.end + i] as u32 }
+    if expected != adler32(view made.out) { return err(CompressError.BadChecksum) }
+    return ok(take made.out)
+}
+
+// ---- zlib (RFC 1950) around std/deflate ----
+
+pub func zlibCompress(src: view List<u8>): List<u8> {
+    let body = deflate.pack(src, 6)
+    var out: List<u8> = list[]
+    out.reserve(body.length + 6)
+    // CMF=0x78 (32K window, deflate), FLG=0x9c -> (0x78*256 + 0x9c) % 31 == 0
+    out.add(0x78 as u8)
+    out.add(0x9c as u8)
+    out.addAll(body.slice(0, body.length))
+    let chk = adler32(src)
+    out.add(((chk >> 24) & 255) as u8)
+    out.add(((chk >> 16) & 255) as u8)
+    out.add(((chk >> 8) & 255) as u8)
+    out.add((chk & 255) as u8)
+    return take out
+}

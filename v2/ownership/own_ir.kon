@@ -1,0 +1,341 @@
+// Ownership CFG: the control-flow form the V2 ownership and memory-safety passes
+// run on (spec 2.3, 3.4, 4.1-4.6, 7, 25). It is built from the shared typed IR
+// (v2/ir, owned by the compiler core) by the ownership adapter; the typed IR
+// itself carries no ownership decisions. Spans are opaque typed-IR span ids.
+//
+// Provenance is field-sensitive and flow-sensitive (rev 1.4 change (e)): a loan
+// is held by a holder *place* (a local or a field path of it). Loans reach
+// holder places through loan instructions and Flow instructions (copies, moves,
+// aggregate fields, call results, captures); a write or Kill of a place drops
+// what it held. own_check propagates (loan, holder place) pairs forward and
+// holder-place liveness backward.
+//
+// Bridge implementation: compiled by frozen v1; models canonical v2 semantics.
+
+// Ownership class of a local's type. Type parameters are affine (Owned).
+pub enum Class { Copy, Owned, View, Edit }
+// What an instruction does to its place.
+pub enum Access { Read, Write, Move, ViewLoan, EditLoan, Drop }
+// Init defines a local, Use reads a holder value, Return leaves the body,
+// Flow copies held loans from `source` into `holder`, Kill drops what `holder` holds.
+pub enum Op { Access, Init, Use, Return, Flow, Kill }
+
+// Instruction flags.
+pub fn flag_defer()->u32 { return 1; }            // lowered from a defer body
+pub fn flag_implicit_return()->u32 { return 2; }  // implicit return move of a local
+pub fn flag_scope_exit()->u32 { return 4; }       // end-of-scope cleanup
+pub fn flag_assign_drop()->u32 { return 8; }      // the old value dropped by an assignment
+
+// param: formal parameter; borrow parameters own an external loan (origin root).
+pub struct Local { name:u64, class:Class, mutable:bool, param:bool, span:u64 }
+// field 0 = the whole local; dynamic = indexed projection (overlaps conservatively).
+pub struct Place { local:u64, parent:u64, field:u64, dynamic:bool }
+// external: the loan a borrowed parameter received from its caller.
+pub struct Loan { edit:bool, place:u64, span:u64, external:bool }
+// holder: place receiving a loan (ViewLoan/EditLoan), Flow destination or Kill target.
+// source: Flow source place.
+pub struct Inst {
+    op:Op, access:Access, place:u64, local:u64, loan:u64, span:u64, flags:u32, block:u64,
+    holder:u64, source:u64
+}
+pub struct Edge { from:u64, to:u64 }
+
+pub enum Code {
+    Own001, Own002, Own004, Borrow001, Borrow002, Borrow003, Borrow004,
+    Call001, Defer001, Defer003, Guard001, Guard002, Guard003, Guard004
+}
+// related: the conflicting loan, earlier move, declaration or deferred use (0 = none).
+pub struct Diagnostic { code:Code, span:u64, place:u64, related:u64 }
+
+// Cleanup decision for a Drop instruction (ownership-aware lowering output).
+pub enum DropKind { Static, Flagged, Skip, Partial }
+pub struct DropPlan { local:u64, span:u64, kind:DropKind, inst:u64 }
+// A place already moved when Drop instruction `inst` runs (certain: on every path).
+pub struct PartialMove { inst:u64, place:u64, certain:bool }
+
+// Field path below a value, outermost first; 0 ends it. Paths stop at an index
+// or after four fields: the shallower place then stands for everything below it.
+pub struct Path { a:u64, b:u64, c:u64, d:u64 }
+pub fn no_path()->Path { return Path{a:0,b:0,c:0,d:0}; }
+pub fn same_path(x:Path, y:Path)->bool { return x.a==y.a && x.b==y.b && x.c==y.c && x.d==y.d; }
+
+// A returned value's sub-place `output` borrows parameter `parameter` (through its
+// field `field`, 0 = whole). Computed by own_check.
+pub struct Output { output:Path, parameter:u64, field:u64 }
+
+pub struct Body {
+    locals:Vec<Local>, places:Vec<Place>, loans:Vec<Loan>, insts:Vec<Inst>,
+    edges:Vec<Edge>, blocks:u64, current:u64,
+    // Parameters named by the signature's `from` clause; empty = no clause.
+    origins:Vec<u64>,
+    diagnostics:Vec<Diagnostic>, drops:Vec<DropPlan>,
+    // Callee declarations in call order (effect summaries).
+    calls:Vec<u64>,
+    // Locals whose type has a custom destructor: their drops observe held loans.
+    destructors:Vec<u64>,
+    outputs:Vec<Output>,
+    partial_moves:Vec<PartialMove>,
+    // Places of each local, as a chain: place_heads[local-1], then place_next[place-1].
+    place_heads:Vec<u64>,
+    place_next:Vec<u64>
+}
+
+pub fn body()->Body {
+    return Body{locals:vec(),places:vec(),loans:vec(),insts:vec(),edges:vec(),blocks:1,current:1,
+        origins:vec(),diagnostics:vec(),drops:vec(),calls:vec(),destructors:vec(),outputs:vec(),partial_moves:vec(),place_heads:vec(),place_next:vec()};
+}
+
+pub fn code_text(code:Code)->str {
+    match code {
+        Code::Own001 => { return "K2-OWN-001"; }
+        Code::Own002 => { return "K2-OWN-002"; }
+        Code::Own004 => { return "K2-OWN-004"; }
+        Code::Borrow001 => { return "K2-BORROW-001"; }
+        Code::Borrow002 => { return "K2-BORROW-002"; }
+        Code::Borrow003 => { return "K2-BORROW-003"; }
+        Code::Borrow004 => { return "K2-BORROW-004"; }
+        Code::Call001 => { return "K2-CALL-001"; }
+        Code::Defer001 => { return "K2-DEFER-001"; }
+        Code::Defer003 => { return "K2-DEFER-003"; }
+        Code::Guard001 => { return "K2-GUARD-001"; }
+        Code::Guard002 => { return "K2-GUARD-002"; }
+        Code::Guard003 => { return "K2-GUARD-003"; }
+        Code::Guard004 => { return "K2-GUARD-004"; }
+    }
+}
+
+pub fn report(b:RefMut<Body>, code:Code, span:u64, place:u64, related:u64) {
+    let mut i:u64=0;
+    while i<len(b.diagnostics) {
+        let old:Diagnostic=get(b.diagnostics,i);
+        if old.code==code && old.span==span && old.place==place { return; }
+        i=i+1;
+    }
+    push(b.diagnostics,Diagnostic{code:code,span:span,place:place,related:related});
+}
+
+// ---- Construction -------------------------------------------------------------
+
+pub fn block(b:RefMut<Body>)->u64 {
+    b.blocks=b.blocks+1;
+    return b.blocks;
+}
+
+// Subsequent instructions go to block `id`.
+pub fn enter(b:RefMut<Body>, id:u64) { b.current=id; }
+
+pub fn link(b:RefMut<Body>, from:u64, to:u64) {
+    if from==0 || to==0 { return; }
+    push(b.edges,Edge{from:from,to:to});
+}
+
+// A borrowed parameter enters holding its caller's (external) loan.
+pub fn local(b:RefMut<Body>, name:u64, class:Class, mutable:bool, param:bool, span:u64)->u64 {
+    push(b.locals,Local{name:name,class:class,mutable:mutable,param:param,span:span});
+    let id:u64=len(b.locals);
+    if param && (class==Class::View || class==Class::Edit) {
+        let whole:u64=place(b,id,0,0,false);
+        push(b.loans,Loan{edit:class==Class::Edit,place:whole,span:span,external:true});
+    }
+    return id;
+}
+
+pub fn local_at(b:Ref<Body>, id:u64)->Local { return get(b.locals,id-1); }
+
+pub fn place(b:RefMut<Body>, local_id:u64, parent:u64, name:u64, dynamic:bool)->u64 {
+    while len(b.place_heads)<local_id { push(b.place_heads,0); }
+    let mut i:u64=get(b.place_heads,local_id-1);
+    while i!=0 {
+        let value:Place=get(b.places,i-1);
+        if value.parent==parent && value.field==name && value.dynamic==dynamic { return i; }
+        i=get(b.place_next,i-1);
+    }
+    push(b.places,Place{local:local_id,parent:parent,field:name,dynamic:dynamic});
+    push(b.place_next,get(b.place_heads,local_id-1));
+    set(b.place_heads,local_id-1,len(b.places));
+    return len(b.places);
+}
+
+pub fn first_of(b:Ref<Body>, local_id:u64)->u64 {
+    if local_id==0 || local_id>len(b.place_heads) { return 0; }
+    return get(b.place_heads,local_id-1);
+}
+
+pub fn next_of(b:Ref<Body>, p:u64)->u64 { return get(b.place_next,p-1); }
+
+pub fn root(b:RefMut<Body>, local_id:u64)->u64 { return place(b,local_id,0,0,false); }
+pub fn field(b:RefMut<Body>, parent:u64, name:u64)->u64 {
+    let owner:u64=place_at(b,parent).local;
+    return place(b,owner,parent,name,false);
+}
+pub fn index(b:RefMut<Body>, parent:u64)->u64 {
+    let owner:u64=place_at(b,parent).local;
+    return place(b,owner,parent,0,true);
+}
+
+pub fn place_at(b:Ref<Body>, id:u64)->Place { return get(b.places,id-1); }
+
+fn emit(b:RefMut<Body>, op:Op, access:Access, place_id:u64, local_id:u64, loan:u64, span:u64, flags:u32, holder:u64, source:u64) {
+    let current:u64=b.current;
+    push(b.insts,Inst{op:op,access:access,place:place_id,local:local_id,loan:loan,span:span,flags:flags,
+        block:current,holder:holder,source:source});
+}
+
+pub fn access(b:RefMut<Body>, kind:Access, place_id:u64, span:u64, flags:u32) {
+    let owner:u64=place_at(b,place_id).local;
+    emit(b,Op::Access,kind,place_id,owner,0,span,flags,0,0);
+}
+
+// `holder` place now also holds every loan `source` place holds (a copy, move,
+// aggregate field, capture or call result). Field paths below `source` are
+// relocated below `holder`.
+pub fn flow(b:RefMut<Body>, holder:u64, source:u64, span:u64, flags:u32) {
+    if holder==0 || source==0 || holder==source { return; }
+    let owner:u64=place_at(b,holder).local;
+    emit(b,Op::Flow,Access::Read,0,owner,0,span,flags,holder,source);
+}
+
+// `holder` place stops holding its loans (a rebinding of a view variable).
+pub fn kill(b:RefMut<Body>, holder:u64, span:u64, flags:u32) {
+    let owner:u64=place_at(b,holder).local;
+    emit(b,Op::Kill,Access::Write,0,owner,0,span,flags,holder,0);
+}
+
+// A loan on place_id held by place `holder_place` (0 = no holder: the loan ends
+// at once). A reborrow through a holder also keeps the holder's loans alive.
+pub fn lend_into(b:RefMut<Body>, edit:bool, place_id:u64, holder_place:u64, span:u64, flags:u32)->u64 {
+    push(b.loans,Loan{edit:edit,place:place_id,span:span,external:false});
+    let loan:u64=len(b.loans);
+    let mut kind:Access=Access::ViewLoan;
+    if edit { kind=Access::EditLoan; }
+    let owner:u64=place_at(b,place_id).local;
+    flow(b,holder_place,place_id,span,flags);
+    emit(b,Op::Access,kind,place_id,owner,loan,span,flags,holder_place,0);
+    return loan;
+}
+
+// lend_into the whole of local `holder` (0 = none).
+pub fn lend(b:RefMut<Body>, edit:bool, place_id:u64, holder:u64, span:u64, flags:u32)->u64 {
+    let mut target:u64=0;
+    if holder!=0 { target=root(b,holder); }
+    return lend_into(b,edit,place_id,target,span,flags);
+}
+
+// Local `to` now holds everything local `from` holds.
+pub fn inherit(b:RefMut<Body>, from:u64, to:u64) {
+    if from==0 || to==0 || from==to { return; }
+    let source:u64=root(b,from);
+    let holder:u64=root(b,to);
+    flow(b,holder,source,0,0);
+}
+
+pub fn init(b:RefMut<Body>, local_id:u64, span:u64, flags:u32) {
+    emit(b,Op::Init,Access::Write,0,local_id,0,span,flags,0,0);
+}
+
+pub fn use_local(b:RefMut<Body>, local_id:u64, span:u64, flags:u32) {
+    emit(b,Op::Use,Access::Read,0,local_id,0,span,flags,0,0);
+}
+
+pub fn ret(b:RefMut<Body>, value:u64, span:u64) {
+    emit(b,Op::Return,Access::Read,0,value,0,span,0,0,0);
+}
+
+// ---- Place relations ----------------------------------------------------------
+
+// a is an ancestor of, or equal to, p.
+pub fn prefix(b:Ref<Body>, a:u64, p:u64)->bool {
+    let mut current:u64=p;
+    while current!=0 {
+        if current==a { return true; }
+        current=get(b.places,current-1).parent;
+    }
+    return false;
+}
+
+// Constant index projections are encoded as field = index_key() + value.
+pub fn index_key()->u64 { return 4611686018427387904; }
+
+fn is_index(step:Place)->bool { return step.dynamic || step.field>=index_key(); }
+
+pub fn depth(b:Ref<Body>, p:u64)->u64 {
+    let mut count:u64=0;
+    let mut current:u64=place_at(b,p).parent;
+    while current!=0 { count=count+1;current=place_at(b,current).parent; }
+    return count;
+}
+
+// Ancestor of p (or p itself) at the given depth below its root.
+pub fn ancestor_at(b:Ref<Body>, p:u64, level:u64)->u64 {
+    let mut current:u64=p;
+    let mut d:u64=depth(b,p);
+    while d>level { current=place_at(b,current).parent;d=d-1; }
+    return current;
+}
+
+// The place contains a dynamic index: it names one unknown element.
+pub fn has_dynamic(b:Ref<Body>, p:u64)->bool {
+    let mut current:u64=p;
+    while current!=0 {
+        if place_at(b,current).dynamic { return true; }
+        current=place_at(b,current).parent;
+    }
+    return false;
+}
+
+// Same-depth places may name the same storage: fields match exactly, constant
+// indices by value, a dynamic index matches any index.
+fn same_step(b:Ref<Body>, x:u64, y:u64)->bool {
+    if x==y { return true; }
+    let px:Place=place_at(b,x);
+    let py:Place=place_at(b,y);
+    if px.parent==0 || py.parent==0 { return px.parent==py.parent && px.local==py.local; }
+    if !same_step(b,px.parent,py.parent) { return false; }
+    if px.dynamic && is_index(py) || py.dynamic && is_index(px) { return true; }
+    return px.field==py.field && px.dynamic==py.dynamic;
+}
+
+pub fn overlap(b:Ref<Body>, x:u64, y:u64)->bool {
+    if x==0 || y==0 { return false; }
+    if place_at(b,x).local!=place_at(b,y).local { return false; }
+    let dx:u64=depth(b,x);
+    let dy:u64=depth(b,y);
+    if dx<dy { return same_step(b,x,ancestor_at(b,y,dx)); }
+    return same_step(b,ancestor_at(b,x,dy),y);
+}
+
+// p's field path below its root.
+pub fn path_of(b:Ref<Body>, p:u64)->Path {
+    let mut path:Path=no_path();
+    let level:u64=depth(b,p);
+    let mut i:u64=1;
+    while i<=level && i<=4 {
+        let step:Place=place_at(b,ancestor_at(b,p,i));
+        if is_index(step) { return path; }
+        if i==1 { path.a=step.field; }
+        if i==2 { path.b=step.field; }
+        if i==3 { path.c=step.field; }
+        if i==4 { path.d=step.field; }
+        i=i+1;
+    }
+    return path;
+}
+
+// The place below `base` along a path.
+pub fn along(b:RefMut<Body>, base:u64, path:Path)->u64 {
+    let mut current:u64=base;
+    if path.a!=0 { current=field(b,current,path.a); }
+    if path.b!=0 { current=field(b,current,path.b); }
+    if path.c!=0 { current=field(b,current,path.c); }
+    if path.d!=0 { current=field(b,current,path.d); }
+    return current;
+}
+
+// The place under `holder` corresponding to `q` under `source` (q below source).
+pub fn relocate(b:RefMut<Body>, source:u64, holder:u64, q:u64)->u64 {
+    if q==source { return holder; }
+    let parent:u64=relocate(b,source,holder,place_at(b,q).parent);
+    let step:Place=place_at(b,q);
+    let owner:u64=place_at(b,parent).local;
+    return place(b,owner,parent,step.field,step.dynamic);
+}

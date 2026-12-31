@@ -1,0 +1,2243 @@
+// J1: Built-in `kon mcp` Model Context Protocol server over stdio (JSON-RPC 2.0).
+// Reuses source_ir_v2, own_v2, diag_format_v2, explain_v2 catalog, and I6 trace parsing.
+// Supports newline-delimited JSON-RPC (standard MCP stdio) and Content-Length framed messages.
+import "cli_host_v2.kon" as host
+import "diag_format_v2.kon" as diagfmt
+import "own_words_v2.kon" as own_words
+import "way_on_v2.kon" as way_on
+import "patch_fn_v2.kon" as patcher
+import "source_ir_v2.kon" as frontend
+import "shown_paths_v2.kon" as shown
+import "source_passes_v2.kon" as source_passes
+import "source_graph_v2.kon" as graph
+import "semantic_index_v2.kon" as symbols
+import "source_hash_v2.kon" as hash
+import "../ir/model_v2.kon" as ir
+import "../ownership/own_v2.kon" as own
+import "../ownership/own_ir_v2.kon" as ownership
+import "../diagnostics/generated/catalog.kon" as catalog
+import "../lib/json.kon" as json
+import "../lib/sys.kon" as sys
+import "play_v2.kon" as gameplay
+import "companion_v2.kon" as companion
+import "capabilities_v2.kon" as capabilities
+import "overflow_words_v2.kon" as overflow_words
+import "edit_gate_v2.kon" as gate
+import "lsp_v2.kon" as editor
+import "platform_v2.kon" as platform
+import "every_mistake_v2.kon" as every_mistake
+import "mcp_more_v2.kon" as more
+import "mcp_reader_v2.kon" as readerSession
+
+extern "C" func kon_cli_stdio_binary(): i32
+extern "C" func kon_cli_stdin_byte(): i32
+extern "C" func kon_bootstrap_host(): i32
+
+struct TweakEntry {
+    name: String
+    low: f64
+    high: f64
+    current: f64
+}
+
+func sameStr(a: view str, b: view str): bool {
+    if a.byteLength != b.byteLength { return false }
+    for i in 0..b.byteLength {
+        if a.byte(i) != b.byte(i) { return false }
+    }
+    return true
+}
+
+func sameString(a: view String, b: str): bool {
+    return sameStr(a.sliceBytes(0, a.byteLength), b)
+}
+
+func toBytes(s: view str): List<u8> {
+    var out: List<u8> = list[]
+    out.addAll(s)
+    return take out
+}
+
+func fromBytesLossy(bytes: view List<u8>): String {
+    var copy: List<u8> = list[]
+    copy.addAll(bytes.slice(0, bytes.length))
+    let dec = String.fromBytes(take copy)
+    if dec.isSome() { return (take dec).unwrap() }
+    return String("")
+}
+
+pub func mcpProfile(): frontend.Profile {
+    var triple: str = "x86_64-unknown-linux-gnu"
+    unsafe { if kon_bootstrap_host() == 1 { triple = "x86_64-w64-windows-gnu" } }
+    let bytes = toBytes(triple)
+    return frontend.Profile {
+        triple: triple,
+        pointer_bits: 64,
+        little_endian: true,
+        layout_hash: hash.digest(bytes.slice(0, bytes.length)),
+        spec_hash: ir.Fingerprint { a: 5, b: 6, c: 7, d: 8 },
+        rules: false,
+        overflow: overflow_words.asked()
+    }
+}
+
+/// Where requests come from: standard input, or the bytes of a file (kon mcp --input FILE, for harnesses that
+/// cannot hold a pipe open; the session tools keep their state in session folders, so separate runs chain).
+struct Source {
+    fromFile: bool
+    data: List<u8>
+    at: u64
+}
+
+func nextByte(source: edit Source): i32 {
+    if source.fromFile {
+        if source.at >= source.data.length { return -1 }
+        let b = source.data[source.at]
+        source.at += 1
+        return b as i32
+    }
+    var b: i32 = -1
+    unsafe { b = kon_cli_stdin_byte() }
+    return b
+}
+
+func readLineOrFrame(source: edit Source): Result<Option<String>, i32> {
+    var line: List<u8> = list[]
+    while true {
+        var b: i32 = -1
+        b = nextByte(edit source)
+        if b < 0 {
+            if line.length == 0 { return ok(none) }
+            break
+        }
+        if b == 10 {
+            if line.length > 0 && line[line.length - 1] == 13 {
+                let dropCr = line.remove(line.length - 1)
+            }
+            if line.length == 0 { continue }
+            break
+        }
+        line.add(b as u8)
+        if line.length > 8388608 { return err(2) }
+    }
+    let text = fromBytesLossy(view line)
+    let tv: view str = text.sliceBytes(0, text.byteLength)
+    // Support Content-Length framing transparently as well as NDJSON lines.
+    if tv.byteLength >= 15 && sameStr(tv.sliceBytes(0, 15), "Content-Length:") {
+        var idx: u64 = 15
+        while idx < tv.byteLength && (tv.byte(idx) == 32 || tv.byte(idx) == 9) { idx += 1 }
+        var len: u64 = 0
+        while idx < tv.byteLength && tv.byte(idx) >= 48 && tv.byte(idx) <= 57 {
+            len = len * 10 + ((tv.byte(idx) - 48) as u64)
+            idx += 1
+        }
+        // Consume headers until blank line.
+        while true {
+            var hLen: u64 = 0
+            while true {
+                var hb: i32 = -1
+                hb = nextByte(edit source)
+                if hb < 0 { return err(2) }
+                if hb == 10 { break }
+                if hb != 13 { hLen += 1 }
+            }
+            if hLen == 0 { break }
+        }
+        var payload: List<u8> = list[]
+        for k in 0..len {
+            var pb: i32 = -1
+            pb = nextByte(edit source)
+            if pb < 0 { return err(2) }
+            payload.add(pb as u8)
+        }
+        return ok(some(fromBytesLossy(view payload)))
+    }
+    return ok(some(take text))
+}
+
+func sendJson(doc: view json.Document): bool {
+    let encoded = doc.toText(false)
+    if encoded.isNone() { return false }
+    var text = (take encoded).unwrap()
+    text.append("\n")
+    let written = host.print_text(text.sliceBytes(0, text.byteLength))
+    return written.isOk()
+}
+
+func makeResponse(req: view json.Document): json.Document {
+    var out = json.document()
+    let root = out.newObject()
+    out.setRoot(root)
+    let v = out.newText("2.0")
+    out.set(root, "jsonrpc", v)
+    let reqId = req.get(req.root(), "id")
+    var idNode: u64 = 0
+    if req.isText(reqId) {
+        let t = req.textOr(reqId, "")
+        idNode = out.newTextOf(view t)
+    } else if req.isNumber(reqId) {
+        idNode = out.newNumber(req.numberOr(reqId, 0.0))
+    } else {
+        idNode = out.newNull()
+    }
+    out.set(root, "id", idNode)
+    return take out
+}
+
+func sendError(req: view json.Document, code: i64, msg: str): bool {
+    var out = makeResponse(req)
+    let errObj = out.newObject()
+    let cVal = out.newNumber(code as f64)
+    let mVal = out.newText(msg)
+    out.set(errObj, "code", cVal)
+    out.set(errObj, "message", mVal)
+    out.set(out.root(), "error", errObj)
+    return sendJson(view out)
+}
+
+func sendToolText(req: view json.Document, payload: view String, isErr: bool): bool {
+    var out = makeResponse(req)
+    let res = out.newObject()
+    let content = out.newArray()
+    let part = out.newObject()
+    let tType = out.newText("text")
+    let tVal = out.newTextOf(payload)
+    out.set(part, "type", tType)
+    out.set(part, "text", tVal)
+    out.push(content, part)
+    out.set(res, "content", content)
+    let errFlag = out.newBool(isErr)
+    out.set(res, "isError", errFlag)
+    out.set(out.root(), "result", res)
+    return sendJson(view out)
+}
+
+func lineOfOffset(text: view str, offset: u64): u64 {
+    var line: u64 = 1
+    var limit = text.byteLength
+    if offset < limit { limit = offset }
+    for i in 0..limit {
+        if text.byte(i) == 10 { line += 1 }
+    }
+    return line
+}
+
+func colOfOffset(text: view str, offset: u64): u64 {
+    var col: u64 = 1
+    var limit = text.byteLength
+    if offset < limit { limit = offset }
+    for i in 0..limit {
+        if text.byte(i) == 10 { col = 1 } else { col += 1 }
+    }
+    return col
+}
+
+func offsetOfLineCol(text: view str, targetLine: u64, targetCol: u64): u64 {
+    var line: u64 = 1
+    var i: u64 = 0
+    while i < text.byteLength && line < targetLine {
+        if text.byte(i) == 10 { line += 1 }
+        i += 1
+    }
+    var col: u64 = 1
+    while i < text.byteLength && col < targetCol && text.byte(i) != 10 {
+        col += 1
+        i += 1
+    }
+    return i
+}
+
+func loadOverlayGraph(pathText: view str, sourceText: view str, hasOverlay: bool): Result<graph.Graph, i32> {
+    var overlays: List<graph.Overlay> = list[]
+    if hasOverlay {
+        overlays.add(graph.Overlay { path: String(pathText), bytes: toBytes(sourceText) })
+    }
+    let loaded = graph.from_overlays(pathText, view overlays)
+    if loaded.isErr() { return err(1) }
+    return ok((take loaded).unwrap())
+}
+
+func readEffectiveSource(pathText: view str, sourceText: view str, hasOverlay: bool): String {
+    if hasOverlay { return String(sourceText) }
+    let loaded = host.read_bytes_view(pathText)
+    if loaded.isErr() { return String("") }
+    let bytes = (take loaded).unwrap()
+    return fromBytesLossy(view bytes)
+}
+
+// kon_patch_fn: replaces one function and writes the file only when the edit gate passes (gatedWrite).
+func patchFnJson(req: view json.Document, args: u64): String {
+    let p = req.textOr(req.get(args, "path"), "")
+    let symbol = req.textOr(req.get(args, "symbol"), "")
+    let code = req.textOr(req.get(args, "code"), "")
+    let pathText: view str = p.sliceBytes(0, p.byteLength)
+    let loaded = host.read_bytes_view(pathText)
+    if loaded.isErr() { return String("{{\"ok\":false,\"error\":\"cannot read the file\"}}") }
+    let source = (take loaded).unwrap()
+    let found = patcher.find(view source, symbol.sliceBytes(0, symbol.byteLength))
+    if found.matches == 0 { return String("{{\"ok\":false,\"error\":\"no function of that name; use name or Type.method\"}}") }
+    if found.matches > 1 { return String("{{\"ok\":false,\"error\":\"the name is overloaded; edit the file instead\"}}") }
+    let patched = patcher.splice(view source, found.start, found.end, code.sliceBytes(0, code.byteLength))
+    // The function the edit touched, by its own name (a method's without its type).
+    var dot: u64 = symbol.byteLength
+    for i in 0..symbol.byteLength { if symbol.byte(i) == 46 { dot = i } }
+    var own: List<u8> = list[]
+    var at: u64 = 0
+    if dot < symbol.byteLength { at = dot + 1 }
+    while at < symbol.byteLength {
+        own.add(symbol.byte(at))
+        at += 1
+    }
+    var touched: List<List<u8>> = list[]
+    touched.add(take own)
+    return gatedWrite(req, args, pathText, view source, view patched, take touched)
+}
+
+// kon_write_source: the whole new text of an existing .kon file, written only when the edit gate passes.
+func writeSourceJson(req: view json.Document, args: u64): String {
+    let p = req.textOr(req.get(args, "path"), "")
+    let pathText: view str = p.sliceBytes(0, p.byteLength)
+    let loaded = host.read_bytes_view(pathText)
+    if loaded.isErr() { return errorJson("cannot read the file", "kon_write_source replaces an existing .kon file") }
+    let source = (take loaded).unwrap()
+    let text = req.textOr(req.get(args, "source"), "")
+    let after = listOf(view text)
+    let none_: List<List<u8>> = list[]
+    return gatedWrite(req, args, pathText, view source, view after, take none_)
+}
+
+/// The edit gate of every tool that writes source (spec 21 phase 4, edit_gate_v2.kon): the edited text checks as an
+/// unsaved buffer (types, ownership, regions, with causal hints), then passes kon check --strict-taint, every proof
+/// that held before and the project's replays, before the file is written. A refused edit leaves the file as it was
+/// and says why in `refused`.
+func gatedWrite(req: view json.Document, args: u64, pathText: view str, before: view List<u8>, after: view List<u8>, touched: List<List<u8>>): String {
+    let write = req.boolOr(req.get(args, "write"), true)
+    let text = fromBytesLossy(after)
+    let report = checkOverlayJson(pathText, text.sliceBytes(0, text.byteLength), true)
+    let checked = hasText(report.sliceBytes(0, report.byteLength), "\"ok\":true")
+    var out = String("")
+    if !checked {
+        out.append("{{\"ok\":false,\"written\":false,\"check\":")
+        out.append(report.sliceBytes(0, report.byteLength))
+        out.append(",\"refused\":{{\"stage\":\"check\",\"check\":\"kon_check_overlay\",\"about\":\"types, ownership and regions; the diagnostics are in check\"}}}}")
+        return take out
+    }
+    var expected: List<gate.Expected> = list[]
+    let declared = req.get(args, "expect")
+    if req.isArray(declared) {
+        for i in 0..req.count(declared) {
+            let item = req.item(declared, i)
+            if req.isText(item) {
+                let name = req.textOr(item, "")
+                expected.add(gate.Expected { replay: listOf(view name), fromTick: 0 })
+            } else if req.isObject(item) {
+                let name = req.textOr(req.get(item, "replay"), "")
+                let tick = req.intOr(req.get(item, "fromTick"), 0)
+                var from_: u64 = 0
+                if tick > 0 { from_ = tick as u64 }
+                if name.byteLength > 0 { expected.add(gate.Expected { replay: listOf(view name), fromTick: from_ }) }
+            }
+        }
+    }
+    let project = req.textOr(req.get(args, "project"), "")
+    var edited: List<u8> = list[]
+    for i in 0..after.length { edited.add(after[i]) }
+    var old: List<u8> = list[]
+    for i in 0..before.length { old.add(before[i]) }
+    let request = gate.Request { path: toBytes(pathText), before: take old, after: take edited, touched: take touched, expected: take expected, project: listOf(view project) }
+    let verdict = gate.run(view request, write)
+    if verdict.ok { out.append("{{\"ok\":true,") } else { out.append("{{\"ok\":false,") }
+    if verdict.written { out.append("\"written\":true,\"check\":") } else { out.append("\"written\":false,\"check\":") }
+    out.append(report.sliceBytes(0, report.byteLength))
+    out.append(",")
+    let body = fromBytesLossy(view verdict.body)
+    out.append(body.sliceBytes(0, body.byteLength))
+    out.append("}}")
+    return take out
+}
+
+func hasText(all: view str, part: view str): bool {
+    if part.byteLength > all.byteLength { return false }
+    for i in 0..all.byteLength - part.byteLength + 1 {
+        // Byte by byte: a slice that splits a character traps, and a report may hold any path.
+        var j: u64 = 0
+        while j < part.byteLength && all.byte(i + j) == part.byte(j) { j += 1 }
+        if j == part.byteLength { return true }
+    }
+    return false
+}
+
+func ownHintStr(code: ownership.Code): str {
+    if code == ownership.Code.Copied003 || code == ownership.Code.Copied004 { return diagfmt.hintOfACopy() }
+    if code == ownership.Code.Text003 { return diagfmt.hintOfAShownText() }
+    return diagfmt.hintForCode(ownership.code_text(code))
+}
+
+func ownMsgStr(code: ownership.Code): str {
+    match code {
+        ownership.Code.Own001 => { return "value was moved or is not initialized" }
+        ownership.Code.Own002 => { return "named owning value requires explicit take" }
+        ownership.Code.Own004 => { return "value is not available on every control-flow path" }
+        ownership.Code.Borrow001 => { return "access conflicts with a live borrow" }
+        ownership.Code.Borrow002 => { return "place is not mutable through this capability" }
+        ownership.Code.Borrow003 => { return "returned borrow escapes its permitted origin" }
+        ownership.Code.Borrow004 => { return "a borrow cannot be proven dead: an owner dropped while borrowed, a borrow boxed behind dyn, or a value holding a borrow of its own storage" }
+        ownership.Code.Copied003 => { return diagfmt.ofACopy() }
+        ownership.Code.Copied004 => { return diagfmt.ofACopy() }
+        ownership.Code.Text003 => { return diagfmt.ofAShownText() }
+        ownership.Code.Call001 => { return "argument has no addressable place or has the wrong view/edit capability" }
+        _ => { return "ownership check failed" }
+    }
+}
+
+func appendTypeStr(out: edit String, m: view ir.Module, id: u64, depth: u64) {
+    if id == 0 || id > m.types.length || depth >= 32 {
+        out.append("unknown")
+        return
+    }
+    let t = m.types[id - 1]
+    if t.kind == ir.TypeKind.Unit { out.append("unit") }
+    else if t.kind == ir.TypeKind.Bool { out.append("bool") }
+    else if t.kind == ir.TypeKind.Integer {
+        if t.signed { out.append("i") } else { out.append("u") }
+        let bits = host.format_u64(t.bits as u64)
+        out.append(bits.sliceBytes(0, bits.byteLength))
+    } else if t.kind == ir.TypeKind.Float {
+        out.append("f")
+        let bits = host.format_u64(t.bits as u64)
+        out.append(bits.sliceBytes(0, bits.byteLength))
+    } else if t.kind == ir.TypeKind.StaticText { out.append("str") }
+    else if t.kind == ir.TypeKind.String { out.append("String") }
+    else if t.kind == ir.TypeKind.View {
+        out.append("view ")
+        appendTypeStr(edit out, m, t.element, depth + 1)
+    } else if t.kind == ir.TypeKind.Edit {
+        out.append("edit ")
+        appendTypeStr(edit out, m, t.element, depth + 1)
+    } else if t.kind == ir.TypeKind.List {
+        out.append("List<")
+        appendTypeStr(edit out, m, t.element, depth + 1)
+        out.append(">")
+    } else if t.kind == ir.TypeKind.Struct || t.kind == ir.TypeKind.Enum {
+        if t.symbol > 0 && t.symbol <= m.symbols.length {
+            let nm = m.symbols[t.symbol - 1].name
+            if nm > 0 && nm <= m.names.length {
+                let rng = m.names[nm - 1]
+                var b: List<u8> = list[]
+                for i in 0..rng.count { b.add(m.bytes[rng.start + i]) }
+                let s = fromBytesLossy(view b)
+                out.append(s.sliceBytes(0, s.byteLength))
+                return
+            }
+        }
+        out.append("Nominal")
+    } else if t.kind == ir.TypeKind.Function {
+        out.append("Func")
+    } else {
+        out.append("Type")
+    }
+}
+
+/// A file's path as shown to a reader: without the \\?\ prefix of a canonical Windows path.
+func shownPath(path: view str): String {
+    if path.byteLength > 4 && path.byte(0) == 92 && path.byte(1) == 92 && path.byte(2) == 63 && path.byte(3) == 92 {
+        return String(path.sliceBytes(4, path.byteLength))
+    }
+    return String(path)
+}
+
+/// The text a diagnostic's offsets count in: the overlay when it names the checked file (the graph's root unit),
+/// else that file on disk.
+func textOf(path: view str, root: view str, checkedText: view str): String {
+    if path.byteLength == 0 || sameStr(path, root) { return String(checkedText) }
+    let loaded = graph.text_of(path)
+    if loaded.isNone() { return String(checkedText) }
+    let bytes = (take loaded).unwrap()
+    return fromBytesLossy(view bytes)
+}
+
+/// The file of an IR span (module.sources[span.source].uri), or "" when it has none.
+func spanPath(module: view ir.Module, span: u64): String {
+    if span == 0 || span > module.spans.length { return String("") }
+    let source = module.spans[span - 1].source
+    if source == 0 || source > module.sources.length { return String("") }
+    let uri = module.sources[source - 1].uri
+    if uri == 0 || uri > module.names.length { return String("") }
+    let range = module.names[uri - 1]
+    var b: List<u8> = list[]
+    for i in 0..range.count { b.add(module.bytes[range.start + i]) }
+    return fromBytesLossy(view b)
+}
+
+// What the frontend said of one mistake.
+func frontItem(errObj: view frontend.Diagnostic, pathText: view str, rootView: view str, effV: view str): diagfmt.CausalItem {
+    let code = editor.frontendCode(errObj.kind)
+    // An error in an imported module names that module, with its own lines.
+    var errFile = String("")
+    if errObj.path.length > 0 { errFile = fromBytesLossy(view errObj.path) }
+    let errFileView: view str = errFile.sliceBytes(0, errFile.byteLength)
+    let errText = textOf(errFileView, rootView, effV)
+    let errV: view str = errText.sliceBytes(0, errText.byteLength)
+    var errShown = String(pathText)
+    if errFile.byteLength > 0 && !sameStr(errFileView, rootView) { errShown = shownPath(errFileView) }
+    var msg = fromBytesLossy(view errObj.detail)
+    if msg.byteLength == 0 { msg = String(code) }
+    var rLine: u64 = 0
+    var rCol: u64 = 0
+    var rStart: u64 = 0
+    var rEnd: u64 = 0
+    var rPath = String("")
+    if errObj.related.length > 0 {
+        let rel = errObj.related[0]
+        rStart = rel.start
+        rEnd = rel.end
+        rLine = lineOfOffset(errV, rStart)
+        rCol = colOfOffset(errV, rStart)
+        rPath = String(errShown.sliceBytes(0, errShown.byteLength))
+    }
+    var advice = fromBytesLossy(view errObj.fix)
+    if advice.byteLength == 0 { advice = String(way_on.last(errObj.kind)) }
+    if advice.byteLength == 0 { advice = String(diagfmt.hintForCode(code)) }
+    return diagfmt.CausalItem {
+        code: String(code),
+        message: take msg,
+        path: String(errShown.sliceBytes(0, errShown.byteLength)),
+        line: lineOfOffset(errV, errObj.start),
+        column: colOfOffset(errV, errObj.start),
+        start: errObj.start,
+        end: errObj.end,
+        relatedPath: take rPath,
+        relatedLine: rLine,
+        relatedColumn: rCol,
+        relatedStart: rStart,
+        relatedEnd: rEnd,
+        relatedLabel: String(diagfmt.relatedLabelForCode(code)),
+        hint: take advice
+    }
+}
+
+// What the ownership check found, but for what `whole` leaves out.
+func ownedItems(items: edit List<diagfmt.CausalItem>, module: view ir.Module, checked: view own.Outcome, whole: view List<bool>, pathText: view str, rootView: view str, effV: view str) {
+    let diags = own.diagnostics(checked)
+    for i in 0..diags.length {
+        if i < whole.length && !whole[i] { continue }
+        let d = diags[i]
+        let code = ownership.code_text(d.code)
+        var st: u64 = 0
+        var en: u64 = 0
+        if d.span > 0 && d.span <= module.spans.length {
+            st = module.spans[d.span - 1].start
+            en = module.spans[d.span - 1].end
+        }
+        let spanFile = spanPath(module, d.span)
+        let spanFileView: view str = spanFile.sliceBytes(0, spanFile.byteLength)
+        let spanText = textOf(spanFileView, rootView, effV)
+        let dV: view str = spanText.sliceBytes(0, spanText.byteLength)
+        var dPath = String(pathText)
+        if spanFile.byteLength > 0 && !sameStr(spanFileView, rootView) { dPath = shownPath(spanFileView) }
+        var rst: u64 = 0
+        var ren: u64 = 0
+        var rln: u64 = 0
+        var rcl: u64 = 0
+        var rp = String("")
+        if d.related > 0 && d.related <= module.spans.length {
+            rst = module.spans[d.related - 1].start
+            ren = module.spans[d.related - 1].end
+            let relFile = spanPath(module, d.related)
+            let relFileView: view str = relFile.sliceBytes(0, relFile.byteLength)
+            let relText = textOf(relFileView, rootView, effV)
+            let relV: view str = relText.sliceBytes(0, relText.byteLength)
+            rln = lineOfOffset(relV, rst)
+            rcl = colOfOffset(relV, rst)
+            rp = String(pathText)
+            if relFile.byteLength > 0 && !sameStr(relFileView, rootView) { rp = shownPath(relFileView) }
+        }
+        var said = String(ownMsgStr(d.code))
+        var advice = String(ownHintStr(d.code))
+        var label = String(diagfmt.relatedLabelForCode(code))
+        let told = own_words.about(module, d.code, d.span, d.related, dV)
+        if told.isSome() {
+            let story = (take told).unwrap()
+            said = story.message.clone()
+            advice = story.fix.clone()
+            if story.related.byteLength > 0 { label = story.related.clone() }
+        }
+        items.add(diagfmt.CausalItem {
+            code: String(code),
+            message: take said,
+            path: take dPath,
+            line: lineOfOffset(dV, st),
+            column: colOfOffset(dV, st),
+            start: st,
+            end: en,
+            relatedPath: take rp,
+            relatedLine: rln,
+            relatedColumn: rcl,
+            relatedStart: rst,
+            relatedEnd: ren,
+            relatedLabel: take label,
+            hint: take advice
+        })
+    }
+}
+
+// By file as they were found, and in each by place.
+func inOrder(given: List<diagfmt.CausalItem>): List<diagfmt.CausalItem> {
+    var left = take given
+    var out: List<diagfmt.CausalItem> = list[]
+    while left.length > 0 {
+        var best: u64 = 0
+        for i in 1..left.length {
+            if left[i].path == left[best].path { if left[i].start < left[best].start { best = i } }
+        }
+        out.add(left.remove(best))
+    }
+    return take out
+}
+
+func checkOverlayJson(pathText: view str, sourceText: view str, hasOverlay: bool): String {
+    let eff = readEffectiveSource(pathText, sourceText, hasOverlay)
+    let effV: view str = eff.sliceBytes(0, eff.byteLength)
+    var items: List<diagfmt.CausalItem> = list[]
+    var overlays: List<graph.Overlay> = list[]
+    if hasOverlay { overlays.add(graph.Overlay { path: String(pathText), bytes: toBytes(effV) }) }
+    var profile = mcpProfile()
+    profile.overflow = gate.stops(toBytes(pathText))
+    let every = every_mistake.look(pathText, take overlays, profile, 0)
+    let given = platform.canonical(pathText)
+    let root = if given.isSome() { (take given).unwrap() } else { String(pathText) }
+    let rootView: view str = root.sliceBytes(0, root.byteLength)
+    for one in every.told { items.add(frontItem(one, pathText, rootView, effV)) }
+    var good = every.told.length == 0
+    for rest in every.rests {
+        if own.certified_for(view rest.outcome, view rest.analysis.module) { continue }
+        good = false
+        ownedItems(edit items, view rest.analysis.module, view rest.outcome, view rest.whole, pathText, rootView, effV)
+    }
+    let sorted = inOrder(take items)
+    return diagfmt.renderJson(view sorted, good)
+}
+
+func extractDocBefore(source: view str, defLine: u64): String {
+    if defLine <= 1 { return String("") }
+    var doc = String("")
+    var ln = defLine - 1
+    while ln >= 1 {
+        let line = diagfmt.sliceSourceLine(source, ln)
+        let lv: view str = line.sliceBytes(0, line.byteLength)
+        var i: u64 = 0
+        while i < lv.byteLength && (lv.byte(i) == 32 || lv.byte(i) == 9) { i += 1 }
+        if i + 3 <= lv.byteLength && lv.byte(i) == 47 && lv.byte(i + 1) == 47 && lv.byte(i + 2) == 47 {
+            var start = i + 3
+            if start < lv.byteLength && lv.byte(start) == 32 { start += 1 }
+            var piece = String(lv.sliceBytes(start, lv.byteLength))
+            if doc.byteLength > 0 {
+                piece.append("\n")
+                piece.append(doc.sliceBytes(0, doc.byteLength))
+            }
+            doc = take piece
+            if ln == 1 { break }
+            ln -= 1
+        } else {
+            break
+        }
+    }
+    return take doc
+}
+
+func bytesBetween(bytes: view List<u8>, start: u64, end: u64): List<u8> {
+    var out: List<u8> = list[]
+    for i in start..end { out.add(bytes[i]) }
+    return take out
+}
+
+func symbolInfoJson(pathText: view str, sourceText: view str, hasOverlay: bool, line: u64, col: u64): String {
+    let eff = readEffectiveSource(pathText, sourceText, hasOverlay)
+    let effV: view str = eff.sliceBytes(0, eff.byteLength)
+    let cursor = offsetOfLineCol(effV, line, col)
+    let loaded = loadOverlayGraph(pathText, effV, hasOverlay)
+    var doc = json.document()
+    let root = doc.newObject()
+    doc.setRoot(root)
+    if loaded.isErr() {
+        let f = doc.newBool(false)
+        doc.set(root, "found", f)
+        return (doc.toText(false)).unwrap()
+    }
+    let units = (take loaded).unwrap()
+    let rootPath = fromBytesLossy(view units.units[0].path)
+    let produced = source_passes.analyze(rootPath.sliceBytes(0, rootPath.byteLength), mcpProfile(), view units)
+    if produced.isErr() {
+        let f = doc.newBool(false)
+        doc.set(root, "found", f)
+        return (doc.toText(false)).unwrap()
+    }
+    let analysis = (take produced).unwrap()
+    let module = view analysis.module
+    let idx = view analysis.index
+    for i in 0..idx.occurrences.length {
+        let occ = idx.occurrences[i]
+        if occ.span.source == 1 && cursor >= occ.span.start && cursor < occ.span.end {
+            let sym = idx.symbols[occ.symbol - 1]
+            let foundVal = doc.newBool(true)
+            doc.set(root, "found", foundVal)
+            var tyStr = String("")
+            appendTypeStr(edit tyStr, module, occ.ty, 0)
+            let tyVal = doc.newTextOf(view tyStr)
+            doc.set(root, "type", tyVal)
+            // The text of the module that declares it, which for a name of std or another file is not this one.
+            var home = String(effV)
+            if sym.definition.source > 1 && sym.definition.source <= units.units.length {
+                let unit = view units.units[sym.definition.source - 1]
+                home = fromBytesLossy(bytesBetween(view units.bytes, unit.start, unit.end))
+                let places = shown.places(rootPath.sliceBytes(0, rootPath.byteLength))
+                let declared = fromBytesLossy(view unit.path)
+                let file = fromBytesLossy(shown.shown(view places, declared.sliceBytes(0, declared.byteLength)))
+                let fileVal = doc.newTextOf(view file)
+                doc.set(root, "definitionFile", fileVal)
+            }
+            let homeText: view str = home.sliceBytes(0, home.byteLength)
+            let defLine = lineOfOffset(homeText, sym.definition.start)
+            let defCol = colOfOffset(homeText, sym.definition.start)
+            let dlVal = doc.newNumber(defLine as f64)
+            let dcVal = doc.newNumber(defCol as f64)
+            doc.set(root, "definitionLine", dlVal)
+            doc.set(root, "definitionColumn", dcVal)
+            let nameSlice = String(effV.sliceBytes(occ.span.start, occ.span.end))
+            let nmVal = doc.newTextOf(view nameSlice)
+            doc.set(root, "name", nmVal)
+            let docStr = extractDocBefore(homeText, defLine)
+            let docVal = doc.newTextOf(view docStr)
+            doc.set(root, "doc", docVal)
+            return (doc.toText(false)).unwrap()
+        }
+    }
+    let f = doc.newBool(false)
+    doc.set(root, "found", f)
+    return (doc.toText(false)).unwrap()
+}
+
+func borrowTraceJson(pathText: view str, sourceText: view str, hasOverlay: bool, line: u64, col: u64): String {
+    let diagJson = checkOverlayJson(pathText, sourceText, hasOverlay)
+    let symJson = symbolInfoJson(pathText, sourceText, hasOverlay, line, col)
+    let diagDoc = json.parse(view diagJson)
+    let symDoc = json.parse(view symJson)
+    var out = json.document()
+    let root = out.newObject()
+    out.setRoot(root)
+    let lVal = out.newNumber(line as f64)
+    let cVal = out.newNumber(col as f64)
+    out.set(root, "line", lVal)
+    out.set(root, "column", cVal)
+    let symName = symDoc.textOr(symDoc.get(symDoc.root(), "name"), "")
+    let symType = symDoc.textOr(symDoc.get(symDoc.root(), "type"), "")
+    let snVal = out.newTextOf(view symName)
+    let stVal = out.newTextOf(view symType)
+    out.set(root, "symbol", snVal)
+    out.set(root, "type", stVal)
+    let okVal = out.newBool(diagDoc.boolOr(diagDoc.get(diagDoc.root(), "ok"), false))
+    out.set(root, "clean", okVal)
+    let rawDiags = out.newTextOf(view diagJson)
+    out.set(root, "checkReport", rawDiags)
+    return (out.toText(false)).unwrap()
+}
+
+func profileHotspotsJson(tracePath: view str, limit: u64): String {
+    var out = json.document()
+    let root = out.newObject()
+    out.setRoot(root)
+    let loaded = host.read_bytes_view(tracePath)
+    if loaded.isErr() {
+        let e = out.newText("cannot read trace file")
+        out.set(root, "error", e)
+        return (out.toText(false)).unwrap()
+    }
+    let rawBytes = (take loaded).unwrap()
+    let text = fromBytesLossy(view rawBytes)
+    let doc = json.parse(view text)
+    if !doc.isValid() {
+        let e = out.newText("invalid trace JSON")
+        out.set(root, "error", e)
+        return (out.toText(false)).unwrap()
+    }
+    var names: List<String> = list[]
+    var calls: List<u64> = list[]
+    var micros: List<f64> = list[]
+    var allocs: List<f64> = list[]
+    var bytes: List<f64> = list[]
+
+    let funcs = doc.get(doc.root(), "functions")
+    if doc.isArray(funcs) {
+        let n = doc.count(funcs)
+        for i in 0..n {
+            let row = doc.item(funcs, i)
+            names.add(doc.textOr(doc.get(row, "name"), ""))
+            calls.add(doc.numberOr(doc.get(row, "calls"), 0.0) as u64)
+            micros.add(doc.numberOr(doc.get(row, "self_ns"), 0.0) / 1000.0)
+            allocs.add(doc.numberOr(doc.get(row, "allocs"), 0.0))
+            bytes.add(doc.numberOr(doc.get(row, "bytes"), 0.0))
+        }
+    } else {
+        let events = doc.get(doc.root(), "traceEvents")
+        if doc.isArray(events) {
+            var openNames: List<String> = list[]
+            var openStarts: List<f64> = list[]
+            let n = doc.count(events)
+            for i in 0..n {
+                let ev = doc.item(events, i)
+                let ph = doc.textOr(doc.get(ev, "ph"), "")
+                let nm = doc.textOr(doc.get(ev, "name"), "")
+                let ts = doc.numberOr(doc.get(ev, "ts"), 0.0)
+                if sameString(view ph, "B") {
+                    openNames.add(take nm)
+                    openStarts.add(ts)
+                } else if sameString(view ph, "E") && openNames.length > 0 {
+                    let top = openNames.length - 1
+                    let fnName = openNames.remove(top)
+                    let stTs = openStarts.remove(top)
+                    var slot = names.length
+                    for k in 0..names.length {
+                        if names[k] == fnName {
+                            slot = k
+                            break
+                        }
+                    }
+                    if slot == names.length {
+                        names.add(take fnName)
+                        calls.add(0)
+                        micros.add(0.0)
+                        allocs.add(0.0)
+                        bytes.add(0.0)
+                    }
+                    calls[slot] = calls[slot] + 1
+                    micros[slot] = micros[slot] + (ts - stTs)
+                    let args = doc.get(ev, "args")
+                    allocs[slot] = allocs[slot] + doc.numberOr(doc.get(args, "allocs"), 0.0)
+                    bytes[slot] = bytes[slot] + doc.numberOr(doc.get(args, "bytes"), 0.0)
+                }
+            }
+        }
+    }
+
+    var order: List<u64> = list[]
+    for i in 0..names.length { order.add(i) }
+    for i in 0..order.length {
+        var best = i
+        for j in (i + 1)..order.length {
+            if micros[order[j]] > micros[order[best]] { best = j }
+        }
+        let tmp = order[i]
+        order[i] = order[best]
+        order[best] = tmp
+    }
+    let arr = out.newArray()
+    var cap = order.length
+    if limit > 0 && limit < cap { cap = limit }
+    for i in 0..cap {
+        let idx = order[i]
+        let item = out.newObject()
+        let nVal = out.newTextOf(view names[idx])
+        let cVal = out.newNumber(calls[idx] as f64)
+        let uVal = out.newNumber(micros[idx])
+        let aVal = out.newNumber(allocs[idx])
+        let bVal = out.newNumber(bytes[idx])
+        out.set(item, "name", nVal)
+        out.set(item, "calls", cVal)
+        out.set(item, "micros", uVal)
+        out.set(item, "allocs", aVal)
+        out.set(item, "bytes", bVal)
+        out.push(arr, item)
+    }
+    out.set(root, "hotspots", arr)
+    return (out.toText(false)).unwrap()
+}
+
+func parseF64Simple(s: view str, start: u64, endIdx: edit u64): f64 {
+    var i = start
+    while i < s.byteLength && (s.byte(i) == 32 || s.byte(i) == 9) { i += 1 }
+    var neg = false
+    if i < s.byteLength && s.byte(i) == 45 {
+        neg = true
+        i += 1
+    }
+    var val = 0.0
+    while i < s.byteLength && s.byte(i) >= 48 && s.byte(i) <= 57 {
+        val = val * 10.0 + ((s.byte(i) - 48) as f64)
+        i += 1
+    }
+    if i < s.byteLength && s.byte(i) == 46 {
+        i += 1
+        var frac = 0.1
+        while i < s.byteLength && s.byte(i) >= 48 && s.byte(i) <= 57 {
+            val += ((s.byte(i) - 48) as f64) * frac
+            frac *= 0.1
+            i += 1
+        }
+    }
+    endIdx = i
+    if neg { return 0.0 - val }
+    return val
+}
+
+func scanTweaksInto(source: view str, table: edit List<TweakEntry>) {
+    var i: u64 = 0
+    while i + 7 < source.byteLength {
+        if sameStr(source.sliceBytes(i, i + 7), "@tweak(") {
+            var pos = i + 7
+            var next: u64 = pos
+            let low = parseF64Simple(source, pos, edit next)
+            pos = next
+            while pos < source.byteLength && source.byte(pos) != 44 { pos += 1 }
+            if pos < source.byteLength { pos += 1 }
+            let high = parseF64Simple(source, pos, edit next)
+            pos = next
+            while pos < source.byteLength && source.byte(pos) != 41 { pos += 1 }
+            // Find `const NAME`
+            while pos + 6 < source.byteLength && !sameStr(source.sliceBytes(pos, pos + 6), "const ") {
+                pos += 1
+            }
+            if pos + 6 < source.byteLength {
+                pos += 6
+                while pos < source.byteLength && (source.byte(pos) == 32 || source.byte(pos) == 9) { pos += 1 }
+                let nStart = pos
+                while pos < source.byteLength {
+                    let b = source.byte(pos)
+                    let okId = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+                    if !okId { break }
+                    pos += 1
+                }
+                let nEnd = pos
+                while pos < source.byteLength && source.byte(pos) != 61 { pos += 1 }
+                if pos < source.byteLength { pos += 1 }
+                let cur = parseF64Simple(source, pos, edit next)
+                if nEnd > nStart {
+                    let nm = String(source.sliceBytes(nStart, nEnd))
+                    var exists = false
+                    for k in 0..table.length {
+                        if table[k].name == nm {
+                            exists = true
+                            break
+                        }
+                    }
+                    if !exists {
+                        table.add(TweakEntry { name: take nm, low: low, high: high, current: cur })
+                    }
+                }
+            }
+            i = pos
+        } else {
+            i += 1
+        }
+    }
+}
+
+func addToolDef(doc: edit json.Document, arr: u64, name: str, desc: str) {
+    let t = doc.newObject()
+    let nVal = doc.newText(name)
+    let dVal = doc.newText(desc)
+    let schema = doc.newObject()
+    let sType = doc.newText("object")
+    let props = doc.newObject()
+    doc.set(schema, "type", sType)
+    doc.set(schema, "properties", props)
+    doc.set(t, "name", nVal)
+    doc.set(t, "description", dVal)
+    doc.set(t, "inputSchema", schema)
+    doc.push(arr, t)
+}
+
+// ---- AI-native studio: game sessions, overview, contracts (play_v2.kon does the building and the host talk) ----
+
+func addRaw(out: edit List<u8>, text: view str) {
+    out.addAll(text)
+}
+
+func addStringBytes(out: edit List<u8>, value: view String) {
+    let v: view str = value.sliceBytes(0, value.byteLength)
+    for i in 0..v.byteLength { out.add(v.byte(i)) }
+}
+
+func listOf(value: view String): List<u8> {
+    let v: view str = value.sliceBytes(0, value.byteLength)
+    return toBytes(v)
+}
+
+func stringOf(data: view List<u8>): String {
+    return fromBytesLossy(data)
+}
+
+func listOfBytes(data: view List<u8>): List<u8> {
+    var out: List<u8> = list[]
+    out.addAll(data.slice(0, data.length))
+    return out
+}
+
+/// {"ok":false,"error":...,"hint":...}: the compact error every studio tool returns.
+func errorJson(message: view str, hint: view str): String {
+    var out: List<u8> = list[]
+    addRaw(edit out, "{{\"ok\":false,\"error\":")
+    let m = toBytes(message)
+    gameplay.addQuoted(edit out, view m)
+    addRaw(edit out, ",\"hint\":")
+    let h = toBytes(hint)
+    gameplay.addQuoted(edit out, view h)
+    addRaw(edit out, "}}")
+    return stringOf(view out)
+}
+
+func base64(data: view List<u8>): List<u8> {
+    let table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var out: List<u8> = list[]
+    var i: u64 = 0
+    while i + 2 < data.length {
+        let n = ((data[i] as u64) << 16) | ((data[i + 1] as u64) << 8) | (data[i + 2] as u64)
+        out.add(table.byte((n >> 18) & 63))
+        out.add(table.byte((n >> 12) & 63))
+        out.add(table.byte((n >> 6) & 63))
+        out.add(table.byte(n & 63))
+        i += 3
+    }
+    let left = data.length - i
+    if left == 1 {
+        let n = (data[i] as u64) << 16
+        out.add(table.byte((n >> 18) & 63))
+        out.add(table.byte((n >> 12) & 63))
+        out.add(61)
+        out.add(61)
+    } else if left == 2 {
+        let n = ((data[i] as u64) << 16) | ((data[i + 1] as u64) << 8)
+        out.add(table.byte((n >> 18) & 63))
+        out.add(table.byte((n >> 12) & 63))
+        out.add(table.byte((n >> 6) & 63))
+        out.add(61)
+    }
+    return out
+}
+
+/// The JSON-RPC envelope around a result written as text.
+func sendRawResult(req: view json.Document, result: view List<u8>): bool {
+    var out: List<u8> = list[]
+    addRaw(edit out, "{{\"jsonrpc\":\"2.0\",\"id\":")
+    let reqId = req.get(req.root(), "id")
+    if req.isText(reqId) {
+        let t = req.textOr(reqId, "")
+        let tb = listOf(view t)
+        gameplay.addQuoted(edit out, view tb)
+    } else if req.isNumber(reqId) {
+        let n = req.numberOr(reqId, 0.0)
+        if n >= 0.0 { gameplay.addUint(edit out, n as u64) } else { addRaw(edit out, "null") }
+    } else {
+        addRaw(edit out, "null")
+    }
+    addRaw(edit out, ",\"result\":")
+    for i in 0..result.length { out.add(result[i]) }
+    addRaw(edit out, "}}\n")
+    let text = stringOf(view out)
+    let written = host.print_text(text.sliceBytes(0, text.byteLength))
+    return written.isOk()
+}
+
+/// Send binary data in typed MCP blocks, never mixed into the model's text.
+func sendToolParts(req: view json.Document, payload: view String, isErr: bool, png: view List<u8>, wav: view List<u8>): bool {
+    var out: List<u8> = list[]
+    addRaw(edit out, "{{\"content\":[{{\"type\":\"text\",\"text\":")
+    let pb = listOf(payload)
+    gameplay.addQuoted(edit out, view pb)
+    addRaw(edit out, "}}")
+    if png.length > 0 {
+        addRaw(edit out, ",{{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"")
+        let encoded = base64(png)
+        for i in 0..encoded.length { out.add(encoded[i]) }
+        addRaw(edit out, "\"}}")
+    }
+    if wav.length > 0 {
+        addRaw(edit out, ",{{\"type\":\"audio\",\"mimeType\":\"audio/wav\",\"data\":\"")
+        let encoded = base64(wav)
+        for i in 0..encoded.length { out.add(encoded[i]) }
+        addRaw(edit out, "\"}}")
+    }
+    addRaw(edit out, "],\"isError\":")
+    if isErr { addRaw(edit out, "true}}") } else { addRaw(edit out, "false}}") }
+    return sendRawResult(req, view out)
+}
+
+/// The session folder argument, or none.
+func sessionArg(req: view json.Document, args: u64): Option<List<u8>> {
+    let s = req.textOr(req.get(args, "session"), "")
+    if s.byteLength == 0 { return none }
+    return some(listOf(view s))
+}
+
+/// The project folder argument (default "."): its kon.ai.json names the game source.
+func projectArg(req: view json.Document, args: u64): gameplay.Project {
+    var folder = req.textOr(req.get(args, "project"), "")
+    if folder.byteLength == 0 { folder = String(".") }
+    let fb = listOf(view folder)
+    return gameplay.project(view fb)
+}
+
+/// A count argument from 0 to 1000000, or its default.
+func boundedArg(req: view json.Document, args: u64, name: str, usual: u64): u64 {
+    let value = req.numberOr(req.get(args, name), usual as f64)
+    if value != value || value < 0.0 || value > 1000000.0 { return usual }
+    return value as u64
+}
+
+func addSix(out: edit List<u8>, value: u64) {
+    var digits: List<u8> = list[]
+    var v = value
+    for i in 0..(6 as u64) {
+        let d: u64 = v % 10 + 48
+        digits.add(d as u8)
+        v = v / 10
+    }
+    var i = digits.length
+    while i > 0 {
+        i -= 1
+        out.add(digits[i])
+    }
+}
+
+/// A number as plain decimal text with up to six decimals.
+func addNumberText(out: edit List<u8>, value: f64) {
+    var v = value
+    if v != v || v > 1e15 || v < -1e15 { v = 0.0 }
+    if v < 0.0 {
+        out.add(45)
+        v = 0.0 - v
+    }
+    let fixed = (v * 1000000.0 + 0.5) as u64
+    gameplay.addUint(edit out, fixed / 1000000)
+    let frac = fixed % 1000000
+    if frac != 0 {
+        out.add(46)
+        addSix(edit out, frac)
+    }
+}
+
+/// The step command's text from the tool's arguments: ticks, inputs (buttons, jump.., moveX, moveY, lookDx, lookDy,
+/// mouseBtn, pointerX, pointerY, wheel, repeat), shotDir, shotEvery.
+func stepCommand(req: view json.Document, args: u64): List<u8> {
+    var out: List<u8> = list[]
+    addRaw(edit out, "{{\"op\":\"step\",\"ticks\":")
+    gameplay.addUint(edit out, req.intOr(req.get(args, "ticks"), 0) as u64)
+    let inputs = req.get(args, "inputs")
+    addRaw(edit out, ",\"inputs\":[")
+    if req.isArray(inputs) {
+        let n = req.count(inputs)
+        for i in 0..n {
+            let item = req.item(inputs, i)
+            if i > 0 { addRaw(edit out, ",") }
+            addRaw(edit out, "{{\"repeat\":")
+            gameplay.addUint(edit out, req.intOr(req.get(item, "repeat"), 1) as u64)
+            addRaw(edit out, ",\"buttons\":")
+            gameplay.addUint(edit out, req.intOr(req.get(item, "buttons"), 0) as u64)
+            let names: List<str> = list["jump", "fire", "alt", "use", "run", "menu"]
+            for k in 0..names.length {
+                if req.boolOr(req.get(item, names[k]), false) {
+                    addRaw(edit out, ",\"")
+                    addRaw(edit out, names[k])
+                    addRaw(edit out, "\":true")
+                }
+            }
+            let axes: List<str> = list["moveX", "moveY", "lookDx", "lookDy"]
+            for k in 0..axes.length {
+                addRaw(edit out, ",\"")
+                addRaw(edit out, axes[k])
+                addRaw(edit out, "\":")
+                addNumberText(edit out, req.numberOr(req.get(item, axes[k]), 0.0))
+            }
+            addRaw(edit out, ",\"mouseBtn\":")
+            gameplay.addUint(edit out, req.intOr(req.get(item, "mouseBtn"), 0) as u64)
+            // The pointer stays where it was unless told; a game without widgets is clicked with these.
+            let places: List<str> = list["pointerX", "pointerY", "wheel"]
+            for k in 0..places.length {
+                let place = req.get(item, places[k])
+                if req.isNumber(place) {
+                    addRaw(edit out, ",\"")
+                    addRaw(edit out, places[k])
+                    addRaw(edit out, "\":")
+                    addNumberText(edit out, req.numberOr(place, 0.0))
+                }
+            }
+            // A place on the ground for the figure the player moves (game3d.kon).
+            let walk = req.get(item, "walkTo")
+            if req.count(walk) == 2 {
+                addRaw(edit out, ",\"walkTo\":[")
+                addNumberText(edit out, req.numberOr(req.item(walk, 0), 0.0))
+                addRaw(edit out, ",")
+                addNumberText(edit out, req.numberOr(req.item(walk, 1), 0.0))
+                addRaw(edit out, "]")
+            }
+            // KonEngine games: Windows key codes held besides the mapped ones.
+            let keys = req.get(item, "keys")
+            if req.isArray(keys) {
+                addRaw(edit out, ",\"keys\":[")
+                let kn = req.count(keys)
+                for k in 0..kn {
+                    if k > 0 { addRaw(edit out, ",") }
+                    gameplay.addUint(edit out, req.intOr(req.item(keys, k), 0) as u64)
+                }
+                addRaw(edit out, "]")
+            }
+            addRaw(edit out, "}}")
+        }
+    }
+    addRaw(edit out, "]")
+    let shotDir = req.textOr(req.get(args, "shotDir"), "")
+    if shotDir.byteLength > 0 {
+        addRaw(edit out, ",\"shotDir\":")
+        let sb = listOf(view shotDir)
+        gameplay.addQuoted(edit out, view sb)
+        addRaw(edit out, ",\"shotEvery\":")
+        gameplay.addUint(edit out, req.intOr(req.get(args, "shotEvery"), 0) as u64)
+    }
+    addRaw(edit out, "}}")
+    return out
+}
+
+/// The act command's text: the tool's own arguments, each as its type.
+func actCommand(req: view json.Document, args: u64): List<u8> {
+    var out: List<u8> = list[]
+    addRaw(edit out, "{{\"op\":\"act\"")
+    let texts: List<str> = list["action", "id", "label", "text", "key", "toId", "toLabel"]
+    for i in 0..texts.length {
+        let node = req.get(args, texts[i])
+        if req.isText(node) {
+            addRaw(edit out, ",\"")
+            addRaw(edit out, texts[i])
+            addRaw(edit out, "\":")
+            let value = req.textOr(node, "")
+            let held = listOf(view value)
+            gameplay.addQuoted(edit out, view held)
+        }
+    }
+    let numbers: List<str> = list["dx", "dy", "value", "wheel"]
+    for i in 0..numbers.length {
+        let node = req.get(args, numbers[i])
+        if req.isNumber(node) {
+            addRaw(edit out, ",\"")
+            addRaw(edit out, numbers[i])
+            addRaw(edit out, "\":")
+            addNumberText(edit out, req.numberOr(node, 0.0))
+        }
+    }
+    let flags: List<str> = list["replace", "shift"]
+    for i in 0..flags.length {
+        if req.boolOr(req.get(args, flags[i]), false) {
+            addRaw(edit out, ",\"")
+            addRaw(edit out, flags[i])
+            addRaw(edit out, "\":true")
+        }
+    }
+    addRaw(edit out, "}}")
+    return out
+}
+
+/// Sends a command to a session and gives the host's answer (or a compact error) as text.
+func sessionCall(session: view List<u8>, command: view List<u8>, timeout: i64): String {
+    var out: List<u8> = list[]
+    let answered = gameplay.request(session, command, timeout, edit out)
+    return stringOf(view out)
+}
+
+/// `"gameRunning":B,"tick":N`, and what the game printed, asked of the session itself after a build or an edit that failed.
+func addStanding(out: edit List<u8>, session: view List<u8>) {
+    let probe = gameplay.bytes("{{\"op\":\"inspect\"}}")
+    let alive = sessionCall(session, view probe, 5000)
+    let doc = json.parse(view alive)
+    addRaw(edit out, "\"gameRunning\":")
+    addRaw(edit out, if doc.boolOr(doc.get(doc.root(), "ok"), false) { "true" } else { "false" })
+    addRaw(edit out, ",\"tick\":")
+    gameplay.addUint(edit out, doc.numberOr(doc.get(doc.root(), "tick"), 0.0) as u64)
+    let printed = doc.textOr(doc.get(doc.root(), "output"), "")
+    if printed.byteLength > 0 {
+        addRaw(edit out, ",\"output\":")
+        gameplay.addQuoted(edit out, listOf(view printed))
+    }
+}
+
+/// The compiler's findings on a project's game as causal JSON: file, line, column, why, and how to mend it.
+func causalJson(p: view gameplay.Project): List<u8> {
+    let source = stringOf(view p.source)
+    let found = checkOverlayJson(source.sliceBytes(0, source.byteLength), "", false)
+    var out = listOf(view found)
+    while out.length > 0 && out[out.length-1] <= 32 { let gone = out.pop() }
+    return take out
+}
+
+/// kon_game_reload: optionally writes new source, rebuilds the game library beside the running game, and swaps it in.
+/// A failed build leaves the game running and returns causal JSON diagnostics.
+func gameReloadJson(req: view json.Document, args: u64): String {
+    let sessionMaybe = sessionArg(req, args)
+    if sessionMaybe.isNone() { return errorJson("missing session", "pass the session that kon_game_start returned") }
+    let session = (take sessionMaybe).unwrap()
+    let found = gameplay.toolchain()
+    if found.isNone() { return errorJson("the toolchain's std folder was not found", "install kon with its std folder beside bin") }
+    let tc = (take found).unwrap()
+    let pm = gameplay.sessionProject(view session)
+    if pm.isNone() { return errorJson("unknown session", "start one with kon_game_start") }
+    let p = (take pm).unwrap()
+    let sourceNode = req.get(args, "source")
+    if req.isText(sourceNode) {
+        // New source passes the edit gate first; a refused edit leaves the file and the running game as they were.
+        let sourceText = stringOf(view p.source)
+        let pathText: view str = sourceText.sliceBytes(0, sourceText.byteLength)
+        var old: List<u8> = list[]
+        if !sys.readFileAt(view p.source, edit old) { return errorJson("cannot read the source", "check the project folder") }
+        let s = req.textOr(sourceNode, "")
+        let sb = listOf(view s)
+        let none_: List<List<u8>> = list[]
+        let gated = gatedWrite(req, args, pathText, view old, view sb, take none_)
+        let gatedDoc = json.parse(view gated)
+        if !gatedDoc.boolOr(gatedDoc.get(gatedDoc.root(), "written"), false) {
+            // As a failed build answers: the game's tick and the causal diagnostics, and why the gate refused.
+            let causal = checkOverlayJson(pathText, s.sliceBytes(0, s.byteLength), true)
+            var refusal: List<u8> = list[]
+            addRaw(edit refusal, "{{\"ok\":false,\"reloaded\":false,")
+            addStanding(edit refusal, view session)
+            addRaw(edit refusal, ",\"compileErrors\":")
+            addRaw(edit refusal, causal.sliceBytes(0, causal.byteLength))
+            addRaw(edit refusal, ",\"gate\":")
+            addRaw(edit refusal, gated.sliceBytes(0, gated.byteLength))
+            addRaw(edit refusal, "}}")
+            return stringOf(view refusal)
+        }
+    }
+    let built = gameplay.buildGame(view tc, view p)
+    var out: List<u8> = list[]
+    if !built.ok {
+        let causal = causalJson(view p)
+        addRaw(edit out, "{{\"ok\":false,\"reloaded\":false,\"compileMs\":")
+        gameplay.addUint(edit out, built.millis as u64)
+        addRaw(edit out, ",")
+        addStanding(edit out, view session)
+        addRaw(edit out, ",\"compileErrors\":")
+        for b in causal { out.add(b) }
+        addRaw(edit out, ",\"compilerOutput\":")
+        gameplay.addQuoted(edit out, view built.output)
+        addRaw(edit out, "}}")
+        return stringOf(view out)
+    }
+    let command = gameplay.bytes("{{\"op\":\"reload\"}}")
+    let answer = sessionCall(view session, view command, 20000)
+    let ab = listOf(view answer)
+    // {"compileMs":N,"compileErrors":[], ...the host's answer after its opening brace}
+    addRaw(edit out, "{{\"compileMs\":")
+    gameplay.addUint(edit out, built.millis as u64)
+    addRaw(edit out, ",\"compileErrors\":[],")
+    for i in 1..ab.length { out.add(ab[i]) }
+    return stringOf(view out)
+}
+
+/// kon_ai_prove: `kon ai-prove FILE [FUNCTION]` (prove_v2.kon). Proves with z3 that the function's @ensures hold when
+/// its @requires do and which checks never trap, with a sidecar or a spec adding invariants and measures. The answer is
+/// the JSON that command prints: proved, a counterexample with the inputs, unknown, timeout, invalid_spec, stale or
+/// tampered for each function.
+func aiProveJson(req: view json.Document, args: u64): String {
+    let found = gameplay.toolchain()
+    if found.isNone() { return errorJson("the toolchain's std folder was not found", "install kon with its std folder beside bin") }
+    let tc = (take found).unwrap()
+    let file = req.textOr(req.get(args, "file"), "")
+    if file.byteLength == 0 { return errorJson("file is missing", "give the .kon file whose function to prove") }
+    var command: List<List<u8>> = list[]
+    command.add(listOfBytes(view tc.compiler))
+    command.add(gameplay.bytes("ai-prove"))
+    gameplay.handOn(edit command, gameplay.overflowSaid())
+    command.add(listOf(view file))
+    let wanted = req.textOr(req.get(args, "function"), "")
+    if wanted.byteLength > 0 { command.add(listOf(view wanted)) }
+    let spec = req.textOr(req.get(args, "spec"), "")
+    if spec.byteLength > 0 {
+        command.add(gameplay.bytes("--spec"))
+        command.add(listOf(view spec))
+    }
+    if req.boolOr(req.get(args, "write"), false) { command.add(gameplay.bytes("--write")) }
+    let seconds = req.intOr(req.get(args, "timeout"), 0)
+    if seconds > 0 {
+        command.add(gameplay.bytes("--timeout"))
+        var t: List<u8> = list[]
+        gameplay.addUint(edit t, seconds as u64)
+        command.add(take t)
+    }
+    let ran = gameplay.run(view command, true)
+    let text = stringOf(view ran.output)
+    // The JSON starts at the line the command printed it on; build messages before it are left out.
+    var at: u64 = 0
+    var start: u64 = text.byteLength
+    while at < text.byteLength {
+        if text.byte(at) == 123 && (at == 0 || text.byte(at - 1) == 10) {
+            start = at
+            break
+        }
+        at += 1
+    }
+    if start == text.byteLength { return errorJson(text.sliceBytes(0, text.byteLength), "the program did not build; fix the messages above") }
+    return String(text.sliceBytes(start, text.byteLength))
+}
+
+/// kon_contract_verify: --strict-taint check (with the @noalloc/@pure/@deterministic effect contracts every check
+/// runs), and for a game project a headless leak run (allocations per tick, live blocks after close) and optionally
+/// an ASan build and run of its test.
+func contractJson(req: view json.Document, args: u64): String {
+    let found = gameplay.toolchain()
+    if found.isNone() { return errorJson("the toolchain's std folder was not found", "install kon with its std folder beside bin") }
+    let tc = (take found).unwrap()
+    let p = projectArg(req, args)
+    let target = req.textOr(req.get(args, "path"), "")
+    var targetBytes = listOf(view target)
+    if targetBytes.length == 0 { targetBytes = listOfBytes(view p.source) }
+    var out: List<u8> = list[]
+    var allOk = true
+    var check: List<List<u8>> = list[]
+    check.add(listOfBytes(view tc.compiler))
+    check.add(gameplay.bytes("check"))
+    check.add(listOfBytes(view targetBytes))
+    let taint = !req.boolOr(req.get(args, "noTaint"), false)
+    if taint { check.add(gameplay.bytes("--strict-taint")) }
+    gameplay.handOn(edit check, gameplay.overflowSaid())
+    let checked = gameplay.run(view check, true)
+    if !checked.ok { allOk = false }
+    addRaw(edit out, "{{\"path\":")
+    gameplay.addQuoted(edit out, view targetBytes)
+    addRaw(edit out, ",\"check\":{{\"ok\":")
+    if checked.ok { addRaw(edit out, "true") } else { addRaw(edit out, "false") }
+    if taint { addRaw(edit out, ",\"strictTaint\":true") } else { addRaw(edit out, ",\"strictTaint\":false") }
+    addRaw(edit out, ",\"contracts\":[\"@noalloc\",\"@pure\",\"@deterministic\",\"ownership\"],\"ms\":")
+    gameplay.addUint(edit out, checked.millis as u64)
+    addRaw(edit out, ",\"output\":")
+    gameplay.addQuoted(edit out, view checked.output)
+    addRaw(edit out, "}}")
+    let ticks = req.intOr(req.get(args, "leakTicks"), 120) as u64
+    if p.engine {
+        addRaw(edit out, ",\"leak\":{{\"skipped\":\"a KonEngine game: run its session (kon_game_step reports allocsPerFrame and liveBlocks)\"}}")
+    } else if sys.existsAt(view p.source) && ticks > 0 {
+        let hostBuilt = gameplay.buildHost(view tc, view p)
+        let game = gameplay.buildGame(view tc, view p)
+        addRaw(edit out, ",\"leak\":")
+        if hostBuilt.ok && game.ok {
+            var hostRun: List<List<u8>> = list[]
+            let pf = gameplay.playFolder(view p)
+            hostRun.add(gameplay.programPath(gameplay.joined(view pf, "host.exe")))
+            hostRun.add(gameplay.bytes("--dll"))
+            hostRun.add(gameplay.joined(view pf, "game.dll"))
+            hostRun.add(gameplay.bytes("--ticks"))
+            var t: List<u8> = list[]
+            gameplay.addUint(edit t, ticks)
+            hostRun.add(take t)
+            hostRun.add(gameplay.bytes("--inputs"))
+            hostRun.add(gameplay.bytes("30*moveX=1;30*moveY=1,jump;30*moveX=-1;30"))
+            let ran = gameplay.run(view hostRun, true)
+            let reportText = stringOf(view ran.output)
+            let report = json.parse(view reportText)
+            let perFrame = report.numberOr(report.get(report.root(), "allocsPerFrame"), -1.0)
+            let after = report.numberOr(report.get(report.root(), "liveBlocksAfterClose"), -1.0)
+            let clean = ran.ok && perFrame == 0.0 && after == 0.0
+            if !clean { allOk = false }
+            addRaw(edit out, "{{\"ok\":")
+            if clean { addRaw(edit out, "true") } else { addRaw(edit out, "false") }
+            addRaw(edit out, ",\"ticks\":")
+            gameplay.addUint(edit out, ticks)
+            addRaw(edit out, ",\"allocsPerFrame\":")
+            addNumberText(edit out, perFrame)
+            addRaw(edit out, ",\"liveBlocksAfterClose\":")
+            addNumberText(edit out, after)
+            addRaw(edit out, ",\"meanMs\":")
+            addNumberText(edit out, report.numberOr(report.get(report.root(), "meanMs"), 0.0))
+            addRaw(edit out, ",\"p99Ms\":")
+            addNumberText(edit out, report.numberOr(report.get(report.root(), "p99Ms"), 0.0))
+            addRaw(edit out, "}}")
+        } else {
+            allOk = false
+            addRaw(edit out, "{{\"ok\":false,\"output\":")
+            if hostBuilt.ok { gameplay.addQuoted(edit out, view game.output) } else { gameplay.addQuoted(edit out, view hostBuilt.output) }
+            addRaw(edit out, "}}")
+        }
+    }
+    if req.boolOr(req.get(args, "asan"), false) {
+        var testFile = gameplay.joined(view p.folder, "src/game_test.kon")
+        let given = req.textOr(req.get(args, "asanTarget"), "")
+        if given.byteLength > 0 { testFile = listOf(view given) }
+        let pf = gameplay.playFolder(view p)
+        let exe = gameplay.joined(view pf, "asan_test.exe")
+        var build: List<List<u8>> = list[]
+        build.add(listOfBytes(view tc.compiler))
+        build.add(gameplay.bytes("build"))
+        build.add(listOfBytes(view testFile))
+        build.add(gameplay.bytes("-o"))
+        build.add(listOfBytes(view exe))
+        build.add(gameplay.bytes("--sanitize=address"))
+        gameplay.handOn(edit build, gameplay.overflowSaid())
+        // kon-runtime.a has std/play in Kon; the C file is only in the repository.
+        let bridge = gameplay.joined(view tc.std, "play.c")
+        if sys.existsAt(view bridge) {
+            build.add(gameplay.bytes("--link"))
+            build.add(take bridge)
+        }
+        let asanBuilt = gameplay.run(view build, true)
+        var ranOk = false
+        var output = listOfBytes(view asanBuilt.output)
+        if asanBuilt.ok {
+            var runIt: List<List<u8>> = list[]
+            runIt.add(gameplay.programPath(listOfBytes(view exe)))
+            let ran = gameplay.run(view runIt, true)
+            ranOk = ran.ok
+            for i in 0..ran.output.length { output.add(ran.output[i]) }
+        }
+        if !ranOk { allOk = false }
+        addRaw(edit out, ",\"asan\":{{\"ok\":")
+        if ranOk { addRaw(edit out, "true") } else { addRaw(edit out, "false") }
+        addRaw(edit out, ",\"target\":")
+        gameplay.addQuoted(edit out, view testFile)
+        addRaw(edit out, ",\"output\":")
+        gameplay.addQuoted(edit out, view output)
+        addRaw(edit out, "}}")
+    }
+    addRaw(edit out, ",\"ok\":")
+    if allOk { addRaw(edit out, "true}}") } else { addRaw(edit out, "false}}") }
+    return stringOf(view out)
+}
+
+func isIdent(b: u8): bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+func addJoinedList(out: edit List<u8>, items: view List<u8>) {
+    for i in 0..items.length { out.add(items[i]) }
+}
+
+/// One module's facts for the overview: path, lines, imports, public functions, structs, @tweak, @snapshot.
+func addModuleFacts(out: edit List<u8>, path: view List<u8>, source: view str) {
+    var lines: u64 = 1
+    for i in 0..source.byteLength { if source.byte(i) == 10 { lines += 1 } }
+    addRaw(edit out, "{{\"path\":")
+    gameplay.addQuoted(edit out, path)
+    addRaw(edit out, ",\"lines\":")
+    gameplay.addUint(edit out, lines)
+    var imports: List<u8> = list[]
+    var funcs: List<u8> = list[]
+    var structs: List<u8> = list[]
+    var snapshots: List<u8> = list[]
+    var externs: u64 = 0
+    var unsafes: u64 = 0
+    var start: u64 = 0
+    var snapshotNext = false
+    while start < source.byteLength {
+        var end = start
+        while end < source.byteLength && source.byte(end) != 10 { end += 1 }
+        var a = start
+        while a < end && (source.byte(a) == 32 || source.byte(a) == 9) { a += 1 }
+        var b = end
+        while b > a && (source.byte(b - 1) == 13 || source.byte(b - 1) == 32 || source.byte(b - 1) == 123) { b -= 1 }
+        let line = source.sliceBytes(a, b)
+        let lb = toBytes(line)
+        if line.byteLength > 7 && sameStr(line.sliceBytes(0, 7), "import ") {
+            if imports.length > 0 { imports.add(44) }
+            gameplay.addQuoted(edit imports, view lb)
+        } else if line.byteLength > 9 && sameStr(line.sliceBytes(0, 9), "pub func ") {
+            if funcs.length > 0 { funcs.add(44) }
+            gameplay.addQuoted(edit funcs, view lb)
+        } else if line.byteLength > 11 && sameStr(line.sliceBytes(0, 11), "pub struct ") {
+            var k: u64 = 11
+            while k < line.byteLength && isIdent(line.byte(k)) { k += 1 }
+            let nb = toBytes(line.sliceBytes(11, k))
+            if structs.length > 0 { structs.add(44) }
+            gameplay.addQuoted(edit structs, view nb)
+            if snapshotNext {
+                if snapshots.length > 0 { snapshots.add(44) }
+                gameplay.addQuoted(edit snapshots, view nb)
+            }
+            snapshotNext = false
+        } else if line.byteLength > 7 && sameStr(line.sliceBytes(0, 7), "struct ") && snapshotNext {
+            var k: u64 = 7
+            while k < line.byteLength && isIdent(line.byte(k)) { k += 1 }
+            let nb = toBytes(line.sliceBytes(7, k))
+            if snapshots.length > 0 { snapshots.add(44) }
+            gameplay.addQuoted(edit snapshots, view nb)
+            snapshotNext = false
+        }
+        if line.byteLength >= 9 && sameStr(line.sliceBytes(0, 9), "@snapshot") { snapshotNext = true }
+        if line.byteLength > 10 && sameStr(line.sliceBytes(0, 10), "extern \"C\"") { externs += 1 }
+        var u: u64 = a
+        while u + 6 <= end {
+            if sameStr(source.sliceBytes(u, u + 6), "unsafe") {
+                unsafes += 1
+                break
+            }
+            u += 1
+        }
+        start = end + 1
+    }
+    addRaw(edit out, ",\"imports\":[")
+    addJoinedList(edit out, view imports)
+    addRaw(edit out, "],\"publicFunctions\":[")
+    addJoinedList(edit out, view funcs)
+    addRaw(edit out, "],\"structs\":[")
+    addJoinedList(edit out, view structs)
+    addRaw(edit out, "],\"snapshotStructs\":[")
+    addJoinedList(edit out, view snapshots)
+    var table: List<TweakEntry> = list[]
+    scanTweaksInto(source, edit table)
+    addRaw(edit out, "],\"tweaks\":[")
+    for i in 0..table.length {
+        if i > 0 { addRaw(edit out, ",") }
+        addRaw(edit out, "{{\"name\":")
+        let nb = listOf(view table[i].name)
+        gameplay.addQuoted(edit out, view nb)
+        addRaw(edit out, ",\"min\":")
+        addNumberText(edit out, table[i].low)
+        addRaw(edit out, ",\"max\":")
+        addNumberText(edit out, table[i].high)
+        addRaw(edit out, ",\"default\":")
+        addNumberText(edit out, table[i].current)
+        addRaw(edit out, "}}")
+    }
+    addRaw(edit out, "],\"externC\":")
+    gameplay.addUint(edit out, externs)
+    addRaw(edit out, ",\"unsafeLines\":")
+    gameplay.addUint(edit out, unsafes)
+    addRaw(edit out, "}}")
+}
+
+/// .kon files under `folder`, two levels deep, skipping build, target and hidden folders.
+func konFiles(folder: view List<u8>, depth: u64, found: edit List<List<u8>>) {
+    let count = sys.listDirectoryAt(folder)
+    if count <= 0 { return }
+    var names: List<List<u8>> = list[]
+    var dirs: List<bool> = list[]
+    for i in 0..(count as u64) {
+        var name: List<u8> = list[]
+        if sys.entryName(i as i32, edit name) {
+            dirs.add(sys.entryIsDirectory(i as i32))
+            names.add(take name)
+        }
+    }
+    for n in 0..names.length {
+        var full = gameplay.joined(folder, "")
+        for k in 0..names[n].length { full.add(names[n][k]) }
+        let nm = view names[n]
+        if dirs[n] {
+            let skip = nm.length == 0 || nm[0] == 46 || gameplay.same(nm, "build") || gameplay.same(nm, "target")
+            if !skip && depth < 2 { konFiles(view full, depth + 1, edit found) }
+        } else if nm.length > 4 && nm[nm.length - 4] == 46 && nm[nm.length - 3] == 107 && nm[nm.length - 2] == 111 && nm[nm.length - 1] == 110 {
+            found.add(take full)
+        }
+    }
+}
+
+func effectNames(out: edit List<u8>, mask: u64) {
+    out.add(91)
+    var first = true
+    let names: List<str> = list["fs", "net", "clock", "process", "ffi"]
+    let bits: List<u64> = list[16, 32, 64, 128, 256]
+    for i in 0..names.length {
+        if (mask & bits[i]) != 0 {
+            if !first { out.add(44) }
+            first = false
+            out.add(34)
+            addRaw(edit out, names[i])
+            out.add(34)
+        }
+    }
+    out.add(93)
+}
+
+func containsText(source: view str, wanted: view str): bool {
+    var i: u64 = 0
+    while i + wanted.byteLength <= source.byteLength {
+        if sameStr(source.sliceBytes(i, i + wanted.byteLength), wanted) { return true }
+        i += 1
+    }
+    return false
+}
+
+/// kon_project_overview: modules, public APIs, @tweak bounds, @snapshot structs, the game contract, kon.ai.json and
+/// the E2 capability effects the game source reaches, in one compact JSON.
+func overviewJson(req: view json.Document, args: u64): String {
+    let p = projectArg(req, args)
+    var out: List<u8> = list[]
+    addRaw(edit out, "{{\"ok\":true,\"project\":")
+    gameplay.addQuoted(edit out, view p.folder)
+    addRaw(edit out, ",\"gameSource\":")
+    gameplay.addQuoted(edit out, view p.source)
+    let manifest = gameplay.joined(view p.folder, "kon.ai.json")
+    var manifestBytes: List<u8> = list[]
+    addRaw(edit out, ",\"manifest\":")
+    var manifestDone = false
+    if sys.readFileAt(view manifest, edit manifestBytes) {
+        let mt = fromBytesLossy(view manifestBytes)
+        let parsed = json.parse(view mt)
+        if parsed.isValid() {
+            let compact = parsed.toText(false)
+            if compact.isSome() {
+                let c = (take compact).unwrap()
+                addStringBytes(edit out, view c)
+                manifestDone = true
+            }
+        }
+    }
+    if !manifestDone { addRaw(edit out, "null") }
+    let toml = gameplay.joined(view p.folder, "kon.toml")
+    var tomlBytes: List<u8> = list[]
+    let hasToml = sys.readFileAt(view toml, edit tomlBytes)
+    addRaw(edit out, ",\"konToml\":")
+    if hasToml { gameplay.addQuoted(edit out, view tomlBytes) } else { addRaw(edit out, "null") }
+    var files: List<List<u8>> = list[]
+    konFiles(view p.folder, 0, edit files)
+    addRaw(edit out, ",\"modules\":[")
+    var contract: List<bool> = list[false, false, false, false, false, false]
+    let contractNames: List<str> = list["pub func init(", "pub func step(", "pub func render(", "pub func save(", "pub func load(", "pub func onReload("]
+    for f in 0..files.length {
+        if f > 0 { addRaw(edit out, ",") }
+        var data: List<u8> = list[]
+        let read = sys.readFileAt(view files[f], edit data)
+        let src = fromBytesLossy(view data)
+        let sv: view str = src.sliceBytes(0, src.byteLength)
+        addModuleFacts(edit out, view files[f], sv)
+        if gameplay.equalBytes(view files[f], view p.source) {
+            for c in 0..contractNames.length {
+                if containsText(sv, contractNames[c]) { contract[c] = true }
+            }
+        }
+    }
+    addRaw(edit out, "],\"gameContract\":{{")
+    let shortNames: List<str> = list["init", "step", "render", "save", "load", "onReload"]
+    for c in 0..shortNames.length {
+        if c > 0 { addRaw(edit out, ",") }
+        addRaw(edit out, "\"")
+        addRaw(edit out, shortNames[c])
+        addRaw(edit out, "\":")
+        if contract[c] { addRaw(edit out, "true") } else { addRaw(edit out, "false") }
+    }
+    addRaw(edit out, "}}")
+    // E2: the effects the game source reaches through calls, over the same mask pass the capability sandbox uses.
+    addRaw(edit out, ",\"capabilities\":")
+    let sourceText = stringOf(view p.source)
+    let sv: view str = sourceText.sliceBytes(0, sourceText.byteLength)
+    let loaded = loadOverlayGraph(sv, "", false)
+    var described = false
+    if loaded.isOk() {
+        let units = (take loaded).unwrap()
+        let rootPath = fromBytesLossy(view units.units[0].path)
+        let produced = source_passes.from_graph_for_build(rootPath.sliceBytes(0, rootPath.byteLength), mcpProfile(), view units, false)
+        if produced.isOk() {
+            let analysis = (take produced).unwrap()
+            let module = view analysis.module
+            let packages: List<capabilities.Package> = list[]
+            let masks = capabilities.masks(module, view analysis.attributes, view packages)
+            var all: u64 = 0
+            for i in 0..masks.length { all = all | masks[i] }
+            addRaw(edit out, "{{\"reached\":")
+            effectNames(edit out, all)
+            addRaw(edit out, ",\"enforcedByE2\":[\"fs\",\"net\",\"process\",\"ffi\"],\"declarations\":[")
+            var shown: u64 = 0
+            for i in 0..masks.length {
+                if (masks[i] & capabilities.enforced()) != 0 && shown < 24 && module.declarations[i].kind != ir.DeclKind.Foreign {
+                    let name = capabilities.declaration_name(module, i + 1)
+                    if name.length > 0 {
+                        if shown > 0 { addRaw(edit out, ",") }
+                        addRaw(edit out, "{{\"name\":")
+                        gameplay.addQuoted(edit out, view name)
+                        addRaw(edit out, ",\"effects\":")
+                        effectNames(edit out, masks[i])
+                        addRaw(edit out, "}}")
+                        shown += 1
+                    }
+                }
+            }
+            addRaw(edit out, "]}}")
+            described = true
+        }
+    }
+    if !described { addRaw(edit out, "{{\"reached\":null,\"error\":\"the game source does not check; run kon_check_overlay\"}}") }
+    addRaw(edit out, ",\"next\":[\"kon_check_overlay\",\"kon_game_start\",\"kon_game_step\",\"kon_game_screenshot\",\"kon_game_inspect\",\"kon_game_reload\"]}}")
+    return stringOf(view out)
+}
+
+func addTool(out: edit List<u8>, first: bool, name: view str, description: view str, properties: view str) {
+    if !first { addRaw(edit out, ",") }
+    addRaw(edit out, "{{\"name\":\"")
+    addRaw(edit out, name)
+    addRaw(edit out, "\",\"description\":")
+    let d = toBytes(description)
+    gameplay.addQuoted(edit out, view d)
+    addRaw(edit out, ",\"inputSchema\":{{\"type\":\"object\",\"properties\":")
+    addRaw(edit out, properties)
+    addRaw(edit out, "}}}}")
+}
+
+func toolsListJson(): List<u8> {
+    var out: List<u8> = list[]
+    addRaw(edit out, "{{\"tools\":[")
+    addTool(edit out, true, "kon_check_overlay", "Check unsaved Kon source for types, ownership, and causal hints. Returns {{ok, diagnostics:[{{code,message,path,line,column,related*,hint}}]}}.", "{{\"path\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\",\"description\":\"unsaved text; omit to read the file\"}}}},\"required\":[\"path\"]")
+    addTool(edit out, false, "kon_borrow_trace", "Explain move/borrow diagnostics and origin chain at file:line:col", "{{\"path\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}},\"line\":{{\"type\":\"integer\"}},\"column\":{{\"type\":\"integer\"}}}},\"required\":[\"path\",\"line\",\"column\"]")
+    addTool(edit out, false, "kon_patch_fn", "Replace one function (name or Type.method) in a .kon file with new text from `func` to its closing brace (keep pub). The edit gate decides: the file is written only when the edited program checks (types, ownership, regions, kon check --strict-taint, --safe-only if kon.ai.json sets safeOnly), every proof that held before still holds (.kon/proofs sidecars, touched contracts) and the project's replays/*.kin still match, except the replays named in expect. A refusal says why in refused.", "{{\"path\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"code\":{{\"type\":\"string\"}},\"write\":{{\"type\":\"boolean\",\"description\":\"false only checks\"}},\"expect\":{{\"type\":\"array\",\"description\":\"replays the edit is meant to change: a file name, or {{replay, fromTick}}; they are written again when the edit lands\",\"items\":{{}}}},\"project\":{{\"type\":\"string\",\"description\":\"default: the folder above the file with kon.ai.json\"}}}},\"required\":[\"path\",\"symbol\",\"code\"]")
+    addTool(edit out, false, "kon_write_source", "Replace the whole text of an existing .kon file through the edit gate of kon_patch_fn: written only when it checks, proves what proved before and replays, except the replays named in expect.", "{{\"path\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}},\"write\":{{\"type\":\"boolean\",\"description\":\"false only checks\"}},\"expect\":{{\"type\":\"array\",\"items\":{{}}}},\"project\":{{\"type\":\"string\"}}}},\"required\":[\"path\",\"source\"]")
+    addTool(edit out, false, "kon_symbol_info", "Return resolved type, definition location, and doc comments at file:line:col", "{{\"path\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}},\"line\":{{\"type\":\"integer\"}},\"column\":{{\"type\":\"integer\"}}}},\"required\":[\"path\",\"line\",\"column\"]")
+    addTool(edit out, false, "kon_hot_reload_build", "Run an incremental --hot-reload build and return JSON status", "{{\"path\":{{\"type\":\"string\"}},\"output\":{{\"type\":\"string\"}}}},\"required\":[\"path\"]")
+    addTool(edit out, false, "kon_profile_hotspots", "Rank top N CPU and allocation hotspots from an I6 Chrome Trace JSON", "{{\"tracePath\":{{\"type\":\"string\"}},\"limit\":{{\"type\":\"integer\"}}}},\"required\":[\"tracePath\"]")
+    addTool(edit out, false, "kon_tweak_list", "List bounded @tweak live constants from a Kon file or active table", "{{\"path\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}}}}")
+    addTool(edit out, false, "kon_tweak_set", "Update a bounded @tweak value, rejecting unknown or out-of-range writes", "{{\"name\":{{\"type\":\"string\"}},\"value\":{{\"type\":\"number\"}}}},\"required\":[\"name\",\"value\"]")
+    addTool(edit out, false, "kon_trace_failure", "Read an H4 --trace-failure report file", "{{\"reportPath\":{{\"type\":\"string\"}}}},\"required\":[\"reportPath\"]")
+    addTool(edit out, false, "kon_snapshot_diff", "Read an I10 golden snapshot diff report file", "{{\"reportPath\":{{\"type\":\"string\"}}}},\"required\":[\"reportPath\"]")
+    addTool(edit out, false, "kon_project_overview", "One compact JSON of a Kon project: modules, imports, public functions, structs, @tweak bounds, @snapshot structs, the game contract (init/step/render/save/load/onReload), kon.ai.json, and the E2 capability effects (fs/net/clock/process/ffi) the game reaches.", "{{\"project\":{{\"type\":\"string\",\"description\":\"project folder, default .\"}}}}")
+    addTool(edit out, false, "kon_game_start", "Build the game (src/game.kon, --hot-reload) and the pure-Kon play host, then start a session: headless (fixed ticks only on kon_game_step) or a live window. A KonEngine game folder (game.kon on app.kon, or on game3d.kon with a kon.rtx beside it) runs in KonLive with scripted input; start kon mcp at the repository top for those; mode and hidden are for other games, here window counts: hidden (the default), none (no picture, fastest, can go back), shown (a person watches, at the game's own pace); play it with kon_hands_play. Returns {{ok, session, pid, mode, dll, compileMs, hostBuildMs, startMs}}; on a compile error {{ok:false, stage, output, compileErrors}}.", "{{\"project\":{{\"type\":\"string\"}},\"mode\":{{\"type\":\"string\",\"enum\":[\"headless\",\"live\"]}},\"hidden\":{{\"type\":\"boolean\"}},\"window\":{{\"type\":\"string\",\"enum\":[\"hidden\",\"none\",\"shown\"]}}}}")
+    addTool(edit out, false, "kon_game_step", "Advance the game N fixed 1/60 s ticks with explicit input frames. Returns {{tick, ticks, meanMs, p99Ms, worstMs, allocsPerFrame, allocs, liveBlocks, checkpointChecksum, stateHash, events, numbers, shots}}.", "{{\"session\":{{\"type\":\"string\"}},\"ticks\":{{\"type\":\"integer\",\"description\":\"default: the sum of the inputs' repeats\"}},\"inputs\":{{\"type\":\"array\",\"items\":{{\"type\":\"object\",\"properties\":{{\"repeat\":{{\"type\":\"integer\"}},\"buttons\":{{\"type\":\"integer\"}},\"jump\":{{\"type\":\"boolean\"}},\"fire\":{{\"type\":\"boolean\"}},\"alt\":{{\"type\":\"boolean\"}},\"use\":{{\"type\":\"boolean\"}},\"run\":{{\"type\":\"boolean\"}},\"menu\":{{\"type\":\"boolean\"}},\"moveX\":{{\"type\":\"number\"}},\"moveY\":{{\"type\":\"number\"}},\"lookDx\":{{\"type\":\"number\"}},\"lookDy\":{{\"type\":\"number\"}},\"mouseBtn\":{{\"type\":\"integer\"}},\"pointerX\":{{\"type\":\"integer\",\"description\":\"frame pixels; default: where it was\"}},\"pointerY\":{{\"type\":\"integer\"}},\"wheel\":{{\"type\":\"integer\"}},\"keys\":{{\"type\":\"array\",\"items\":{{\"type\":\"integer\"}},\"description\":\"KonEngine: Windows key codes held\"}},\"walkTo\":{{\"type\":\"array\",\"items\":{{\"type\":\"number\"}},\"description\":\"game3d.kon: [x, z] in metres; the figure of g3.walk goes straight there for `repeat` ticks and stands when it has arrived (run and jump count too)\"}}}}}}}},\"shotDir\":{{\"type\":\"string\"}},\"shotEvery\":{{\"type\":\"integer\"}}}},\"required\":[\"session\"]")
+    addTool(edit out, false, "kon_game_screenshot", "Draw the current state without advancing it and write it as PNG. Returns {{tick, path, bytes, width, height, histogram[8], meanLuma, nonBlackPct, pixelHash}} plus an MCP image block unless image is false.", "{{\"session\":{{\"type\":\"string\"}},\"path\":{{\"type\":\"string\"}},\"image\":{{\"type\":\"boolean\"}}}},\"required\":[\"session\"]")
+    addTool(edit out, false, "kon_game_inspect", "Live state of the running game: inspector entities (InspectEntity rows), @tweak values with bounds, numbers, stateHash, checkpointChecksum, liveBlocks, frames presented, reloads. A game3d.kon game adds `game`: figures (place, turn, what they do), lanterns, sparks and shown things of this frame, camera, words on the screen, notes (g3.note), heard (sounds since the last look) and wrong (calls that could not do what they were asked). Every answer has `output` when the game printed something meanwhile.", "{{\"session\":{{\"type\":\"string\"}}}},\"required\":[\"session\"]")
+    addTool(edit out, false, "kon_game_tweak_live", "Set a running @tweak value without a restart; refused when unknown, of the wrong type or outside its bounds.", "{{\"session\":{{\"type\":\"string\"}},\"name\":{{\"type\":\"string\"}},\"value\":{{\"type\":\"number\"}}}},\"required\":[\"session\",\"name\",\"value\"]")
+    addTool(edit out, false, "kon_game_reload", "Optionally write new game source, rebuild the library beside the running game and swap it in with its state. Returns {{reloaded, outcome, compileMs, swapMs, preservedState, tickBefore, tickAfter, checksumBefore, checksumAfter, compileErrors}}; on a compile error the game keeps running and compileErrors holds causal diagnostics. New source passes the edit gate of kon_patch_fn first; a refused one is not written and the game keeps running ({{reloaded:false, gate}}).", "{{\"session\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\",\"description\":\"the whole new text of the game source\"}},\"expect\":{{\"type\":\"array\",\"description\":\"replays the new source is meant to change, as for kon_patch_fn\",\"items\":{{}}}}}},\"required\":[\"session\"]")
+    addTool(edit out, false, "kon_game_stop", "Stop a session's host.", "{{\"session\":{{\"type\":\"string\"}}}},\"required\":[\"session\"]")
+    addTool(edit out, false, "kon_ui_tree", "The widgets of the running game's last frame: id, parent, kind, label, x/y/w/h, visible, enabled, focused, clipped, overlapped, and what a field, box or slider holds. The game shows them with std/play_ui.kon. An id stays the same while the widget's window and label do.", "{{\"session\":{{\"type\":\"string\"}}}},\"required\":[\"session\"]")
+    addTool(edit out, false, "kon_ui_act", "Use a widget as a person would, with real pointer and key input over several ticks: click, type text into a field, drag (to another widget, by dx and dy, or a slider to value 0..1), press a menu key, or turn the wheel. Returns the widgets afterwards and the state's checksums.", "{{\"session\":{{\"type\":\"string\"}},\"action\":{{\"type\":\"string\",\"enum\":[\"click\",\"type\",\"drag\",\"key\",\"wheel\"],\"description\":\"default click\"}},\"id\":{{\"type\":\"string\",\"description\":\"the widget, from kon_ui_tree\"}},\"label\":{{\"type\":\"string\",\"description\":\"in place of id, when one widget that answers has it\"}},\"text\":{{\"type\":\"string\",\"description\":\"for type\"}},\"replace\":{{\"type\":\"boolean\",\"description\":\"for type: in place of what is there\"}},\"key\":{{\"type\":\"string\",\"description\":\"left, right, up, down, home, end, backspace, delete, enter, escape, selectAll, tab\"}},\"shift\":{{\"type\":\"boolean\"}},\"toId\":{{\"type\":\"string\",\"description\":\"for drag\"}},\"toLabel\":{{\"type\":\"string\"}},\"dx\":{{\"type\":\"integer\"}},\"dy\":{{\"type\":\"integer\"}},\"value\":{{\"type\":\"number\",\"description\":\"for drag of a slider\"}},\"wheel\":{{\"type\":\"integer\",\"description\":\"lines, down is negative\"}}}},\"required\":[\"session\"]")
+    addTool(edit out, false, "kon_ui_assert_layout", "Look for faults in the last frame's layout: clipped text, widgets cut off or off the screen, of zero size, clickable ones that overlap, and two with one id. clean is true when there are none.", "{{\"session\":{{\"type\":\"string\"}}}},\"required\":[\"session\"]")
+    addTool(edit out, false, "kon_replay_save", "Keep every input of the session since its start (keys, pointer, text, wheel) with checksums of the game's state and widgets on the way. Not the crash traces of kon replay.", "{{\"session\":{{\"type\":\"string\"}},\"path\":{{\"type\":\"string\",\"description\":\"file to write\"}}}},\"required\":[\"session\",\"path\"]")
+    addTool(edit out, false, "kon_replay_verify", "Build the project, run a file of kon_replay_save in a new game, and compare state and widgets at every checksum. Says at which tick and in what they first differ.", "{{\"project\":{{\"type\":\"string\",\"description\":\"default .\"}},\"path\":{{\"type\":\"string\"}}}},\"required\":[\"path\"]")
+    addTool(edit out, false, "kon_ai_prove", "Prove with z3 that a function's @ensures hold when its @requires do, and which bounds, division and overflow checks never trap (kon ai-prove). A sidecar in .kon/proofs/FUNCTION.json, or spec (a JSON file with loop_invariants, measures and ensures in SMT-LIB over p0.., phi0.., r0.. and mem), adds invariants; write keeps a proved spec as a sidecar bound to the source, IR, callees, compiler and z3. Returns proved, a counterexample with inputs, unknown, timeout, invalid_spec, stale or tampered.", "{{\"file\":{{\"type\":\"string\"}},\"function\":{{\"type\":\"string\"}},\"spec\":{{\"type\":\"string\"}},\"write\":{{\"type\":\"boolean\"}},\"timeout\":{{\"type\":\"integer\"}}}},\"required\":[\"file\"]")
+    addTool(edit out, false, "kon_contract_verify", "One-shot gate: kon check --strict-taint (with @noalloc/@pure/@deterministic effect contracts), a headless leak run of the game (0 allocations per tick, 0 live blocks after close) and optionally an ASan build and run of src/game_test.kon.", "{{\"project\":{{\"type\":\"string\"}},\"path\":{{\"type\":\"string\"}},\"noTaint\":{{\"type\":\"boolean\"}},\"leakTicks\":{{\"type\":\"integer\"}},\"asan\":{{\"type\":\"boolean\"}},\"asanTarget\":{{\"type\":\"string\"}}}}")
+    addTool(edit out, false, "kon_graph_find", "Find symbols of a source tree by name or words, from a local index kept up to date: path:line and signature of each, best first. Plain text within the budget.", "{{\"query\":{{\"type\":\"string\",\"description\":\"name or words\"}},\"root\":{{\"type\":\"string\",\"description\":\"source tree, default .\"}},\"budget\":{{\"type\":\"integer\",\"description\":\"most bytes to return, default 6000\"}}}},\"required\":[\"query\"]")
+    addTool(edit out, false, "kon_graph_find_type", "Find a function by its types, before writing one: in the project and the standard library, the closest first. T, K2 and _ stand for any type, the order of parameters does not matter, and without a result any will do. Gives path:line and signature, and what T is there. Methods built into List, str and the like are not in it.", "{{\"type\":{{\"type\":\"string\",\"description\":\"such as (view List<T>, T): bool\"}},\"root\":{{\"type\":\"string\",\"description\":\"source tree, default .\"}},\"budget\":{{\"type\":\"integer\",\"description\":\"most bytes to return, default 6000\"}}}},\"required\":[\"type\"]")
+    addTool(edit out, false, "kon_graph_callers", "Who uses a symbol: path:line, the enclosing function and the line. Uses whose receiver is of unknown type are listed as possible.", "{{\"query\":{{\"type\":\"string\",\"description\":\"name, Type.member, module.name, file.kon:name or file.kon:LINE\"}},\"root\":{{\"type\":\"string\",\"description\":\"source tree, default .\"}},\"budget\":{{\"type\":\"integer\",\"description\":\"most bytes to return, default 6000\"}}}},\"required\":[\"query\"]")
+    addTool(edit out, false, "kon_graph_slice", "What to read before changing a symbol, instead of whole files: its code, the types it names, the signatures it calls (depth steps) and its callers. A file.kon gives its declarations.", "{{\"query\":{{\"type\":\"string\",\"description\":\"name, Type.member, module.name, file.kon:name or file.kon:LINE, or file.kon\"}},\"root\":{{\"type\":\"string\",\"description\":\"source tree, default .\"}},\"budget\":{{\"type\":\"integer\",\"description\":\"most bytes to return, default 6000\"}},\"depth\":{{\"type\":\"integer\",\"description\":\"call steps, default 2\"}}}},\"required\":[\"query\"]")
+    addTool(edit out, false, "kon_graph_docs", "Markdown sections about words or a diagnostic code such as K2-BORROW-001: where each is, and its lines about them.", "{{\"query\":{{\"type\":\"string\",\"description\":\"words or a diagnostic code\"}},\"root\":{{\"type\":\"string\",\"description\":\"source tree, default .\"}},\"budget\":{{\"type\":\"integer\",\"description\":\"most bytes to return, default 6000\"}}}},\"required\":[\"query\"]")
+    addTool(edit out, false, "kon_anything_analyze", "Read a repository (Rust, Python, Node or TypeScript, C#, C, Go) as data and give a leaf-first porting plan as JSON: files that belong together, what each needs, size, complexity, and its functions without effects. Runs nothing in it.", "{{\"root\":{{\"type\":\"string\",\"description\":\"repository folder\"}},\"slices\":{{\"type\":\"integer\",\"description\":\"most slices to return, default 40\"}}}},\"required\":[\"root\"]")
+    addTool(edit out, false, "kon_anything_record", "Run the original of a pack and keep what it does as fixtures: boundary calls of its functions, the calls of a shadow log (add), or one run of a program (case, arguments, stdin, files). Starts the program named in pack.json.", "{{\"pack\":{{\"type\":\"string\",\"description\":\"folder with pack.json (docs/guide/KON_ANYTHING.md)\"}},\"count\":{{\"type\":\"integer\",\"description\":\"calls of each function, default 200\"}},\"add\":{{\"type\":\"string\",\"description\":\"shadow log to take calls from\"}},\"case\":{{\"type\":\"string\",\"description\":\"name of a program run\"}},\"arguments\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}},\"description\":\"the program run's arguments\"}},\"stdin\":{{\"type\":\"string\",\"description\":\"file to give as input\"}},\"files\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}},\"description\":\"files to copy into the run's folder, as path or path=name\"}}}},\"required\":[\"pack\"]")
+    addTool(edit out, false, "kon_anything_bridge", "Build the ported functions as a DLL with wrappers for Python, Node, Rust and C, and shadow functions that run both sides and log differences.", "{{\"pack\":{{\"type\":\"string\",\"description\":\"folder with pack.json (docs/guide/KON_ANYTHING.md)\"}},\"out\":{{\"type\":\"string\",\"description\":\"folder, default PACK/bridge\"}}}},\"required\":[\"pack\"]")
+    addTool(edit out, false, "kon_anything_diff", "Compare the Kon port with every recorded call or run and with new ones, at O0 and --release. A difference comes back as the simplest failing call.", "{{\"pack\":{{\"type\":\"string\",\"description\":\"folder with pack.json (docs/guide/KON_ANYTHING.md)\"}},\"fuzz\":{{\"type\":\"integer\",\"description\":\"new calls of each function, or new runs of a program\"}},\"seed\":{{\"type\":\"integer\"}},\"anyLineEnd\":{{\"type\":\"boolean\",\"description\":\"programs: CRLF and LF are the same\"}}}},\"required\":[\"pack\"]")
+    addTool(edit out, false, "kon_anything_gate", "The acceptance test of a port: as kon_anything_diff with 10000 new calls of each function. Only a port equal in every bit passes, and gets a signed receipt.", "{{\"pack\":{{\"type\":\"string\",\"description\":\"folder with pack.json (docs/guide/KON_ANYTHING.md)\"}},\"fuzz\":{{\"type\":\"integer\",\"description\":\"new calls of each function, or new runs of a program\"}},\"seed\":{{\"type\":\"integer\"}},\"anyLineEnd\":{{\"type\":\"boolean\",\"description\":\"programs: CRLF and LF are the same\"}}}},\"required\":[\"pack\"]")
+    addTool(edit out, false, "kon_anything_verify", "Check that a receipt is this account's and that every file it names is unchanged.", "{{\"receipt\":{{\"type\":\"string\",\"description\":\"PACK/receipt.json\"}}}},\"required\":[\"receipt\"]")
+    addTool(edit out, false, "kon_sandbox_eval", "Run a program nobody has to trust, with limits on time, steps, memory and output, no network and no files but the ones given. Kon source is compiled and interpreted; what it has is print and std/sandbox.kon. Returns {{status, exitCode, stdout, stderr, durationMs, memPeakBytes, fuelUsed, truncated, files}}; status is ok, trap, timeout, fuel, memory, output, denied, invalid, compile-error or error.", "{{\"source\":{{\"type\":\"string\",\"description\":\"Kon source with func main(): i32; std/ imports only\"}},\"path\":{{\"type\":\"string\",\"description\":\"in place of source: a .kon, .wasm or .exe file\"}},\"native\":{{\"type\":\"boolean\",\"description\":\"build and run as a Windows program in an AppContainer instead of interpreting it\"}},\"input\":{{\"type\":\"string\",\"description\":\"its standard input\"}},\"arguments\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}},\"description\":\"its arguments\"}},\"read\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}},\"description\":\"folders whose files it may read, by name\"}},\"out\":{{\"type\":\"string\",\"description\":\"folder that gets the files it writes\"}},\"timeoutMs\":{{\"type\":\"integer\",\"description\":\"default 5000\"}},\"fuel\":{{\"type\":\"integer\",\"description\":\"steps, default 2000000000\"}},\"memoryBytes\":{{\"type\":\"integer\",\"description\":\"default 268435456\"}},\"outputBytes\":{{\"type\":\"integer\",\"description\":\"most output kept, default 1048576\"}}}}")
+    for one in more.tools() {
+        addTool(edit out, false, one.name.sliceBytes(0, one.name.byteLength), one.description.sliceBytes(0, one.description.byteLength), one.properties.sliceBytes(0, one.properties.byteLength))
+    }
+    addRaw(edit out, "]}}")
+    return out
+}
+
+func studioGuide(): str {
+    return "Kon AI-native studio loop: 1) kon_project_overview {{project}}; 2) edit src/game.kon and run kon_check_overlay {{path, source}} until ok, fixing with the causal hints; 3) kon_game_start {{project, mode:headless}} gives a session; 4) kon_game_step {{session, inputs:[{{repeat, moveX, moveY, jump}}]}} and kon_game_inspect to read entities; 5) kon_game_screenshot for pixels; 6) kon_game_tweak_live for @tweak values, kon_game_reload {{session, source}} for code (state kept; a failed build keeps the game running and returns compileErrors); 7) for menus, kon_ui_tree, kon_ui_act {{session, label}} and kon_ui_assert_layout; kon_replay_save and kon_replay_verify keep a run as a test; 8) kon_contract_verify {{project, asan:true}}; 9) kon_game_stop. A step with dt 0 only draws; the same inputs give the same checksums."
+}
+
+pub func run(): i32 {
+    unsafe { if kon_cli_stdio_binary() != 0 { return 2 } }
+    var tweaks: List<TweakEntry> = list[]
+    var reading = readerSession.empty()
+    var source = Source { fromFile: false, data: list[], at: 0 }
+    var flag: List<u8> = list[]
+    var file: List<u8> = list[]
+    // After the word of overflow, where one was said.
+    let after = 2 + overflow_words.said().length as i32
+    if sys.argument(after, edit flag) && gameplay.same(view flag, "--input") && sys.argument(after + 1, edit file) {
+        if !sys.readFileAt(view file, edit source.data) { return 2 }
+        source.fromFile = true
+    }
+    while true {
+        let next = readLineOrFrame(edit source)
+        if next.isErr() { return 2 }
+        let maybe = (take next).unwrap()
+        if maybe.isNone() { return 0 }
+        let body = (take maybe).unwrap()
+        let req = json.parse(view body)
+        if !req.isValid() || !req.isObject(req.root()) {
+            if !sendError(view req, -32700, "Parse error") { return 2 }
+            continue
+        }
+        let root = req.root()
+        let method = req.textOr(req.get(root, "method"), "")
+        let hasId = req.exists(req.get(root, "id"))
+        if !hasId {
+            // Notification (e.g. notifications/initialized).
+            continue
+        }
+        if sameString(view method, "initialize") {
+            var out = makeResponse(view req)
+            let res = out.newObject()
+            let pv = out.newText("2024-11-05")
+            let caps = out.newObject()
+            let toolsCap = out.newObject()
+            out.set(caps, "tools", toolsCap)
+            let promptsCap = out.newObject()
+            out.set(caps, "prompts", promptsCap)
+            let resourcesCap = out.newObject()
+            out.set(caps, "resources", resourcesCap)
+            let info = out.newObject()
+            let sName = out.newText("kon-mcp")
+            let sVer = out.newText("2.1.0")
+            out.set(info, "name", sName)
+            out.set(info, "version", sVer)
+            out.set(res, "protocolVersion", pv)
+            out.set(res, "capabilities", caps)
+            out.set(res, "serverInfo", info)
+            let hint = more.instructions()
+            if hint.byteLength > 0 {
+                let told = out.newText(hint)
+                out.set(res, "instructions", told)
+            }
+            out.set(out.root(), "result", res)
+            if !sendJson(view out) { return 2 }
+        } else if sameString(view method, "ping") {
+            var out = makeResponse(view req)
+            let empty = out.newObject()
+            out.set(out.root(), "result", empty)
+            if !sendJson(view out) { return 2 }
+        } else if sameString(view method, "tools/list") {
+            let listed = toolsListJson()
+            if !sendRawResult(view req, view listed) { return 2 }
+        } else if sameString(view method, "prompts/list") {
+            var listed: List<u8> = list[]
+            addRaw(edit listed, "{{\"prompts\":[{{\"name\":\"kon_game_loop\",\"description\":\"The closed loop for making a Kon game with these tools: overview, check, start, step, inspect, screenshot, tweak, reload, verify.\",\"arguments\":[{{\"name\":\"project\",\"description\":\"project folder\",\"required\":false}}]}}]}}")
+            if !sendRawResult(view req, view listed) { return 2 }
+        } else if sameString(view method, "prompts/get") {
+            var listed: List<u8> = list[]
+            addRaw(edit listed, "{{\"description\":\"Kon AI-native studio loop\",\"messages\":[{{\"role\":\"user\",\"content\":{{\"type\":\"text\",\"text\":")
+            let guide = toBytes(studioGuide())
+            gameplay.addQuoted(edit listed, view guide)
+            addRaw(edit listed, "}}}}]}}")
+            if !sendRawResult(view req, view listed) { return 2 }
+        } else if sameString(view method, "resources/list") {
+            var out = makeResponse(view req)
+            let res = out.newObject()
+            let all = out.newArray()
+            let studio = out.newObject()
+            let place = out.newText("kon://studio/guide")
+            let title = out.newText("Kon AI-native studio guide")
+            let kind = out.newText("text/plain")
+            out.set(studio, "uri", place)
+            out.set(studio, "name", title)
+            out.set(studio, "mimeType", kind)
+            out.push(all, studio)
+            more.list_resources(edit out, all)
+            out.set(res, "resources", all)
+            out.set(out.root(), "result", res)
+            if !sendJson(view out) { return 2 }
+        } else if sameString(view method, "resources/read") {
+            let uri = req.textOr(req.get(req.get(root, "params"), "uri"), "")
+            let isStudio = sameString(view uri, "kon://studio/guide")
+            let found = if isStudio { some(String(studioGuide())) } else { more.resource(uri) }
+            // The protocol's code for a resource there is none of.
+            let some(page) = found else {
+                if !sendError(view req, -32002, "Resource not found") { return 2 }
+                continue
+            }
+            var out = makeResponse(view req)
+            let res = out.newObject()
+            let contents = out.newArray()
+            let item = out.newObject()
+            let place = out.newTextOf(uri)
+            let kind = out.newText(if isStudio { "text/plain" } else { "text/markdown" })
+            let body = out.newTextOf(page)
+            out.set(item, "uri", place)
+            out.set(item, "mimeType", kind)
+            out.set(item, "text", body)
+            out.push(contents, item)
+            out.set(res, "contents", contents)
+            out.set(out.root(), "result", res)
+            if !sendJson(view out) { return 2 }
+        } else if sameString(view method, "tools/call") {
+            let params = req.get(root, "params")
+            let name = req.textOr(req.get(params, "name"), "")
+            let args = req.get(params, "arguments")
+            if sameString(view name, "kon_check_overlay") {
+                let p = req.textOr(req.get(args, "path"), "")
+                let hasSrc = req.isText(req.get(args, "source"))
+                let s = req.textOr(req.get(args, "source"), "")
+                let payload = checkOverlayJson(p.sliceBytes(0, p.byteLength), s.sliceBytes(0, s.byteLength), hasSrc)
+                if !sendToolText(view req, view payload, false) { return 2 }
+            } else if sameString(view name, "kon_borrow_trace") {
+                let p = req.textOr(req.get(args, "path"), "")
+                let hasSrc = req.isText(req.get(args, "source"))
+                let s = req.textOr(req.get(args, "source"), "")
+                let ln = req.intOr(req.get(args, "line"), 1) as u64
+                let cl = req.intOr(req.get(args, "column"), 1) as u64
+                let payload = borrowTraceJson(p.sliceBytes(0, p.byteLength), s.sliceBytes(0, s.byteLength), hasSrc, ln, cl)
+                if !sendToolText(view req, view payload, false) { return 2 }
+            } else if sameString(view name, "kon_patch_fn") {
+                let payload = patchFnJson(view req, args)
+                if !sendToolText(view req, view payload, false) { return 2 }
+            } else if sameString(view name, "kon_write_source") {
+                let payload = writeSourceJson(view req, args)
+                if !sendToolText(view req, view payload, false) { return 2 }
+            } else if sameString(view name, "kon_symbol_info") {
+                let p = req.textOr(req.get(args, "path"), "")
+                let hasSrc = req.isText(req.get(args, "source"))
+                let s = req.textOr(req.get(args, "source"), "")
+                let ln = req.intOr(req.get(args, "line"), 1) as u64
+                let cl = req.intOr(req.get(args, "column"), 1) as u64
+                let payload = symbolInfoJson(p.sliceBytes(0, p.byteLength), s.sliceBytes(0, s.byteLength), hasSrc, ln, cl)
+                if !sendToolText(view req, view payload, false) { return 2 }
+            } else if sameString(view name, "kon_hot_reload_build") {
+                let p = req.textOr(req.get(args, "path"), "")
+                let outPath = req.textOr(req.get(args, "output"), "")
+                let exeRes = host.executable()
+                var resDoc = json.document()
+                let rObj = resDoc.newObject()
+                resDoc.setRoot(rObj)
+                if exeRes.isErr() || p.byteLength == 0 {
+                    let okF = resDoc.newBool(false)
+                    let msg = resDoc.newText("missing path or executable")
+                    resDoc.set(rObj, "ok", okF)
+                    resDoc.set(rObj, "error", msg)
+                    let payload = (resDoc.toText(false)).unwrap()
+                    if !sendToolText(view req, view payload, true) { return 2 }
+                } else {
+                    let exe = (take exeRes).unwrap()
+                    var cmdArgs: List<String> = list[]
+                    cmdArgs.add(String("build"))
+                    cmdArgs.add(String(p.sliceBytes(0, p.byteLength)))
+                    cmdArgs.add(String("--hot-reload"))
+                    if sys.isWindows() { cmdArgs.add(String("--fast-dev")) }
+                    overflow_words.hand_on(edit cmdArgs)
+                    if outPath.byteLength > 0 {
+                        cmdArgs.add(String("-o"))
+                        cmdArgs.add(String(outPath.sliceBytes(0, outPath.byteLength)))
+                    }
+                    let pr = host.run_process(exe.sliceBytes(0, exe.byteLength), take cmdArgs)
+                    var rc: i32 = -1
+                    if pr.isOk() {
+                        rc = (take pr).unwrap().code
+                    }
+                    let okF = resDoc.newBool(rc == 0)
+                    let codeV = resDoc.newNumber(rc as f64)
+                    resDoc.set(rObj, "ok", okF)
+                    resDoc.set(rObj, "exitCode", codeV)
+                    let payload = (resDoc.toText(false)).unwrap()
+                    if !sendToolText(view req, view payload, rc != 0) { return 2 }
+                }
+            } else if sameString(view name, "kon_profile_hotspots") {
+                let p = req.textOr(req.get(args, "tracePath"), "")
+                let lim = req.intOr(req.get(args, "limit"), 10) as u64
+                let payload = profileHotspotsJson(p.sliceBytes(0, p.byteLength), lim)
+                if !sendToolText(view req, view payload, false) { return 2 }
+            } else if sameString(view name, "kon_tweak_list") {
+                let p = req.textOr(req.get(args, "path"), "")
+                let hasSrc = req.isText(req.get(args, "source"))
+                let s = req.textOr(req.get(args, "source"), "")
+                if p.byteLength > 0 || hasSrc {
+                    let eff = readEffectiveSource(p.sliceBytes(0, p.byteLength), s.sliceBytes(0, s.byteLength), hasSrc)
+                    scanTweaksInto(eff.sliceBytes(0, eff.byteLength), edit tweaks)
+                }
+                var outDoc = json.document()
+                let rObj = outDoc.newObject()
+                outDoc.setRoot(rObj)
+                let arr = outDoc.newArray()
+                for i in 0..tweaks.length {
+                    let item = outDoc.newObject()
+                    let nm = outDoc.newTextOf(view tweaks[i].name)
+                    let lo = outDoc.newNumber(tweaks[i].low)
+                    let hi = outDoc.newNumber(tweaks[i].high)
+                    let cu = outDoc.newNumber(tweaks[i].current)
+                    outDoc.set(item, "name", nm)
+                    outDoc.set(item, "min", lo)
+                    outDoc.set(item, "max", hi)
+                    outDoc.set(item, "value", cu)
+                    outDoc.push(arr, item)
+                }
+                outDoc.set(rObj, "tweaks", arr)
+                let payload = (outDoc.toText(false)).unwrap()
+                if !sendToolText(view req, view payload, false) { return 2 }
+            } else if sameString(view name, "kon_tweak_set") {
+                let tName = req.textOr(req.get(args, "name"), "")
+                let tVal = req.numberOr(req.get(args, "value"), 0.0)
+                let hasNum = req.isNumber(req.get(args, "value"))
+                var foundIdx: u64 = tweaks.length
+                for i in 0..tweaks.length {
+                    if tweaks[i].name == tName {
+                        foundIdx = i
+                        break
+                    }
+                }
+                var outDoc = json.document()
+                let rObj = outDoc.newObject()
+                outDoc.setRoot(rObj)
+                if !hasNum || foundIdx == tweaks.length {
+                    let okF = outDoc.newBool(false)
+                    let msg = outDoc.newText("unknown tweak name or non-numeric value")
+                    outDoc.set(rObj, "ok", okF)
+                    outDoc.set(rObj, "error", msg)
+                    let payload = (outDoc.toText(false)).unwrap()
+                    if !sendToolText(view req, view payload, true) { return 2 }
+                } else if tVal < tweaks[foundIdx].low || tVal > tweaks[foundIdx].high {
+                    let okF = outDoc.newBool(false)
+                    let msg = outDoc.newText("tweak value out of declared bounds")
+                    outDoc.set(rObj, "ok", okF)
+                    outDoc.set(rObj, "error", msg)
+                    let payload = (outDoc.toText(false)).unwrap()
+                    if !sendToolText(view req, view payload, true) { return 2 }
+                } else {
+                    tweaks[foundIdx].current = tVal
+                    let okT = outDoc.newBool(true)
+                    let nm = outDoc.newTextOf(view tweaks[foundIdx].name)
+                    let cu = outDoc.newNumber(tVal)
+                    outDoc.set(rObj, "ok", okT)
+                    outDoc.set(rObj, "name", nm)
+                    outDoc.set(rObj, "value", cu)
+                    let payload = (outDoc.toText(false)).unwrap()
+                    if !sendToolText(view req, view payload, false) { return 2 }
+                }
+            } else if sameString(view name, "kon_trace_failure") || sameString(view name, "kon_snapshot_diff") {
+                let p = req.textOr(req.get(args, "reportPath"), "")
+                let loaded = host.read_bytes_view(p.sliceBytes(0, p.byteLength))
+                if loaded.isErr() {
+                    var outDoc = json.document()
+                    let rObj = outDoc.newObject()
+                    outDoc.setRoot(rObj)
+                    let msg = outDoc.newText("report file not found")
+                    outDoc.set(rObj, "error", msg)
+                    let payload = (outDoc.toText(false)).unwrap()
+                    if !sendToolText(view req, view payload, true) { return 2 }
+                } else {
+                    let rawBytes = (take loaded).unwrap()
+                    let raw = fromBytesLossy(view rawBytes)
+                    if !sendToolText(view req, view raw, false) { return 2 }
+                }
+            } else if sameString(view name, "kon_project_overview") {
+                let payload = overviewJson(view req, args)
+                if !sendToolText(view req, view payload, false) { return 2 }
+            } else if sameString(view name, "kon_game_start") {
+                let found = gameplay.toolchain()
+                if found.isNone() {
+                    let payload = errorJson("the toolchain's std folder was not found", "install kon with its std folder beside bin")
+                    if !sendToolText(view req, view payload, true) { return 2 }
+                } else {
+                    let tc = (take found).unwrap()
+                    let p = projectArg(view req, args)
+                    let mode = req.textOr(req.get(args, "mode"), "headless")
+                    let live = sameString(view mode, "live")
+                    var out: List<u8> = list[]
+                    let window = req.textOr(req.get(args, "window"), "hidden")
+                    let seen: u64 = if sameString(view window, "shown") { 0 } else if sameString(view window, "none") { 2 } else { 1 }
+                    let started = gameplay.start(view tc, view p, live, req.boolOr(req.get(args, "hidden"), false), seen, edit out)
+                    if !started && gameplay.contains(view out, "\"stage\":\"compile\"") {
+                        let closing = out.pop()
+                        addRaw(edit out, ",\"compileErrors\":")
+                        let causal = causalJson(view p)
+                        for b in causal { out.add(b) }
+                        addRaw(edit out, "}}")
+                    }
+                    let payload = stringOf(view out)
+                    if !sendToolText(view req, view payload, !started) { return 2 }
+                }
+            } else if sameString(view name, "kon_game_step") || sameString(view name, "kon_game_inspect") || sameString(view name, "kon_game_tweak_live") || sameString(view name, "kon_game_stop") || sameString(view name, "kon_game_screenshot") || sameString(view name, "kon_ui_tree") || sameString(view name, "kon_ui_act") || sameString(view name, "kon_ui_assert_layout") || sameString(view name, "kon_replay_save") {
+                let sessionMaybe = sessionArg(view req, args)
+                if sessionMaybe.isNone() {
+                    let payload = errorJson("missing session", "pass the session that kon_game_start returned")
+                    if !sendToolText(view req, view payload, true) { return 2 }
+                } else {
+                    let session = (take sessionMaybe).unwrap()
+                    var command: List<u8> = list[]
+                    var timeout: i64 = 10000
+                    if sameString(view name, "kon_game_step") {
+                        command = stepCommand(view req, args)
+                        timeout = 120000
+                    } else if sameString(view name, "kon_game_inspect") {
+                        addRaw(edit command, "{{\"op\":\"inspect\"}}")
+                    } else if sameString(view name, "kon_ui_tree") {
+                        addRaw(edit command, "{{\"op\":\"ui\"}}")
+                    } else if sameString(view name, "kon_ui_assert_layout") {
+                        addRaw(edit command, "{{\"op\":\"uiCheck\"}}")
+                    } else if sameString(view name, "kon_ui_act") {
+                        command = actCommand(view req, args)
+                        timeout = 60000
+                    } else if sameString(view name, "kon_replay_save") {
+                        addRaw(edit command, "{{\"op\":\"replaySave\",\"path\":")
+                        let file = req.textOr(req.get(args, "path"), "")
+                        let fileBytes = listOf(view file)
+                        gameplay.addQuoted(edit command, view fileBytes)
+                        addRaw(edit command, "}}")
+                        timeout = 30000
+                    } else if sameString(view name, "kon_game_stop") {
+                        addRaw(edit command, "{{\"op\":\"stop\"}}")
+                    } else if sameString(view name, "kon_game_tweak_live") {
+                        addRaw(edit command, "{{\"op\":\"tweak\",\"name\":")
+                        let tn = req.textOr(req.get(args, "name"), "")
+                        let tb = listOf(view tn)
+                        gameplay.addQuoted(edit command, view tb)
+                        addRaw(edit command, ",\"value\":")
+                        addNumberText(edit command, req.numberOr(req.get(args, "value"), 0.0))
+                        addRaw(edit command, "}}")
+                    } else {
+                        addRaw(edit command, "{{\"op\":\"screenshot\"")
+                        let given = req.textOr(req.get(args, "path"), "")
+                        if given.byteLength > 0 {
+                            addRaw(edit command, ",\"path\":")
+                            let gb = listOf(view given)
+                            gameplay.addQuoted(edit command, view gb)
+                        }
+                        addRaw(edit command, "}}")
+                    }
+                    let payload = sessionCall(view session, view command, timeout)
+                    let answer = json.parse(view payload)
+                    let failed = !answer.boolOr(answer.get(answer.root(), "ok"), false)
+                    var png: List<u8> = list[]
+                    if sameString(view name, "kon_game_screenshot") && !failed && req.boolOr(req.get(args, "image"), true) {
+                        let shot = answer.textOr(answer.get(answer.root(), "path"), "")
+                        let sb = listOf(view shot)
+                        let read = sys.readFileAt(view sb, edit png)
+                    }
+                    if !sendToolParts(view req, view payload, failed, view png, list[]) { return 2 }
+                }
+            } else if sameString(view name, "kon_game_reload") {
+                let payload = gameReloadJson(view req, args)
+                let answer = json.parse(view payload)
+                let failed = !answer.boolOr(answer.get(answer.root(), "reloaded"), false)
+                if !sendToolText(view req, view payload, failed) { return 2 }
+            } else if sameString(view name, "kon_replay_verify") {
+                let found = gameplay.toolchain()
+                if found.isNone() {
+                    let payload = errorJson("the toolchain's std folder was not found", "install kon with its std folder beside bin")
+                    if !sendToolText(view req, view payload, true) { return 2 }
+                } else {
+                    let tc = (take found).unwrap()
+                    let p = projectArg(view req, args)
+                    let path = req.textOr(req.get(args, "path"), "")
+                    let file = listOf(view path)
+                    let done = gameplay.verify(view tc, view p, view file)
+                    var payload = stringOf(view done.output)
+                    if !done.ok && (payload.byteLength == 0 || payload.byte(0) != 123) {
+                        payload = errorJson(payload.sliceBytes(0, payload.byteLength), "the game does not build")
+                    }
+                    if !sendToolText(view req, view payload, !done.ok) { return 2 }
+                }
+            } else if sameString(view name, "kon_ai_prove") {
+                let payload = aiProveJson(view req, args)
+                let answer = json.parse(view payload)
+                let status = answer.textOr(answer.get(answer.root(), "status"), "")
+                let failed = !sameString(view status, "proved")
+                if !sendToolText(view req, view payload, failed) { return 2 }
+            } else if sameString(view name, "kon_contract_verify") {
+                let payload = contractJson(view req, args)
+                let answer = json.parse(view payload)
+                let failed = !answer.boolOr(answer.get(answer.root(), "ok"), false)
+                if !sendToolText(view req, view payload, failed) { return 2 }
+            } else if sameString(view name, "kon_graph_find") || sameString(view name, "kon_graph_find_type") || sameString(view name, "kon_graph_callers") || sameString(view name, "kon_graph_slice") || sameString(view name, "kon_graph_docs") {
+                var asked = "query"
+                if sameString(view name, "kon_graph_find_type") {
+                    asked = "type"
+                }
+                let question = req.textOr(req.get(args, asked), "")
+                let folder = req.textOr(req.get(args, "root"), "")
+                // The tool's name after kon_graph_ is the command.
+                let answer = companion.graph(name.sliceBytes(10, name.byteLength), listOf(view question), listOf(view folder), boundedArg(view req, args, "budget", 6000), boundedArg(view req, args, "depth", 2))
+                let payload = stringOf(view answer.output)
+                if !sendToolText(view req, view payload, !answer.ok) { return 2 }
+            } else if sameString(view name, "kon_anything_analyze") || sameString(view name, "kon_anything_record") || sameString(view name, "kon_anything_bridge") || sameString(view name, "kon_anything_diff") || sameString(view name, "kon_anything_gate") || sameString(view name, "kon_anything_verify") {
+                // The tool's name after kon_anything_ is the command.
+                let answer = companion.anything(name.sliceBytes(13, name.byteLength), view req, args)
+                let payload = stringOf(view answer.output)
+                if !sendToolText(view req, view payload, !answer.ok) { return 2 }
+            } else if sameString(view name, "kon_sandbox_eval") {
+                let answer = companion.sandbox(view req, args)
+                let payload = stringOf(view answer.output)
+                if !sendToolText(view req, view payload, !answer.ok) { return 2 }
+            } else {
+                let answered = more.call(name.sliceBytes(0, name.byteLength), view req, args, edit reading)
+                if some(one) = answered {
+                    if !sendToolParts(view req, view one.text, one.failed, view one.png, view one.wav) { return 2 }
+                } else if !sendError(view req, -32601, "Unknown tool") { return 2 }
+            }
+        } else {
+            if !sendError(view req, -32601, "Method not found") { return 2 }
+        }
+    }
+    return 0
+}

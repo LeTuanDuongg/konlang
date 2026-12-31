@@ -1,0 +1,1262 @@
+// X1.1 `@schedule` (spec 26.95, docs/v3/language/SCHEDULES.md): a loop nest and how it runs, as a source expansion beside
+// multi_stub_v2.kon. For
+//
+//     @schedule(tile(i, 64), vector(j), parallel(i))
+//     func scale(out: edit List<f32>, a: view List<f32>, n: u64, p: u64) {
+//         for i in 0..n { for j in 0..p { out[i * p + j] = a[i * p + j] * 2.0 } }
+//     }
+//
+// it declares
+//     scale__plain(...)        the nest as it was written
+//     scale__fits(...): bool   whether every index is inside its list and no number wraps
+//     scale__lanes(...)        eight rounds of `j` at once, by the lane writer of `@multi`
+//     scale__rows(...)         some rows of `i`, for one worker of parallelRows
+//     scale(...)               the plain nest when the sizes do not fit, else the scheduled one
+//
+// Nothing written here is trusted: schedule_v2.kon reads the plain nest and the scheduled one as typed code and proves
+// them equal, or the build stops. So a rule that is wrong below costs a refusal, never a wrong result.
+import "parser.kon" as parser
+import "syntax.kon" as syn
+import "tokens.kon" as tok
+import "derive_v2.kon" as derive
+import "diff_stub_v2.kon" as stub
+import "multi_stub_v2.kon" as lanes
+
+func ast(tree: view syn.Output, id: u64): syn.Node { return tree.nodes[id - 1] }
+
+// One product: a number, sizes that do not change in the nest (numbers of `sizes`, sorted) and at most one loop (from 1).
+struct Part {
+    count: i64
+    factors: List<u64>
+    loop: u64
+}
+
+struct Parameter implements Copy {
+    name: tok.Token
+    ty: syn.Node
+    // lanes.TY_...: of a list's elements or of a single number; `size` for a u64.
+    element: u32
+    list: bool
+    size: bool
+}
+
+// A size: a u64 parameter or the length of a list.
+struct Size implements Copy {
+    parameter: u64
+    length: bool
+}
+
+struct Loop {
+    name: tok.Token
+    low: List<Part>
+    high: List<Part>
+    tile: u64
+}
+
+struct Access {
+    start: u64
+    end: u64
+    index_start: u64
+    index_end: u64
+    parameter: u64
+    index: List<Part>
+    // Only read when an `if` says so.
+    sometimes: bool
+}
+
+struct Nest {
+    parameters: List<Parameter>
+    sizes: List<Size>
+    loops: List<Loop>
+    accesses: List<Access>
+    // The innermost block, the store in it (a node) and its operator.
+    body: u64
+    store: u64
+    // The schedule: loops from 1.
+    tiles: List<u64>
+    order: List<u64>
+    vector: u64
+    parallel: u64
+    // Where the plain nest stands in what was written.
+    plain_from: u64
+    refused: u64
+    words: str
+}
+
+func refuse(w: edit Nest, node: u64, words: str) {
+    if w.refused != 0 { return }
+    w.refused = node
+    w.words = words
+}
+func text(out: edit List<u8>, value: str) { stub.text(edit out, value) }
+func name_of(out: edit List<u8>, source: ViewSlice<u8>, name: tok.Token) { stub.copy(edit out, source, name.start, name.end) }
+func number(out: edit List<u8>, value: u64) {
+    if value >= 10 { number(edit out, value / 10) }
+    out.add((48 + value % 10) as u8)
+}
+
+// ---------- sums of products ----------
+func same_factors(a: view List<u64>, b: view List<u64>): bool {
+    if a.length != b.length { return false }
+    for i in 0..a.length { if a[i] != b[i] { return false } }
+    return true
+}
+func add_part(out: edit List<Part>, part: Part) {
+    if part.count == 0 { return }
+    for i in 0..out.length {
+        if out[i].loop == part.loop && same_factors(view out[i].factors, view part.factors) {
+            out[i].count = out[i].count + part.count
+            if out[i].count == 0 { let gone = out.remove(i) }
+            return
+        }
+    }
+    out.add(take part)
+}
+func copy_parts(from_: view List<Part>): List<Part> {
+    var out: List<Part> = list[]
+    for i in 0..from_.length { out.add(Part { count: from_[i].count, factors: from_[i].factors.clone(), loop: from_[i].loop }) }
+    return take out
+}
+func same_sum(a: view List<Part>, b: view List<Part>): bool {
+    if a.length != b.length { return false }
+    for i in 0..a.length {
+        var found = false
+        for k in 0..b.length { if a[i].loop == b[k].loop && a[i].count == b[k].count && same_factors(view a[i].factors, view b[k].factors) { found = true } }
+        if !found { return false }
+    }
+    return true
+}
+
+func parameter_named(w: view Nest, source: ViewSlice<u8>, name: tok.Token): u64 {
+    for i in 0..w.parameters.length { if lanes.same(source, w.parameters[i].name, name) { return i + 1 } }
+    return 0
+}
+func loop_named(w: view Nest, source: ViewSlice<u8>, name: tok.Token): u64 {
+    for i in 0..w.loops.length { if lanes.same(source, w.loops[i].name, name) { return i + 1 } }
+    return 0
+}
+func size_of(w: edit Nest, parameter: u64, length: bool): u64 {
+    for i in 0..w.sizes.length { if w.sizes[i].parameter == parameter && w.sizes[i].length == length { return i } }
+    w.sizes.add(Size { parameter: parameter, length: length })
+    return w.sizes.length - 1
+}
+
+func literal(source: ViewSlice<u8>, n: syn.Node): Option<i64> {
+    var out: i64 = 0
+    if n.end - n.start > 12 { return none }
+    for i in n.start..n.end {
+        if source[i] < 48 || source[i] > 57 { return none }
+        out = out * 10 + (source[i] - 48) as i64
+    }
+    return some(out)
+}
+
+// An index or a bound as a sum of products.
+func sum(tree: view syn.Output, w: edit Nest, source: ViewSlice<u8>, id: u64): List<Part> {
+    var out: List<Part> = list[]
+    if w.refused != 0 { return take out }
+    let n = ast(tree, id)
+    if n.kind == syn.Kind.Group || n.kind == syn.Kind.Cast { return sum(tree, edit w, source, n.a) }
+    if n.kind == syn.Kind.IntegerLiteral {
+        let value = literal(source, n)
+        if value.isSome() {
+            add_part(edit out, Part { count: value.unwrap(), factors: list[], loop: 0 })
+            return take out
+        }
+    }
+    if n.kind == syn.Kind.Name {
+        let name = tree.tokens[n.a - 1]
+        let loop = loop_named(view w, source, name)
+        if loop != 0 {
+            add_part(edit out, Part { count: 1, factors: list[], loop: loop })
+            return take out
+        }
+        let p = parameter_named(view w, source, name)
+        if p != 0 && w.parameters[p - 1].size {
+            let size = size_of(edit w, p, false)
+            add_part(edit out, Part { count: 1, factors: list[size], loop: 0 })
+            return take out
+        }
+    }
+    if n.kind == syn.Kind.Member {
+        let base = ast(tree, n.a)
+        let last = tree.tokens[n.last - 1]
+        if base.kind == syn.Kind.Name && stub.spelled(source, last.start, last.end, "length") {
+            let p = parameter_named(view w, source, tree.tokens[base.a - 1])
+            if p != 0 && w.parameters[p - 1].list {
+                let size = size_of(edit w, p, true)
+                add_part(edit out, Part { count: 1, factors: list[size], loop: 0 })
+                return take out
+            }
+        }
+    }
+    if n.kind == syn.Kind.Binary && (n.op == tok.Kind.Plus || n.op == tok.Kind.Minus || n.op == tok.Kind.Star) {
+        let left = sum(tree, edit w, source, n.a)
+        let right = sum(tree, edit w, source, n.b)
+        if w.refused != 0 { return take out }
+        if n.op != tok.Kind.Star {
+            out = copy_parts(view left)
+            for i in 0..right.length {
+                var count = right[i].count
+                if n.op == tok.Kind.Minus { count = -count }
+                add_part(edit out, Part { count: count, factors: right[i].factors.clone(), loop: right[i].loop })
+            }
+            return take out
+        }
+        for i in 0..left.length {
+            for k in 0..right.length {
+                if left[i].loop != 0 && right[k].loop != 0 {
+                    refuse(edit w, id, "@schedule: an index is a sum of loop variables, each times sizes or constants; this multiplies two of them")
+                    return take out
+                }
+                var factors = left[i].factors.clone()
+                for f in 0..right[k].factors.length {
+                    var at = factors.length
+                    while at > 0 && factors[at - 1] > right[k].factors[f] { at -= 1 }
+                    factors.insert(at, right[k].factors[f])
+                }
+                var loop = left[i].loop
+                if loop == 0 { loop = right[k].loop }
+                add_part(edit out, Part { count: left[i].count * right[k].count, factors: take factors, loop: loop })
+            }
+        }
+        return take out
+    }
+    refuse(edit w, id, "@schedule: indices and bounds are made of loop variables, `u64` parameters, `list.length` and constants, with `+`, `-` and `*`")
+    return take out
+}
+
+// ---------- reading the nest ----------
+func expression(tree: view syn.Output, w: edit Nest, source: ViewSlice<u8>, id: u64, sometimes: bool) {
+    if w.refused != 0 || id == 0 { return }
+    let n = ast(tree, id)
+    let k = n.kind
+    if k == syn.Kind.IntegerLiteral || k == syn.Kind.FloatLiteral || k == syn.Kind.BooleanLiteral { return }
+    if k == syn.Kind.Name {
+        let p = parameter_named(view w, source, tree.tokens[n.a - 1])
+        if p != 0 && w.parameters[p - 1].list { refuse(edit w, id, "@schedule: the nest uses its lists only as `a[...]` and `a.length`") }
+        return
+    }
+    if k == syn.Kind.Group || k == syn.Kind.Unary || k == syn.Kind.Cast {
+        expression(tree, edit w, source, n.a, sometimes)
+        return
+    }
+    if k == syn.Kind.Binary {
+        expression(tree, edit w, source, n.a, sometimes)
+        expression(tree, edit w, source, n.b, sometimes || n.op == tok.Kind.AndAnd || n.op == tok.Kind.OrOr)
+        return
+    }
+    if k == syn.Kind.Member {
+        let base = ast(tree, n.a)
+        let last = tree.tokens[n.last - 1]
+        if base.kind == syn.Kind.Name {
+            let p = parameter_named(view w, source, tree.tokens[base.a - 1])
+            if p != 0 && w.parameters[p - 1].list && stub.spelled(source, last.start, last.end, "length") {
+                refuse(edit w, id, "@schedule: the length of a list stands in bounds and indices, not in the calculation")
+                return
+            }
+        }
+        expression(tree, edit w, source, n.a, sometimes)
+        return
+    }
+    if k == syn.Kind.Index {
+        let base = ast(tree, n.a)
+        if base.kind == syn.Kind.Name {
+            let p = parameter_named(view w, source, tree.tokens[base.a - 1])
+            if p != 0 && w.parameters[p - 1].list {
+                access(tree, edit w, source, id, p, sometimes)
+                return
+            }
+        }
+        expression(tree, edit w, source, n.a, sometimes)
+        expression(tree, edit w, source, n.b, sometimes)
+        return
+    }
+    if k == syn.Kind.Call {
+        let callee = ast(tree, n.a)
+        if callee.kind == syn.Kind.Member { expression(tree, edit w, source, callee.a, sometimes) }
+        var next = n.head
+        while next != 0 {
+            let edge = tree.edges[next - 1]
+            next = edge.next
+            expression(tree, edit w, source, edge.value, sometimes)
+        }
+        return
+    }
+    refuse(edit w, id, "@schedule: this expression is not taken in a scheduled nest")
+}
+
+func access(tree: view syn.Output, w: edit Nest, source: ViewSlice<u8>, id: u64, parameter: u64, sometimes: bool) {
+    let n = ast(tree, id)
+    let inside = ast(tree, n.b)
+    let index = sum(tree, edit w, source, n.b)
+    if w.refused != 0 { return }
+    for i in 0..index.length {
+        if index[i].count < 0 && index[i].loop != 0 {
+            refuse(edit w, n.b, "@schedule: an index grows with every loop variable; one that goes down is not taken")
+            return
+        }
+    }
+    w.accesses.add(Access { start: n.start, end: n.end, index_start: inside.start, index_end: inside.end, parameter: parameter, index: take index, sometimes: sometimes })
+}
+
+func statement(tree: view syn.Output, w: edit Nest, source: ViewSlice<u8>, id: u64, sometimes: bool, last: bool) {
+    if w.refused != 0 || id == 0 { return }
+    let n = ast(tree, id)
+    if n.kind == syn.Kind.Block {
+        var next = n.head
+        while next != 0 {
+            let edge = tree.edges[next - 1]
+            next = edge.next
+            statement(tree, edit w, source, edge.value, sometimes, last && next == 0)
+        }
+        return
+    }
+    if n.kind == syn.Kind.Binding {
+        if loop_named(view w, source, tree.tokens[n.a - 1]) != 0 || parameter_named(view w, source, tree.tokens[n.a - 1]) != 0 {
+            refuse(edit w, id, "@schedule: a name in the nest is not that of a loop or a parameter")
+            return
+        }
+        expression(tree, edit w, source, n.c, sometimes)
+        return
+    }
+    if n.kind == syn.Kind.Assignment {
+        let target = ast(tree, n.a)
+        if target.kind == syn.Kind.Index && ast(tree, target.a).kind == syn.Kind.Name {
+            let p = parameter_named(view w, source, tree.tokens[ast(tree, target.a).a - 1])
+            if p != 0 && w.parameters[p - 1].list {
+                if p != 1 || !last || sometimes {
+                    refuse(edit w, id, "@schedule: the nest writes one list, its first parameter, in one store: the last thing of the innermost loop")
+                    return
+                }
+                expression(tree, edit w, source, n.b, false)
+                access(tree, edit w, source, n.a, 1, false)
+                w.store = id
+                return
+            }
+        }
+        if target.kind == syn.Kind.Name && (loop_named(view w, source, tree.tokens[target.a - 1]) != 0 || parameter_named(view w, source, tree.tokens[target.a - 1]) != 0) {
+            refuse(edit w, id, "@schedule: the nest does not change its loops or parameters")
+            return
+        }
+        expression(tree, edit w, source, n.a, sometimes)
+        expression(tree, edit w, source, n.b, sometimes)
+        return
+    }
+    if n.kind == syn.Kind.If {
+        expression(tree, edit w, source, n.a, sometimes)
+        statement(tree, edit w, source, n.b, true, false)
+        statement(tree, edit w, source, n.c, true, false)
+        return
+    }
+    if n.kind == syn.Kind.For && n.op == tok.Kind.Invalid && n.count == 0 && ast(tree, n.b).kind == syn.Kind.Range {
+        if loop_named(view w, source, tree.tokens[n.a - 1]) != 0 || parameter_named(view w, source, tree.tokens[n.a - 1]) != 0 {
+            refuse(edit w, id, "@schedule: a name in the nest is not that of a loop or a parameter")
+            return
+        }
+        expression(tree, edit w, source, ast(tree, n.b).a, sometimes)
+        expression(tree, edit w, source, ast(tree, n.b).b, sometimes)
+        statement(tree, edit w, source, n.c, sometimes, false)
+        return
+    }
+    refuse(edit w, id, "@schedule: the innermost loop has `let`, `var`, assignments, `if` and loops over constants, and ends with its store `out[...] = ...`")
+}
+
+func only(tree: view syn.Output, block: u64): u64 {
+    let n = ast(tree, block)
+    if n.count != 1 { return 0 }
+    return tree.edges[n.head - 1].value
+}
+
+// The nest from its outermost loop.
+func loops(tree: view syn.Output, w: edit Nest, source: ViewSlice<u8>, first: u64) {
+    var id = first
+    while w.refused == 0 {
+        let n = ast(tree, id)
+        if n.op != tok.Kind.Invalid || n.count != 0 || ast(tree, n.b).kind != syn.Kind.Range || w.loops.length == 4 {
+            refuse(edit w, id, "@schedule: the function is one nest of up to four loops, `for i in 0..n {{ for j in 0..m {{ ... }} }}`")
+            return
+        }
+        let name = tree.tokens[n.a - 1]
+        if loop_named(view w, source, name) != 0 || parameter_named(view w, source, name) != 0 {
+            refuse(edit w, id, "@schedule: every loop has a name of its own")
+            return
+        }
+        let range = ast(tree, n.b)
+        let low = sum(tree, edit w, source, range.a)
+        let high = sum(tree, edit w, source, range.b)
+        for i in 0..low.length { if low[i].loop != 0 { refuse(edit w, range.a, "@schedule: the bounds of a loop do not depend on another loop") } }
+        for i in 0..high.length { if high[i].loop != 0 { refuse(edit w, range.b, "@schedule: the bounds of a loop do not depend on another loop") } }
+        if w.refused != 0 { return }
+        w.loops.add(Loop { name: name, low: take low, high: take high, tile: 0 })
+        let inner = only(tree, n.c)
+        // The next loop belongs to the nest unless it counts constants beside other statements or is the last there is.
+        if inner != 0 && ast(tree, inner).kind == syn.Kind.For {
+            id = inner
+            continue
+        }
+        w.body = n.c
+        statement(tree, edit w, source, n.c, false, true)
+        if w.store == 0 { refuse(edit w, id, "@schedule: the innermost loop ends with its store, `out[...] = ...`") }
+        return
+    }
+}
+
+// `tile(i, 64, k, 64)`, `order(i, k, j)`, `vector(j)`, `parallel(i)`
+func schedule(tree: view syn.Output, w: edit Nest, source: ViewSlice<u8>, attribute: u64) {
+    var next = ast(tree, attribute).head
+    if next == 0 { refuse(edit w, attribute, "@schedule says how the nest runs: tile(i, 64), order(i, j), vector(j), parallel(i)") }
+    while next != 0 && w.refused == 0 {
+        let edge = tree.edges[next - 1]
+        next = edge.next
+        let part = ast(tree, edge.value)
+        if part.kind != syn.Kind.Call || ast(tree, part.a).kind != syn.Kind.Name {
+            refuse(edit w, edge.value, "@schedule says how the nest runs: tile(i, 64), order(i, j), vector(j), parallel(i)")
+            return
+        }
+        let word = tree.tokens[ast(tree, part.a).a - 1]
+        var named: List<u64> = list[]
+        var sizes: List<u64> = list[]
+        let tile = stub.spelled(source, word.start, word.end, "tile")
+        var argument = part.head
+        while argument != 0 {
+            let given = tree.edges[argument - 1]
+            argument = given.next
+            let value = ast(tree, given.value)
+            if tile && named.length > sizes.length {
+                let size = literal(source, value)
+                if value.kind != syn.Kind.IntegerLiteral || size.isNone() || size.unwrap() < 2 || size.unwrap() > 1048576 {
+                    refuse(edit w, given.value, "@schedule: a block is a constant number of rounds, from 2 to 1048576: `tile(i, 64)`")
+                    return
+                }
+                sizes.add(size.unwrap() as u64)
+                continue
+            }
+            var loop: u64 = 0
+            if value.kind == syn.Kind.Name { loop = loop_named(view w, source, tree.tokens[value.a - 1]) }
+            if loop == 0 {
+                refuse(edit w, given.value, "@schedule names a loop of the nest here")
+                return
+            }
+            for i in 0..named.length { if named[i] == loop { refuse(edit w, given.value, "@schedule: this loop is there twice") } }
+            named.add(loop)
+        }
+        if tile {
+            if named.length == 0 || named.length != sizes.length || w.tiles.length != 0 {
+                refuse(edit w, edge.value, "@schedule: `tile(i, 64, j, 8)`, once, with a size after each loop")
+                return
+            }
+            for i in 0..named.length { w.loops[named[i] - 1].tile = sizes[i] }
+            w.tiles = take named
+            continue
+        }
+        if stub.spelled(source, word.start, word.end, "order") {
+            if named.length != w.loops.length || w.order.length != 0 {
+                refuse(edit w, edge.value, "@schedule: `order(...)`, once, names every loop of the nest")
+                return
+            }
+            w.order = take named
+            continue
+        }
+        let vector = stub.spelled(source, word.start, word.end, "vector")
+        if (vector && w.vector == 0 || stub.spelled(source, word.start, word.end, "parallel") && w.parallel == 0) && named.length == 1 {
+            if vector { w.vector = named[0] } else { w.parallel = named[0] }
+            continue
+        }
+        refuse(edit w, edge.value, "@schedule says how the nest runs: tile(i, 64), order(i, j), vector(j), parallel(i), each once")
+        return
+    }
+    if w.refused != 0 { return }
+    if w.order.length == 0 { for i in 0..w.loops.length { w.order.add(i + 1) } }
+    if w.vector != 0 && w.order[w.order.length - 1] != w.vector { refuse(edit w, attribute, "@schedule: `vector(...)` takes the innermost loop; put it last in `order(...)`") }
+    var outside = w.order[0]
+    if w.tiles.length > 0 { outside = w.tiles[0] }
+    let width: u64 = if w.parameters.length > 0 && w.parameters[0].element == lanes.TY_F64 { 4 } else { 8 }
+    if w.parallel != 0 && w.parallel == w.vector && w.loops[w.parallel - 1].tile < width {
+        refuse(edit w, attribute, "@schedule: a loop that is `parallel(...)` and `vector(...)` runs in blocks: `tile(i, 1024)`, at least one vector wide")
+    }
+    if w.parallel != 0 && outside != w.parallel { refuse(edit w, attribute, "@schedule: `parallel(...)` takes the outermost loop, or the first of `tile(...)`") }
+}
+
+// ---------- writing ----------
+func size_name(w: view Nest, source: ViewSlice<u8>, out: edit List<u8>, size: u64) {
+    let s = w.sizes[size]
+    name_of(edit out, source, w.parameters[s.parameter - 1].name)
+    if s.length { text(edit out, "__length") }
+}
+// The products of one sign, with a sum in the place of each loop: 0 its own name, 1 its last round, 2 its first.
+func parts(w: view Nest, source: ViewSlice<u8>, out: edit List<u8>, sum_: view List<Part>, negative: bool, corner: u64) {
+    var any = false
+    for i in 0..sum_.length {
+        let p = view sum_[i]
+        if (p.count < 0) != negative { continue }
+        if any { text(edit out, " + ") }
+        any = true
+        var count = p.count
+        if negative { count = -count }
+        var first = true
+        if count != 1 || p.factors.length == 0 && p.loop == 0 {
+            number(edit out, count as u64)
+            first = false
+        }
+        for f in 0..p.factors.length {
+            if !first { text(edit out, " * ") }
+            first = false
+            size_name(w, source, edit out, p.factors[f])
+        }
+        if p.loop != 0 {
+            if !first { text(edit out, " * ") }
+            let name = w.loops[p.loop - 1].name
+            if corner == 1 { text(edit out, "(") }
+            name_of(edit out, source, name)
+            if corner == 1 { text(edit out, "__high - 1)") }
+            if corner == 2 { text(edit out, "__low") }
+        }
+    }
+    if !any { text(edit out, "0") }
+}
+func has_negative(sum_: view List<Part>): bool {
+    for i in 0..sum_.length { if sum_[i].count < 0 { return true } }
+    return false
+}
+// A bound as Kon: what is added, less what is subtracted.
+func whole(w: view Nest, source: ViewSlice<u8>, out: edit List<u8>, sum_: view List<Part>) {
+    text(edit out, "(")
+    parts(w, source, edit out, sum_, false, 0)
+    if has_negative(sum_) {
+        text(edit out, " - (")
+        parts(w, source, edit out, sum_, true, 0)
+        text(edit out, ")")
+    }
+    text(edit out, ")")
+}
+func is_zero(sum_: view List<Part>): bool { return sum_.length == 0 }
+
+func degree(w: view Nest, sum_: view List<Part>): u64 {
+    var out: u64 = 0
+    for i in 0..sum_.length {
+        var own = sum_[i].factors.length
+        if sum_[i].loop != 0 {
+            var bound: u64 = 1
+            let high = degree(w, view w.loops[sum_[i].loop - 1].high)
+            if high > bound { bound = high }
+            own += bound
+        }
+        if own > out { out = own }
+    }
+    return out
+}
+
+func fits(w: edit Nest, source: ViewSlice<u8>, out: edit List<u8>, name: tok.Token) {
+    var most: u64 = 1
+    for i in 0..w.accesses.length {
+        let own = degree(view w, view w.accesses[i].index)
+        if own > most { most = own }
+    }
+    if most > 4 { refuse(edit w, w.body, "@schedule: an index with more than four factors is not taken") }
+    var limit = "2147483648"
+    if most == 3 { limit = "1048576" }
+    if most == 4 { limit = "32768" }
+    text(edit out, "@schedule\nfunc ")
+    name_of(edit out, source, name)
+    text(edit out, "__fits(")
+    var first = true
+    for i in 0..w.parameters.length {
+        let p = w.parameters[i]
+        if !p.list && !p.size { continue }
+        if !first { text(edit out, ", ") }
+        first = false
+        name_of(edit out, source, p.name)
+        if p.list { text(edit out, "__length") }
+        text(edit out, ": u64")
+    }
+    text(edit out, "): bool {{\n")
+    for i in 0..w.sizes.length {
+        text(edit out, "if ")
+        size_name(view w, source, edit out, i)
+        text(edit out, " > ")
+        text(edit out, limit)
+        text(edit out, " {{ return false }}\n")
+    }
+    for i in 0..w.loops.length {
+        let name_ = w.loops[i].name
+        for side in 0..2 {
+            var bound = copy_parts(view w.loops[i].low)
+            if side == 1 { bound = copy_parts(view w.loops[i].high) }
+            if has_negative(view bound) {
+                text(edit out, "if ")
+                parts(view w, source, edit out, view bound, false, 0)
+                text(edit out, " < ")
+                parts(view w, source, edit out, view bound, true, 0)
+                text(edit out, " {{ return false }}\n")
+            }
+            text(edit out, "let ")
+            name_of(edit out, source, name_)
+            if side == 0 { text(edit out, "__low") } else { text(edit out, "__high") }
+            text(edit out, ": u64 = ")
+            whole(view w, source, edit out, view bound)
+            text(edit out, "\n")
+        }
+        text(edit out, "if ")
+        name_of(edit out, source, name_)
+        text(edit out, "__high <= ")
+        name_of(edit out, source, name_)
+        text(edit out, "__low {{ return false }}\n")
+    }
+    for i in 0..w.accesses.length {
+        let a = view w.accesses[i]
+        if has_negative(view a.index) {
+            // So that what is added to the length below does not wrap.
+            text(edit out, "if ")
+            name_of(edit out, source, w.parameters[a.parameter - 1].name)
+            text(edit out, "__length > 9223372036854775807 {{ return false }}\n")
+        }
+        // The last round has the highest index, the first the lowest.
+        text(edit out, "if ")
+        parts(view w, source, edit out, view a.index, false, 1)
+        text(edit out, " >= ")
+        name_of(edit out, source, w.parameters[a.parameter - 1].name)
+        text(edit out, "__length")
+        if has_negative(view a.index) {
+            text(edit out, " + ")
+            parts(view w, source, edit out, view a.index, true, 0)
+        }
+        text(edit out, " {{ return false }}\n")
+        if has_negative(view a.index) {
+            text(edit out, "if ")
+            parts(view w, source, edit out, view a.index, false, 2)
+            text(edit out, " < ")
+            parts(view w, source, edit out, view a.index, true, 0)
+            text(edit out, " {{ return false }}\n")
+        }
+    }
+    text(edit out, "return true\n}}\n")
+}
+
+func signature(w: view Nest, source: ViewSlice<u8>, out: edit List<u8>) {
+    text(edit out, "(")
+    for i in 0..w.parameters.length {
+        if i > 0 { text(edit out, ", ") }
+        name_of(edit out, source, w.parameters[i].name)
+        text(edit out, ": ")
+        stub.copy(edit out, source, w.parameters[i].ty.start, w.parameters[i].ty.end)
+    }
+    text(edit out, ")")
+}
+
+// For a flat 0..n map, __fits already checked n against each list.
+// Expose the same bound on both slices so that the loop guard covers both.
+func slice_limit(w: view Nest, source: ViewSlice<u8>, out: edit List<u8>, parameter: u64) {
+    if w.vector == 1 && w.parallel == 0 && w.loops.length == 1 && is_zero(view w.loops[0].low) {
+        let high = view w.loops[0].high
+        if high.length == 1 && high[0].count == 1 && high[0].factors.length == 1 && !w.sizes[high[0].factors[0]].length {
+            var used = false
+            for i in 0..w.accesses.length {
+                if w.accesses[i].parameter != parameter { continue }
+                let index = view w.accesses[i].index
+                if index.length != 1 || index[0].count != 1 || index[0].loop != 1 || index[0].factors.length != 0 {
+                    used = false
+                    break
+                }
+                used = true
+            }
+            if used {
+                size_name(w, source, edit out, high[0].factors[0])
+                return
+            }
+        }
+    }
+    name_of(edit out, source, w.parameters[parameter - 1].name)
+    text(edit out, ".length")
+}
+
+// What every version of the nest reads its lists and sizes from.
+func prelude(w: view Nest, source: ViewSlice<u8>, out: edit List<u8>, rows: bool) {
+    for i in 0..w.parameters.length {
+        let p = w.parameters[i]
+        if rows && i > 0 {
+            text(edit out, "let ")
+            name_of(edit out, source, p.name)
+            text(edit out, " = given__.")
+            name_of(edit out, source, p.name)
+            text(edit out, "\n")
+        }
+        if !p.list || i == 0 { continue }
+        text(edit out, "let ")
+        name_of(edit out, source, p.name)
+        text(edit out, "__s = ")
+        name_of(edit out, source, p.name)
+        text(edit out, ".slice(0, ")
+        slice_limit(w, source, edit out, i + 1)
+        text(edit out, ")\n")
+    }
+    for i in 0..w.sizes.length {
+        if !w.sizes[i].length || rows && w.sizes[i].parameter == 1 { continue }
+        text(edit out, "let ")
+        size_name(w, source, edit out, i)
+        text(edit out, " = ")
+        name_of(edit out, source, w.parameters[w.sizes[i].parameter - 1].name)
+        text(edit out, ".length\n")
+    }
+    if rows { text(edit out, "var out__s = take out__\n") } else {
+        text(edit out, "var out__s = ")
+        name_of(edit out, source, w.parameters[0].name)
+        text(edit out, ".editSlice(0, ")
+        slice_limit(w, source, edit out, 1)
+        text(edit out, ")\n")
+    }
+}
+
+// The slice of an access and its index there.
+func slice_of(w: view Nest, source: ViewSlice<u8>, out: edit List<u8>, a: view Access) {
+    if a.parameter == 1 { text(edit out, "out__s") } else {
+        name_of(edit out, source, w.parameters[a.parameter - 1].name)
+        text(edit out, "__s")
+    }
+}
+func place_in(w: view Nest, source: ViewSlice<u8>, out: edit List<u8>, a: view Access) {
+    let moved = a.parameter == 1 && w.parallel != 0
+    if moved { text(edit out, "(") }
+    stub.copy(edit out, source, a.index_start, a.index_end)
+    if moved { text(edit out, ") - base__") }
+}
+
+// The innermost block with its lists as slices.
+func body(tree: view syn.Output, w: view Nest, source: ViewSlice<u8>, out: edit List<u8>) {
+    let block = ast(tree, w.body)
+    var at = tree.tokens[block.first - 1].end
+    let end = tree.tokens[block.last - 1].start
+    while at < end {
+        var next: u64 = 0
+        for i in 0..w.accesses.length { if w.accesses[i].start >= at && (next == 0 || w.accesses[i].start < w.accesses[next - 1].start) { next = i + 1 } }
+        if next == 0 {
+            stub.copy(edit out, source, at, end)
+            break
+        }
+        let a = view w.accesses[next - 1]
+        stub.copy(edit out, source, at, a.start)
+        slice_of(w, source, edit out, a)
+        text(edit out, "[")
+        place_in(w, source, edit out, a)
+        text(edit out, "]")
+        at = a.end
+    }
+    text(edit out, "\n")
+}
+
+func loop_name(w: view Nest, source: ViewSlice<u8>, out: edit List<u8>, loop: u64) { name_of(edit out, source, w.loops[loop - 1].name) }
+func tile_name(w: view Nest, source: ViewSlice<u8>, out: edit List<u8>, loop: u64) {
+    loop_name(w, source, edit out, loop)
+    text(edit out, "__t")
+    var size = w.loops[loop - 1].tile
+    if size == 0 { size = 1 }
+    number(edit out, size)
+}
+
+// `i__from` and `i__to`: the rounds of a loop, or those of its block.
+func rounds(w: view Nest, source: ViewSlice<u8>, out: edit List<u8>, loop: u64) {
+    let l = view w.loops[loop - 1]
+    let blocks = l.tile != 0
+    text(edit out, "var ")
+    loop_name(w, source, edit out, loop)
+    text(edit out, "__from: u64 = ")
+    if !blocks { whole(w, source, edit out, view l.low) } else {
+        tile_name(w, source, edit out, loop)
+        text(edit out, " * ")
+        number(edit out, l.tile)
+        if !is_zero(view l.low) {
+            text(edit out, "\nif ")
+            loop_name(w, source, edit out, loop)
+            text(edit out, "__from < ")
+            whole(w, source, edit out, view l.low)
+            text(edit out, " {{ ")
+            loop_name(w, source, edit out, loop)
+            text(edit out, "__from = ")
+            whole(w, source, edit out, view l.low)
+            text(edit out, " }}")
+        }
+    }
+    text(edit out, "\nvar ")
+    loop_name(w, source, edit out, loop)
+    text(edit out, "__to: u64 = ")
+    if !blocks { whole(w, source, edit out, view l.high) } else {
+        tile_name(w, source, edit out, loop)
+        text(edit out, " * ")
+        number(edit out, l.tile)
+        text(edit out, " + ")
+        number(edit out, l.tile)
+        text(edit out, "\nif ")
+        loop_name(w, source, edit out, loop)
+        text(edit out, "__to > ")
+        whole(w, source, edit out, view l.high)
+        text(edit out, " {{ ")
+        loop_name(w, source, edit out, loop)
+        text(edit out, "__to = ")
+        whole(w, source, edit out, view l.high)
+        text(edit out, " }}")
+    }
+    text(edit out, "\n")
+}
+
+// The scheduled loops. With `rows` the outermost one is the worker's own row.
+func nest(tree: view syn.Output, w: view Nest, source: ViewSlice<u8>, out: edit List<u8>, name: tok.Token, call: view List<u8>, rows: bool) {
+    var open: u64 = 0
+    for i in 0..w.tiles.length {
+        let loop = w.tiles[i]
+        if rows && loop == w.parallel { continue }
+        let l = view w.loops[loop - 1]
+        text(edit out, "for ")
+        tile_name(w, source, edit out, loop)
+        text(edit out, " in ")
+        whole(w, source, edit out, view l.low)
+        text(edit out, " / ")
+        number(edit out, l.tile)
+        text(edit out, "..(")
+        whole(w, source, edit out, view l.high)
+        text(edit out, " + ")
+        number(edit out, l.tile - 1)
+        text(edit out, ") / ")
+        number(edit out, l.tile)
+        text(edit out, " {{\n")
+        open += 1
+    }
+    for i in 0..w.order.length {
+        let loop = w.order[i]
+        if rows && loop == w.parallel && w.loops[loop - 1].tile == 0 {
+            text(edit out, "let ")
+            loop_name(w, source, edit out, loop)
+            text(edit out, " = ")
+            tile_name(w, source, edit out, loop)
+            text(edit out, "\n")
+            if w.vector != loop { continue }
+        }
+        rounds(w, source, edit out, loop)
+        if loop == w.vector {
+            text(edit out, "let ")
+            loop_name(w, source, edit out, loop)
+            text(edit out, "__whole = (")
+            loop_name(w, source, edit out, loop)
+            text(edit out, "__to - ")
+            loop_name(w, source, edit out, loop)
+            let width: u64 = if w.parameters[0].element == lanes.TY_F64 { 4 } else { 8 }
+            text(edit out, "__from) / ")
+            number(edit out, width)
+            text(edit out, "\nfor ")
+            loop_name(w, source, edit out, loop)
+            text(edit out, "__v in 0 as u64..")
+            loop_name(w, source, edit out, loop)
+            text(edit out, "__whole {{\nlet ")
+            loop_name(w, source, edit out, loop)
+            text(edit out, " = ")
+            loop_name(w, source, edit out, loop)
+            text(edit out, "__from + ")
+            loop_name(w, source, edit out, loop)
+            text(edit out, "__v * ")
+            number(edit out, width)
+            text(edit out, "\n")
+            lanes.join(edit out, call)
+            text(edit out, "}}\nfor ")
+            loop_name(w, source, edit out, loop)
+            text(edit out, " in ")
+            loop_name(w, source, edit out, loop)
+            text(edit out, "__from + ")
+            loop_name(w, source, edit out, loop)
+            text(edit out, "__whole * ")
+            number(edit out, width)
+            text(edit out, "..")
+            loop_name(w, source, edit out, loop)
+            text(edit out, "__to {{")
+            open += 1
+            continue
+        }
+        text(edit out, "for ")
+        loop_name(w, source, edit out, loop)
+        text(edit out, " in ")
+        loop_name(w, source, edit out, loop)
+        text(edit out, "__from..")
+        loop_name(w, source, edit out, loop)
+        text(edit out, "__to {{\n")
+        open += 1
+    }
+    body(tree, w, source, edit out)
+    for i in 0..open { text(edit out, "}}\n") }
+}
+
+// How an index moves with a loop: 0 not at all, 1 by one, 2 any other way.
+func moves(index: view List<Part>, loop: u64): u64 {
+    var out: u64 = 0
+    for i in 0..index.length {
+        if index[i].loop != loop { continue }
+        if index[i].count != 1 || index[i].factors.length != 0 { return 2 }
+        out = 1
+    }
+    return out
+}
+
+// `name__lanes` and, in `call`, the statement that runs it.
+func vector(tree: view syn.Output, w: edit Nest, source: ViewSlice<u8>, out: edit List<u8>, name: tok.Token, call: edit List<u8>) {
+    let simd = lanes.alias(tree, source, "std/simd.kon")
+    if simd.end == 0 {
+        refuse(edit w, w.body, "@schedule: `vector(...)` needs `import simd` in this file")
+        return
+    }
+    var write = lanes.write_for(tree, simd)
+    let compound = ast(tree, w.store).op != tok.Kind.Eq
+    let last = w.accesses.length - 1
+    var declared: List<u8> = list[]
+    for i in 0..w.accesses.length {
+        let a = view w.accesses[i]
+        let p = w.parameters[a.parameter - 1]
+        let how = moves(view a.index, w.vector)
+        if i == last && how == 0 {
+            refuse(edit w, w.store, "@schedule: `vector(...)`: the rounds of that loop write one element, each after the one before it, so eight cannot run at once")
+            return
+        }
+        if how == 2 {
+            refuse(edit w, w.body, "@schedule: `vector(...)`: every index moves by one with that loop, or not at all")
+            return
+        }
+        if p.element == lanes.TY_OTHER {
+            refuse(edit w, w.body, "@schedule: `vector(...)` has lanes for lists of f32, i32 and u32, or four f64 values")
+            return
+        }
+        if how == 1 && (p.element == lanes.TY_F64) != (w.parameters[0].element == lanes.TY_F64) {
+            refuse(edit w, w.body, "@schedule: moving inputs and output need the same number of lanes")
+            return
+        }
+        lanes.add_access(edit write, a.start, a.end, p.element, how == 1)
+        // The store itself is read only by `+=` and its like.
+        if i == last && !compound { continue }
+        if declared.length > 0 {
+            text(edit declared, ", ")
+            text(edit call, ", ")
+        }
+        text(edit declared, "r__")
+        number(edit declared, i)
+        text(edit declared, ": ")
+        if how == 1 {
+            name_of(edit declared, source, simd)
+            text(edit declared, ".")
+            text(edit declared, lanes.lanes_name(p.element))
+            name_of(edit call, source, simd)
+            text(edit call, ".")
+            text(edit call, lanes.lanes_name(p.element))
+            text(edit call, " {{ v: ")
+            slice_of(view w, source, edit call, a)
+            if p.element == lanes.TY_F64 { text(edit call, ".simdLoadPairs4(") } else { text(edit call, ".simdLoad8(") }
+            place_in(view w, source, edit call, a)
+            text(edit call, ") }}")
+        } else {
+            text(edit declared, lanes.type_name(p.element))
+            slice_of(view w, source, edit call, a)
+            text(edit call, "[")
+            place_in(view w, source, edit call, a)
+            text(edit call, "]")
+        }
+    }
+    for i in 0..w.parameters.length {
+        let p = w.parameters[i]
+        if p.list { continue }
+        if declared.length > 0 {
+            text(edit declared, ", ")
+            text(edit call, ", ")
+        }
+        name_of(edit declared, source, p.name)
+        text(edit declared, ": ")
+        stub.copy(edit declared, source, p.ty.start, p.ty.end)
+        name_of(edit call, source, p.name)
+        lanes.add_known(edit write, p.name, p.element)
+    }
+    for i in 0..w.loops.length { lanes.add_counter(edit write, w.loops[i].name) }
+    lanes.statements(tree, edit write, source, w.body, true)
+    if write.refused != 0 {
+        refuse(edit w, write.refused, write.words)
+        return
+    }
+    let target = w.parameters[0].element
+    text(edit out, "func ")
+    name_of(edit out, source, name)
+    text(edit out, "__lanes(")
+    lanes.join(edit out, view declared)
+    text(edit out, "): ")
+    name_of(edit out, source, simd)
+    text(edit out, ".")
+    text(edit out, lanes.lanes_name(target))
+    text(edit out, " {{\n")
+    lanes.join(edit out, view write.out)
+    text(edit out, "}}\n")
+    var whole_call: List<u8> = list[]
+    text(edit whole_call, "let lanes__ = ")
+    name_of(edit whole_call, source, name)
+    text(edit whole_call, "__lanes(")
+    lanes.join(edit whole_call, view call)
+    text(edit whole_call, ")\nlanes__.store(edit out__s, ")
+    place_in(view w, source, edit whole_call, view w.accesses[last])
+    text(edit whole_call, ")\n")
+    call.clear()
+    lanes.join(edit call, view whole_call)
+}
+
+// The products of the store's index that the parallel loop multiplies: how many elements one of its rounds is away from the next.
+func stride(w: view Nest): List<Part> {
+    var out: List<Part> = list[]
+    let index = view w.accesses[w.accesses.length - 1].index
+    for i in 0..index.length {
+        if index[i].loop == w.parallel { add_part(edit out, Part { count: index[i].count, factors: index[i].factors.clone(), loop: 0 }) }
+    }
+    return take out
+}
+
+func write(tree: view syn.Output, w: edit Nest, source: ViewSlice<u8>, out: edit List<u8>, item: syn.Node, leads: view List<u64>) {
+    let name = tree.tokens[item.a - 1]
+    // Its arithmetic goes into functions of their own, so `@wraps` goes with it (spec 1.4).
+    var wraps = ""
+    for i in 0..leads.length { if stub.marks(tree, source, leads[i], "wraps") { wraps = "@wraps\n" } }
+    // The nest as it is.
+    text(edit out, wraps)
+    text(edit out, "func ")
+    name_of(edit out, source, name)
+    text(edit out, "__plain")
+    signature(view w, source, edit out)
+    text(edit out, " ")
+    let block = ast(tree, item.c)
+    w.plain_from = out.length
+    stub.copy(edit out, source, block.start, tree.tokens[block.last - 1].end)
+    text(edit out, "\n")
+    fits(edit w, source, edit out, name)
+    var call: List<u8> = list[]
+    if w.vector != 0 {
+        text(edit out, wraps)
+        vector(tree, edit w, source, edit out, name, edit call)
+    }
+    var step: List<Part> = list[]
+    var tile: u64 = 1
+    if w.parallel != 0 {
+        step = stride(view w)
+        if w.loops[w.parallel - 1].tile != 0 { tile = w.loops[w.parallel - 1].tile }
+        if step.length == 0 { refuse(edit w, w.store, "@schedule: `parallel(...)`: two rounds of that loop write the same element, so they cannot run at the same time") }
+        if !is_zero(view w.loops[w.parallel - 1].low) { refuse(edit w, w.body, "@schedule: a `parallel(...)` loop counts from 0") }
+        for i in 0..w.accesses.length {
+            for k in 0..w.accesses[i].index.length {
+                for f in 0..w.accesses[i].index[k].factors.length {
+                    let s = w.sizes[w.accesses[i].index[k].factors[f]]
+                    if s.length && s.parameter == 1 { refuse(edit w, w.body, "@schedule: with `parallel(...)` an index takes its sizes from parameters, not from the length of the list it writes") }
+                }
+            }
+        }
+    }
+    if w.refused != 0 { return }
+    if w.parallel != 0 {
+        text(edit out, "struct ")
+        name_of(edit out, source, name)
+        text(edit out, "__Given {{\n")
+        for i in 1..w.parameters.length {
+            name_of(edit out, source, w.parameters[i].name)
+            text(edit out, ": ")
+            stub.copy(edit out, source, w.parameters[i].ty.start, w.parameters[i].ty.end)
+            text(edit out, "\n")
+        }
+        text(edit out, "out__length: u64\n}}\n")
+        text(edit out, wraps)
+        text(edit out, "func ")
+        name_of(edit out, source, name)
+        text(edit out, "__rows(out__: EditSlice<")
+        let ty = w.parameters[0].ty
+        // `edit List<T>`
+        var at = ty.start
+        while source[at] != 60 { at += 1 }
+        stub.copy(edit out, source, at + 1, ty.end - 1)
+        text(edit out, ">, ")
+        tile_name(view w, source, edit out, w.parallel)
+        text(edit out, ": u64, given__: view ")
+        name_of(edit out, source, name)
+        text(edit out, "__Given) {{\n")
+        prelude(view w, source, edit out, true)
+        for i in 0..w.sizes.length {
+            if !w.sizes[i].length || w.sizes[i].parameter != 1 { continue }
+            text(edit out, "let ")
+            size_name(view w, source, edit out, i)
+            text(edit out, " = given__.out__length\n")
+        }
+        text(edit out, "let base__ = ")
+        tile_name(view w, source, edit out, w.parallel)
+        text(edit out, " * ")
+        number(edit out, tile)
+        text(edit out, " * ")
+        whole(view w, source, edit out, view step)
+        text(edit out, "\n")
+        nest(tree, view w, source, edit out, name, view call, true)
+        text(edit out, "}}\n")
+    }
+    // The function itself, with its other attributes.
+    for i in 0..leads.length {
+        let lead = ast(tree, leads[i])
+        if stub.marks(tree, source, leads[i], "schedule") { continue }
+        stub.copy(edit out, source, lead.start, lead.end)
+        text(edit out, "\n")
+    }
+    if (item.flags & 1) != 0 { text(edit out, "pub ") }
+    text(edit out, "func ")
+    name_of(edit out, source, name)
+    signature(view w, source, edit out)
+    text(edit out, " {{\nif !")
+    name_of(edit out, source, name)
+    text(edit out, "__fits(")
+    var first = true
+    for i in 0..w.parameters.length {
+        let p = w.parameters[i]
+        if !p.list && !p.size { continue }
+        if !first { text(edit out, ", ") }
+        first = false
+        name_of(edit out, source, p.name)
+        if p.list { text(edit out, ".length") }
+    }
+    text(edit out, ") {{\n")
+    name_of(edit out, source, name)
+    text(edit out, "__plain(edit ")
+    for i in 0..w.parameters.length {
+        if i > 0 { text(edit out, ", ") }
+        name_of(edit out, source, w.parameters[i].name)
+    }
+    text(edit out, ")\nreturn\n}}\n")
+    if w.parallel == 0 {
+        prelude(view w, source, edit out, false)
+        nest(tree, view w, source, edit out, name, view call, false)
+        text(edit out, "}}\n")
+        return
+    }
+    for i in 0..w.sizes.length {
+        if !w.sizes[i].length { continue }
+        text(edit out, "let ")
+        size_name(view w, source, edit out, i)
+        text(edit out, " = ")
+        name_of(edit out, source, w.parameters[w.sizes[i].parameter - 1].name)
+        text(edit out, ".length\n")
+    }
+    // The rows end with the list when the last round of a row is not at its end.
+    text(edit out, "var rows__: u64 = ")
+    whole(view w, source, edit out, view w.loops[w.parallel - 1].high)
+    text(edit out, " * ")
+    whole(view w, source, edit out, view step)
+    text(edit out, "\nif rows__ > ")
+    name_of(edit out, source, w.parameters[0].name)
+    text(edit out, ".length {{ rows__ = ")
+    name_of(edit out, source, w.parameters[0].name)
+    text(edit out, ".length }}\n")
+    text(edit out, "let given__ = ")
+    name_of(edit out, source, name)
+    text(edit out, "__Given {{ ")
+    for i in 1..w.parameters.length {
+        name_of(edit out, source, w.parameters[i].name)
+        text(edit out, ": ")
+        name_of(edit out, source, w.parameters[i].name)
+        text(edit out, ", ")
+    }
+    text(edit out, "out__length: ")
+    name_of(edit out, source, w.parameters[0].name)
+    text(edit out, ".length }}\nparallelRows(")
+    name_of(edit out, source, w.parameters[0].name)
+    text(edit out, ".editSlice(0, ")
+    text(edit out, "rows__")
+    text(edit out, "), ")
+    number(edit out, tile)
+    text(edit out, " * ")
+    whole(view w, source, edit out, view step)
+    text(edit out, ", 64, ")
+    name_of(edit out, source, name)
+    text(edit out, "__rows, view given__)\n}}\n")
+}
+
+// Adds the scheduled functions to what the other expansions declared, in the same copy of the source.
+pub func add(expansion: edit stub.Expansion, source: ViewSlice<u8>, tree: view syn.Output, ranges: edit List<parser.SourceRange>) {
+    var next = ast(tree, tree.root).head
+    var leads: List<u64> = list[]
+    while next != 0 && expansion.rejected == 0 {
+        let entry = tree.edges[next - 1]
+        next = entry.next
+        let item = ast(tree, entry.value)
+        if item.kind == syn.Kind.Attribute {
+            leads.add(entry.value)
+            continue
+        }
+        let held = leads.clone()
+        leads.clear()
+        var attribute: u64 = 0
+        for i in 0..held.length {
+            if !stub.marks(tree, source, held[i], "schedule") { continue }
+            if attribute != 0 {
+                expansion.rejected = held[i]
+                expansion.words = "@schedule stands before a function once"
+            }
+            attribute = held[i]
+        }
+        if attribute == 0 || expansion.rejected != 0 { continue }
+        // A nest scheduled by hand: `name__fits` with the mark alone, for schedule_v2.kon to prove.
+        if item.kind == syn.Kind.Function && item.a != 0 && ast(tree, attribute).head == 0 {
+            let own = tree.tokens[item.a - 1]
+            if own.end - own.start > 6 && stub.spelled(source, own.end - 6, own.end, "__fits") { continue }
+        }
+        expansion.rejected = attribute
+        expansion.words = "@schedule stands before a function that is one loop nest: `func name(out: edit List<T>, a: view List<T>, n: u64)`"
+        if item.kind != syn.Kind.Function || (item.flags & (syn.AsyncFunctionFlag | syn.SequenceFunctionFlag)) != 0 || ast(tree, item.d).count != 0 || item.head == 0 { continue }
+        let result = ast(tree, item.b)
+        if item.b != 0 && result.start != result.end && !stub.spelled(source, result.start, result.end, "unit") { continue }
+        var w = Nest { parameters: list[], sizes: list[], loops: list[], accesses: list[], body: 0, store: 0, tiles: list[], order: list[], vector: 0, parallel: 0, plain_from: 0, refused: 0, words: "" }
+        var step = item.head
+        while step != 0 {
+            let edge = tree.edges[step - 1]
+            step = edge.next
+            let p = ast(tree, edge.value)
+            let ty = ast(tree, p.b)
+            let first = w.parameters.length == 0
+            var word = "view"
+            if first { word = "edit" }
+            let list_ = lanes.is_list(source, ty.start, ty.end, word)
+            var element = lanes.scalar_type(source, ty.start, ty.end)
+            if list_ { element = lanes.list_type(source, ty.start, ty.end, word) }
+            // The schedule writer handles doubles independently of @multi's GPU buffers.
+            if list_ && ty.end >= ty.start + 9 && stub.spelled(source, ty.end - 9, ty.end, "List<f64>") ||
+                !list_ && stub.spelled(source, ty.start, ty.end, "f64") { element = lanes.TY_F64 }
+            if first && !list_ || !list_ && ty.kind == syn.Kind.BorrowType || (p.flags & 2) != 0 || p.c != 0 {
+                refuse(edit w, edge.value, "@schedule: first the list the nest writes, `out: edit List<T>`, then `view` lists and single numbers")
+            }
+            w.parameters.add(Parameter { name: tree.tokens[p.a - 1], ty: ty, element: element, list: list_, size: stub.spelled(source, ty.start, ty.end, "u64") })
+        }
+        let nest_ = only(tree, item.c)
+        if nest_ == 0 || ast(tree, nest_).kind != syn.Kind.For { refuse(edit w, item.c, "@schedule: the function is one nest of up to four loops, `for i in 0..n {{ for j in 0..m {{ ... }} }}`") }
+        if w.refused == 0 { loops(tree, edit w, source, nest_) }
+        // An index that an `if` guards says nothing about the sizes, unless another round reads it always.
+        for i in 0..w.accesses.length {
+            if !w.accesses[i].sometimes { continue }
+            var always = false
+            for k in 0..w.accesses.length {
+                if !w.accesses[k].sometimes && w.accesses[k].parameter == w.accesses[i].parameter && same_sum(view w.accesses[k].index, view w.accesses[i].index) { always = true }
+            }
+            if !always { refuse(edit w, w.body, "@schedule: an element that only an `if` reads: read it before the `if` (`let x = a[...]`), so that the sizes can be checked before the nest runs") }
+        }
+        if w.refused == 0 { schedule(tree, edit w, source, attribute) }
+        var made: List<u8> = list[]
+        if w.refused == 0 { write(tree, edit w, source, edit made, item, view held) }
+        if w.refused != 0 {
+            expansion.rejected = w.refused
+            expansion.words = w.words
+            continue
+        }
+        expansion.rejected = 0
+        expansion.words = ""
+        if expansion.bytes.length == 0 { stub.copy(edit expansion.bytes, source, 0, source.length) }
+        let begin = expansion.bytes.length
+        lanes.join(edit expansion.bytes, view made)
+        // The plain nest is the text above it, to the letter: a stop there names its line.
+        let block = ast(tree, item.c)
+        let plain = begin + w.plain_from
+        let end = tree.tokens[block.last - 1].end
+        let after = plain + end - block.start
+        expansion.origins.add(derive.Origin { first: begin, last: plain, start: item.start, end: block.start, linear: false, made: 0 })
+        expansion.origins.add(derive.Origin { first: plain, last: after, start: block.start, end: end, linear: true, made: 0 })
+        expansion.origins.add(derive.Origin { first: after, last: expansion.bytes.length, start: item.start, end: block.start, linear: false, made: 0 })
+        ranges.add(parser.SourceRange { start: begin, end: expansion.bytes.length })
+        for i in 0..held.length { expansion.removed.add(ast(tree, held[i]).start) }
+        expansion.removed.add(item.start)
+    }
+}

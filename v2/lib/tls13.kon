@@ -1,0 +1,1062 @@
+// Experimental, like crypto.kon: nobody outside has reviewed it.
+//
+// TLS 1.3 (RFC 8446), both sides, with no network in it: give it the bytes that came with `receive`, take what must be sent with `output`, and the words themselves with `input` and `send`.
+//
+//     var c = tls13.client("example.com", view roots, sys.unixMillis() / 1000, view protocols, view chance)
+//     socket.writeAll(tls13.output(edit c))
+//     tls13.receive(edit c, view bytes)        // what came
+//     if tls13.ready(view c) { tls13.send(edit c, view words) }
+//
+// `chance` is 32 bytes nobody can guess and that never come twice, as those of v2/crypto/random.kon: all secrets of the connection come from them.
+//
+// ChaCha20-Poly1305 and AES-128-GCM; X25519 and P-256; servers with a key of P-256 or Ed25519, and clients that also know RSA and P-384. Nothing older than 1.3, no going on with an old connection,
+// no words sent before the greeting is done, no certificates of clients. `Shake` is the greeting alone, which quic.kon uses as well.
+import "aes.kon" as aes
+import "crypto.kon" as crypto
+import "ed25519.kon" as ed25519
+import "p256.kon" as p256
+import "text.kon" as text
+import "x25519.kon" as x25519
+import "x509.kon" as x509
+
+pub const CHACHA: u16 = 0x1303
+pub const AES: u16 = 0x1301
+
+// Alerts.
+pub const CLOSE: u8 = 0
+pub const UNEXPECTED: u8 = 10
+pub const BAD_RECORD: u8 = 20
+pub const OVERFLOW: u8 = 22
+pub const HANDSHAKE_FAILURE: u8 = 40
+pub const BAD_CERTIFICATE: u8 = 42
+pub const EXPIRED: u8 = 45
+pub const UNKNOWN_ISSUER: u8 = 48
+pub const ILLEGAL: u8 = 47
+pub const DECODE: u8 = 50
+pub const DECRYPT: u8 = 51
+pub const VERSION: u8 = 70
+pub const INTERNAL: u8 = 80
+pub const MISSING: u8 = 109
+pub const NO_PROTOCOL: u8 = 120
+/// Not an alert: nothing is wrong.
+pub const FINE: u8 = 255
+
+// Kinds of messages.
+const CLIENT_HELLO: u8 = 1
+const SERVER_HELLO: u8 = 2
+const NEW_TICKET: u8 = 4
+const EXTENSIONS: u8 = 8
+const CERTIFICATE: u8 = 11
+const CERTIFICATE_REQUEST: u8 = 13
+const CERTIFICATE_VERIFY: u8 = 15
+const FINISHED: u8 = 20
+const KEY_UPDATE: u8 = 24
+
+const X25519: u16 = 29
+const P256: u16 = 23
+
+/// How secret a message goes: not at all, with the keys of the greeting, with those of the words.
+pub const PLAIN: u8 = 0
+pub const GREETING: u8 = 2
+pub const WORDS: u8 = 3
+
+// ---------- keys ----------
+
+/// HKDF-Expand-Label of TLS 1.3.
+pub func expand(secret: view List<u8>, label: view str, context: view List<u8>, size: u64): List<u8> {
+    var info: List<u8> = list[(size / 256) as u8, (size % 256) as u8, (6 + label.byteLength) as u8]
+    put(edit info, "tls13 ")
+    put(edit info, label)
+    info.add(context.length as u8)
+    info.addAll(context.slice(0, context.length))
+    return crypto.hkdfExpand(secret, view info, size).unwrap()
+}
+func put(out: edit List<u8>, words: view str) { for i in 0..words.byteLength { out.add(words.byte(i)) } }
+func nothing(): List<u8> { return list[] }
+
+/// A key of one direction that seals and opens, with a nonce of its own for each number.
+pub struct Lock {
+    suite: u16
+    key: List<u8>
+    gcm: List<aes.Gcm>
+    start: List<u8>
+}
+
+pub func keySize(suite: u16): u64 { return if suite == AES { 16 } else { 32 } }
+
+/// From a key and the first nonce, of 12 bytes.
+pub func lockOf(suite: u16, key: List<u8>, start: List<u8>): Lock {
+    var gcm: List<aes.Gcm> = list[]
+    if suite == AES { gcm.add(aes.gcm(view key).unwrap()) }
+    return Lock { suite: suite, key: take key, gcm: take gcm, start: take start }
+}
+/// From the secret of a direction, as TLS makes it.
+func lockFrom(suite: u16, secret: view List<u8>): Lock { return lockOf(suite, expand(secret, "key", nothing(), keySize(suite)), expand(secret, "iv", nothing(), 12)) }
+
+func nonceOf(k: view Lock, number: u64): List<u8> {
+    var out = k.start.clone()
+    for i in 0..(8 as u64) { out[11 - i] = out[11 - i] ^ ((number >> (i * 8)) & 255) as u8 }
+    return take out
+}
+pub func seal(k: view Lock, number: u64, beside: view List<u8>, words: view List<u8>): List<u8> {
+    let nonce = nonceOf(k, number)
+    if k.gcm.length > 0 { return k.gcm[0].seal(view nonce, beside, words).unwrap() }
+    return crypto.chacha20Poly1305Encrypt(view k.key, view nonce, beside, words).unwrap()
+}
+pub func open(k: view Lock, number: u64, beside: view List<u8>, secret: view List<u8>): Option<List<u8>> {
+    let nonce = nonceOf(k, number)
+    let found = if k.gcm.length > 0 { k.gcm[0].open(view nonce, beside, secret) } else { crypto.chacha20Poly1305Decrypt(view k.key, view nonce, beside, secret) }
+    match take found {
+        ok(words) => { return some(take words) }
+        err(why) => { return none }
+    }
+}
+
+// ---------- who one is ----------
+
+/// The certificates a server shows, its own first, and its private key.
+pub struct Identity {
+    pub chain: List<List<u8>>
+    pub kind: x509.Kind
+    pub secret: List<u8>
+}
+/// From PEM texts: the chain, and a key of P-256 or Ed25519.
+pub func identity(certificates: view String, key: view String): Option<Identity> {
+    let chain = x509.pieces(certificates, "CERTIFICATE")
+    let (kind, secret) = x509.secretOf(key) ?: return none
+    if chain.length == 0 { return none }
+    let first = x509.certificate(view chain[0]) ?: return none
+    if first.key.kind != kind { return none }
+    let public = if kind == x509.Kind.P256 { p256.publicKey(view secret) } else { ed25519Public(view secret) }
+    match public {
+        ok(mine) => { if !crypto.constantTimeEq(view mine, view first.key.point) { return none } }
+        err(why) => { return none }
+    }
+    return some(Identity { chain: take chain, kind: kind, secret: take secret })
+}
+func ed25519Public(seed: view List<u8>): Result<List<u8>, crypto.CryptoError> {
+    let both = try ed25519.keys(seed)
+    return ok(both.public.clone())
+}
+/// One that a machine makes for itself, in force for a year from the day before `now`; who is to trust it needs `certificateOf`.
+pub func ownIdentity(secret: view List<u8>, names: view List<String>, now: i64): Result<Identity, crypto.CryptoError> {
+    let der = try x509.ownCertificate(secret, names, now - 86400, now + 31536000, (now & 0x7fffffff) as u32)
+    return ok(Identity { chain: list[take der], kind: x509.Kind.P256, secret: secret.clone() })
+}
+pub func certificateOf(who: view Identity): List<u8> { return who.chain[0].clone() }
+func copyOf(who: view Identity): Identity {
+    var chain: List<List<u8>> = list[]
+    for one in who.chain { chain.add(one.clone()) }
+    return Identity { chain: take chain, kind: who.kind, secret: who.secret.clone() }
+}
+
+// ---------- the greeting ----------
+
+/// Bytes of the greeting to be sent, and how.
+pub struct Piece {
+    pub level: u8
+    pub bytes: List<u8>
+}
+/// The secrets of both directions for a level.
+pub struct Secrets {
+    pub level: u8
+    pub client: List<u8>
+    pub server: List<u8>
+}
+
+pub struct Shake {
+    client: bool
+    /// The message awaited next.
+    awaits: u8
+    held: List<u8>
+    /// Every message so far.
+    all: List<u8>
+    /// Taken by who carries the greeting.
+    pub out: List<Piece>
+    pub secrets: List<Secrets>
+    pub suite: u16
+    /// What is wrong, or `FINE`.
+    pub alert: u8
+    pub done: bool
+    /// The protocol both agreed on, empty for none.
+    pub protocol: String
+    /// What the other side says of QUIC, and what is said to it; `quic` tells whether it is asked for.
+    pub quic: bool
+    pub theirs: List<u8>
+    ours: List<u8>
+    protocols: List<String>
+    chance: List<u8>
+    drawn: u8
+    session: List<u8>
+    /// The client's private keys.
+    first: List<u8>
+    second: List<u8>
+    master: List<u8>
+    clientSecret: List<u8>
+    serverSecret: List<u8>
+    clientWords: List<u8>
+    serverWords: List<u8>
+    /// Of a server.
+    who: List<Identity>
+    asked: bool
+    pub name: String
+    /// Of a client.
+    roots: List<x509.Certificate>
+    now: i64
+    leaf: List<x509.Key>
+    request: List<List<u8>>
+}
+
+func blank(client: bool, protocols: view List<String>, chance: view List<u8>): Shake {
+    var names: List<String> = list[]
+    for p in protocols { names.add(p.clone()) }
+    return Shake { client: client, awaits: if client { SERVER_HELLO } else { CLIENT_HELLO }, held: list[], all: list[], out: list[], secrets: list[], suite: 0, alert: FINE, done: false, protocol: String(""),
+        quic: false, theirs: list[], ours: list[], protocols: take names, chance: chance.clone(), drawn: 0, session: list[], first: list[], second: list[], master: list[], clientSecret: list[],
+        serverSecret: list[], clientWords: list[], serverWords: list[], who: list[], asked: false, name: String(""), roots: list[], now: 0, leaf: list[], request: list[] }
+}
+
+/// The server's greeting. `parameters` are those of QUIC, empty over TCP.
+pub func serverShake(who: view Identity, protocols: view List<String>, chance: view List<u8>, parameters: view List<u8>): Shake {
+    var s = blank(false, protocols, chance)
+    s.who.add(copyOf(who))
+    s.ours = parameters.clone()
+    s.quic = parameters.length > 0
+    if chance.length < 32 { s.alert = INTERNAL }
+    return take s
+}
+
+/// The client's greeting, to a server that must prove it is `host` by a certificate that leads to one of `roots`, at the time `now` in seconds since 1970.
+pub func clientShake(host: view String, roots: view List<x509.Certificate>, now: i64, protocols: view List<String>, chance: view List<u8>, parameters: view List<u8>): Shake {
+    var s = blank(true, protocols, chance)
+    s.name = host.clone()
+    s.now = now
+    for r in roots { match x509.certificate(view r.der) { some(c) => { s.roots.add(take c) } none => { } } }
+    s.ours = parameters.clone()
+    s.quic = parameters.length > 0
+    if chance.length < 32 {
+        s.alert = INTERNAL
+        return take s
+    }
+    hello(edit s)
+    return take s
+}
+
+func draw(s: edit Shake): List<u8> {
+    let context: List<u8> = list[s.drawn]
+    s.drawn += 1
+    return expand(view s.chance, "kon chance", view context, 32)
+}
+/// A private key of P-256: nearly every 32 bytes are one.
+func drawP256(s: edit Shake): List<u8> {
+    while true {
+        let one = draw(s)
+        if p256.publicKey(view one).isOk() { return take one }
+    }
+    return list[]
+}
+
+func put16(out: edit List<u8>, value: u64) {
+    out.add((value / 256 % 256) as u8)
+    out.add((value % 256) as u8)
+}
+func putAll(out: edit List<u8>, bytes: view List<u8>) { out.addAll(bytes.slice(0, bytes.length)) }
+/// An extension.
+func extend(out: edit List<u8>, kind: u64, body: view List<u8>) {
+    put16(out, kind)
+    put16(out, body.length)
+    putAll(out, body)
+}
+/// Bytes with their length in two bytes before them.
+func sized(body: view List<u8>): List<u8> {
+    var out: List<u8> = list[]
+    put16(edit out, body.length)
+    putAll(edit out, body)
+    return take out
+}
+
+/// A message of the greeting, kept and sent.
+func say(s: edit Shake, level: u8, kind: u8, body: view List<u8>) {
+    var m: List<u8> = list[kind, (body.length / 65536) as u8]
+    put16(edit m, body.length)
+    putAll(edit m, body)
+    putAll(edit s.all, view m)
+    s.out.add(Piece { level: level, bytes: take m })
+}
+
+func share(group: u16, key: view List<u8>): List<u8> {
+    var out: List<u8> = list[]
+    put16(edit out, group as u64)
+    put16(edit out, key.length)
+    putAll(edit out, key)
+    return take out
+}
+
+func protocolList(names: view List<String>): List<u8> {
+    var all: List<u8> = list[]
+    for n in names {
+        all.add(n.byteLength as u8)
+        putAll(edit all, text.toBytes(view n))
+    }
+    return sized(view all)
+}
+
+func hello(s: edit Shake) {
+    var body: List<u8> = list[3, 3]
+    putAll(edit body, draw(s))
+    // Over TCP a number of an old session is told, so that what stands between takes it for the older TLS.
+    s.session = if s.quic { list[] } else { draw(s) }
+    body.add(s.session.length as u8)
+    putAll(edit body, view s.session)
+    let suites: List<u8> = list[0, 4, 0x13, 3, 0x13, 1, 1, 0]
+    putAll(edit body, view suites)
+    var e: List<u8> = list[]
+    var plainName = s.name.byteLength > 0
+    var digits = true
+    for i in 0..s.name.byteLength { if s.name.byte(i) != 46 && !(48 <= s.name.byte(i) <= 57) { digits = false } }
+    // An address is not told as a name.
+    if plainName && !digits {
+        var one: List<u8> = list[0]
+        putAll(edit one, sized(text.toBytes(view s.name)))
+        extend(edit e, 0, sized(view one))
+    }
+    extend(edit e, 43, list[2, 3, 4])
+    extend(edit e, 10, list[0, 4, 0, 29, 0, 23])
+    extend(edit e, 13, list[0, 14, 4, 3, 8, 7, 5, 3, 8, 4, 8, 5, 8, 6, 4, 1])
+    s.first = draw(s)
+    s.second = drawP256(s)
+    var shares = share(X25519, x25519.publicKey(view s.first).unwrap())
+    putAll(edit shares, share(P256, p256.publicKey(view s.second).unwrap()))
+    extend(edit e, 51, sized(view shares))
+    if s.protocols.length > 0 { extend(edit e, 16, protocolList(view s.protocols)) }
+    if s.quic { extend(edit e, 57, view s.ours) }
+    putAll(edit body, sized(view e))
+    say(s, PLAIN, CLIENT_HELLO, view body)
+}
+
+/// Reads bytes one after another; `bad` once more was asked for than there is.
+struct Reader {
+    data: List<u8>
+    at: u64
+    bad: bool
+
+    func byte(edit self): u64 {
+        if self.at >= self.data.length {
+            self.bad = true
+            return 0
+        }
+        self.at += 1
+        return self.data[self.at - 1] as u64
+    }
+    func two(edit self): u64 {
+        let high = self.byte()
+        return high * 256 + self.byte()
+    }
+    func bytes(edit self, count: u64): List<u8> {
+        var out: List<u8> = list[]
+        if count > self.data.length - self.at {
+            self.bad = true
+            return take out
+        }
+        out.addAll(self.data.slice(self.at, self.at + count))
+        self.at += count
+        return take out
+    }
+    func over(view self): bool { return self.at == self.data.length }
+}
+func reader(data: List<u8>): Reader { return Reader { data: take data, at: 0, bad: false } }
+
+struct Extension {
+    kind: u64
+    body: List<u8>
+}
+/// The extensions that fill what is left; none when they are written wrong or one comes twice.
+func extensions(r: edit Reader): Option<List<Extension>> {
+    var out: List<Extension> = list[]
+    let size = r.two()
+    var all = reader(r.bytes(size))
+    if r.bad || !r.over() { return none }
+    while !all.over() {
+        let kind = all.two()
+        let length = all.two()
+        let body = all.bytes(length)
+        if all.bad || out.length > 100 { return none }
+        for e in out { if e.kind == kind { return none } }
+        out.add(Extension { kind: kind, body: body.clone() })
+    }
+    return some(take out)
+}
+func bodyOf(all: view List<Extension>, kind: u64): Option<List<u8>> {
+    for e in all { if e.kind == kind { return some(e.body.clone()) } }
+    return none
+}
+/// Whether a list of numbers of two bytes, its length before it, holds this one.
+func lists(body: view List<u8>, value: u16): bool {
+    if body.length < 2 || body.length % 2 != 0 { return false }
+    var at: u64 = 2
+    while at < body.length {
+        if body[at] as u16 * 256 + body[at + 1] as u16 == value { return true }
+        at += 2
+    }
+    return false
+}
+
+func hashNow(s: view Shake): List<u8> { return crypto.sha256(view s.all) }
+
+/// The secrets of the greeting from what both sides share, and the root of those of the words.
+func enter(s: edit Shake, shared: view List<u8>) {
+    let zeros = List<u8>.filled(32, 0)
+    let empty = crypto.sha256(nothing())
+    let early = crypto.hkdfExtract(view zeros, view zeros)
+    let salt = expand(view early, "derived", view empty, 32)
+    let greeting = crypto.hkdfExtract(view salt, shared)
+    let now = hashNow(s)
+    s.clientSecret = expand(view greeting, "c hs traffic", view now, 32)
+    s.serverSecret = expand(view greeting, "s hs traffic", view now, 32)
+    let next = expand(view greeting, "derived", view empty, 32)
+    s.master = crypto.hkdfExtract(view next, view zeros)
+    s.secrets.add(Secrets { level: GREETING, client: s.clientSecret.clone(), server: s.serverSecret.clone() })
+}
+/// The secrets of the words, once the server has finished.
+func deepen(s: edit Shake) {
+    let now = hashNow(s)
+    s.clientWords = expand(view s.master, "c ap traffic", view now, 32)
+    s.serverWords = expand(view s.master, "s ap traffic", view now, 32)
+    s.secrets.add(Secrets { level: WORDS, client: s.clientWords.clone(), server: s.serverWords.clone() })
+}
+func proof(s: view Shake, secret: view List<u8>): List<u8> {
+    let key = expand(secret, "finished", nothing(), 32)
+    return crypto.hmacSha256(view key, hashNow(s))
+}
+/// What a server signs: its words of the greeting so far, told apart from everything else ever signed.
+func toSign(s: view Shake): List<u8> {
+    var out = List<u8>.filled(64, 32)
+    put(edit out, "TLS 1.3, server CertificateVerify")
+    out.add(0)
+    putAll(edit out, hashNow(s))
+    return take out
+}
+
+/// Takes bytes of the greeting that came at `level`. What follows is in `out`, `secrets`, `alert` and `done`.
+pub func hear(s: edit Shake, level: u8, bytes: view List<u8>) {
+    if s.alert != FINE { return }
+    putAll(edit s.held, bytes)
+    while s.alert == FINE && s.held.length >= 4 {
+        let size = s.held[1] as u64 * 65536 + s.held[2] as u64 * 256 + s.held[3] as u64
+        // Only certificates are long.
+        if size > 131072 || (s.held[0] != CERTIFICATE && size > 20000) {
+            s.alert = DECODE
+            return
+        }
+        if s.held.length < 4 + size { return }
+        var message: List<u8> = list[]
+        message.addAll(s.held.slice(0, 4 + size))
+        var rest: List<u8> = list[]
+        rest.addAll(s.held.slice(4 + size, s.held.length))
+        s.held = take rest
+        let wanted = if s.done { WORDS } else if s.awaits == CLIENT_HELLO || s.awaits == SERVER_HELLO { PLAIN } else { GREETING }
+        if level != wanted {
+            s.alert = UNEXPECTED
+            return
+        }
+        let kind = message[0]
+        var body: List<u8> = list[]
+        body.addAll(message.slice(4, message.length))
+        // The keys change behind these, so nothing may stand there under the old ones.
+        if (kind == CLIENT_HELLO || kind == SERVER_HELLO || kind == FINISHED) && s.held.length > 0 {
+            s.alert = UNEXPECTED
+            return
+        }
+        s.alert = if s.client { clientHears(s, kind, take body, view message) } else { serverHears(s, kind, take body, view message) }
+    }
+}
+
+func serverHears(s: edit Shake, kind: u8, body: List<u8>, message: view List<u8>): u8 {
+    if s.done || kind != s.awaits { return UNEXPECTED }
+    if kind == FINISHED {
+        let wanted = proof(s, view s.clientSecret)
+        if !crypto.constantTimeEq(view wanted, view body) { return DECRYPT }
+        putAll(edit s.all, message)
+        s.done = true
+        return FINE
+    }
+    var r = reader(take body)
+    let old = r.two()
+    let random = r.bytes(32)
+    let idSize = r.byte()
+    let session = r.bytes(idSize)
+    let suiteSize = r.two()
+    let suites = r.bytes(suiteSize)
+    let squeezed = r.byte()
+    let none_ = r.byte()
+    if r.bad || idSize > 32 || suiteSize < 2 || suiteSize % 2 != 0 { return DECODE }
+    if r.over() { return VERSION }
+    let all = extensions(edit r) ?: return DECODE
+    let versions = bodyOf(view all, 43) ?: return VERSION
+    if versions.length < 3 || versions[0] as u64 != versions.length - 1 { return DECODE }
+    var newest = false
+    var at: u64 = 1
+    while at + 1 < versions.length {
+        if versions[at] == 3 && versions[at + 1] == 4 { newest = true }
+        at += 2
+    }
+    if !newest { return VERSION }
+    if old != 0x303 || squeezed != 1 || none_ != 0 { return ILLEGAL }
+    if s.quic && session.length > 0 { return ILLEGAL }
+
+    // ChaCha20 where the client knows it: here it is the quicker.
+    let counted = sized(view suites)
+    let suite = if lists(view counted, CHACHA) { CHACHA } else if lists(view counted, AES) { AES } else { return HANDSHAKE_FAILURE }
+    if s.suite != 0 && s.suite != suite { return ILLEGAL }
+    s.suite = suite
+    s.session = session.clone()
+    let mine: u16 = if s.who[0].kind == x509.Kind.P256 { 0x0403 } else { 0x0807 }
+    let known = bodyOf(view all, 13) ?: return MISSING
+    if !lists(view known, mine) { return HANDSHAKE_FAILURE }
+    match bodyOf(view all, 0) {
+        some(names) => {
+            var n = reader(take names)
+            let listed = n.two()
+            let type_ = n.byte()
+            let length = n.two()
+            let host = n.bytes(length)
+            if n.bad || type_ != 0 { return DECODE }
+            s.name = text.fromBytes(view host) ?: return ILLEGAL
+        }
+        none => { }
+    }
+    if s.protocols.length > 0 {
+        match bodyOf(view all, 16) {
+            some(offered) => {
+                var p = reader(take offered)
+                let listed = p.two()
+                var best = s.protocols.length
+                while !p.over() {
+                    let length = p.byte()
+                    let name = p.bytes(length)
+                    if p.bad || length == 0 { return DECODE }
+                    let word = text.fromBytes(view name) ?: continue
+                    for i, own in s.protocols { if own == word && i < best { best = i } }
+                }
+                if best == s.protocols.length { return NO_PROTOCOL }
+                s.protocol = s.protocols[best].clone()
+            }
+            none => { if s.quic { return NO_PROTOCOL } }
+        }
+    }
+    if s.quic { s.theirs = bodyOf(view all, 57) ?: return MISSING }
+
+    // The key of the client, for a group known here; X25519 before the other.
+    let groups = bodyOf(view all, 10) ?: return MISSING
+    var shares = reader(bodyOf(view all, 51) ?: return MISSING)
+    let sharesSize = shares.two()
+    var group: u16 = 0
+    var theirs: List<u8> = list[]
+    while !shares.over() {
+        let g = shares.two() as u16
+        let length = shares.two()
+        let key = shares.bytes(length)
+        if shares.bad { return DECODE }
+        if g == X25519 || (g == P256 && group == 0) {
+            group = g
+            theirs = key.clone()
+        }
+    }
+    if group == 0 {
+        // It knows a group of ours but sent no key for it: it is asked once more, and the first hello counts as its hash.
+        let wish = if lists(view groups, X25519) { X25519 } else if lists(view groups, P256) { P256 } else { return HANDSHAKE_FAILURE }
+        if s.asked { return ILLEGAL }
+        s.asked = true
+        let hash = crypto.sha256(message)
+        s.all = list[254, 0, 0, 32]
+        putAll(edit s.all, view hash)
+        var one: List<u8> = list[]
+        put16(edit one, wish as u64)
+        answer(s, onceMore(), view one)
+        return FINE
+    }
+    putAll(edit s.all, message)
+    let random2 = draw(s)
+    var public: List<u8> = list[]
+    var shared: List<u8> = list[]
+    if group == X25519 {
+        let secret = draw(s)
+        public = x25519.publicKey(view secret).unwrap()
+        match x25519.shared(view secret, view theirs) { ok(k) => { shared = k.clone() } err(why) => { return ILLEGAL } }
+    } else {
+        let secret = drawP256(s)
+        public = p256.publicKey(view secret).unwrap()
+        match p256.shared(view secret, view theirs) { ok(k) => { shared = k.clone() } err(why) => { return ILLEGAL } }
+    }
+    answer(s, view random2, share(group, view public))
+    enter(s, view shared)
+
+    var e: List<u8> = list[]
+    if s.protocol.byteLength > 0 { extend(edit e, 16, protocolList(list[s.protocol.clone()])) }
+    if s.quic { extend(edit e, 57, view s.ours) }
+    say(s, GREETING, EXTENSIONS, sized(view e))
+    var entries: List<u8> = list[]
+    for der in s.who[0].chain {
+        entries.add((der.length / 65536) as u8)
+        put16(edit entries, der.length)
+        putAll(edit entries, view der)
+        put16(edit entries, 0)
+    }
+    var shown: List<u8> = list[0, (entries.length / 65536) as u8]
+    put16(edit shown, entries.length)
+    putAll(edit shown, view entries)
+    say(s, GREETING, CERTIFICATE, view shown)
+    let words = toSign(s)
+    let signature = if mine == 0x0403 { x509.derOf(p256.sign(view s.who[0].secret, crypto.sha256(view words)).unwrap()) } else { signEd(view s.who[0].secret, view words) }
+    var signed: List<u8> = list[]
+    put16(edit signed, mine as u64)
+    putAll(edit signed, sized(view signature))
+    say(s, GREETING, CERTIFICATE_VERIFY, view signed)
+    let end = proof(s, view s.serverSecret)
+    say(s, GREETING, FINISHED, view end)
+    deepen(s)
+    s.awaits = FINISHED
+    return FINE
+}
+func signEd(seed: view List<u8>, words: view List<u8>): List<u8> {
+    let both = ed25519.keys(seed).unwrap()
+    return ed25519.sign(view both.secret, words).unwrap()
+}
+
+/// The server's hello, with its key or with the wish for another of the client's.
+func answer(s: edit Shake, random: view List<u8>, key: view List<u8>) {
+    var body: List<u8> = list[3, 3]
+    putAll(edit body, random)
+    body.add(s.session.length as u8)
+    putAll(edit body, view s.session)
+    put16(edit body, s.suite as u64)
+    body.add(0)
+    var e: List<u8> = list[]
+    extend(edit e, 43, list[3, 4])
+    extend(edit e, 51, key)
+    putAll(edit body, sized(view e))
+    say(s, PLAIN, SERVER_HELLO, view body)
+}
+
+/// The random that says "once more": SHA-256 of "HelloRetryRequest".
+func onceMore(): List<u8> { return crypto.sha256(text.toBytes("HelloRetryRequest")) }
+
+func clientHears(s: edit Shake, kind: u8, body: List<u8>, message: view List<u8>): u8 {
+    if s.done { return if kind == NEW_TICKET { FINE } else { UNEXPECTED } }
+    if kind == CERTIFICATE_REQUEST && s.awaits == CERTIFICATE && s.request.length == 0 {
+        // There is none to show: that is said, and the server decides.
+        var r = reader(take body)
+        let size = r.byte()
+        let context = r.bytes(size)
+        let all = extensions(edit r) ?: return DECODE
+        s.request.add(context.clone())
+        putAll(edit s.all, message)
+        return FINE
+    }
+    if kind != s.awaits { return UNEXPECTED }
+    if kind == SERVER_HELLO {
+        var r = reader(take body)
+        let old = r.two()
+        let random = r.bytes(32)
+        let idSize = r.byte()
+        let session = r.bytes(idSize)
+        let suite = r.two() as u16
+        let squeezed = r.byte()
+        if r.bad || r.over() { return if r.bad { DECODE } else { VERSION } }
+        let all = extensions(edit r) ?: return DECODE
+        // Keys for both groups were sent, so there is nothing to ask once more.
+        if crypto.constantTimeEq(view random, onceMore()) { return HANDSHAKE_FAILURE }
+        let version = bodyOf(view all, 43) ?: return VERSION
+        if version.length != 2 || version[0] != 3 || version[1] != 4 { return VERSION }
+        if old != 0x303 || squeezed != 0 || !crypto.constantTimeEq(view session, view s.session) || (suite != CHACHA && suite != AES) { return ILLEGAL }
+        s.suite = suite
+        var k = reader(bodyOf(view all, 51) ?: return MISSING)
+        let group = k.two() as u16
+        let size = k.two()
+        let key = k.bytes(size)
+        if k.bad || !k.over() { return DECODE }
+        putAll(edit s.all, message)
+        let made = if group == X25519 { x25519.shared(view s.first, view key) } else if group == P256 { p256.shared(view s.second, view key) } else { return ILLEGAL }
+        match made { ok(shared) => { enter(s, view shared) } err(why) => { return ILLEGAL } }
+        s.awaits = EXTENSIONS
+        return FINE
+    }
+    if kind == EXTENSIONS {
+        var r = reader(take body)
+        let all = extensions(edit r) ?: return DECODE
+        match bodyOf(view all, 16) {
+            some(chosen) => {
+                if chosen.length < 4 || chosen[2] as u64 != chosen.length - 3 { return DECODE }
+                var word: List<u8> = list[]
+                word.addAll(chosen.slice(3, chosen.length))
+                s.protocol = text.fromBytes(view word) ?: return ILLEGAL
+                var ours = false
+                for p in s.protocols { if p == s.protocol { ours = true } }
+                if !ours { return ILLEGAL }
+            }
+            none => { if s.quic { return NO_PROTOCOL } }
+        }
+        if s.quic { s.theirs = bodyOf(view all, 57) ?: return MISSING }
+        s.awaits = CERTIFICATE
+    } else if kind == CERTIFICATE {
+        var r = reader(take body)
+        let context = r.byte()
+        let high = r.byte()
+        let size = high * 65536 + r.two()
+        if r.bad || context != 0 || size != r.data.length - r.at { return DECODE }
+        var chain: List<x509.Certificate> = list[]
+        while !r.over() {
+            let top = r.byte()
+            let length = top * 65536 + r.two()
+            let der = r.bytes(length)
+            let more = r.two()
+            let beside = r.bytes(more)
+            if r.bad { return DECODE }
+            match x509.certificate(view der) {
+                some(c) => { chain.add(take c) }
+                // One that is not the server's own may be of a kind not known here, and not be needed.
+                none => { if chain.length == 0 { return BAD_CERTIFICATE } }
+            }
+            if chain.length > 10 { return BAD_CERTIFICATE }
+        }
+        if chain.length == 0 { return DECODE }
+        match x509.trusted(view chain, view s.roots, view s.name, s.now) {
+            ok(fine) => { }
+            err(why) => { return match why { x509.Problem.Time => { EXPIRED } x509.Problem.Unknown => { UNKNOWN_ISSUER } _ => { BAD_CERTIFICATE } } }
+        }
+        s.leaf.add(x509.Key { kind: chain[0].key.kind, point: chain[0].key.point.clone(), exponent: chain[0].key.exponent.clone() })
+        s.awaits = CERTIFICATE_VERIFY
+    } else if kind == CERTIFICATE_VERIFY {
+        var r = reader(take body)
+        let how = r.two()
+        let size = r.two()
+        let signature = r.bytes(size)
+        if r.bad || !r.over() { return DECODE }
+        let words = toSign(s)
+        let of = s.leaf[0].kind
+        let right = (how == 0x0403 && of == x509.Kind.P256) || (how == 0x0503 && of == x509.Kind.P384) || (how == 0x0807 && of == x509.Kind.Ed25519) || (0x0804 <= how <= 0x0806 && of == x509.Kind.Rsa)
+        if !right { return ILLEGAL }
+        let bits: u64 = if how == 0x0403 || how == 0x0804 { 256 } else if how == 0x0503 || how == 0x0805 { 384 } else { 512 }
+        if !x509.signedBy(view s.leaf[0], bits, true, view words, view signature) { return DECRYPT }
+        s.awaits = FINISHED
+    } else {
+        let wanted = proof(s, view s.serverSecret)
+        if !crypto.constantTimeEq(view wanted, view body) { return DECRYPT }
+        putAll(edit s.all, message)
+        deepen(s)
+        if s.request.length > 0 {
+            var empty: List<u8> = list[s.request[0].length as u8]
+            putAll(edit empty, view s.request[0])
+            putAll(edit empty, list[0, 0, 0])
+            say(s, GREETING, CERTIFICATE, view empty)
+        }
+        let end = proof(s, view s.clientSecret)
+        say(s, GREETING, FINISHED, view end)
+        s.done = true
+        return FINE
+    }
+    putAll(edit s.all, message)
+    return FINE
+}
+
+// ---------- over TCP ----------
+
+const CHANGE: u8 = 20
+const ALERT: u8 = 21
+const HANDSHAKE: u8 = 22
+const APPLICATION: u8 = 23
+const RECORD: u64 = 16384
+
+/// The keys of one direction at one level, and how many records went with them.
+struct Way {
+    secret: List<u8>
+    lock: Lock
+    count: u64
+}
+func way(suite: u16, secret: view List<u8>): Way { return Way { secret: secret.clone(), lock: lockFrom(suite, secret), count: 0 } }
+func onward(w: edit Way, suite: u16) {
+    let next = expand(view w.secret, "traffic upd", nothing(), 32)
+    w = way(suite, view next)
+}
+
+pub struct Conn {
+    shake: Shake
+    held: List<u8>
+    out: List<u8>
+    plain: List<u8>
+    /// None or one each: what is read and written with, and what words will be read with once the greeting is done.
+    reading: List<Way>
+    writing: List<Way>
+    next: List<Way>
+    changed: bool
+    ended: bool
+    /// The other side has said that nothing more comes.
+    over: bool
+    /// What ended the connection, or `FINE`: found here, or told by the other side.
+    pub alert: u8
+    pub told: u8
+    idle: u64
+}
+
+func conn(shake: Shake): Conn {
+    var c = Conn { shake: take shake, held: list[], out: list[], plain: list[], reading: list[], writing: list[], next: list[], changed: false, ended: false, over: false, alert: FINE, told: FINE, idle: 0 }
+    carry(edit c)
+    return take c
+}
+/// The server's side of a new connection; `protocols` are what it speaks inside, the best first, as "h2" and "http/1.1".
+pub func server(who: view Identity, protocols: view List<String>, chance: view List<u8>): Conn { return conn(serverShake(who, protocols, chance, nothing())) }
+/// The client's side: see `clientShake`.
+pub func client(host: view String, roots: view List<x509.Certificate>, now: i64, protocols: view List<String>, chance: view List<u8>): Conn {
+    return conn(clientShake(host, roots, now, protocols, chance, nothing()))
+}
+
+/// Whether words can go now.
+pub func ready(c: view Conn): bool { return c.shake.done && !c.ended }
+/// Whether a part of a record has come and the rest is awaited.
+pub func waiting(c: view Conn): bool { return c.held.length > 0 }
+/// Whether the connection is at an end: send what is left of `output`, then close it.
+pub func ended(c: view Conn): bool { return c.ended }
+/// Whether the other side ended its words in good order: without this, what came may have been cut.
+pub func over(c: view Conn): bool { return c.over }
+pub func protocol(c: view Conn): String { return c.shake.protocol.clone() }
+/// The name the client asked for, empty when it told none.
+pub func nameAsked(c: view Conn): String { return c.shake.name.clone() }
+
+/// What must be sent now.
+pub func output(c: edit Conn): List<u8> {
+    let out = c.out.clone()
+    c.out.clear()
+    return out
+}
+/// The words that came.
+pub func input(c: edit Conn): List<u8> {
+    let out = c.plain.clone()
+    c.plain.clear()
+    return out
+}
+
+/// One record of at most 16384 bytes.
+func record(c: edit Conn, kind: u8, bytes: view List<u8>) {
+    if c.writing.length == 0 {
+        c.out.add(kind)
+        c.out.add(3)
+        c.out.add(if kind == HANDSHAKE && c.shake.client { 1 } else { 3 })
+        put16(edit c.out, bytes.length)
+        putAll(edit c.out, bytes)
+        return
+    }
+    var inside = bytes.clone()
+    inside.add(kind)
+    var head: List<u8> = list[APPLICATION, 3, 3]
+    put16(edit head, inside.length + 16)
+    let secret = seal(view c.writing[0].lock, c.writing[0].count, view head, view inside)
+    c.writing[0].count += 1
+    putAll(edit c.out, view head)
+    putAll(edit c.out, view secret)
+}
+func records(c: edit Conn, kind: u8, bytes: view List<u8>) {
+    var at: u64 = 0
+    while at < bytes.length {
+        let end = if bytes.length - at > RECORD { at + RECORD } else { bytes.length }
+        var one: List<u8> = list[]
+        one.addAll(bytes.slice(at, end))
+        record(c, kind, view one)
+        at = end
+    }
+}
+
+/// Ends the connection for what went wrong.
+func stop(c: edit Conn, alert: u8) {
+    if c.ended { return }
+    c.alert = alert
+    record(c, ALERT, list[2, alert])
+    c.ended = true
+}
+
+/// Sends what the greeting has to say and takes its keys.
+func carry(c: edit Conn) {
+    let suite = c.shake.suite
+    while c.shake.out.length > 0 {
+        let piece = c.shake.out.remove(0)
+        if piece.level == GREETING && c.shake.secrets.length > 0 && c.shake.secrets[0].level == GREETING {
+            let s = c.shake.secrets.remove(0)
+            let mine = if c.shake.client { s.client.clone() } else { s.server.clone() }
+            let theirs = if c.shake.client { s.server.clone() } else { s.client.clone() }
+            c.writing.clear()
+            c.writing.add(way(suite, view mine))
+            c.reading.clear()
+            c.reading.add(way(suite, view theirs))
+        }
+        records(c, HANDSHAKE, view piece.bytes)
+        // What stands between takes this for the older TLS.
+        if piece.level == PLAIN && !c.changed && !c.shake.client && c.shake.session.length > 0 {
+            c.changed = true
+            putAll(edit c.out, list[CHANGE, 3, 3, 0, 1, 1])
+        }
+    }
+    while c.shake.secrets.length > 0 {
+        let s = c.shake.secrets.remove(0)
+        let mine = if c.shake.client { s.client.clone() } else { s.server.clone() }
+        let theirs = if c.shake.client { s.server.clone() } else { s.client.clone() }
+        if s.level == GREETING {
+            // A client that has only heard the hello: it reads with these, and what it says next goes with them.
+            c.reading.clear()
+            c.reading.add(way(suite, view theirs))
+            c.writing.clear()
+            if !c.changed {
+                c.changed = true
+                putAll(edit c.out, list[CHANGE, 3, 3, 0, 1, 1])
+            }
+            c.writing.add(way(suite, view mine))
+        } else {
+            c.writing.clear()
+            c.writing.add(way(suite, view mine))
+            c.next.add(way(suite, view theirs))
+        }
+    }
+    if c.shake.done && c.next.length > 0 {
+        c.reading.clear()
+        c.reading.add(c.next.remove(0))
+    }
+    let alert = c.shake.alert
+    if alert != FINE { stop(c, alert) }
+}
+
+/// Takes the bytes that came.
+pub func receive(c: edit Conn, bytes: view List<u8>) {
+    if c.ended || c.over { return }
+    putAll(edit c.held, bytes)
+    var at: u64 = 0
+    while !c.ended && !c.over && c.held.length - at >= 5 {
+        let kind = c.held[at]
+        let size = c.held[at + 3] as u64 * 256 + c.held[at + 4] as u64
+        if c.held[at + 1] != 3 || kind < CHANGE || kind > APPLICATION {
+            let first = c.reading.length == 0
+            stop(c, if first { DECODE } else { UNEXPECTED })
+            break
+        }
+        if size > RECORD + 256 || (c.reading.length == 0 && size > RECORD) {
+            stop(c, OVERFLOW)
+            break
+        }
+        if c.held.length - at < 5 + size { break }
+        var head: List<u8> = list[]
+        head.addAll(c.held.slice(at, at + 5))
+        var body: List<u8> = list[]
+        body.addAll(c.held.slice(at + 5, at + 5 + size))
+        at += 5 + size
+        one(c, kind, view head, take body)
+    }
+    var rest: List<u8> = list[]
+    if !c.ended { rest.addAll(c.held.slice(at, c.held.length)) }
+    c.held = take rest
+}
+
+func one(c: edit Conn, outside: u8, head: view List<u8>, body: List<u8>) {
+    var kind = outside
+    var words = take body
+    if kind == CHANGE {
+        // Of the older TLS: it means nothing, and only comes during the greeting.
+        if words.length != 1 || words[0] != 1 || c.shake.done { stop(c, UNEXPECTED) }
+        c.idle += 1
+        if c.idle > 32 { stop(c, UNEXPECTED) }
+        return
+    }
+    if c.reading.length > 0 {
+        if kind != APPLICATION {
+            // A client that could not read the server's hello says so plainly.
+            if kind == ALERT && !c.shake.done && !c.shake.client && words.length == 2 {
+                c.told = words[1]
+                c.ended = true
+            } else { stop(c, UNEXPECTED) }
+            return
+        }
+        let found = open(view c.reading[0].lock, c.reading[0].count, head, view words)
+        if found.isNone() {
+            stop(c, BAD_RECORD)
+            return
+        }
+        words = (take found).unwrap()
+        c.reading[0].count += 1
+        // The kind stands behind the words, and noughts behind it.
+        while words.length > 0 && words[words.length - 1] == 0 { let gone = words.pop() }
+        if words.length == 0 {
+            stop(c, UNEXPECTED)
+            return
+        }
+        kind = words[words.length - 1]
+        let last = words.pop()
+        if words.length > RECORD {
+            stop(c, OVERFLOW)
+            return
+        }
+    } else if kind == APPLICATION {
+        stop(c, UNEXPECTED)
+        return
+    }
+    if words.length == 0 {
+        // Empty records of words are allowed, but not without end.
+        c.idle += 1
+        if kind != APPLICATION || c.idle > 32 { stop(c, UNEXPECTED) }
+        return
+    }
+    // Between the pieces of a message of the greeting nothing else may stand.
+    if kind != HANDSHAKE && c.shake.held.length > 0 {
+        stop(c, UNEXPECTED)
+        return
+    }
+    if kind == APPLICATION {
+        if !c.shake.done {
+            stop(c, UNEXPECTED)
+            return
+        }
+        c.idle = 0
+        putAll(edit c.plain, view words)
+    } else if kind == ALERT {
+        if words.length != 2 {
+            stop(c, DECODE)
+            return
+        }
+        c.told = words[1]
+        c.over = words[1] == CLOSE
+        if words[1] != CLOSE { c.ended = true }
+    } else if kind == HANDSHAKE {
+        if c.shake.done && c.shake.held.length == 0 && words[0] == KEY_UPDATE {
+            if words.length != 5 || words[1] != 0 || words[2] != 0 || words[3] != 1 || words[4] > 1 {
+                stop(c, DECODE)
+                return
+            }
+            onward(edit c.reading[0], c.shake.suite)
+            c.idle += 1
+            if c.idle > 32 { stop(c, UNEXPECTED) } else if words[4] == 1 { renew(c, 0) }
+            return
+        }
+        let level = if c.shake.done { WORDS } else if c.reading.length > 0 { GREETING } else { PLAIN }
+        hear(edit c.shake, level, view words)
+        carry(c)
+    } else { stop(c, UNEXPECTED) }
+}
+
+/// New keys for what is said here; with `both` 1 the other side is asked for new ones too.
+func renew(c: edit Conn, both: u8) {
+    record(c, HANDSHAKE, list[KEY_UPDATE, 0, 0, 1, both])
+    onward(edit c.writing[0], c.shake.suite)
+}
+
+/// New keys for what is said here from now on, which a long connection may want: `send` does it by itself in time.
+pub func freshKeys(c: edit Conn) { if ready(c) { renew(c, 0) } }
+
+/// Sends words. False before the greeting is done, and after the end.
+pub func send(c: edit Conn, words: view List<u8>): bool {
+    if !ready(c) { return false }
+    // Long before a key has sealed as much as it may.
+    if c.writing[0].count > 4194304 { renew(c, 1) }
+    records(c, APPLICATION, words)
+    return true
+}
+
+/// Ends the words in good order.
+pub func close(c: edit Conn) {
+    if c.ended { return }
+    record(c, ALERT, list[1, CLOSE])
+    c.ended = true
+}

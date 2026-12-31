@@ -1,0 +1,509 @@
+// The I/O completion port reactor for one polling thread (docs/v3/language/ASYNC_MODEL.md): v2/async/reactor_win.c
+// and identity.c in Kon (docs/v3/research/PURE_KON_RUNTIME.md). Every accepted operation produces exactly one
+// completion packet; the reactor owns each OVERLAPPED and buffer until that packet is dequeued and the slot released.
+// Made into a library object the async programs link in place of the two C files:
+// kon build v2/async/reactor_win.kon --kon-opt --shared -o reactor_win.o   (and -lws2_32)
+import "../runtime/kon/win32.kon" as w
+
+extern "C" func CreateIoCompletionPort(file: u64, port: u64, key: u64, threads: u32): u64
+extern "C" func PostQueuedCompletionStatus(port: u64, bytes: u32, key: u64, overlapped: *u8): i32
+extern "C" func GetQueuedCompletionStatus(port: u64, bytes: *u8, key: *u8, overlapped: *u8, millis: u32): i32
+extern "C" func CreateTimerQueueTimer(timer: *u8, queue: u64, callback: Func<*u8, u8, unit>, context: *u8, due: u32, period: u32, flags: u32): i32
+extern "C" func DeleteTimerQueueTimer(queue: u64, timer: u64, event: u64): i32
+extern "C" func CancelIoEx(file: u64, overlapped: *u8): i32
+extern "C" func GetCurrentProcess(): u64
+extern "C" func K32GetProcessMemoryInfo(process: u64, counters: *u8, size: u32): i32
+extern "C" func ExitProcess(code: u32)
+extern "C" func WSAStartup(version: u16, data: *u8): i32
+extern "C" func WSASocketW(family: i32, kind: i32, protocol: i32, info: *u8, group: u32, flags: u32): u64
+extern "C" func WSARecv(socket: u64, buffers: *u8, count: u32, done: *u8, flags: *u8, overlapped: *u8, routine: *u8): i32
+extern "C" func WSASend(socket: u64, buffers: *u8, count: u32, done: *u8, flags: u32, overlapped: *u8, routine: *u8): i32
+extern "C" func WSAGetLastError(): i32
+extern "C" func bind(socket: u64, address: *u8, length: i32): i32
+extern "C" func listen(socket: u64, backlog: i32): i32
+extern "C" func connect(socket: u64, address: *u8, length: i32): i32
+extern "C" func accept(socket: u64, address: *u8, length: *u8): u64
+extern "C" func getsockname(socket: u64, address: *u8, length: *u8): i32
+extern "C" func setsockopt(socket: u64, level: i32, name: i32, value: *u8, length: i32): i32
+extern "C" func closesocket(socket: u64): i32
+
+const KIND_TIMER: u64 = 1
+const KIND_RECV: u64 = 2
+const KIND_SEND: u64 = 3
+const SLOT_FREE: u64 = 0
+const SLOT_PENDING: u64 = 1
+const SLOT_COMPLETE: u64 = 2
+const OP_PENDING: i32 = 0
+const OP_DONE: u64 = 1
+const OP_CANCELED: u64 = 2
+const OP_FAILED: u64 = 3
+// Completion keys: socket I/O reports its own status; posted packets carry one.
+const KEY_IO: u64 = 0
+const KEY_DONE: u64 = 1
+const KEY_CANCELED: u64 = 2
+const KEY_FAILED: u64 = 3
+const CAPACITY: u64 = 4096
+const INVALID: u64 = 18446744073709551615
+const INFINITE: u32 = 4294967295
+
+// A reactor: port 0, capacity 8, outstanding 12, held 16, free count 20 (u32), ops 24, free slots 32 (u32 each),
+// staged length 40, scratch 48 (64 bytes), staged 112 (4096 bytes).
+const REACTOR: u64 = 4208
+// An operation: OVERLAPPED 0 (32 bytes, first, so the packet's pointer is the operation's), owner 32, generation 40,
+// kind 44, state 48, status 52, cancel requested 56, abandoned 60 (u32), armed 64 (u64, changed by the timer's
+// thread), bytes 72, user a 80, user b 88, socket 96, timer 104, buffer 112 (4096 bytes).
+const OP: u64 = 4208
+
+// Winsock started 0; the last queue identity 8.
+@static_bytes(16)
+extern "C" func state_block(): *u8
+
+func state(): *u8 {
+    unsafe { return state_block() }
+}
+func zeroed(bytes: u64): *u8 {
+    let block = w.heap(bytes)
+    if !w.is_null8(block) { w.fill(block, bytes, 0) }
+    return block
+}
+
+func capacity(r: *u8): u64 { return w.get32(r, 8) as u64 }
+func add32(p: *u8, at: u64, change: u64) { w.put32(p, at, ((w.get32(p, at) as u64 + change) & 4294967295) as u32) }
+func sub32(p: *u8, at: u64) { w.put32(p, at, w.get32(p, at) - 1) }
+func op_at(r: *u8, index: u64): *u8 { return w.pointer8(w.get64(r, 24) + index * OP) }
+
+func lookup(r: *u8, id: u64): *u8 {
+    if w.is_null8(r) || id == 0 { return w.null8() }
+    let slot = id & 4294967295
+    if slot == 0 || slot > capacity(r) { return w.null8() }
+    let o = op_at(r, slot - 1)
+    if w.get32(o, 48) as u64 == SLOT_FREE || w.get32(o, 40) as u64 != id >> 32 { return w.null8() }
+    return o
+}
+func id_of(r: *u8, o: *u8): u64 {
+    let index = (w.address8(o) - w.get64(r, 24)) / OP
+    return (w.get32(o, 40) as u64) << 32 | (index + 1)
+}
+
+func claim(r: *u8, kind: u64, a: u64, b: u64): *u8 {
+    if w.is_null8(r) || w.get32(r, 20) == 0 { return w.null8() }
+    let count = w.get32(r, 20) - 1
+    w.put32(r, 20, count)
+    let slots = w.pointer8(w.get64(r, 32))
+    let o = op_at(r, w.get32(slots, (count as u64) * 4) as u64)
+    var generation = (w.get32(o, 40) as u64 + 1) & 4294967295
+    if generation == 0 { generation = 1 }
+    w.put32(o, 40, generation as u32)
+    w.fill(o, 32, 0)
+    w.put32(o, 44, kind as u32)
+    w.put32(o, 48, SLOT_PENDING as u32)
+    w.put32(o, 52, 0)
+    w.put32(o, 56, 0)
+    w.put32(o, 60, 0)
+    w.put64(o, 64, 0)
+    w.put64(o, 72, 0)
+    w.put64(o, 80, a)
+    w.put64(o, 88, b)
+    w.put64(o, 96, INVALID)
+    w.put64(o, 104, 0)
+    add32(r, 12, 1)
+    add32(r, 16, 1)
+    return o
+}
+// The port outlives every operation, so a failed post would lose the invariant.
+func post(r: *u8, o: *u8, key: u64) {
+    var posted: i32 = 0
+    unsafe { posted = PostQueuedCompletionStatus(w.get64(r, 0), 0, key, o) }
+    if posted == 0 { unsafe { ExitProcess(3) } }
+}
+
+export func kon_reactor_open(count: u32): u64 {
+    if count == 0 || count > 1048576 { return 0 }
+    if w.get64(state(), 0) == 0 {
+        let data = zeroed(512)
+        var started: i32 = 1
+        unsafe { started = WSAStartup(514, data) }
+        w.unheap(data)
+        if started != 0 { return 0 }
+        w.put64(state(), 0, 1)
+    }
+    let r = zeroed(REACTOR)
+    if w.is_null8(r) { return 0 }
+    let ops = zeroed((count as u64) * OP)
+    let slots = zeroed((count as u64) * 4)
+    var port: u64 = 0
+    unsafe { port = CreateIoCompletionPort(INVALID, 0, 0, 1) }
+    if w.is_null8(ops) || w.is_null8(slots) || port == 0 {
+        if port != 0 { unsafe { let closed = w.CloseHandle(port) } }
+        if !w.is_null8(ops) { w.unheap(ops) }
+        if !w.is_null8(slots) { w.unheap(slots) }
+        w.unheap(r)
+        return 0
+    }
+    w.put64(r, 0, port)
+    w.put32(r, 8, count)
+    w.put64(r, 24, w.address8(ops))
+    w.put64(r, 32, w.address8(slots))
+    for i in 0..(count as u64) {
+        w.put64(op_at(r, i), 32, w.address8(r))
+        w.put32(slots, i * 4, ((count as u64) - 1 - i) as u32)
+    }
+    w.put32(r, 20, count)
+    return w.address8(r)
+}
+
+// On the timer queue's thread: post the completion unless a cancellation took the timer first.
+func timer_fired(context: *u8, fired: u8) {
+    var was: u64 = 0
+    unsafe { was = w.kon_atomic_cas64(w.address8(context) + 64, 1, 0) }
+    if was == 1 { post(w.pointer8(w.get64(context, 32)), context, KEY_DONE) }
+}
+
+export func kon_reactor_timer(handle: u64, millis: u32, a: u64, b: u64): u64 {
+    let r = w.pointer8(handle)
+    let o = claim(r, KIND_TIMER, a, b)
+    if w.is_null8(o) { return 0 }
+    w.put64(o, 64, 1)
+    var made: i32 = 0
+    unsafe { made = CreateTimerQueueTimer(w.at8(o, 104), 0, timer_fired, o, millis, 0, 8) }
+    if made == 0 {
+        w.put64(o, 64, 0)
+        w.put64(o, 104, 0)
+        post(r, o, KEY_FAILED)
+    }
+    return id_of(r, o)
+}
+
+func start_io(r: *u8, o: *u8, socket: u64): u64 {
+    // WSABUF (length, buffer), the bytes done and the flags, in the reactor's scratch: one polling thread.
+    let buffer = w.at8(r, 48)
+    w.fill(buffer, 64, 0)
+    if w.get32(o, 44) as u64 == KIND_SEND { w.put32(buffer, 0, w.get64(o, 72) as u32) } else { w.put32(buffer, 0, CAPACITY as u32) }
+    w.put64(buffer, 8, w.address8(o) + 112)
+    w.put64(o, 96, socket)
+    var result: i32 = 0
+    unsafe {
+        if w.get32(o, 44) as u64 == KIND_RECV { result = WSARecv(socket, buffer, 1, w.at8(buffer, 16), w.at8(buffer, 24), o, w.null8()) }
+        else { result = WSASend(socket, buffer, 1, w.at8(buffer, 16), 0, o, w.null8()) }
+    }
+    // Success and WSA_IO_PENDING both queue a packet; any other failure queues none.
+    if result != 0 {
+        var error: i32 = 0
+        unsafe { error = WSAGetLastError() }
+        if error != 997 { post(r, o, KEY_FAILED) }
+    }
+    return id_of(r, o)
+}
+
+export func kon_reactor_recv(handle: u64, socket: u64, a: u64, b: u64): u64 {
+    let r = w.pointer8(handle)
+    let o = claim(r, KIND_RECV, a, b)
+    if w.is_null8(o) { return 0 }
+    return start_io(r, o, socket)
+}
+
+// Copies what the next send takes. 0 when it is too much; then the next send is empty.
+export func kon_reactor_stage(handle: u64, bytes: *u8, length: u64): i32 {
+    if handle == 0 { return 0 }
+    let r = w.pointer8(handle)
+    w.put64(r, 40, 0)
+    if length > CAPACITY { return 0 }
+    if length != 0 { w.copy(w.at8(r, 112), bytes, length) }
+    w.put64(r, 40, length)
+    return 1
+}
+export func kon_reactor_send(handle: u64, socket: u64, a: u64, b: u64): u64 {
+    let r = w.pointer8(handle)
+    let o = claim(r, KIND_SEND, a, b)
+    if w.is_null8(o) { return 0 }
+    let length = w.get64(r, 40)
+    w.copy(w.at8(o, 112), w.at8(r, 112), length)
+    w.put64(o, 72, length)
+    return start_io(r, o, socket)
+}
+
+export func kon_reactor_cancel(handle: u64, id: u64): i32 {
+    let r = w.pointer8(handle)
+    let o = lookup(r, id)
+    if w.is_null8(o) || w.get32(o, 48) as u64 != SLOT_PENDING || w.get32(o, 56) != 0 { return 0 }
+    w.put32(o, 56, 1)
+    if w.get32(o, 44) as u64 == KIND_TIMER {
+        var was: u64 = 0
+        unsafe { was = w.kon_atomic_cas64(w.address8(o) + 64, 1, 0) }
+        if was == 1 {
+            // Not fired: wait out any running callback, then post the cancellation.
+            unsafe { let deleted = DeleteTimerQueueTimer(0, w.get64(o, 104), INVALID) }
+            w.put64(o, 104, 0)
+            post(r, o, KEY_CANCELED)
+        }
+        return 1
+    }
+    unsafe { let canceled = CancelIoEx(w.get64(o, 96), o) }
+    return 1
+}
+
+func free_slot(r: *u8, o: *u8) {
+    w.put32(o, 48, SLOT_FREE as u32)
+    let count = w.get32(r, 20)
+    let slots = w.pointer8(w.get64(r, 32))
+    w.put32(slots, (count as u64) * 4, ((w.address8(o) - w.get64(r, 24)) / OP) as u32)
+    w.put32(r, 20, count + 1)
+    sub32(r, 16)
+}
+
+// Dequeues one completion: its operation ID, or 0 on timeout. Completions of abandoned operations
+// (kon_reactor_retire) free their slot and are not returned.
+export func kon_reactor_next(handle: u64, millis: i32): u64 {
+    let r = w.pointer8(handle)
+    while true {
+        if w.is_null8(r) || w.get32(r, 12) == 0 { return 0 }
+        // Bytes, key and the packet's OVERLAPPED in the scratch.
+        let got = w.at8(r, 48)
+        w.fill(got, 24, 0)
+        var wait = INFINITE
+        if millis >= 0 { wait = millis as u32 }
+        var good: i32 = 0
+        unsafe { good = GetQueuedCompletionStatus(w.get64(r, 0), got, w.at8(got, 8), w.at8(got, 16), wait) }
+        let packet = w.get64(got, 16)
+        if packet == 0 { return 0 }
+        let o = w.pointer8(packet)
+        let key = w.get64(got, 8)
+        if key == KEY_IO {
+            var error: u32 = 0
+            if good == 0 { unsafe { error = w.GetLastError() } }
+            w.put64(o, 72, w.get32(got, 0) as u64)
+            if good != 0 { w.put32(o, 52, OP_DONE as u32) }
+            else if error == 995 { w.put32(o, 52, OP_CANCELED as u32) }
+            else { w.put32(o, 52, OP_FAILED as u32) }
+        } else {
+            w.put64(o, 72, 0)
+            if key == KEY_DONE { w.put32(o, 52, OP_DONE as u32) }
+            else if key == KEY_CANCELED { w.put32(o, 52, OP_CANCELED as u32) }
+            else { w.put32(o, 52, OP_FAILED as u32) }
+        }
+        let timer = w.get64(o, 104)
+        if timer != 0 {
+            unsafe { let deleted = DeleteTimerQueueTimer(0, timer, INVALID) }
+            w.put64(o, 104, 0)
+        }
+        w.put32(o, 48, SLOT_COMPLETE as u32)
+        sub32(r, 12)
+        if w.get32(o, 60) == 0 { return id_of(r, o) }
+        free_slot(r, o)
+    }
+    return 0
+}
+
+// Pending until the completion has been dequeued by kon_reactor_next, even if the result is known.
+export func kon_reactor_status(handle: u64, id: u64): i32 {
+    let o = lookup(w.pointer8(handle), id)
+    if w.is_null8(o) { return -1 }
+    if w.get32(o, 48) as u64 == SLOT_COMPLETE { return w.get32(o, 52) as i32 }
+    return OP_PENDING
+}
+export func kon_reactor_user_a(handle: u64, id: u64): u64 {
+    let o = lookup(w.pointer8(handle), id)
+    if w.is_null8(o) { return 0 }
+    return w.get64(o, 80)
+}
+export func kon_reactor_user_b(handle: u64, id: u64): u64 {
+    let o = lookup(w.pointer8(handle), id)
+    if w.is_null8(o) { return 0 }
+    return w.get64(o, 88)
+}
+export func kon_reactor_bytes(handle: u64, id: u64): u64 {
+    let o = lookup(w.pointer8(handle), id)
+    if w.is_null8(o) || w.get32(o, 48) as u64 != SLOT_COMPLETE { return 0 }
+    return w.get64(o, 72)
+}
+// Copies the bytes of a completed receive to `out`, which has room for `room`. How many; 0 when they do not fit.
+export func kon_reactor_take(handle: u64, id: u64, out: *u8, room: u64): u64 {
+    let o = lookup(w.pointer8(handle), id)
+    if w.is_null8(o) || w.get32(o, 48) as u64 != SLOT_COMPLETE || w.get32(o, 44) as u64 != KIND_RECV { return 0 }
+    let count = w.get64(o, 72)
+    if count == 0 || count > room { return 0 }
+    w.copy(out, w.at8(o, 112), count)
+    return count
+}
+export func kon_reactor_release(handle: u64, id: u64): i32 {
+    let r = w.pointer8(handle)
+    let o = lookup(r, id)
+    if w.is_null8(o) || w.get32(o, 48) as u64 != SLOT_COMPLETE { return 0 }
+    free_slot(r, o)
+    return 1
+}
+
+// Executor-owned retirement for a dropped frame (ASYNC_MODEL.md): every operation registered under the ticket (a, b)
+// is canceled and freed when its completion arrives; completed ones are freed now. Returns how many it affected.
+export func kon_reactor_retire(handle: u64, a: u64, b: u64): u32 {
+    let r = w.pointer8(handle)
+    if w.is_null8(r) { return 0 }
+    var count: u32 = 0
+    for i in 0..capacity(r) {
+        let o = op_at(r, i)
+        if w.get32(o, 48) as u64 == SLOT_FREE || w.get32(o, 60) != 0 || w.get64(o, 80) != a || w.get64(o, 88) != b { continue }
+        count += 1
+        if w.get32(o, 48) as u64 == SLOT_COMPLETE {
+            free_slot(r, o)
+            continue
+        }
+        w.put32(o, 60, 1)
+        let canceled = kon_reactor_cancel(handle, id_of(r, o))
+    }
+    return count
+}
+export func kon_reactor_outstanding(handle: u64): u32 {
+    if handle == 0 { return 0 }
+    return w.get32(w.pointer8(handle), 12)
+}
+export func kon_reactor_held(handle: u64): u32 {
+    if handle == 0 { return 0 }
+    return w.get32(w.pointer8(handle), 16)
+}
+
+// Cancels and drains every operation, then frees the reactor. Returns the drained count.
+export func kon_reactor_close(handle: u64): u32 {
+    let r = w.pointer8(handle)
+    if w.is_null8(r) { return 0 }
+    for i in 0..capacity(r) {
+        let o = op_at(r, i)
+        if w.get32(o, 48) as u64 == SLOT_PENDING { let canceled = kon_reactor_cancel(handle, id_of(r, o)) }
+    }
+    var drained: u32 = 0
+    while w.get32(r, 12) > 0 {
+        if kon_reactor_next(handle, -1) != 0 { drained += 1 }
+    }
+    unsafe { let closed = w.CloseHandle(w.get64(r, 0)) }
+    w.unheap(w.pointer8(w.get64(r, 24)))
+    w.unheap(w.pointer8(w.get64(r, 32)))
+    w.unheap(r)
+    return drained
+}
+
+// ---------- loopback sockets: SOCKET values, 0 for failure ----------
+// sockaddr_in for 127.0.0.1 and `port` (network order), into `at` (16 bytes).
+func loopback(at: *u8, port: u64) {
+    w.fill(at, 16, 0)
+    w.put8(at, 0, 2)
+    w.put8(at, 2, ((port >> 8) & 255) as u8)
+    w.put8(at, 3, (port & 255) as u8)
+    w.put8(at, 4, 127)
+    w.put8(at, 7, 1)
+}
+func new_socket(): u64 {
+    var s: u64 = 0
+    unsafe { s = WSASocketW(2, 1, 6, w.null8(), 0, 1) }
+    return s
+}
+export func kon_reactor_listen(backlog: u32): u64 {
+    let s = new_socket()
+    if s == INVALID { return 0 }
+    let at = zeroed(16)
+    loopback(at, 0)
+    var bound: i32 = 0
+    var listening: i32 = 0
+    unsafe {
+        bound = bind(s, at, 16)
+        if bound == 0 { listening = listen(s, backlog as i32) }
+    }
+    w.unheap(at)
+    if bound != 0 || listening != 0 {
+        unsafe { let closed = closesocket(s) }
+        return 0
+    }
+    return s
+}
+export func kon_reactor_port_of(socket: u64): u32 {
+    let at = zeroed(24)
+    w.put32(at, 16, 16)
+    var got: i32 = 0
+    unsafe { got = getsockname(socket, at, w.at8(at, 16)) }
+    let port = (w.get8(at, 2) as u32) << 8 | (w.get8(at, 3) as u32)
+    w.unheap(at)
+    if got != 0 { return 0 }
+    return port
+}
+func attach(r: *u8, s: u64): u64 {
+    if s == INVALID || s == 0 { return 0 }
+    let on = zeroed(8)
+    w.put32(on, 0, 1)
+    unsafe { let set = setsockopt(s, 6, 1, on, 4) }
+    w.unheap(on)
+    var port: u64 = 0
+    if !w.is_null8(r) {
+        unsafe { port = CreateIoCompletionPort(s, w.get64(r, 0), KEY_IO, 0) }
+    }
+    if port == 0 {
+        unsafe { let closed = closesocket(s) }
+        return 0
+    }
+    return s
+}
+export func kon_reactor_connect(handle: u64, port: u32): u64 {
+    let s = new_socket()
+    if s == INVALID { return 0 }
+    let at = zeroed(16)
+    loopback(at, port as u64)
+    var joined: i32 = 0
+    unsafe { joined = connect(s, at, 16) }
+    w.unheap(at)
+    if joined != 0 {
+        unsafe { let closed = closesocket(s) }
+        return 0
+    }
+    return attach(w.pointer8(handle), s)
+}
+export func kon_reactor_accept(handle: u64, listener: u64): u64 {
+    var s: u64 = 0
+    unsafe { s = accept(listener, w.null8(), w.null8()) }
+    return attach(w.pointer8(handle), s)
+}
+// Takes over a connected socket from std/net (kon_net_detach).
+export func kon_reactor_adopt(handle: u64, raw: u64): u64 {
+    if raw == 0 { return 0 }
+    return attach(w.pointer8(handle), raw)
+}
+export func kon_reactor_close_socket(socket: u64): i32 {
+    if socket == 0 { return 0 }
+    var closed: i32 = 1
+    unsafe { closed = closesocket(socket) }
+    if closed == 0 { return 1 }
+    return 0
+}
+
+// Benchmark support: a monotonic clock in microseconds and the process's peak working set.
+export func kon_reactor_now_us(): u64 {
+    let clock = zeroed(16)
+    unsafe {
+        let a = w.QueryPerformanceFrequency(w.as_u64(clock))
+        let b = w.QueryPerformanceCounter(w.as_u64(w.at8(clock, 8)))
+    }
+    let frequency = w.get64(clock, 0)
+    let now = w.get64(clock, 8)
+    w.unheap(clock)
+    if frequency == 0 { return 0 }
+    return now / frequency * 1000000 + now % frequency * 1000000 / frequency
+}
+export func kon_reactor_peak_bytes(): u64 {
+    // PROCESS_MEMORY_COUNTERS: cb 0, page faults 4, peak working set 8 (72 bytes).
+    let counters = zeroed(72)
+    var got: i32 = 0
+    unsafe { got = K32GetProcessMemoryInfo(GetCurrentProcess(), counters, 72) }
+    let peak = w.get64(counters, 8)
+    w.unheap(counters)
+    if got == 0 { return 0 }
+    return peak
+}
+
+// identity.c: a delayed ticket must not match a slot in a different queue.
+export func kon_async_queue_identity(): u64 {
+    let last = w.address8(state()) + 8
+    while true {
+        let found = w.get64(state(), 8)
+        if found == INVALID { return 0 }
+        var was: u64 = 0
+        unsafe { was = w.kon_atomic_cas64(last, found, found + 1) }
+        if was == found { return found + 1 }
+    }
+    return 0
+}

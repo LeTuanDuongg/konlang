@@ -1,0 +1,828 @@
+// AI edits gated by proof (queued spec 21 phase 4, docs/guide/AI_NATIVE_STUDIO.md "The edit gate").
+//
+// A tool of `kon mcp` that writes source (kon_patch_fn, kon_write_source, kon_game_reload with a source) writes it
+// only when the edited program, before it is written, still:
+//  1. passes `kon check` with --strict-taint (taint, the @noalloc/@pure/@deterministic effects, ownership, regions),
+//     and --safe-only when the project's kon.ai.json sets safeOnly, which also refuses an edit that adds `unsafe`;
+//  2. proves every contract that proved before: a function with a sidecar in .kon/proofs is `current` when nothing
+//     it is bound to changed, else proved again with its spec; a contract of a function the edit touched is proved
+//     after the edit, and when that fails, before it, so only a proof the edit broke refuses it;
+//  3. replays every test replay of a kon play project (replays/*.kin) with the same checks, except where the agent
+//     declared up front, in the tool call, which replays (from which tick) it means to change.
+// The in-process check of types, ownership and regions (kon_check_overlay) runs before this, in mcp_v2.kon.
+//
+// The edited text goes to a file in TEMP; KON_SOURCE_OVERLAY makes every compiler the gate starts read it in place
+// of the file (cli_host_v2.overlay_of), so the file and a running game stay untouched until all of it passes.
+import "overflow_words_v2.kon" as overflow_words
+import "cli_host_v2.kon" as host
+import "lexer.kon" as lexer
+import "tokens.kon" as tok
+import "patch_fn_v2.kon" as patcher
+import "play_v2.kon" as gameplay
+import "../lib/json.kon" as json
+import "../lib/sys.kon" as sys
+
+/// A replay the agent means to change: its file name (or path), and the first tick where it may differ (0: any).
+pub struct Expected {
+    pub replay: List<u8>
+    pub fromTick: u64
+}
+
+pub struct Request {
+    /// The file to write, as the tool was given it.
+    pub path: List<u8>
+    pub before: List<u8>
+    pub after: List<u8>
+    /// The functions the edit replaced (a method by its own name); empty: found by comparing before and after.
+    pub touched: List<List<u8>>
+    pub expected: List<Expected>
+    /// The project folder, or empty: the folder above the file that holds kon.ai.json, else the file's folder (its
+    /// parent when that is src).
+    pub project: List<u8>
+}
+
+pub struct Verdict {
+    pub ok: bool
+    pub written: bool
+    /// The gate's JSON: {stages, refused, updated, ms}, without braces around it.
+    pub body: List<u8>
+}
+
+func add(out: edit List<u8>, text: view str) { gameplay.add(edit out, text) }
+func addBytes(out: edit List<u8>, more: view List<u8>) { gameplay.addBytes(edit out, more) }
+func quoted(out: edit List<u8>, text: view List<u8>) { gameplay.addQuoted(edit out, text) }
+func number(out: edit List<u8>, value: u64) { gameplay.addUint(edit out, value) }
+func bytes(text: view str): List<u8> { return gameplay.bytes(text) }
+func copy(data: view List<u8>): List<u8> {
+    var out: List<u8> = list[]
+    out.addAll(data.slice(0, data.length))
+    return out
+}
+func stringOf(data: view List<u8>): String { return gameplay.text(data) }
+func now(): i64 { return sys.monotonicMillis() }
+func since(start: i64): u64 {
+    let gone = now() - start
+    if gone < 0 { return 0 }
+    return gone as u64
+}
+
+func setEnv(key: str, value: view List<u8>) {
+    let text = stringOf(value)
+    let set = host.set_env(key, text.sliceBytes(0, text.byteLength))
+}
+/// Compilers started from now on read `overlay` ("FILE|TEXT_FILE") in place of a file; empty: no longer.
+pub func overlaid(overlay: view List<u8>) {
+    if overlay.length == 0 { clearEnv("KON_SOURCE_OVERLAY") } else { setEnv("KON_SOURCE_OVERLAY", overlay) }
+}
+func clearEnv(key: str) { let set = host.set_env(key, "") }
+
+func lastSeparator(path: view List<u8>): u64 {
+    var at = path.length
+    while at > 0 && path[at - 1] != 47 && path[at - 1] != 92 { at -= 1 }
+    return at
+}
+func folderOf(path: view List<u8>): List<u8> {
+    let cut = lastSeparator(path)
+    if cut == 0 { return bytes(".") }
+    var out: List<u8> = list[]
+    for i in 0..cut - 1 { out.add(path[i]) }
+    if out.length == 0 { out.add(path[0]) }
+    return out
+}
+func nameOf(path: view List<u8>): List<u8> {
+    let cut = lastSeparator(path)
+    var out: List<u8> = list[]
+    for i in cut..path.length { out.add(path[i]) }
+    return out
+}
+func endsWith(data: view List<u8>, tail: view List<u8>): bool {
+    if tail.length > data.length { return false }
+    let start = data.length - tail.length
+    for i in 0..tail.length {
+        var a = data[start + i]
+        var b = tail[i]
+        if a == 92 { a = 47 }
+        if b == 92 { b = 47 }
+        if a != b { return false }
+    }
+    if tail.length == data.length { return true }
+    let before = data[start - 1]
+    return before == 47 || before == 92
+}
+
+/// The project of a file: the nearest folder above it with kon.ai.json, else its folder (or that folder's parent when
+/// the folder is src).
+func projectOf(path: view List<u8>): List<u8> {
+    var folder = folderOf(path)
+    var tries: u64 = 0
+    while tries < 8 {
+        let manifest = gameplay.joined(view folder, "kon.ai.json")
+        if sys.existsAt(view manifest) { return folder }
+        let up = lastSeparator(view folder)
+        if up == 0 { break }
+        var parent: List<u8> = list[]
+        for i in 0..up - 1 { parent.add(folder[i]) }
+        if parent.length == 0 { break }
+        folder = take parent
+        tries += 1
+    }
+    let own = folderOf(path)
+    let name = nameOf(view own)
+    if gameplay.same(view name, "src") { return folderOf(view own) }
+    return own
+}
+
+struct Settings {
+    safeOnly: bool
+    strictTaint: bool
+    replays: List<u8>
+    overflow: List<List<u8>>
+}
+/// Whether the file at `path` is read as a program that stops where a number does not fit: as this command was told, else as the
+/// game of its project was built last, else as every build.
+pub func stops(path: view List<u8>): bool {
+    let words = gameplay.overflowWords(projectOf(path))
+    var out = overflow_words.usual()
+    for i in 0..words.length {
+        let one = stringOf(view words[i])
+        out = overflow_words.checks(overflow_words.word(one.sliceBytes(0, one.byteLength)))
+    }
+    return out
+}
+func settingsOf(project: view List<u8>): Settings {
+    var s = Settings { safeOnly: false, strictTaint: true, replays: gameplay.joined(project, "replays"), overflow: gameplay.overflowWords(project) }
+    let manifest = gameplay.joined(project, "kon.ai.json")
+    var raw: List<u8> = list[]
+    if !sys.readFileAt(view manifest, edit raw) { return take s }
+    let body = stringOf(view raw)
+    let doc = json.parse(view body)
+    if !doc.isValid() { return take s }
+    s.safeOnly = doc.boolOr(doc.get(doc.root(), "safeOnly"), false)
+    s.strictTaint = doc.boolOr(doc.get(doc.root(), "strictTaint"), true)
+    let folder = doc.textOr(doc.get(doc.root(), "replays"), "")
+    if folder.byteLength > 0 {
+        let given = bytes(folder.sliceBytes(0, folder.byteLength))
+        s.replays = gameplay.joined(project, "")
+        addBytes(edit s.replays, view given)
+    }
+    return take s
+}
+
+func tempFile(tag: str, name: view List<u8>): List<u8> {
+    var folder = String("")
+    let found = host.env_var("TEMP")
+    if found.isOk() {
+        let option = (take found).unwrap()
+        if option.isSome() { folder = (take option).unwrap() }
+    }
+    if folder.byteLength == 0 { folder = String(".") }
+    var out = bytes(folder.sliceBytes(0, folder.byteLength))
+    add(edit out, "/kon-gate-")
+    number(edit out, host.process_id())
+    add(edit out, "-")
+    add(edit out, tag)
+    add(edit out, "-")
+    addBytes(edit out, name)
+    return out
+}
+
+// ---------- which functions the edit touched ----------
+
+func sameRange(a: view List<u8>, aStart: u64, aEnd: u64, b: view List<u8>, bStart: u64, bEnd: u64): bool {
+    if aEnd - aStart != bEnd - bStart { return false }
+    for i in 0..aEnd - aStart { if a[aStart + i] != b[bStart + i] { return false } }
+    return true
+}
+func hasName(names: view List<List<u8>>, name: view List<u8>): bool {
+    for i in 0..names.length { if gameplay.equalBytes(view names[i], name) { return true } }
+    return false
+}
+/// The functions whose text differs, or that are new. When text outside every function changed too (a struct, its
+/// @invariant, an attribute), every function of the file counts as touched.
+func touchedOf(before: view List<u8>, after: view List<u8>): List<List<u8>> {
+    let old = patcher.functions(before)
+    let new_ = patcher.functions(after)
+    var out: List<List<u8>> = list[]
+    // The bytes outside functions, compared as one text.
+    var outsideOld: List<u8> = list[]
+    var at: u64 = 0
+    for i in 0..old.length {
+        for k in at..old[i].start { outsideOld.add(before[k]) }
+        at = old[i].end
+    }
+    for k in at..before.length { outsideOld.add(before[k]) }
+    var outsideNew: List<u8> = list[]
+    at = 0
+    for i in 0..new_.length {
+        for k in at..new_[i].start { outsideNew.add(after[k]) }
+        at = new_[i].end
+    }
+    for k in at..after.length { outsideNew.add(after[k]) }
+    let all = !gameplay.equalBytes(view outsideOld, view outsideNew)
+    for i in 0..new_.length {
+        var changed = true
+        if !all {
+            for k in 0..old.length {
+                if gameplay.equalBytes(view old[k].name, view new_[i].name) && sameRange(before, old[k].start, old[k].end, after, new_[i].start, new_[i].end) {
+                    changed = false
+                }
+            }
+        }
+        if changed && !hasName(view out, view new_[i].name) { out.add(copy(view new_[i].name)) }
+    }
+    return out
+}
+
+// ---------- unsafe under safeOnly ----------
+
+/// Where the edit adds an `unsafe` the file did not have (1-based line and column), or 0, 0.
+func addedUnsafe(before: view List<u8>, after: view List<u8>): List<u64> {
+    let a = lexer.lex(before)
+    let b = lexer.lex(after)
+    var old: u64 = 0
+    for i in 0..a.tokens.length { if a.tokens[i].kind == tok.Kind.Unsafe { old += 1 } }
+    var new_: u64 = 0
+    for i in 0..b.tokens.length { if b.tokens[i].kind == tok.Kind.Unsafe { new_ += 1 } }
+    var out: List<u64> = list[0, 0]
+    if new_ <= old { return out }
+    // The bytes both share from the start: the added `unsafe` is at or after them.
+    var common: u64 = 0
+    while common < before.length && common < after.length && before[common] == after[common] { common += 1 }
+    var place: u64 = after.length
+    for i in 0..b.tokens.length {
+        if b.tokens[i].kind == tok.Kind.Unsafe && place == after.length && b.tokens[i].start + 6 >= common { place = b.tokens[i].start }
+    }
+    if place == after.length {
+        for i in 0..b.tokens.length { if b.tokens[i].kind == tok.Kind.Unsafe && place == after.length { place = b.tokens[i].start } }
+    }
+    var line: u64 = 1
+    var column: u64 = 1
+    for i in 0..place {
+        if after[i] == 10 {
+            line += 1
+            column = 1
+        } else { column += 1 }
+    }
+    out[0] = line
+    out[1] = column
+    return out
+}
+
+// ---------- kon check ----------
+
+// The diagnostics of a check's output without where they are: each `K2-` line up to its last " at ".
+func diagnostics(output: view List<u8>): List<List<u8>> {
+    var out: List<List<u8>> = list[]
+    var at: u64 = 0
+    while at < output.length {
+        var end = at
+        while end < output.length && output[end] != 10 && output[end] != 13 { end += 1 }
+        if end - at > 3 && output[at] == 75 && output[at + 1] == 50 && output[at + 2] == 45 {
+            var cut = end
+            var k = at
+            while k + 4 <= end {
+                if output[k] == 32 && output[k + 1] == 97 && output[k + 2] == 116 && output[k + 3] == 32 { cut = k }
+                k += 1
+            }
+            var line: List<u8> = list[]
+            for i in at..cut { line.add(output[i]) }
+            out.add(take line)
+        }
+        at = end + 1
+    }
+    return out
+}
+/// How many diagnostics `after` has that `before` does not (as a multiset, positions left out).
+func added(after: view List<u8>, before: view List<u8>): u64 {
+    let now_ = diagnostics(after)
+    let then = diagnostics(before)
+    var used: List<bool> = list[]
+    for i in 0..then.length { used.add(false) }
+    var count: u64 = 0
+    for i in 0..now_.length {
+        var found = false
+        for k in 0..then.length {
+            if !found && !used[k] && gameplay.equalBytes(view now_[i], view then[k]) {
+                used[k] = true
+                found = true
+            }
+        }
+        if !found { count += 1 }
+    }
+    return count
+}
+func checkCommand(kon: view List<u8>, root: view List<u8>, s: view Settings): List<List<u8>> {
+    var args: List<List<u8>> = list[]
+    args.add(copy(kon))
+    args.add(bytes("check"))
+    args.add(copy(root))
+    if s.strictTaint { args.add(bytes("--strict-taint")) }
+    if s.safeOnly { args.add(bytes("--safe-only")) }
+    for i in 0..s.overflow.length { args.add(copy(view s.overflow[i])) }
+    return args
+}
+
+// ---------- the gate ----------
+
+/// Checks, proves and replays the edit; writes the file (and the sidecars and replays it renews) only when all of it
+/// passes and `write` is set.
+pub func run(req: view Request, write: bool): Verdict {
+    let began = now()
+    var body: List<u8> = list[]
+    var refused: List<u8> = list[]
+    var me = bytes("")
+    let exe = host.executable()
+    if exe.isOk() {
+        let found = (take exe).unwrap()
+        me = bytes(found.sliceBytes(0, found.byteLength))
+    }
+    var project = copy(view req.project)
+    if project.length == 0 { project = projectOf(view req.path) }
+    let settings = settingsOf(view project)
+    var p = gameplay.project(view project)
+    var entry = copy(view p.source)
+    if !sys.existsAt(view entry) || endsWith(view entry, view req.path) || endsWith(view req.path, view entry) { entry = list[] }
+    var touched: List<List<u8>> = list[]
+    for i in 0..req.touched.length { touched.add(copy(view req.touched[i])) }
+    if touched.length == 0 { touched = touchedOf(view req.before, view req.after) }
+
+    // The edited text, read in place of the file by every compiler started below.
+    let fileName = nameOf(view req.path)
+    let staged = tempFile("edit", view fileName)
+    if !sys.writeFileAt(view staged, view req.after) {
+        add(edit refused, "{{\"stage\":\"gate\",\"error\":\"cannot write the edited text to TEMP\"}}")
+        return finish(false, false, take body, take refused, began)
+    }
+    var overlay = copy(view req.path)
+    overlay.add(124)
+    addBytes(edit overlay, view staged)
+
+    add(edit body, "\"project\":")
+    quoted(edit body, view project)
+    add(edit body, ",\"touched\":[")
+    for i in 0..touched.length {
+        if i > 0 { add(edit body, ",") }
+        quoted(edit body, view touched[i])
+    }
+    add(edit body, "],\"stages\":{{")
+
+    // 1. kon check: taint, effects, ownership, regions; unsafe under safeOnly.
+    let checkStart = now()
+    var passed = true
+    if settings.safeOnly {
+        let spot = addedUnsafe(view req.before, view req.after)
+        if spot[0] != 0 {
+            passed = false
+            add(edit refused, "{{\"stage\":\"check\",\"check\":\"safe-only\",\"code\":\"K2-CAP-002\",\"message\":\"the project sets safeOnly: an edit may not add unsafe\",\"path\":")
+            quoted(edit refused, view req.path)
+            add(edit refused, ",\"line\":")
+            number(edit refused, spot[0])
+            add(edit refused, ",\"column\":")
+            number(edit refused, spot[1])
+            add(edit refused, "}}")
+        }
+    }
+    var roots: List<List<u8>> = list[]
+    roots.add(copy(view req.path))
+    if entry.length > 0 { roots.add(copy(view entry)) }
+    var r: u64 = 0
+    var checkedRoots: List<u8> = list[]
+    while passed && r < roots.length {
+        let command = checkCommand(view me, view roots[r], view settings)
+        setEnv("KON_SOURCE_OVERLAY", view overlay)
+        let after = gameplay.run(view command, true)
+        clearEnv("KON_SOURCE_OVERLAY")
+        if checkedRoots.length > 0 { add(edit checkedRoots, ",") }
+        add(edit checkedRoots, "{{\"root\":")
+        quoted(edit checkedRoots, view roots[r])
+        add(edit checkedRoots, ",\"ok\":")
+        if after.ok { add(edit checkedRoots, "true") } else { add(edit checkedRoots, "false") }
+        add(edit checkedRoots, ",\"ms\":")
+        number(edit checkedRoots, after.millis as u64)
+        add(edit checkedRoots, "}}")
+        if !after.ok && (me.length == 0 || gameplay.contains(view after.output, "the command could not be started")) {
+            passed = false
+            add(edit refused, "{{\"stage\":\"check\",\"error\":\"the gate could not run kon check\",\"output\":")
+            quoted(edit refused, view after.output)
+            add(edit refused, "}}")
+        } else if !after.ok {
+            // A check the file failed before the edit too refuses only what the edit added.
+            let before = gameplay.run(view command, true)
+            let more = added(view after.output, view before.output)
+            if before.ok || more > 0 {
+                passed = false
+                add(edit refused, "{{\"stage\":\"check\",\"check\":")
+                if settings.strictTaint { add(edit refused, "\"kon check --strict-taint") } else { add(edit refused, "\"kon check") }
+                if settings.safeOnly { add(edit refused, " --safe-only") }
+                add(edit refused, "\",\"root\":")
+                quoted(edit refused, view roots[r])
+                add(edit refused, ",\"failedBefore\":")
+                if before.ok { add(edit refused, "false") } else { add(edit refused, "true") }
+                add(edit refused, ",\"newDiagnostics\":")
+                number(edit refused, more)
+                add(edit refused, ",\"output\":")
+                quoted(edit refused, view after.output)
+                add(edit refused, "}}")
+            }
+        }
+        r += 1
+    }
+    add(edit body, "\"check\":{{\"ok\":")
+    if passed { add(edit body, "true") } else { add(edit body, "false") }
+    add(edit body, ",\"strictTaint\":")
+    if settings.strictTaint { add(edit body, "true") } else { add(edit body, "false") }
+    add(edit body, ",\"safeOnly\":")
+    if settings.safeOnly { add(edit body, "true") } else { add(edit body, "false") }
+    add(edit body, ",\"roots\":[")
+    addBytes(edit body, view checkedRoots)
+    add(edit body, "],\"ms\":")
+    number(edit body, since(checkStart))
+    add(edit body, "}}")
+
+    // 2. Contracts.
+    var sidecars: List<List<u8>> = list[]
+    var sidecarBodies: List<List<u8>> = list[]
+    if passed {
+        let proofStart = now()
+        add(edit body, ",\"proofs\":")
+        let mark = body.length
+        passed = prove(req, view settings, view entry, view me, view overlay, view touched, edit body, edit refused, edit sidecars, edit sidecarBodies)
+        if body.length == mark { add(edit body, "null") }
+        add(edit body, ",\"proofsMs\":")
+        number(edit body, since(proofStart))
+    }
+
+    // 3. Replays.
+    var replayFiles: List<List<u8>> = list[]
+    var rebased: List<List<u8>> = list[]
+    if passed {
+        let replayStart = now()
+        add(edit body, ",\"replays\":")
+        let mark = body.length
+        passed = replays(req, view p, view settings, view overlay, edit body, edit refused, edit replayFiles, edit rebased)
+        if body.length == mark { add(edit body, "null") }
+        add(edit body, ",\"replaysMs\":")
+        number(edit body, since(replayStart))
+    }
+    add(edit body, "}}")
+    let gone = sys.removeFileAt(view staged)
+
+    // All passed: the file, then what the edit renewed.
+    var written = false
+    if passed && write {
+        let target = stringOf(view req.path)
+        if host.write_bytes_view(target.sliceBytes(0, target.byteLength), view req.after).isErr() {
+            add(edit refused, "{{\"stage\":\"write\",\"error\":\"cannot write the file\"}}")
+            return finish(false, false, take body, take refused, began)
+        }
+        written = true
+        add(edit body, ",\"updated\":{{\"sidecars\":[")
+        for i in 0..sidecars.length {
+            if i > 0 { add(edit body, ",") }
+            quoted(edit body, view sidecars[i])
+            let wrote = sys.writeFileAt(view sidecars[i], view sidecarBodies[i])
+        }
+        add(edit body, "],\"replays\":[")
+        for i in 0..replayFiles.length {
+            if i > 0 { add(edit body, ",") }
+            quoted(edit body, view replayFiles[i])
+            var data: List<u8> = list[]
+            if sys.readFileAt(view rebased[i], edit data) { let wrote = sys.writeFileAt(view replayFiles[i], view data) }
+            let removed = sys.removeFileAt(view rebased[i])
+        }
+        add(edit body, "]}}")
+    } else {
+        for i in 0..rebased.length { let removed = sys.removeFileAt(view rebased[i]) }
+    }
+    return finish(passed, written, take body, take refused, began)
+}
+
+func finish(passed: bool, written: bool, body: List<u8>, refused: List<u8>, began: i64): Verdict {
+    var out: List<u8> = list[]
+    addBytes(edit out, view body)
+    if out.length > 0 { add(edit out, ",") }
+    add(edit out, "\"refused\":")
+    if refused.length == 0 { add(edit out, "null") } else { addBytes(edit out, view refused) }
+    add(edit out, ",\"ms\":")
+    number(edit out, since(began))
+    return Verdict { ok: passed, written: written, body: take out }
+}
+
+// ---------- 2. contracts ----------
+
+func hasContracts(text: view List<u8>): bool {
+    return gameplay.contains(text, "@requires") || gameplay.contains(text, "@ensures") || gameplay.contains(text, "@invariant")
+}
+/// Whether a .kon/proofs folder with a file in it is beside `file`.
+func hasSidecars(file: view List<u8>): bool {
+    var folder = folderOf(file)
+    add(edit folder, "/.kon/proofs")
+    return sys.listDirectoryAt(view folder) > 0
+}
+
+/// One `kon build --kon-opt` that answers for the gate (prove_v2.kon's KON_AI_PROVE_GATE): one JSON line per function.
+func proveRun(req: view Request, s: view Settings, root: view List<u8>, me: view List<u8>, overlay: view List<u8>, names: view List<List<u8>>): List<u8> {
+    let answer = tempFile("prove", bytes("answer.json"))
+    // A file with no main (a game library) is built as a library object, as kon ai-prove builds it.
+    var program = tempFile("prove", bytes("program.exe"))
+    var library = !gameplay.contains(view req.after, "func main(")
+    if !gameplay.equalBytes(root, view req.path) {
+        var text: List<u8> = list[]
+        let read = sys.readFileAt(root, edit text)
+        library = !gameplay.contains(view text, "func main(")
+    }
+    if library { program = tempFile("prove", bytes("program.o")) }
+    var list_: List<u8> = list[]
+    for i in 0..names.length {
+        if i > 0 { list_.add(44) }
+        addBytes(edit list_, view names[i])
+    }
+    let removed = sys.removeFileAt(view answer)
+    setEnv("KON_AI_PROVE_OUT", view answer)
+    setEnv("KON_AI_PROVE_SOURCE", view req.path)
+    setEnv("KON_AI_PROVE_FUNCTION", view list_)
+    setEnv("KON_AI_PROVE_GATE", bytes("1"))
+    if overlay.length > 0 { setEnv("KON_SOURCE_OVERLAY", overlay) }
+    var args: List<List<u8>> = list[]
+    args.add(copy(me))
+    args.add(bytes("build"))
+    args.add(copy(root))
+    args.add(bytes("-o"))
+    args.add(copy(view program))
+    args.add(bytes("--kon-opt"))
+    if library { args.add(bytes("--shared")) }
+    for i in 0..s.overflow.length { args.add(copy(view s.overflow[i])) }
+    let built = gameplay.run(view args, true)
+    clearEnv("KON_SOURCE_OVERLAY")
+    clearEnv("KON_AI_PROVE_OUT")
+    clearEnv("KON_AI_PROVE_SOURCE")
+    clearEnv("KON_AI_PROVE_FUNCTION")
+    clearEnv("KON_AI_PROVE_GATE")
+    let gone = sys.removeFileAt(view program)
+    var data: List<u8> = list[]
+    if !sys.readFileAt(view answer, edit data) {
+        var out = bytes("!")
+        addBytes(edit out, view built.output)
+        return out
+    }
+    let cleared = sys.removeFileAt(view answer)
+    return data
+}
+
+/// The lines of the answer that are results: each a JSON object, without the comma that joins them.
+func resultLines(answer: view List<u8>): List<List<u8>> {
+    var out: List<List<u8>> = list[]
+    var at: u64 = 0
+    while at < answer.length {
+        var end = at
+        while end < answer.length && answer[end] != 10 { end += 1 }
+        var last = end
+        while last > at && (answer[last - 1] == 44 || answer[last - 1] == 13 || answer[last - 1] == 32) { last -= 1 }
+        if last > at + 12 && answer[at] == 123 && answer[at + 1] == 34 && answer[at + 2] == 102 {
+            var line: List<u8> = list[]
+            for i in at..last { line.add(answer[i]) }
+            out.add(take line)
+        }
+        at = end + 1
+    }
+    return out
+}
+
+func prove(req: view Request, s: view Settings, entry: view List<u8>, me: view List<u8>, overlay: view List<u8>, touched: view List<List<u8>>, body: edit List<u8>,
+    refused: edit List<u8>, sidecars: edit List<List<u8>>, sidecarBodies: edit List<List<u8>>): bool {
+    // The project's entry is built too when proofs are kept beside it: what imports the edited file may call it.
+    let viaEntry = entry.length > 0 && hasSidecars(entry)
+    // Nothing to prove: no sidecar beside the file or the entry, and no contract in the edited text.
+    if !hasSidecars(view req.path) && !viaEntry && !hasContracts(view req.after) {
+        add(edit body, "{{\"skipped\":\"no sidecar and no contract\"}}")
+        return true
+    }
+    var answer = proveRun(req, s, view req.path, me, overlay, touched)
+    let firstFailed = answer.length > 0 && answer[0] == 33
+    if viaEntry && !firstFailed {
+        let more = proveRun(req, s, entry, me, overlay, touched)
+        if more.length > 0 && more[0] == 33 { answer = take more } else { addBytes(edit answer, view more) }
+    }
+    if answer.length > 0 && answer[0] == 33 {
+        var said: List<u8> = list[]
+        for i in 1..answer.length { said.add(answer[i]) }
+        add(edit body, "{{\"error\":\"the build did not reach the optimizer\"}}")
+        add(edit refused, "{{\"stage\":\"contract\",\"error\":\"the edited program did not build for kon ai-prove\",\"output\":")
+        quoted(edit refused, view said)
+        add(edit refused, "}}")
+        return false
+    }
+    let lines = resultLines(view answer)
+    var current: List<List<u8>> = list[]
+    var reproved: List<List<u8>> = list[]
+    var proved: List<List<u8>> = list[]
+    var unproved: List<u64> = list[]
+    var failing: u64 = lines.length
+    for i in 0..lines.length {
+        let text = stringOf(view lines[i])
+        let doc = json.parse(view text)
+        if !doc.isValid() { continue }
+        let row = doc.root()
+        let name = doc.textOr(doc.get(row, "function"), "")
+        let nameBytes = bytes(name.sliceBytes(0, name.byteLength))
+        let status = doc.textOr(doc.get(row, "status"), "")
+        let state = doc.intOr(doc.get(row, "sidecar_state"), 0)
+        let good = status == String("proved")
+        if status == String("current") {
+            current.add(take nameBytes)
+        } else if state == 1 {
+            // A proof kept in a sidecar must hold again.
+            if good {
+                let refresh = doc.textOr(doc.get(row, "refresh"), "")
+                let where_ = doc.textOr(doc.get(row, "sidecar"), "")
+                let changed = doc.boolOr(doc.get(row, "ast_changed"), false)
+                if changed && refresh.byteLength > 0 && where_.byteLength > 0 {
+                    sidecars.add(bytes(where_.sliceBytes(0, where_.byteLength)))
+                    sidecarBodies.add(bytes(refresh.sliceBytes(0, refresh.byteLength)))
+                }
+                reproved.add(take nameBytes)
+            } else if failing == lines.length { failing = i }
+        } else if state == 0 {
+            if good { proved.add(take nameBytes) } else { unproved.add(i) }
+        }
+    }
+    // A touched contract that does not prove now refuses the edit only when it proved before it.
+    var brokenAt: u64 = lines.length
+    var notBefore: List<List<u8>> = list[]
+    if failing == lines.length && unproved.length > 0 {
+        var names: List<List<u8>> = list[]
+        for k in 0..unproved.length {
+            let text = stringOf(view lines[unproved[k]])
+            let doc = json.parse(view text)
+            let name = doc.textOr(doc.get(doc.root(), "function"), "")
+            names.add(bytes(name.sliceBytes(0, name.byteLength)))
+        }
+        let none_: List<u8> = list[]
+        let earlier = proveRun(req, s, view req.path, me, view none_, view names)
+        let old = resultLines(view earlier)
+        for k in 0..unproved.length {
+            var held = false
+            for q in 0..old.length {
+                let text = stringOf(view old[q])
+                let doc = json.parse(view text)
+                let name = doc.textOr(doc.get(doc.root(), "function"), "")
+                let status = doc.textOr(doc.get(doc.root(), "status"), "")
+                let nameBytes = bytes(name.sliceBytes(0, name.byteLength))
+                if gameplay.equalBytes(view nameBytes, view names[k]) && status == String("proved") { held = true }
+            }
+            if held && brokenAt == lines.length { brokenAt = unproved[k] }
+            if !held { notBefore.add(copy(view names[k])) }
+        }
+    }
+    add(edit body, "{{\"current\":")
+    nameList(edit body, view current)
+    add(edit body, ",\"reproved\":")
+    nameList(edit body, view reproved)
+    add(edit body, ",\"proved\":")
+    nameList(edit body, view proved)
+    add(edit body, ",\"notProvedBefore\":")
+    nameList(edit body, view notBefore)
+    add(edit body, "}}")
+    var bad = failing
+    if bad == lines.length { bad = brokenAt }
+    if bad == lines.length { return true }
+    add(edit refused, "{{\"stage\":\"contract\",\"provedBefore\":true,\"result\":")
+    addBytes(edit refused, view lines[bad])
+    add(edit refused, "}}")
+    return false
+}
+
+func nameList(out: edit List<u8>, list_: view List<List<u8>>) {
+    add(edit out, "[")
+    for i in 0..list_.length {
+        if i > 0 { add(edit out, ",") }
+        quoted(edit out, view list_[i])
+    }
+    add(edit out, "]")
+}
+
+// ---------- 3. replays ----------
+
+func expectedFor(req: view Request, file: view List<u8>): Option<u64> {
+    for i in 0..req.expected.length {
+        if endsWith(file, view req.expected[i].replay) { return some(req.expected[i].fromTick) }
+    }
+    return none
+}
+
+func replays(req: view Request, p: view gameplay.Project, s: view Settings, overlay: view List<u8>, body: edit List<u8>,
+    refused: edit List<u8>, files: edit List<List<u8>>, rebased: edit List<List<u8>>): bool {
+    var found: List<List<u8>> = list[]
+    let count = sys.listDirectoryAt(view s.replays)
+    var name: List<u8> = list[]
+    var e: i32 = 0
+    while e < count {
+        if sys.entryName(e, edit name) && name.length > 4 && name[name.length - 4] == 46 && name[name.length - 3] == 107 && name[name.length - 2] == 105 && name[name.length - 1] == 110 {
+            var full = gameplay.joined(view s.replays, "")
+            addBytes(edit full, view name)
+            found.add(take full)
+        }
+        e += 1
+    }
+    if found.length == 0 || p.engine || !sys.existsAt(view p.source) {
+        add(edit body, "{{\"skipped\":\"no replays/*.kin in a kon play project\"}}")
+        return true
+    }
+    let tcFound = gameplay.toolchain()
+    if tcFound.isNone() {
+        add(edit refused, "{{\"stage\":\"replay\",\"error\":\"the toolchain's std folder was not found\"}}")
+        return false
+    }
+    let tc = (take tcFound).unwrap()
+    // The edited game, built beside the project's own build so a running game never loads it.
+    var gp = gameplay.Project { folder: copy(view p.folder), source: copy(view p.source), large: p.large, engine: false, play: gameplay.joined(view p.folder, "build/gate") }
+    let hostBuilt = gameplay.buildHost(view tc, view gp)
+    if !hostBuilt.ok {
+        add(edit refused, "{{\"stage\":\"replay\",\"error\":\"the play host did not build\",\"output\":")
+        quoted(edit refused, view hostBuilt.output)
+        add(edit refused, "}}")
+        return false
+    }
+    setEnv("KON_SOURCE_OVERLAY", overlay)
+    let game = gameplay.buildGame(view tc, view gp)
+    clearEnv("KON_SOURCE_OVERLAY")
+    if !game.ok {
+        add(edit refused, "{{\"stage\":\"replay\",\"error\":\"the edited game did not build\",\"output\":")
+        quoted(edit refused, view game.output)
+        add(edit refused, "}}")
+        return false
+    }
+    var matched: List<List<u8>> = list[]
+    var changed: List<u8> = list[]
+    for i in 0..found.length {
+        var declared = expectedFor(req, view found[i])
+        var again: List<u8> = list[]
+        if declared.isSome() {
+            again = gameplay.joined(view gp.play, "")
+            let short = nameOf(view found[i])
+            addBytes(edit again, view short)
+            add(edit again, ".new")
+        }
+        let ran = gameplay.replayBuilt(view gp, view found[i], view again)
+        let said = stringOf(view ran.output)
+        // The host's JSON line: the first that starts with {.
+        var start: u64 = 0
+        while start < said.byteLength && !(said.byte(start) == 123 && (start == 0 || said.byte(start - 1) == 10)) { start += 1 }
+        var stop = start
+        while stop < said.byteLength && said.byte(stop) != 10 && said.byte(stop) != 13 { stop += 1 }
+        let line = String(said.sliceBytes(start, stop))
+        let doc = json.parse(view line)
+        if !doc.isValid() {
+            add(edit refused, "{{\"stage\":\"replay\",\"test\":")
+            quoted(edit refused, view found[i])
+            add(edit refused, ",\"error\":\"the replay did not run\",\"output\":")
+            quoted(edit refused, view ran.output)
+            add(edit refused, "}}")
+            return false
+        }
+        if doc.boolOr(doc.get(doc.root(), "ok"), false) {
+            matched.add(copy(view found[i]))
+            if again.length > 0 { let removed = sys.removeFileAt(view again) }
+            continue
+        }
+        let tick = doc.intOr(doc.get(doc.root(), "tick"), -1)
+        let lineBytes = bytes(line.sliceBytes(0, line.byteLength))
+        var allowed = false
+        if declared.isSome() && tick >= 0 {
+            let from_ = (take declared).unwrap()
+            allowed = (tick as u64) >= from_ && sys.existsAt(view again)
+        }
+        if !allowed {
+            add(edit refused, "{{\"stage\":\"replay\",\"test\":")
+            quoted(edit refused, view found[i])
+            add(edit refused, ",\"declared\":")
+            if again.length > 0 { add(edit refused, "true") } else { add(edit refused, "false") }
+            add(edit refused, ",\"result\":")
+            addBytes(edit refused, view lineBytes)
+            add(edit refused, "}}")
+            if again.length > 0 { let removed = sys.removeFileAt(view again) }
+            for k in 0..rebased.length { let removed = sys.removeFileAt(view rebased[k]) }
+            rebased.clear()
+            files.clear()
+            return false
+        }
+        if changed.length > 0 { add(edit changed, ",") }
+        add(edit changed, "{{\"test\":")
+        quoted(edit changed, view found[i])
+        add(edit changed, ",\"tick\":")
+        number(edit changed, tick as u64)
+        add(edit changed, ",\"result\":")
+        addBytes(edit changed, view lineBytes)
+        add(edit changed, "}}")
+        files.add(copy(view found[i]))
+        rebased.add(take again)
+    }
+    add(edit body, "{{\"matched\":")
+    nameList(edit body, view matched)
+    add(edit body, ",\"changed\":[")
+    addBytes(edit body, view changed)
+    add(edit body, "],\"build\":{{\"gameMs\":")
+    number(edit body, game.millis as u64)
+    add(edit body, "}}}}")
+    return true
+}

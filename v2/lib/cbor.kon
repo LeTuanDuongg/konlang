@@ -1,0 +1,725 @@
+// cbor: read and write CBOR (RFC 8949), which is JSON's data in bytes: smaller, with whole numbers of 64 bits, bytes as they are and
+// numbers that come back exactly. After Intel's tinycbor (MIT, THIRD_PARTY_NOTICES.md), compared with it by v2/absorb/tinycbor.
+//
+//     var out = cbor.writer()
+//     out.map(2)
+//     out.text("name")
+//     out.text("Koni")
+//     out.text("hp")
+//     out.int(100)
+//     let bytes = (take out).finish().unwrap()
+//
+//     let doc = cbor.parse(take bytes).unwrap()
+//     let hp = doc.intOr(doc.get(doc.root(), "hp"), 0)
+//
+// parse looks at every byte before anything can be asked, so what it accepts is well formed to the end, and its text is UTF-8. The data
+// is kept as it came: nothing is allocated for its items, however many a hostile file claims to have. A value is a place in the
+// data. One that does not exist is 0, and every question about it has a plain answer, as in std/json. Finding a key walks the map.
+//
+// To go through an array, or a map as key, value, key, value:
+//
+//     var items = doc.items(array)
+//     while true {
+//         let value = doc.next(edit items)
+//         if value == 0 { break }
+//     }
+
+pub enum Kind derive(Copy, Show) {
+    Missing
+    Int
+    Bytes
+    Text
+    Array
+    Map
+    // A number that says what the value inside it means: 0 for a date as text, 1 for seconds since 1970.
+    Tag
+    Simple
+    Bool
+    Null
+    Undefined
+    Number
+}
+
+pub enum Problem derive(Copy, Show) {
+    // The data ends inside a value.
+    CutShort
+    // Something follows the value.
+    Extra
+    // A byte that begins no value, or not the kind that belongs here.
+    BadByte
+    // An end where nothing is open, or between a key and its value.
+    BadEnd
+    BadText
+    // More than 256 values one inside the other.
+    TooDeep
+}
+
+pub struct Trouble derive(Copy, Show) {
+    pub problem: Problem
+    // The byte where it was seen.
+    pub at: u64
+}
+
+const DEPTH: u64 = 256
+const OPEN: u64 = 0xffffffffffffffff
+const END: u8 = 255
+
+// The first byte of a value and what follows it.
+struct Head derive(Copy) {
+    major: u32
+    low: u32
+    value: u64
+    // Where the header ends.
+    after: u64
+}
+
+// For bytes that were looked at before.
+func headAt(data: view List<u8>, at: u64): Head {
+    let first = data[at] as u32
+    let low = first & 31
+    if low < 24 { return Head { major: first >> 5, low: low, value: low as u64, after: at + 1 } }
+    if low == 31 { return Head { major: first >> 5, low: low, value: OPEN, after: at + 1 } }
+    var value: u64 = 0
+    let size = (1 as u64) << (low - 24) as u64
+    for i in at + 1..at + 1 + size { value = value << 8 | data[i] as u64 }
+    return Head { major: first >> 5, low: low, value: value, after: at + 1 + size }
+}
+
+// Where the value that begins at a place ends.
+func skip(data: view List<u8>, start: u64): u64 {
+    var at = start
+    // How many values are still to come, and the same of each value without a length around them.
+    var left: u64 = 1
+    var open: List<u64> = list[]
+    while true {
+        if left == 0 {
+            if open.length == 0 { return at }
+            if data[at] == END {
+                at += 1
+                left = open.pop().unwrap()
+                continue
+            }
+            left = 1
+        }
+        let head = headAt(data, at)
+        at = head.after
+        left -= 1
+        if head.major == 2 || head.major == 3 {
+            if head.low == 31 {
+                while data[at] != END {
+                    let piece = headAt(data, at)
+                    at = piece.after + piece.value
+                }
+                at += 1
+            } else {
+                at += head.value
+            }
+        }
+        if head.major == 4 || head.major == 5 {
+            if head.low == 31 {
+                open.add(left)
+                left = 0
+            } else {
+                left += head.value * (head.major - 3) as u64
+            }
+        }
+        if head.major == 6 { left += 1 }
+    }
+    return at
+}
+
+// The place of the first byte that is not UTF-8, or `end`.
+func textEnds(data: view List<u8>, start: u64, end: u64): u64 {
+    var i = start
+    while i < end {
+        let a = data[i]
+        if a < 128 {
+            i += 1
+            continue
+        }
+        if a < 0xc2 || a > 0xf4 { return i }
+        var size: u64 = 4
+        if a < 0xf0 { size = 3 }
+        if a < 0xe0 { size = 2 }
+        if end - i < size { return i }
+        // What the second byte may be keeps out long forms, surrogates and what is past the last scalar.
+        var least: u8 = 0x80
+        var most: u8 = 0xbf
+        if a == 0xe0 { least = 0xa0 }
+        if a == 0xed { most = 0x9f }
+        if a == 0xf0 { least = 0x90 }
+        if a == 0xf4 { most = 0x8f }
+        if data[i + 1] < least || data[i + 1] > most { return i }
+        for k in i + 2..i + size {
+            if data[k] & 0xc0 != 0x80 { return i }
+        }
+        i += size
+    }
+    return end
+}
+
+// What is around the value being read.
+struct Around derive(Copy) {
+    // Values to come, or OPEN.
+    left: u64
+    map: bool
+    // Where a key belongs.
+    key: bool
+    tag: bool
+}
+
+func trouble(problem: Problem, at: u64): Option<Trouble> { return some(Trouble { problem: problem, at: at }) }
+
+func check(data: view List<u8>): Option<Trouble> {
+    var around: List<Around> = list[]
+    var at: u64 = 0
+    while true {
+        var whole = false
+        if around.length > 0 && at < data.length && data[at] == END {
+            let top = around[around.length - 1]
+            if top.left != OPEN || top.map && !top.key { return trouble(Problem.BadEnd, at) }
+            let ended = around.pop()
+            at += 1
+            whole = true
+        } else {
+            if at >= data.length { return trouble(Problem.CutShort, at) }
+            let major = data[at] >> 5
+            let low = data[at] & 31
+            if low == 31 && major == 7 { return trouble(Problem.BadEnd, at) }
+            if low > 27 && low != 31 || low == 31 && (major < 2 || major == 6) { return trouble(Problem.BadByte, at) }
+            if low > 23 && low < 28 && data.length - at <= (1 as u64) << (low - 24) as u64 { return trouble(Problem.CutShort, at) }
+            let head = headAt(data, at)
+            if major < 2 { whole = true }
+            if major == 7 {
+                // Small ones must be written in one byte.
+                if low == 24 && head.value < 32 { return trouble(Problem.BadByte, at) }
+                whole = true
+            }
+            if major == 2 || major == 3 {
+                whole = true
+                if low != 31 {
+                    if head.value > data.length - head.after { return trouble(Problem.CutShort, at) }
+                    let end = head.after + head.value
+                    if major == 3 && textEnds(data, head.after, end) != end { return trouble(Problem.BadText, textEnds(data, head.after, end)) }
+                    at = end
+                } else {
+                    at += 1
+                    while true {
+                        if at >= data.length { return trouble(Problem.CutShort, at) }
+                        if data[at] == END { break }
+                        let small = data[at] & 31
+                        if data[at] >> 5 != major || small > 27 { return trouble(Problem.BadByte, at) }
+                        if small > 23 && data.length - at <= (1 as u64) << (small - 24) as u64 { return trouble(Problem.CutShort, at) }
+                        let piece = headAt(data, at)
+                        if piece.value > data.length - piece.after { return trouble(Problem.CutShort, at) }
+                        let end = piece.after + piece.value
+                        if major == 3 && textEnds(data, piece.after, end) != end { return trouble(Problem.BadText, textEnds(data, piece.after, end)) }
+                        at = end
+                    }
+                    at += 1
+                }
+            } else {
+                at = head.after
+            }
+            if major >= 4 && major <= 6 {
+                if around.length == DEPTH { return trouble(Problem.TooDeep, at) }
+                if major == 6 {
+                    around.add(Around { left: 1, map: false, key: false, tag: true })
+                } else {
+                    // Every value takes a byte, so more of them than bytes is not worth counting.
+                    if low != 31 && head.value > data.length - at { return trouble(Problem.CutShort, data.length) }
+                    if head.value == 0 {
+                        whole = true
+                    } else {
+                        let left = if low == 31 { OPEN } else { head.value * (major - 3) as u64 }
+                        around.add(Around { left: left, map: major == 5, key: major == 5, tag: false })
+                    }
+                }
+            }
+        }
+        // A whole value can be the last of what is around it, and that again.
+        while whole {
+            if around.length == 0 {
+                if at < data.length { return trouble(Problem.Extra, at) }
+                return none
+            }
+            let last = around.length - 1
+            around[last].key = !around[last].key
+            if around[last].left == OPEN { break }
+            around[last].left -= 1
+            if around[last].left > 0 { break }
+            let ended = around.pop()
+        }
+    }
+    return none
+}
+
+pub struct Items derive(Copy) {
+    at: u64
+    left: u64
+    // Whether `at` is a value that was given out.
+    given: bool
+}
+
+pub struct Document {
+    data: List<u8>
+
+    pub func root(view self): u64 { return 1 }
+
+    pub func kind(view self, value: u64): Kind {
+        if value == 0 || value > self.data.length { return Kind.Missing }
+        let first = self.data[value - 1]
+        let major = first >> 5
+        if major < 2 { return Kind.Int }
+        if major == 2 { return Kind.Bytes }
+        if major == 3 { return Kind.Text }
+        if major == 4 { return Kind.Array }
+        if major == 5 { return Kind.Map }
+        if major == 6 { return Kind.Tag }
+        if first == 0xf4 || first == 0xf5 { return Kind.Bool }
+        if first == 0xf6 { return Kind.Null }
+        if first == 0xf7 { return Kind.Undefined }
+        if first >= 0xf9 && first <= 0xfb { return Kind.Number }
+        return Kind.Simple
+    }
+
+    // A whole number that fits in 64 bits with its sign.
+    pub func intOr(view self, value: u64, fallback: i64): i64 {
+        if self.kind(value) != Kind.Int { return fallback }
+        let head = headAt(view self.data, value - 1)
+        if head.value > 0x7fffffffffffffff { return fallback }
+        if head.major == 1 { return -1 - head.value as i64 }
+        return head.value as i64
+    }
+
+    // A whole number that is not negative.
+    pub func uintOr(view self, value: u64, fallback: u64): u64 {
+        if self.kind(value) != Kind.Int { return fallback }
+        let head = headAt(view self.data, value - 1)
+        if head.major == 1 { return fallback }
+        return head.value
+    }
+
+    // CBOR's negative numbers go down to -2^64. This is n for the number -1 - n.
+    pub func negativeOr(view self, value: u64, fallback: u64): u64 {
+        if self.kind(value) != Kind.Int { return fallback }
+        let head = headAt(view self.data, value - 1)
+        if head.major == 0 { return fallback }
+        return head.value
+    }
+
+    // Any number, whole ones too, rounded if they have more than 53 bits.
+    pub func numberOr(view self, value: u64, fallback: f64): f64 {
+        let kind = self.kind(value)
+        if kind == Kind.Int {
+            let head = headAt(view self.data, value - 1)
+            if head.major == 1 { return -1.0 - head.value as f64 }
+            return head.value as f64
+        }
+        if kind != Kind.Number { return fallback }
+        let head = headAt(view self.data, value - 1)
+        if head.low == 25 { return halfToDouble(head.value as u32) }
+        if head.low == 26 { return f32.fromBits(head.value as u32) as f64 }
+        return f64.fromBits(head.value)
+    }
+
+    pub func boolOr(view self, value: u64, fallback: bool): bool {
+        if self.kind(value) != Kind.Bool { return fallback }
+        return self.data[value - 1] == 0xf5
+    }
+
+    // One of the values CBOR has no name for: 0 to 19 and 32 to 255.
+    pub func simpleOr(view self, value: u64, fallback: u8): u8 {
+        if self.kind(value) != Kind.Simple { return fallback }
+        return headAt(view self.data, value - 1).value as u8
+    }
+
+    // None if it is not text.
+    pub func text(view self, value: u64): Option<String> {
+        if self.kind(value) != Kind.Text { return none }
+        return String.fromBytes(self.pieces(value - 1))
+    }
+
+    pub func textOr(view self, value: u64, fallback: view str): String {
+        match self.text(value) {
+            some(text) => { return take text }
+            none => { return String(fallback) }
+        }
+    }
+
+    // None if it is not bytes.
+    pub func bytes(view self, value: u64): Option<List<u8>> {
+        if self.kind(value) != Kind.Bytes { return none }
+        return some(self.pieces(value - 1))
+    }
+
+    // The number of a tag, and the value it is about.
+    pub func tag(view self, value: u64): Option<u64> {
+        if self.kind(value) != Kind.Tag { return none }
+        return some(headAt(view self.data, value - 1).value)
+    }
+
+    pub func content(view self, value: u64): u64 {
+        if self.kind(value) != Kind.Tag { return 0 }
+        return headAt(view self.data, value - 1).after + 1
+    }
+
+    // How many values an array has, or keys a map.
+    pub func count(view self, value: u64): u64 {
+        let kind = self.kind(value)
+        if kind != Kind.Array && kind != Kind.Map { return 0 }
+        let head = headAt(view self.data, value - 1)
+        if head.low != 31 { return head.value }
+        var items = self.items(value)
+        var out: u64 = 0
+        while self.next(edit items) != 0 { out += 1 }
+        return if kind == Kind.Map { out / 2 } else { out }
+    }
+
+    pub func items(view self, value: u64): Items {
+        let kind = self.kind(value)
+        if kind != Kind.Array && kind != Kind.Map { return Items { at: 0, left: 0, given: false } }
+        let head = headAt(view self.data, value - 1)
+        if head.low == 31 { return Items { at: head.after, left: OPEN, given: false } }
+        return Items { at: head.after, left: if kind == Kind.Map { head.value * 2 } else { head.value }, given: false }
+    }
+
+    // The next value, or 0 at the end.
+    pub func next(view self, items: edit Items): u64 {
+        if items.left == 0 { return 0 }
+        if items.given { items.at = skip(view self.data, items.at) }
+        items.given = false
+        if items.left == OPEN {
+            if self.data[items.at] == END {
+                items.left = 0
+                return 0
+            }
+        } else {
+            items.left -= 1
+            // The last one: nothing after it is looked at.
+            if items.left == 0 { return items.at + 1 }
+        }
+        items.given = true
+        return items.at + 1
+    }
+
+    // The value of a key that is text, or 0. Of two such keys the first one counts.
+    pub func get(view self, map: u64, key: view str): u64 {
+        if self.kind(map) != Kind.Map { return 0 }
+        var items = self.items(map)
+        while true {
+            let at = self.next(edit items)
+            if at == 0 { return 0 }
+            let value = self.next(edit items)
+            if self.isText(at, key) { return value }
+        }
+        return 0
+    }
+
+    // The value of a key that is a whole number, or 0.
+    pub func getInt(view self, map: u64, key: i64): u64 {
+        if self.kind(map) != Kind.Map { return 0 }
+        var items = self.items(map)
+        while true {
+            let at = self.next(edit items)
+            if at == 0 { return 0 }
+            let value = self.next(edit items)
+            // No number is both 0 and 1 for want of a better answer.
+            if self.intOr(at, 0) == key && self.intOr(at, 1) == key { return value }
+        }
+        return 0
+    }
+
+    func isText(view self, value: u64, text: view str): bool {
+        if self.kind(value) != Kind.Text { return false }
+        var head = headAt(view self.data, value - 1)
+        if head.low != 31 {
+            if head.value != text.byteLength { return false }
+            for i in 0..text.byteLength {
+                if self.data[head.after + i] != text.byte(i) { return false }
+            }
+            return true
+        }
+        let whole = self.pieces(value - 1)
+        if whole.length != text.byteLength { return false }
+        for i in 0..text.byteLength {
+            if whole[i] != text.byte(i) { return false }
+        }
+        return true
+    }
+
+    // The bytes of text or bytes, which may be written in pieces.
+    func pieces(view self, at: u64): List<u8> {
+        var out: List<u8> = list[]
+        let head = headAt(view self.data, at)
+        if head.low != 31 {
+            out.addAll(self.data.slice(head.after, head.after + head.value))
+            return take out
+        }
+        var from = head.after
+        while self.data[from] != END {
+            let piece = headAt(view self.data, from)
+            from = piece.after + piece.value
+            out.addAll(self.data.slice(piece.after, from))
+        }
+        return take out
+    }
+}
+
+pub func parse(data: List<u8>): Result<Document, Trouble> {
+    match check(view data) {
+        some(trouble) => { return err(trouble) }
+        none => { return ok(Document { data: take data }) }
+    }
+}
+
+// ---- Numbers of 16 bits ----
+
+func halfToDouble(bits: u32): f64 {
+    let power = bits >> 10 & 31
+    let part = (bits & 1023) as u64
+    let sign = (bits >> 15) as u64 << 63
+    if power == 31 { return f64.fromBits(sign | 0x7ff0000000000000 | part << 42) }
+    if power == 0 {
+        // 2^-24 for each.
+        let small = part as f64 * 0.000000059604644775390625
+        return f64.fromBits(small.bits() | sign)
+    }
+    return f64.fromBits(sign | (power as u64 + 1008) << 52 | part << 42)
+}
+
+// The bits of the same number in 16 bits, if there is one.
+func half(number: f64): Option<u32> {
+    let bits = number.bits()
+    let sign = (bits >> 48 & 0x8000) as u32
+    let size = bits & 0x7fffffffffffffff
+    if size == 0 { return some(sign) }
+    let power = (size >> 52) as i64 - 1023
+    let part = size & 0xfffffffffffff
+    if power == 1024 && part == 0 { return some(sign | 0x7c00) }
+    if power > 15 || power < -24 { return none }
+    if power >= -14 {
+        if part & 0x3ffffffffff != 0 { return none }
+        return some(sign | (power + 15) as u32 << 10 | (part >> 42) as u32)
+    }
+    // Smaller ones have no leading 1 and count in steps of 2^-24.
+    let full = part | 0x10000000000000
+    let drop = (28 - power) as u64
+    if full & (((1 as u64) << drop) - 1) != 0 { return none }
+    return some(sign | (full >> drop) as u32)
+}
+
+// ---- Writing ----
+
+pub struct Writer {
+    out: List<u8>
+    // What the next value goes into, whose `left` is 0 once the one value there can be is whole, and what is around that.
+    now: Around
+    around: List<Around>
+    // A tag waits for its value.
+    tagged: bool
+    wrong: bool
+
+    func head(edit self, major: u32, value: u64) {
+        let top = major << 5
+        if value < 24 {
+            self.out.add((top | value as u32) as u8)
+            return
+        }
+        var size: u64 = 8
+        var low: u32 = 27
+        if value <= 0xffffffff {
+            size = 4
+            low = 26
+        }
+        if value <= 0xffff {
+            size = 2
+            low = 25
+        }
+        if value <= 0xff {
+            size = 1
+            low = 24
+        }
+        self.out.add((top | low) as u8)
+        self.big(value, size)
+    }
+
+    func big(edit self, value: u64, size: u64) {
+        for i in 0..size { self.out.add((value >> ((size - 1 - i) * 8) & 255) as u8) }
+    }
+
+    // A value begins: there must be room for it.
+    func begin(edit self) { if self.now.left == 0 { self.wrong = true } }
+
+    // A value is whole, which can fill what is around it.
+    func end(edit self) {
+        self.tagged = false
+        self.now.key = !self.now.key
+        if self.now.left != OPEN && self.now.left > 0 { self.now.left -= 1 }
+        while self.now.left == 0 && self.around.length > 0 {
+            self.now = self.around.pop().unwrap()
+            self.now.key = !self.now.key
+            if self.now.left != OPEN { self.now.left -= 1 }
+        }
+    }
+
+    pub func uint(edit self, value: u64) {
+        self.begin()
+        self.head(0, value)
+        self.end()
+    }
+
+    pub func int(edit self, value: i64) {
+        if value >= 0 {
+            self.uint(value as u64)
+        } else {
+            self.negative((-1 - value) as u64)
+        }
+    }
+
+    // The number -1 - n, down to -2^64.
+    pub func negative(edit self, n: u64) {
+        self.begin()
+        self.head(1, n)
+        self.end()
+    }
+
+    pub func bytes(edit self, value: view List<u8>) {
+        self.begin()
+        self.head(2, value.length)
+        self.out.addAll(value.slice(0, value.length))
+        self.end()
+    }
+
+    pub func text(edit self, value: view str) {
+        self.begin()
+        self.head(3, value.byteLength)
+        self.out.addAll(value)
+        self.end()
+    }
+
+    pub func textOf(edit self, value: view String) {
+        self.begin()
+        self.head(3, value.byteLength)
+        self.out.addAll(value)
+        self.end()
+    }
+
+    // An array of so many values, which come next. It ends by itself after the last.
+    pub func array(edit self, count: u64) { self.container(4, count) }
+
+    // A map of so many keys, each followed by its value.
+    pub func map(edit self, count: u64) { self.container(5, count) }
+
+    func container(edit self, major: u32, count: u64) {
+        self.begin()
+        self.head(major, count)
+        if count == 0 {
+            self.end()
+            return
+        }
+        // No writer lives to write so many.
+        if count > 0x7ffffffffffffffe { self.wrong = true }
+        self.enter(if major == 5 { (count & 0x7fffffffffffffff) * 2 } else { count }, major == 5)
+    }
+
+    func enter(edit self, left: u64, map: bool) {
+        self.tagged = false
+        // Deeper than parse reads.
+        if self.around.length >= DEPTH { self.wrong = true }
+        self.around.add(self.now)
+        self.now = Around { left: left, map: map, key: map, tag: false }
+    }
+
+    // The same when the number is not known yet. `close` ends it.
+    pub func openArray(edit self) {
+        self.begin()
+        self.out.add(0x9f)
+        self.enter(OPEN, false)
+    }
+
+    pub func openMap(edit self) {
+        self.begin()
+        self.out.add(0xbf)
+        self.enter(OPEN, true)
+    }
+
+    pub func close(edit self) {
+        if self.around.length == 0 || self.tagged {
+            self.wrong = true
+            return
+        }
+        if self.now.left != OPEN || self.now.map && !self.now.key {
+            self.wrong = true
+            return
+        }
+        self.out.add(END)
+        self.now = self.around.pop().unwrap()
+        self.end()
+    }
+
+    // Says what the next value means.
+    pub func tag(edit self, number: u64) {
+        self.begin()
+        self.head(6, number)
+        // The value it is about comes in its place, so nothing is counted yet.
+        self.tagged = true
+    }
+
+    pub func bool_(edit self, value: bool) { self.one(if value { 0xf5 } else { 0xf4 }) }
+
+    pub func null_(edit self) { self.one(0xf6) }
+
+    pub func undefined(edit self) { self.one(0xf7) }
+
+    func one(edit self, byte: u8) {
+        self.begin()
+        self.out.add(byte)
+        self.end()
+    }
+
+    // In the fewest bytes that give the same number back: 2, 4 or 8 after the first. All that are not a number become one.
+    pub func number(edit self, value: f64) {
+        if value != value {
+            self.begin()
+            self.out.add(0xf9)
+            self.big(0x7e00, 2)
+            self.end()
+            return
+        }
+        match half(value) {
+            some(bits) => {
+                self.begin()
+                self.out.add(0xf9)
+                self.big(bits as u64, 2)
+                self.end()
+            }
+            none => {
+                let short = value as f32
+                if short as f64 == value { self.float(short) } else { self.double(value) }
+            }
+        }
+    }
+
+    pub func float(edit self, value: f32) {
+        self.begin()
+        self.out.add(0xfa)
+        self.big(value.bits() as u64, 4)
+        self.end()
+    }
+
+    pub func double(edit self, value: f64) {
+        self.begin()
+        self.out.add(0xfb)
+        self.big(value.bits(), 8)
+        self.end()
+    }
+
+    // The data, or none if it is not one whole value: something is missing, or was written where nothing belongs.
+    pub func finish(take self): Option<List<u8>> {
+        if self.wrong || self.tagged || self.around.length > 0 || self.now.left > 0 { return none }
+        return some(take self.out)
+    }
+}
+
+pub func writer(): Writer { return Writer { out: list[], now: Around { left: 1, map: false, key: false, tag: false }, around: list[], tagged: false, wrong: false } }

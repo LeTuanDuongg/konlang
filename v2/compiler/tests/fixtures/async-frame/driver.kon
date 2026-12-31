@@ -1,0 +1,121 @@
+// link: v2/async/identity.c
+import "std/future.kon" as future
+import "../../../../async/ready.kon" as asyncQueue
+import "../../../../async/executor.kon" as executor
+
+// Pending `left` times, then ready with `value`.
+struct Delay implements future.Future<i32> {
+    left: i32
+    value: i32
+    func poll(take self, cx: edit future.Context): future.Poll<i32, Delay> {
+        if self.left == 0 { return future.Poll<i32, Delay>.Ready(self.value) }
+        future.yieldNow(edit cx)
+        return future.Poll<i32, Delay>.Pending(Delay { left: self.left - 1, value: self.value })
+    }
+}
+func delay(left: i32, value: i32): Delay { return Delay { left: left, value: value } }
+
+// Pending once without yielding: only an outside wake (a reactor event) resumes it.
+struct Hold implements future.Future<i32> {
+    armed: bool
+    func poll(take self, cx: edit future.Context): future.Poll<i32, Hold> {
+        if !self.armed { return future.Poll<i32, Hold>.Ready(1) }
+        return future.Poll<i32, Hold>.Pending(Hold { armed: false })
+    }
+}
+func hold(): Hold { return Hold { armed: true } }
+
+// Owns a list across both awaits, so a leaked or doubly dropped frame shows in ASan.
+async func task(id: i32, rounds: i32): i32 {
+    let log: List<i32> = list[id]
+    let a: i32 = await delay(rounds, id * 10)
+    let h: i32 = await hold()
+    let b: i32 = await delay(1, a + 1)
+    return a + b + (log.length as i32) + h - 1
+}
+
+// A generated frame parked under its queue slot while it waits.
+struct Parked {
+    slot: u64
+    frame: taskFuture
+}
+
+func unpark(parked: edit List<Parked>, slot: u64): Option<taskFuture> {
+    for i in 0..parked.length {
+        if parked[i].slot == slot {
+            let found = parked.remove(i)
+            return some(take found.frame)
+        }
+    }
+    return none
+}
+
+func main(): i32 {
+    var queue = asyncQueue.readyQueue().unwrap()
+    var parked: List<Parked> = list[]
+    var tickets: List<asyncQueue.Ticket> = list[]
+    for i in 0..4 {
+        let ticket = queue.register().unwrap()
+        tickets.add(ticket)
+        parked.add(Parked { slot: ticket.slot, frame: task((i as i32) + 1, (i as i32) + 1) })
+    }
+    var results: List<i32> = list[0, 0, 0, 0]
+    var cx = future.context()
+    var order: i32 = 0
+    var polls: i32 = 0
+    var retired: i32 = 0
+    var events: i32 = 0
+    while polls < 100 {
+        let next = queue.takeReady()
+        if next.isNone() {
+            // Every live frame now waits on a Hold. Deliver one outside event to each.
+            if parked.length == 0 { break }
+            events += 1
+            if events > 1 { return 10 }
+            for i in 0..parked.length {
+                if !queue.wake(asyncQueue.Ticket { queue: tickets[0].queue, slot: parked[i].slot, generation: tickets[parked[i].slot - 1].generation }) { return 11 }
+            }
+            continue
+        }
+        let ticket = next.unwrap()
+        polls += 1
+        // Task 4 is canceled during its first poll: the poll ends, then the frame retires.
+        if ticket.slot == tickets[3].slot && polls == 4 {
+            if queue.cancel(ticket) != asyncQueue.Cancel.AfterPoll { return 1 }
+        }
+        let frame = unpark(edit parked, ticket.slot)
+        if frame.isNone() { return 2 }
+        let current = (take frame).unwrap()
+        match (take current).poll(edit cx) {
+            future.Poll.Ready(value) => {
+                if executor.settle(edit queue, ticket, edit cx, true) != executor.Step.Finished { return 3 }
+                order = order * 10 + (ticket.slot as i32)
+                results[ticket.slot - 1] = value
+            }
+            future.Poll.Pending(waiting) => {
+                let step = executor.settle(edit queue, ticket, edit cx, false)
+                if step == executor.Step.Retire {
+                    let dropped = take waiting
+                    if !queue.retired(ticket) { return 4 }
+                    retired += 1
+                } else {
+                    if step != executor.Step.Parked { return 5 }
+                    parked.add(Parked { slot: ticket.slot, frame: take waiting })
+                }
+            }
+        }
+        // Task 3 is canceled while queued: its frame is dropped without another poll.
+        if polls == 6 {
+            if queue.cancel(tickets[2]) != asyncQueue.Cancel.Retire { return 6 }
+            let canceled = unpark(edit parked, tickets[2].slot)
+            if canceled.isNone() || !queue.retired(tickets[2]) { return 7 }
+            retired += 1
+        }
+    }
+    if events != 1 { return 12 }
+    if retired != 2 || parked.length != 0 || queue.takeReady().isSome() { return 8 }
+    // a = 10 * id, b = a + 1, plus the one-element log.
+    if results[0] != 22 || results[1] != 42 || results[2] != 0 || results[3] != 0 { return 9 }
+    if order != 12 { return order }
+    return 0
+}

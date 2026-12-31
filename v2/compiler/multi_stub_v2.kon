@@ -1,0 +1,1218 @@
+// X5.4 `@multi` (spec 26.59): the bodies of a loop over numbers, as a source expansion beside diff_stub_v2.kon. For
+//
+//     @multi("0.00001")
+//     func shade(out: edit List<f32>, a: view List<f32>, k: f32) { for i in 0..out.length { ... out[i] = a[i] * k } }
+//
+// it declares
+//     shade__one(a__i: f32, k: f32): f32                      the loop's body for one element
+//     shade__lanes(a__i: simd.F32x8, k: f32): simd.F32x8      the same for eight, unless the file has its own `shadeSimd`
+//     shade__wide(out, a, k)                                  the loop with eight elements at a time
+//     shade__shader(...), shade__spirv(): str                 the loop on the GPU, and its SPIR-V as text
+//     shadeBest(choice, out, a, k)                            measures the three and calls the fastest
+//
+// Nothing written here is trusted: multi_v2.kon proves shade__lanes (or shadeSimd) and the SPIR-V equal to shade__one,
+// and the build stops when it cannot. So a rule missing or wrong below costs a refusal, never a wrong result.
+import "parser.kon" as parser
+import "syntax.kon" as syn
+import "tokens.kon" as tok
+import "derive_v2.kon" as derive
+import "names_v2.kon" as names
+import "diff_stub_v2.kon" as stub
+
+pub const TY_OTHER: u32 = 0
+pub const TY_F32: u32 = 1
+pub const TY_I32: u32 = 2
+pub const TY_U32: u32 = 3
+const TY_TRUTH: u32 = 4
+pub const TY_F64: u32 = 5
+
+func ast(tree: view syn.Output, id: u64): syn.Node { return tree.nodes[id - 1] }
+
+pub func type_name(ty: u32): str {
+    if ty == TY_F64 { return "f64" }
+    if ty == TY_F32 { return "f32" }
+    if ty == TY_I32 { return "i32" }
+    return "u32"
+}
+pub func lanes_name(ty: u32): str {
+    if ty == TY_F64 { return "F64x4" }
+    if ty == TY_F32 { return "F32x8" }
+    if ty == TY_I32 { return "I32x8" }
+    return "U32x8"
+}
+func make_name(ty: u32): str {
+    if ty == TY_F64 { return "f64x4" }
+    if ty == TY_F32 { return "f32x8" }
+    if ty == TY_I32 { return "i32x8" }
+    return "u32x8"
+}
+func buffer_name(ty: u32): str {
+    if ty == TY_F32 { return "Floats" }
+    if ty == TY_I32 { return "Ints" }
+    return "Words"
+}
+pub func scalar_type(source: ViewSlice<u8>, start: u64, end: u64): u32 {
+    if stub.spelled(source, start, end, "f32") { return TY_F32 }
+    if stub.spelled(source, start, end, "i32") { return TY_I32 }
+    if stub.spelled(source, start, end, "u32") { return TY_U32 }
+    return TY_OTHER
+}
+
+struct Parameter implements Copy {
+    name: tok.Token
+    ty: u32
+    list: bool
+}
+// A name in the loop's body: whether each lane has its own value.
+struct Known implements Copy {
+    name: tok.Token
+    ty: u32
+    wide: bool
+}
+struct Piece {
+    text: List<u8>
+    ty: u32
+    wide: bool
+}
+
+// Element `number` of a scheduled nest: `r__number`, with a number for each lane or one for all.
+struct Access implements Copy {
+    start: u64
+    end: u64
+    ty: u32
+    wide: bool
+}
+
+pub struct Write {
+    parameters: List<Parameter>
+    known: List<Known>
+    // `simd` as the file calls it, and the loop's index.
+    simd: tok.Token
+    index: tok.Token
+    // The masks around a statement: 0 none, else the number of the innermost one's name.
+    mask: u64
+    masks: u64
+    // For schedule_stub_v2.kon, whose lists are read at any index: each `a[...]` by where it stands, the store last.
+    accesses: List<Access>
+    // The loops of that nest: their counters have no lanes, so none is taken as a value.
+    counters: List<tok.Token>
+    out: List<u8>
+    refused: u64
+    words: str
+}
+
+pub func same(source: ViewSlice<u8>, a: tok.Token, b: tok.Token): bool {
+    if a.end - a.start != b.end - b.start { return false }
+    for i in 0..a.end - a.start { if source[a.start + i] != source[b.start + i] { return false } }
+    return true
+}
+
+func refuse(w: edit Write, node: u64, words: str) {
+    if w.refused != 0 { return }
+    w.refused = node
+    w.words = words
+}
+
+func number(out: edit List<u8>, value: u64) {
+    if value >= 10 { number(edit out, value / 10) }
+    out.add((48 + value % 10) as u8)
+}
+pub func join(out: edit List<u8>, part: view List<u8>) { out.addAll(part.slice(0, part.length)) }
+func name_of(out: edit List<u8>, source: ViewSlice<u8>, name: tok.Token) { stub.copy(edit out, source, name.start, name.end) }
+
+func simd(alias_: tok.Token, source: ViewSlice<u8>, out: edit List<u8>, word: str) {
+    name_of(edit out, source, alias_)
+    out.add(46)
+    stub.text(edit out, word)
+}
+
+func parameter_named(w: view Write, source: ViewSlice<u8>, name: tok.Token): u64 {
+    for i in 0..w.parameters.length { if same(source, w.parameters[i].name, name) { return i + 1 } }
+    return 0
+}
+
+// A writer for the nest of a schedule: its elements and single numbers are added one by one.
+pub func write_for(tree: view syn.Output, simd_name: tok.Token): Write {
+    return Write { parameters: list[], known: list[], simd: simd_name, index: tree.tokens[0], mask: 0, masks: 0, accesses: list[], counters: list[], out: list[], refused: 0, words: "" }
+}
+pub func add_counter(w: edit Write, name: tok.Token) { w.counters.add(name) }
+pub func add_access(w: edit Write, start: u64, end: u64, ty: u32, wide: bool) { w.accesses.add(Access { start: start, end: end, ty: ty, wide: wide }) }
+pub func add_known(w: edit Write, name: tok.Token, ty: u32) { w.known.add(Known { name: name, ty: ty, wide: false }) }
+func access_at(w: view Write, n: syn.Node): u64 {
+    for i in 0..w.accesses.length { if w.accesses[i].start == n.start && w.accesses[i].end == n.end { return i + 1 } }
+    return 0
+}
+func access_piece(w: view Write, number_: u64): Piece {
+    var text: List<u8> = list[]
+    stub.text(edit text, "r__")
+    number(edit text, number_ - 1)
+    return Piece { text: take text, ty: w.accesses[number_ - 1].ty, wide: w.accesses[number_ - 1].wide }
+}
+// Whether a type is `edit List<...>` or `view List<...>`, of any element.
+pub func is_list(source: ViewSlice<u8>, start: u64, end: u64, word: str): bool {
+    if end - start < word.byteLength + 7 || !stub.spelled(source, start, start + word.byteLength, word) { return false }
+    var at = start + word.byteLength
+    while at < end && source[at] == 32 { at += 1 }
+    return end - at > 5 && stub.spelled(source, at, at + 5, "List<")
+}
+
+// `a[i]` of a list parameter: which one, from 1, or 0.
+func element(tree: view syn.Output, w: view Write, source: ViewSlice<u8>, id: u64): u64 {
+    let n = ast(tree, id)
+    if n.kind != syn.Kind.Index { return 0 }
+    let base = ast(tree, n.a)
+    let index = ast(tree, n.b)
+    if base.kind != syn.Kind.Name || index.kind != syn.Kind.Name || !same(source, tree.tokens[index.a - 1], w.index) { return 0 }
+    let at = parameter_named(view w, source, tree.tokens[base.a - 1])
+    if at == 0 || !w.parameters[at - 1].list { return 0 }
+    return at
+}
+
+func plain(source: ViewSlice<u8>, n: syn.Node, ty: u32): Piece {
+    var text: List<u8> = list[]
+    stub.copy(edit text, source, n.start, n.end)
+    return Piece { text: take text, ty: ty, wide: false }
+}
+
+// A value for all lanes as lanes.
+func widened(w: view Write, source: ViewSlice<u8>, given: Piece, ty: u32): Piece {
+    if given.wide { return take given }
+    var text: List<u8> = list[]
+    simd(w.simd, source, edit text, make_name(ty))
+    stub.text(edit text, "Of(")
+    join(edit text, view given.text)
+    stub.text(edit text, ")")
+    return Piece { text: take text, ty: ty, wide: true }
+}
+
+func method(a: Piece, word: str, b: Piece, ty: u32): Piece {
+    var text: List<u8> = list[40]
+    join(edit text, view a.text)
+    stub.text(edit text, ").")
+    stub.text(edit text, word)
+    text.add(40)
+    join(edit text, view b.text)
+    text.add(41)
+    return Piece { text: take text, ty: ty, wide: true }
+}
+
+func nothing(): Piece { return Piece { text: list[], ty: TY_OTHER, wide: false } }
+
+func expression(tree: view syn.Output, w: edit Write, source: ViewSlice<u8>, id: u64): Piece {
+    if w.refused != 0 { return nothing() }
+    let n = ast(tree, id)
+    if n.kind == syn.Kind.IntegerLiteral || n.kind == syn.Kind.FloatLiteral { return plain(source, n, TY_OTHER) }
+    if n.kind == syn.Kind.BooleanLiteral { return plain(source, n, TY_TRUTH) }
+    if n.kind == syn.Kind.Group {
+        var inner = expression(tree, edit w, source, n.a)
+        var text: List<u8> = list[40]
+        join(edit text, view inner.text)
+        text.add(41)
+        inner.text = take text
+        return take inner
+    }
+    if n.kind == syn.Kind.Name {
+        let name = tree.tokens[n.a - 1]
+        var i = w.known.length
+        while i > 0 {
+            i -= 1
+            if same(source, w.known[i].name, name) {
+                var found = plain(source, n, w.known[i].ty)
+                found.wide = w.known[i].wide
+                return take found
+            }
+        }
+        let at = parameter_named(view w, source, name)
+        if at != 0 && !w.parameters[at - 1].list { return plain(source, n, w.parameters[at - 1].ty) }
+        if at != 0 || same(source, name, w.index) {
+            refuse(edit w, id, "@multi: the loop reads its lists only as `a[i]`, and its index only there")
+            return nothing()
+        }
+        for c in 0..w.counters.length {
+            if same(source, w.counters[c], name) {
+                refuse(edit w, id, "@schedule: `vector(...)`: eight lanes have no loop counter as a value; fill a list with the numbers before the nest and read `numbers[j]`, or leave `vector` out")
+                return nothing()
+            }
+        }
+        // A constant: the same for all lanes.
+        return plain(source, n, TY_OTHER)
+    }
+    if n.kind == syn.Kind.Index {
+        let known = access_at(view w, n)
+        if known != 0 { return access_piece(view w, known) }
+    }
+    let at = element(tree, view w, source, id)
+    if at != 0 {
+        if at == 1 {
+            refuse(edit w, id, "@multi: `out[i]` is written once, as the last thing of the loop, and not read")
+            return nothing()
+        }
+        var text: List<u8> = list[]
+        name_of(edit text, source, w.parameters[at - 1].name)
+        stub.text(edit text, "__i")
+        return Piece { text: take text, ty: w.parameters[at - 1].ty, wide: true }
+    }
+    if n.kind == syn.Kind.Cast {
+        let target = ast(tree, n.b)
+        let ty = scalar_type(source, target.start, target.end)
+        let inner = expression(tree, edit w, source, n.a)
+        if !inner.wide {
+            var text: List<u8> = list[]
+            join(edit text, view inner.text)
+            stub.text(edit text, " as ")
+            stub.copy(edit text, source, target.start, target.end)
+            return Piece { text: take text, ty: ty, wide: false }
+        }
+        if ty == inner.ty { return take inner }
+        var word = ""
+        if ty == TY_F32 && inner.ty == TY_I32 { word = "toF32" }
+        if ty == TY_I32 && inner.ty == TY_F32 { word = "toI32" }
+        if word.byteLength == 0 {
+            refuse(edit w, id, "@multi: eight lanes convert between `i32` and `f32` only; write this function's own `<name>Simd`")
+            return nothing()
+        }
+        var text: List<u8> = list[40]
+        join(edit text, view inner.text)
+        stub.text(edit text, ").")
+        stub.text(edit text, word)
+        stub.text(edit text, "()")
+        return Piece { text: take text, ty: ty, wide: true }
+    }
+    if n.kind == syn.Kind.Unary {
+        let inner = expression(tree, edit w, source, n.a)
+        if !inner.wide {
+            let token = tree.tokens[n.first - 1]
+            var text: List<u8> = list[]
+            stub.copy(edit text, source, token.start, token.end)
+            join(edit text, view inner.text)
+            return Piece { text: take text, ty: inner.ty, wide: false }
+        }
+        let ty = inner.ty
+        if n.op == tok.Kind.Minus && (ty == TY_F32 || ty == TY_I32) {
+            var text: List<u8> = list[40]
+            join(edit text, view inner.text)
+            stub.text(edit text, ").neg()")
+            return Piece { text: take text, ty: ty, wide: true }
+        }
+        if n.op == tok.Kind.Bang && ty == TY_TRUTH || n.op == tok.Kind.Tilde && ty == TY_U32 {
+            var ones: List<u8> = list[]
+            stub.text(edit ones, "4294967295")
+            let all = widened(view w, source, Piece { text: take ones, ty: TY_U32, wide: false }, TY_U32)
+            return method(take inner, "xor", take all, ty)
+        }
+        refuse(edit w, id, "@multi: eight lanes have no form of this operator; write this function's own `<name>Simd`")
+        return nothing()
+    }
+    if n.kind == syn.Kind.Binary { return binary(tree, edit w, source, id) }
+    if n.kind == syn.Kind.Call { return call(tree, edit w, source, id) }
+    refuse(edit w, id, "@multi: the compiler has no lanes for this expression; write this function's own `<name>Simd`")
+    return nothing()
+}
+
+// `left << count` or `left >> count` in eight lanes, for `<<` and `<<=` alike: one count for all.
+func shifted(w: edit Write, left: Piece, op: tok.Kind, right: Piece, count_at: u64): Piece {
+    if right.wide {
+        refuse(edit w, count_at, "@multi: eight lanes shift by one count for all; write this function's own `<name>Simd`")
+        return nothing()
+    }
+    let word = if op == tok.Kind.Shr || op == tok.Kind.ShrEq { "shr" } else { "shl" }
+    let ty = left.ty
+    var count: List<u8> = list[40]
+    join(edit count, view right.text)
+    stub.text(edit count, ") as u32")
+    var by = take right
+    by.text = take count
+    return method(take left, word, take by, ty)
+}
+func binary(tree: view syn.Output, w: edit Write, source: ViewSlice<u8>, id: u64): Piece {
+    let n = ast(tree, id)
+    var left = expression(tree, edit w, source, syn.left_side(tree, n))
+    var right = expression(tree, edit w, source, n.b)
+    if w.refused != 0 { return nothing() }
+    let comparison = n.op == tok.Kind.Lt || n.op == tok.Kind.Le || n.op == tok.Kind.Gt || n.op == tok.Kind.Ge ||
+        n.op == tok.Kind.EqEq || n.op == tok.Kind.Ne
+    if !left.wide && !right.wide {
+        var ty = left.ty
+        if ty == TY_OTHER { ty = right.ty }
+        if comparison { ty = TY_TRUTH }
+        return plain_pair(source, tree, n, take left, take right, ty)
+    }
+    if (left.ty == TY_F64 || right.ty == TY_F64) && n.op != tok.Kind.Plus && n.op != tok.Kind.Minus && n.op != tok.Kind.Star && n.op != tok.Kind.Slash {
+        refuse(edit w, id, "@schedule: four f64 lanes support +, -, * and /")
+        return nothing()
+    }
+    let shift = n.op == tok.Kind.Shl || n.op == tok.Kind.Shr
+    if shift {
+        return shifted(edit w, take left, n.op, take right, n.b)
+    }
+    var ty = left.ty
+    if !left.wide { ty = right.ty }
+    if left.wide && right.wide && left.ty != right.ty || ty == TY_OTHER {
+        refuse(edit w, id, "@multi: the two sides are not lanes of one type")
+        return nothing()
+    }
+    if ty == TY_TRUTH {
+        if !left.wide || !right.wide {
+            refuse(edit w, id, "@multi: a condition joins two comparisons of elements")
+            return nothing()
+        }
+        if n.op == tok.Kind.AndAnd { return method(take left, "and", take right, TY_TRUTH) }
+        if n.op == tok.Kind.OrOr { return method(take left, "or", take right, TY_TRUTH) }
+        refuse(edit w, id, "@multi: conditions of elements are joined with `&&` and `||`")
+        return nothing()
+    }
+    left = widened(view w, source, take left, ty)
+    right = widened(view w, source, take right, ty)
+    if n.op == tok.Kind.Lt { return method(take left, "cmpLt", take right, TY_TRUTH) }
+    if n.op == tok.Kind.Le { return method(take left, "cmpLe", take right, TY_TRUTH) }
+    if n.op == tok.Kind.Gt { return method(take left, "cmpGt", take right, TY_TRUTH) }
+    if n.op == tok.Kind.Ge { return method(take left, "cmpGe", take right, TY_TRUTH) }
+    if n.op == tok.Kind.EqEq { return method(take left, "cmpEq", take right, TY_TRUTH) }
+    if n.op == tok.Kind.Ne { return method(take left, "cmpNe", take right, TY_TRUTH) }
+    if n.op == tok.Kind.Plus { return method(take left, "add", take right, ty) }
+    if n.op == tok.Kind.Minus { return method(take left, "sub", take right, ty) }
+    if n.op == tok.Kind.Star { return method(take left, "mul", take right, ty) }
+    if n.op == tok.Kind.Slash && (ty == TY_F32 || ty == TY_F64) { return method(take left, "div", take right, ty) }
+    if ty != TY_F32 {
+        if n.op == tok.Kind.Amp { return method(take left, "and", take right, ty) }
+        if n.op == tok.Kind.Pipe { return method(take left, "or", take right, ty) }
+        if n.op == tok.Kind.Caret { return method(take left, "xor", take right, ty) }
+    }
+    refuse(edit w, id, "@multi: eight lanes have no form of this operator; write this function's own `<name>Simd`")
+    return nothing()
+}
+
+// Two values for all lanes, with the operator as it is written between them.
+func plain_pair(source: ViewSlice<u8>, tree: view syn.Output, n: syn.Node, left: Piece, right: Piece, ty: u32): Piece {
+    var text: List<u8> = list[]
+    join(edit text, view left.text)
+    // What a chain or a range stands for has no text of its own (spec 26.115).
+    if n.flags == 0 { stub.copy(edit text, source, ast(tree, n.a).end, ast(tree, n.b).start) }
+    else if n.op == tok.Kind.AndAnd { stub.text(edit text, " && ") }
+    else if n.op == tok.Kind.Le { stub.text(edit text, " <= ") }
+    else { stub.text(edit text, " < ") }
+    join(edit text, view right.text)
+    return Piece { text: take text, ty: ty, wide: false }
+}
+
+// `sqrt(x)`, `s.min(a, b)`, `abs`, `max` and `clamp` by their names; the proof says whether the function is that one.
+func call(tree: view syn.Output, w: edit Write, source: ViewSlice<u8>, id: u64): Piece {
+    let n = ast(tree, id)
+    var pieces: List<Piece> = list[]
+    var next = n.head
+    var wide = false
+    var ty = TY_OTHER
+    while next != 0 {
+        let edge = tree.edges[next - 1]
+        next = edge.next
+        let one = expression(tree, edit w, source, edge.value)
+        if w.refused != 0 { return nothing() }
+        if one.wide { wide = true }
+        if ty == TY_OTHER { ty = one.ty }
+        pieces.add(take one)
+    }
+    if !wide {
+        var out = plain(source, n, ty)
+        return take out
+    }
+    let callee = ast(tree, n.a)
+    let last = tree.tokens[callee.last - 1]
+    let count = pieces.length
+    let one_argument = count == 1 && (stub.spelled(source, last.start, last.end, "sqrt") || stub.spelled(source, last.start, last.end, "abs"))
+    let two = count == 2 && (stub.spelled(source, last.start, last.end, "min") || stub.spelled(source, last.start, last.end, "max"))
+    let three = count == 3 && stub.spelled(source, last.start, last.end, "clamp")
+    if !one_argument && !two && !three {
+        refuse(edit w, id, "@multi: in the loop, functions of elements are sqrt, abs, min, max and clamp; write this function's own `<name>Simd`")
+        return nothing()
+    }
+    var wides: List<Piece> = list[]
+    for i in 0..count {
+        let given = pieces.remove(0)
+        wides.add(widened(view w, source, take given, ty))
+    }
+    let first = wides.remove(0)
+    if stub.spelled(source, last.start, last.end, "sqrt") {
+        var text: List<u8> = list[40]
+        join(edit text, view first.text)
+        stub.text(edit text, ").sqrt()")
+        return Piece { text: take text, ty: ty, wide: true }
+    }
+    // The lanes' `a.min(b)` gives b for two zeros and for a NaN, and gpu/shader.kon's `min(a, b)` gives a: so the sides
+    // are exchanged. Its `abs` keeps -0, which the lanes' own does not.
+    if two {
+        let second = wides.remove(0)
+        if stub.spelled(source, last.start, last.end, "min") { return method(take second, "min", take first, ty) }
+        return method(take second, "max", take first, ty)
+    }
+    if three {
+        let low = wides.remove(0)
+        let high = wides.remove(0)
+        let raised = method(take low, "max", take first, ty)
+        return method(take high, "min", take raised, ty)
+    }
+    var none_: List<u8> = list[]
+    simd(w.simd, source, edit none_, make_name(ty))
+    if ty == TY_F32 { stub.text(edit none_, "Of(0.0 as f32)") } else { stub.text(edit none_, "Of(0)") }
+    let kept = first.text.clone()
+    let zero = Piece { text: none_.clone(), ty: ty, wide: true }
+    let below = method(take first, "cmpLt", take zero, TY_TRUTH)
+    var text: List<u8> = list[]
+    join(edit text, view below.text)
+    stub.text(edit text, ".select(")
+    join(edit text, view none_)
+    stub.text(edit text, ".sub(")
+    join(edit text, view kept)
+    stub.text(edit text, "), ")
+    join(edit text, view kept)
+    text.add(41)
+    return Piece { text: take text, ty: ty, wide: true }
+}
+
+func mask_name(out: edit List<u8>, mask: u64) {
+    stub.text(edit out, "mask__")
+    number(edit out, mask)
+}
+
+func operator_of(op: tok.Kind): str {
+    if op == tok.Kind.PlusEq { return "add" }
+    if op == tok.Kind.MinusEq { return "sub" }
+    if op == tok.Kind.StarEq { return "mul" }
+    if op == tok.Kind.SlashEq { return "div" }
+    if op == tok.Kind.AmpEq { return "and" }
+    if op == tok.Kind.PipeEq { return "or" }
+    if op == tok.Kind.CaretEq { return "xor" }
+    return ""
+}
+
+// A block's statements for eight lanes. `last` is the loop's own body, whose last statement writes `out[i]`.
+pub func statements(tree: view syn.Output, w: edit Write, source: ViewSlice<u8>, block: u64, last: bool) {
+    let known = w.known.length
+    var next = ast(tree, block).head
+    while next != 0 && w.refused == 0 {
+        let edge = tree.edges[next - 1]
+        next = edge.next
+        let id = edge.value
+        let n = ast(tree, id)
+        if n.kind == syn.Kind.Binding {
+            var given = expression(tree, edit w, source, n.c)
+            if w.refused != 0 { break }
+            var ty = given.ty
+            if n.b != 0 {
+                let written = ast(tree, n.b)
+                ty = scalar_type(source, written.start, written.end)
+            }
+            let changes = n.op == tok.Kind.Var
+            // A variable of numbers has lanes from the start: a later round may give each its own.
+            if changes && ty != TY_OTHER && ty != TY_TRUTH { given = widened(view w, source, take given, ty) }
+            if changes && !given.wide {
+                refuse(edit w, id, "@multi: a `var` in the loop is an f32, i32 or u32: write its type, `var x: f32 = ...`")
+                break
+            }
+            if changes { stub.text(edit w.out, "var ") } else { stub.text(edit w.out, "let ") }
+            name_of(edit w.out, source, tree.tokens[n.a - 1])
+            if n.b != 0 && !given.wide {
+                stub.text(edit w.out, ": ")
+                stub.copy(edit w.out, source, ast(tree, n.b).start, ast(tree, n.b).end)
+            }
+            stub.text(edit w.out, " = ")
+            join(edit w.out, view given.text)
+            w.out.add(10)
+            w.known.add(Known { name: tree.tokens[n.a - 1], ty: ty, wide: given.wide })
+            continue
+        }
+        if n.kind == syn.Kind.Assignment {
+            let written = element(tree, view w, source, n.a)
+            let place = access_at(view w, ast(tree, n.a))
+            if place != 0 && last && next == 0 {
+                // The store of a scheduled nest, `=` or `+=` and its like.
+                let given = expression(tree, edit w, source, n.b)
+                if w.refused != 0 { break }
+                let ty = w.accesses[place - 1].ty
+                let shifts = n.op == tok.Kind.ShlEq || n.op == tok.Kind.ShrEq
+                let held = access_piece(view w, place)
+                var value = if shifts { shifted(edit w, take held, n.op, take given, n.b) } else { widened(view w, source, take given, ty) }
+                if w.refused != 0 { break }
+                if n.op != tok.Kind.Eq && !shifts {
+                    let word = operator_of(n.op)
+                    if word.byteLength == 0 || word == "div" && ty != TY_F32 && ty != TY_F64 {
+                        refuse(edit w, id, "@schedule: eight lanes have no form of this assignment")
+                        break
+                    }
+                    let before = access_piece(view w, place)
+                    value = method(take before, word, take value, ty)
+                }
+                stub.text(edit w.out, "return ")
+                join(edit w.out, view value.text)
+                w.out.add(10)
+                continue
+            }
+            if written != 0 {
+                if written != 1 || !last || next != 0 || n.op != tok.Kind.Eq {
+                    refuse(edit w, id, "@multi: `out[i] = ...` is the last thing of the loop, and the only list it writes")
+                    break
+                }
+                let given = expression(tree, edit w, source, n.b)
+                if w.refused != 0 { break }
+                let lanes = widened(view w, source, take given, w.parameters[0].ty)
+                stub.text(edit w.out, "return ")
+                join(edit w.out, view lanes.text)
+                w.out.add(10)
+                continue
+            }
+            let target = expression(tree, edit w, source, n.a)
+            let given = expression(tree, edit w, source, n.b)
+            if w.refused != 0 { break }
+            if ast(tree, n.a).kind != syn.Kind.Name || !target.wide {
+                refuse(edit w, id, "@multi: the loop changes its own variables and `out[i]`")
+                break
+            }
+            let ty = target.ty
+            let shifts = n.op == tok.Kind.ShlEq || n.op == tok.Kind.ShrEq
+            var value = if shifts { shifted(edit w, plain(source, ast(tree, n.a), ty), n.op, take given, n.b) } else { widened(view w, source, take given, ty) }
+            if w.refused != 0 { break }
+            if n.op != tok.Kind.Eq && !shifts {
+                let word = operator_of(n.op)
+                if word.byteLength == 0 {
+                    refuse(edit w, id, "@multi: eight lanes have no form of this assignment; write this function's own `<name>Simd`")
+                    break
+                }
+                let before = plain(source, ast(tree, n.a), ty)
+                value = method(take before, word, take value, ty)
+            }
+            stub.copy(edit w.out, source, ast(tree, n.a).start, ast(tree, n.a).end)
+            stub.text(edit w.out, " = ")
+            if w.mask != 0 {
+                mask_name(edit w.out, w.mask)
+                stub.text(edit w.out, ".select(")
+                join(edit w.out, view value.text)
+                stub.text(edit w.out, ", ")
+                stub.copy(edit w.out, source, ast(tree, n.a).start, ast(tree, n.a).end)
+                w.out.add(41)
+            } else { join(edit w.out, view value.text) }
+            w.out.add(10)
+            continue
+        }
+        if n.kind == syn.Kind.If {
+            branch(tree, edit w, source, id)
+            continue
+        }
+        if n.kind == syn.Kind.For && n.op == tok.Kind.Invalid && n.count == 0 {
+            // The rounds are the same for all lanes: the range is copied as it is.
+            let range = ast(tree, n.b)
+            let bounds = expression_range(tree, edit w, source, n.b)
+            if w.refused != 0 { break }
+            stub.text(edit w.out, "for ")
+            name_of(edit w.out, source, tree.tokens[n.a - 1])
+            stub.text(edit w.out, " in ")
+            join(edit w.out, view bounds.text)
+            stub.text(edit w.out, " {{\n")
+            w.known.add(Known { name: tree.tokens[n.a - 1], ty: TY_OTHER, wide: false })
+            statements(tree, edit w, source, n.c, false)
+            w.known.pop()
+            stub.text(edit w.out, "}}\n")
+            continue
+        }
+        refuse(edit w, id, "@multi: the loop has `let`, `var`, assignments, `if` and `for`; write this function's own `<name>Simd` for more")
+    }
+    while w.known.length > known { w.known.pop() }
+}
+
+func expression_range(tree: view syn.Output, w: edit Write, source: ViewSlice<u8>, id: u64): Piece {
+    let n = ast(tree, id)
+    if n.kind != syn.Kind.Range {
+        refuse(edit w, id, "@multi: a loop in the loop counts a range, `for k in 0..8`")
+        return nothing()
+    }
+    let left = expression(tree, edit w, source, n.a)
+    let right = expression(tree, edit w, source, n.b)
+    if left.wide || right.wide {
+        refuse(edit w, id, "@multi: every element takes the same number of rounds")
+        return nothing()
+    }
+    return plain_pair(source, tree, n, take left, take right, TY_OTHER)
+}
+
+func branch(tree: view syn.Output, w: edit Write, source: ViewSlice<u8>, id: u64) {
+    let n = ast(tree, id)
+    let given = expression(tree, edit w, source, n.a)
+    if w.refused != 0 { return }
+    if !given.wide {
+        stub.text(edit w.out, "if ")
+        join(edit w.out, view given.text)
+        stub.text(edit w.out, " {{\n")
+        side(tree, edit w, source, n.b)
+        stub.text(edit w.out, "}}")
+        if n.c != 0 {
+            stub.text(edit w.out, " else {{\n")
+            side(tree, edit w, source, n.c)
+            stub.text(edit w.out, "}}")
+        }
+        w.out.add(10)
+        return
+    }
+    if given.ty != TY_TRUTH {
+        refuse(edit w, n.a, "@multi: this condition is not a comparison of elements")
+        return
+    }
+    // Both sides run; a lane keeps only what the side it goes gives it.
+    let outer = w.mask
+    let asked = w.masks + 1
+    w.masks += 3
+    stub.text(edit w.out, "let ")
+    mask_name(edit w.out, asked)
+    stub.text(edit w.out, " = ")
+    join(edit w.out, view given.text)
+    w.out.add(10)
+    for way in 0 as u64..2 as u64 {
+        let node = side_of(n, way)
+        if node == 0 { continue }
+        w.mask = asked + 1 + way
+        stub.text(edit w.out, "let ")
+        mask_name(edit w.out, w.mask)
+        stub.text(edit w.out, " = ")
+        if outer != 0 {
+            mask_name(edit w.out, outer)
+            stub.text(edit w.out, ".and(")
+        }
+        mask_name(edit w.out, asked)
+        if way == 1 {
+            stub.text(edit w.out, ".xor(")
+            simd(w.simd, source, edit w.out, "u32x8Of(4294967295))")
+        }
+        if outer != 0 { w.out.add(41) }
+        stub.text(edit w.out, "\nif true {{\n")
+        side(tree, edit w, source, node)
+        stub.text(edit w.out, "}}\n")
+    }
+    w.mask = outer
+}
+
+func side_of(n: syn.Node, way: u64): u64 {
+    if way == 0 { return n.b }
+    return n.c
+}
+
+func side(tree: view syn.Output, w: edit Write, source: ViewSlice<u8>, id: u64) {
+    if ast(tree, id).kind == syn.Kind.If { branch(tree, edit w, source, id) } else { statements(tree, edit w, source, id, false) }
+}
+
+// ---------- the declarations ----------
+
+// The name a file is imported by whose path ends in `tail`; its token starts at 0 and ends at 0 when it is not.
+pub func alias(tree: view syn.Output, source: ViewSlice<u8>, tail: str): tok.Token {
+    var out = tree.tokens[0]
+    out.start = 0
+    out.end = 0
+    var next = ast(tree, tree.root).head
+    while next != 0 {
+        let edge = tree.edges[next - 1]
+        next = edge.next
+        let n = ast(tree, edge.value)
+        if n.kind != syn.Kind.Import || n.b == 0 { continue }
+        // An import's two numbers are tokens: the path with its quotes, and the name.
+        // `tail` is `std/simd.kon`, whose name stands alone in `import simd`.
+        if tail.byteLength > 8 && names.library(tree, source, n, tail.sliceBytes(4, tail.byteLength - 4)) {
+            out = tree.tokens[n.b - 1]
+            continue
+        }
+        let path = tree.tokens[n.a - 1]
+        let end = path.end - 1
+        if path.kind != tok.Kind.String { continue }
+        if end - path.start < tail.byteLength || !stub.spelled(source, end - tail.byteLength, end, tail) { continue }
+        out = tree.tokens[n.b - 1]
+    }
+    return out
+}
+
+func declared(tree: view syn.Output, source: ViewSlice<u8>, name: tok.Token, tail: str): bool {
+    var next = ast(tree, tree.root).head
+    while next != 0 {
+        let edge = tree.edges[next - 1]
+        next = edge.next
+        let n = ast(tree, edge.value)
+        if n.kind != syn.Kind.Function || n.a == 0 { continue }
+        let word = tree.tokens[n.a - 1]
+        let size = name.end - name.start
+        if word.end - word.start != size + tail.byteLength || !stub.spelled(source, word.start + size, word.end, tail) { continue }
+        var equal = true
+        for i in 0..size { if source[word.start + i] != source[name.start + i] { equal = false } }
+        if equal { return true }
+    }
+    return false
+}
+
+// `edit List<f32>` and `view List<f32>`: the element's type, for the borrow `word`.
+pub func list_type(source: ViewSlice<u8>, start: u64, end: u64, word: str): u32 {
+    if end - start < word.byteLength + 10 || !stub.spelled(source, start, start + word.byteLength, word) { return TY_OTHER }
+    var at = start + word.byteLength
+    while at < end && source[at] == 32 { at += 1 }
+    if end - at != 9 || !stub.spelled(source, at, at + 5, "List<") || source[end - 1] != 62 { return TY_OTHER }
+    return scalar_type(source, at + 5, end - 1)
+}
+
+// `0..out.length`
+func whole_range(tree: view syn.Output, source: ViewSlice<u8>, id: u64, list: tok.Token): bool {
+    let n = ast(tree, id)
+    if n.kind != syn.Kind.Range { return false }
+    let low = ast(tree, n.a)
+    let high = ast(tree, n.b)
+    if !stub.spelled(source, low.start, low.end, "0") || high.kind != syn.Kind.Member { return false }
+    let base = ast(tree, high.a)
+    if base.kind != syn.Kind.Name || !same(source, tree.tokens[base.a - 1], list) { return false }
+    let last = tree.tokens[high.last - 1]
+    return stub.spelled(source, last.start, last.end, "length")
+}
+
+// The loop's body for one element: `a[i]` becomes `a__i`, and `out[i] = ` becomes `return `. False after a refusal.
+func one(tree: view syn.Output, w: edit Write, source: ViewSlice<u8>, block: u64, out: edit List<u8>): bool {
+    let body = ast(tree, block)
+    var last: u64 = 0
+    var next = body.head
+    while next != 0 {
+        let edge = tree.edges[next - 1]
+        last = edge.value
+        next = edge.next
+    }
+    if last == 0 || ast(tree, last).kind != syn.Kind.Assignment || element(tree, view w, source, ast(tree, last).a) != 1 || ast(tree, last).op != tok.Kind.Eq {
+        refuse(edit w, block, "@multi: `out[i] = ...` is the last thing of the loop")
+        return false
+    }
+    let final_target = ast(tree, ast(tree, last).a)
+    var k = body.first + 1
+    var at = tree.tokens[body.first - 1].end
+    while k < body.last {
+        let token = tree.tokens[k - 1]
+        if token.kind == tok.Kind.Return || token.kind == tok.Kind.Break || token.kind == tok.Kind.Continue {
+            refuse(edit w, block, "@multi: every element goes through the whole loop: no `return`, `break` or `continue`")
+            return false
+        }
+        if token.kind == tok.Kind.Ident && tree.tokens[k - 2].kind != tok.Kind.Dot {
+            let list = parameter_named(view w, source, token)
+            if list != 0 && w.parameters[list - 1].list {
+                let indexed = k + 3 < body.last && tree.tokens[k].kind == tok.Kind.LBracket && same(source, tree.tokens[k + 1], w.index) &&
+                    tree.tokens[k + 2].kind == tok.Kind.RBracket
+                if !indexed || list == 1 && token.start != final_target.start {
+                    refuse(edit w, block, "@multi: the loop reads its lists only as `a[i]`, and `out[i]` not at all")
+                    return false
+                }
+                stub.copy(edit out, source, at, token.start)
+                if list == 1 {
+                    stub.text(edit out, "return ")
+                    // Past the `=`.
+                    at = tree.tokens[k + 3].end
+                    k += 5
+                } else {
+                    name_of(edit out, source, token)
+                    stub.text(edit out, "__i")
+                    at = tree.tokens[k + 2].end
+                    k += 4
+                }
+                continue
+            }
+            if same(source, token, w.index) {
+                refuse(edit w, block, "@multi: the loop uses its index only in `a[i]`")
+                return false
+            }
+        }
+        k += 1
+    }
+    stub.copy(edit out, source, at, tree.tokens[body.last - 1].start)
+    return true
+}
+
+// The tolerance is a plain number: digits, one point, `e-5`.
+func plain_number(source: ViewSlice<u8>, start: u64, end: u64): bool {
+    if end <= start { return false }
+    for i in start..end {
+        let c = source[i]
+        if !(c >= 48 && c <= 57 || c == 46 || c == 101 || c == 45) { return false }
+    }
+    return source[start] >= 48 && source[start] <= 57
+}
+
+// Adds the bodies to what the other expansions declared, in the same copy of the source.
+pub func add(expansion: edit stub.Expansion, source: ViewSlice<u8>, tree: view syn.Output, ranges: edit List<parser.SourceRange>) {
+    var next = ast(tree, tree.root).head
+    var marked: u64 = 0
+    var wraps = ""
+    while next != 0 && expansion.rejected == 0 {
+        let entry = tree.edges[next - 1]
+        next = entry.next
+        let item = ast(tree, entry.value)
+        if item.kind == syn.Kind.Attribute {
+            if stub.marks(tree, source, entry.value, "multi") { marked = entry.value }
+            if stub.marks(tree, source, entry.value, "wraps") { wraps = "@wraps\n" }
+            continue
+        }
+        let attribute = marked
+        marked = 0
+        // The elements are calculated in functions of their own, so `@wraps` goes with them (spec 1.4).
+        let lead = wraps
+        wraps = ""
+        if attribute == 0 { continue }
+        expansion.rejected = attribute
+        expansion.words = "@multi stands before a function that fills a list: `func name(out: edit List<f32>, a: view List<f32>, k: f32)`"
+        if item.kind != syn.Kind.Function || (item.flags & (syn.AsyncFunctionFlag | syn.SequenceFunctionFlag)) != 0 || ast(tree, item.d).count != 0 || item.head == 0 { continue }
+        let result = ast(tree, item.b)
+        if item.b != 0 && result.start != result.end && !stub.spelled(source, result.start, result.end, "unit") { continue }
+        var w = Write { parameters: list[], known: list[], simd: alias(tree, source, "std/simd.kon"), index: tree.tokens[0], mask: 0, masks: 0, accesses: list[], counters: list[], out: list[], refused: 0, words: "" }
+        let choice = alias(tree, source, "std/multi.kon")
+        var step = item.head
+        var fine = true
+        var floats = false
+        while step != 0 {
+            let edge = tree.edges[step - 1]
+            step = edge.next
+            let p = ast(tree, edge.value)
+            let ty = ast(tree, p.b)
+            let first = w.parameters.length == 0
+            var kind = scalar_type(source, ty.start, ty.end)
+            var many = false
+            if first { kind = TY_OTHER }
+            if kind == TY_OTHER {
+                many = true
+                if first { kind = list_type(source, ty.start, ty.end, "edit") } else { kind = list_type(source, ty.start, ty.end, "view") }
+            }
+            if kind == TY_OTHER {
+                fine = false
+                expansion.rejected = edge.value
+                expansion.words = "@multi: first the list it fills, `out: edit List<f32>`, then `view` lists and single numbers, of f32, i32 or u32"
+                break
+            }
+            if kind == TY_F32 { floats = true }
+            w.parameters.add(Parameter { name: tree.tokens[p.a - 1], ty: kind, list: many })
+        }
+        if !fine { continue }
+        if w.simd.end == 0 || choice.end == 0 {
+            expansion.words = "@multi needs `import simd` and `import multi` in this file"
+            continue
+        }
+        let body = ast(tree, item.c)
+        if body.count != 1 || ast(tree, tree.edges[body.head - 1].value).kind != syn.Kind.For {
+            expansion.rejected = item.c
+            expansion.words = "@multi: the function is one loop, `for i in 0..out.length {{ ... out[i] = ... }}`"
+            continue
+        }
+        let loop_node = tree.edges[body.head - 1].value
+        let loop = ast(tree, loop_node)
+        w.index = tree.tokens[loop.a - 1]
+        if loop.op != tok.Kind.Invalid || loop.count != 0 || !whole_range(tree, source, loop.b, w.parameters[0].name) {
+            expansion.rejected = loop_node
+            expansion.words = "@multi: the function is one loop, `for i in 0..out.length {{ ... out[i] = ... }}`"
+            continue
+        }
+        let inner = ast(tree, loop.c)
+        for k in inner.first..inner.last + 1 { if stub.spelled(source, tree.tokens[k - 1].start, tree.tokens[k - 1].end, "f32") { floats = true } }
+        // How far a float result of the GPU may be from the CPU's; without it floats stay on the CPU.
+        let mark = ast(tree, attribute)
+        var within = tree.tokens[0]
+        within.start = 0
+        within.end = 0
+        if mark.count > 0 {
+            let given = tree.tokens[ast(tree, tree.edges[mark.head - 1].value).first - 1]
+            within = given
+            within.start = given.start + 1
+            within.end = given.end - 1
+            if mark.count != 1 || source[given.start] != 34 || !plain_number(source, within.start, within.end) {
+                expansion.words = "@multi takes nothing, or one tolerance for floats on the GPU: `@multi(\"0.0001\")`"
+                continue
+            }
+        }
+        var single: List<u8> = list[]
+        if !one(tree, edit w, source, loop.c, edit single) {
+            expansion.rejected = w.refused
+            expansion.words = w.words
+            continue
+        }
+        let name = tree.tokens[item.a - 1]
+        let own = declared(tree, source, name, "Simd")
+        if !own {
+            statements(tree, edit w, source, loop.c, true)
+            if w.refused != 0 {
+                expansion.rejected = w.refused
+                expansion.words = w.words
+                continue
+            }
+        }
+        expansion.rejected = 0
+        expansion.words = ""
+        if expansion.bytes.length == 0 { stub.copy(edit expansion.bytes, source, 0, source.length) }
+        let begin = expansion.bytes.length
+        write(edit expansion.bytes, source, view w, name, choice, own, floats, within, view single, (item.flags & 1) != 0, lead)
+        expansion.origins.add(derive.Origin { first: begin, last: expansion.bytes.length, start: item.start, end: body.start, linear: false, made: 0 })
+        ranges.add(parser.SourceRange { start: begin, end: expansion.bytes.length })
+    }
+}
+
+func write(out: edit List<u8>, source: ViewSlice<u8>, w: view Write, name: tok.Token, choice: tok.Token, own: bool, floats: bool, within: tok.Token, single: view List<u8>, visible: bool, lead: str) {
+    let target = w.parameters[0]
+    // One element.
+    stub.text(edit out, lead)
+    stub.text(edit out, "func ")
+    name_of(edit out, source, name)
+    stub.text(edit out, "__one(")
+    parameters(edit out, source, w, 1)
+    stub.text(edit out, "): ")
+    stub.text(edit out, type_name(target.ty))
+    stub.text(edit out, " {{")
+    join(edit out, single)
+    stub.text(edit out, "}}\n")
+    // Eight.
+    if !own {
+        stub.text(edit out, lead)
+        stub.text(edit out, "func ")
+        name_of(edit out, source, name)
+        stub.text(edit out, "__lanes(")
+        parameters(edit out, source, w, 8)
+        stub.text(edit out, "): ")
+        simd(w.simd, source, edit out, lanes_name(target.ty))
+        stub.text(edit out, " {{\n")
+        join(edit out, view w.out)
+        stub.text(edit out, "}}\n")
+    }
+    // The loop, eight at a time and then one by one.
+    stub.text(edit out, "func ")
+    name_of(edit out, source, name)
+    stub.text(edit out, "__wide(")
+    signature(edit out, source, w)
+    stub.text(edit out, ") {{\nlet n__ = ")
+    name_of(edit out, source, target.name)
+    stub.text(edit out, ".length\nvar at__: u64 = 0\nif true {{\n")
+    for i in 1..w.parameters.length {
+        if !w.parameters[i].list { continue }
+        stub.text(edit out, "let ")
+        name_of(edit out, source, w.parameters[i].name)
+        stub.text(edit out, "__s = ")
+        name_of(edit out, source, w.parameters[i].name)
+        stub.text(edit out, ".slice(0, ")
+        name_of(edit out, source, w.parameters[i].name)
+        stub.text(edit out, ".length)\n")
+    }
+    stub.text(edit out, "var out__s = ")
+    name_of(edit out, source, target.name)
+    stub.text(edit out, ".editSlice(0, n__)\nwhile at__ + 8 <= n__ {{\nlet lanes__ = ")
+    name_of(edit out, source, name)
+    if own { stub.text(edit out, "Simd(") } else { stub.text(edit out, "__lanes(") }
+    for i in 1..w.parameters.length {
+        if i > 1 { stub.text(edit out, ", ") }
+        if w.parameters[i].list {
+            simd(w.simd, source, edit out, make_name(w.parameters[i].ty))
+            stub.text(edit out, "Load(")
+            name_of(edit out, source, w.parameters[i].name)
+            stub.text(edit out, "__s, at__)")
+        } else { name_of(edit out, source, w.parameters[i].name) }
+    }
+    stub.text(edit out, ")\nlanes__.store(edit out__s, at__)\nat__ += 8\n}}\n}}\nwhile at__ < n__ {{\n")
+    name_of(edit out, source, target.name)
+    stub.text(edit out, "[at__] = ")
+    name_of(edit out, source, name)
+    stub.text(edit out, "__one(")
+    for i in 1..w.parameters.length {
+        if i > 1 { stub.text(edit out, ", ") }
+        name_of(edit out, source, w.parameters[i].name)
+        if w.parameters[i].list { stub.text(edit out, "[at__]") }
+    }
+    stub.text(edit out, ")\nat__ += 1\n}}\n}}\n")
+    let on_gpu = !floats || within.end != 0
+    if on_gpu { shader(edit out, source, w, name) }
+    best(edit out, source, w, name, choice, on_gpu, within, visible)
+}
+
+// `a__i: f32, k: f32`, or with lanes for the lists.
+func parameters(out: edit List<u8>, source: ViewSlice<u8>, w: view Write, lanes: u64) {
+    for i in 1..w.parameters.length {
+        let p = w.parameters[i]
+        if i > 1 { stub.text(edit out, ", ") }
+        name_of(edit out, source, p.name)
+        if p.list { stub.text(edit out, "__i") }
+        stub.text(edit out, ": ")
+        if p.list && lanes == 8 { simd(w.simd, source, edit out, lanes_name(p.ty)) } else { stub.text(edit out, type_name(p.ty)) }
+    }
+}
+
+func signature(out: edit List<u8>, source: ViewSlice<u8>, w: view Write) {
+    for i in 0..w.parameters.length {
+        let p = w.parameters[i]
+        if i > 0 { stub.text(edit out, ", ") }
+        name_of(edit out, source, p.name)
+        stub.text(edit out, ": ")
+        if p.list {
+            if i == 0 { stub.text(edit out, "edit List<") } else { stub.text(edit out, "view List<") }
+            stub.text(edit out, type_name(p.ty))
+            stub.text(edit out, ">")
+        } else { stub.text(edit out, type_name(p.ty)) }
+    }
+}
+
+// Single numbers go to the GPU in one buffer for each type, before the lists.
+func has_single(w: view Write, ty: u32): bool {
+    for i in 1..w.parameters.length { if !w.parameters[i].list && w.parameters[i].ty == ty { return true } }
+    return false
+}
+
+func shader(out: edit List<u8>, source: ViewSlice<u8>, w: view Write, name: tok.Token) {
+    stub.text(edit out, "@compute(64, 1, 1)\nfunc ")
+    name_of(edit out, source, name)
+    stub.text(edit out, "__shader(gid__: u32")
+    for ty in 1 as u32..4 as u32 {
+        if !has_single(w, ty) { continue }
+        stub.text(edit out, ", values__")
+        stub.text(edit out, type_name(ty))
+        stub.text(edit out, ": ViewSlice<")
+        stub.text(edit out, type_name(ty))
+        stub.text(edit out, ">")
+    }
+    for i in 1..w.parameters.length {
+        if !w.parameters[i].list { continue }
+        stub.text(edit out, ", ")
+        name_of(edit out, source, w.parameters[i].name)
+        stub.text(edit out, ": ViewSlice<")
+        stub.text(edit out, type_name(w.parameters[i].ty))
+        stub.text(edit out, ">")
+    }
+    stub.text(edit out, ", out__: EditSlice<")
+    stub.text(edit out, type_name(w.parameters[0].ty))
+    stub.text(edit out, ">) {{\nvar to__ = take out__\nlet i__ = gid__ as u64\nif i__ < to__.length {{\nto__[i__] = ")
+    name_of(edit out, source, name)
+    stub.text(edit out, "__one(")
+    var counts: [u64; 4] = [0, 0, 0, 0]
+    for i in 1..w.parameters.length {
+        let p = w.parameters[i]
+        if i > 1 { stub.text(edit out, ", ") }
+        if p.list {
+            name_of(edit out, source, p.name)
+            stub.text(edit out, "[i__]")
+            continue
+        }
+        stub.text(edit out, "values__")
+        stub.text(edit out, type_name(p.ty))
+        stub.text(edit out, "[")
+        number(edit out, counts[p.ty as u64])
+        stub.text(edit out, "]")
+        counts[p.ty as u64] += 1
+    }
+    stub.text(edit out, ")\n}}\n}}\n// Its SPIR-V goes in the place of this text.\nfunc ")
+    name_of(edit out, source, name)
+    stub.text(edit out, "__spirv(): str {{ return \"@multi\" }}\n")
+}
+
+func best(out: edit List<u8>, source: ViewSlice<u8>, w: view Write, name: tok.Token, choice: tok.Token, on_gpu: bool, within: tok.Token, visible: bool) {
+    let target = w.parameters[0]
+    if visible { stub.text(edit out, "pub ") }
+    stub.text(edit out, "func ")
+    name_of(edit out, source, name)
+    stub.text(edit out, "Best<D__>(choice__: edit ")
+    name_of(edit out, source, choice)
+    stub.text(edit out, ".Choice<D__>, ")
+    signature(edit out, source, w)
+    stub.text(edit out, ") where D__: ")
+    name_of(edit out, source, choice)
+    stub.text(edit out, ".Device {{\nlet n__ = ")
+    name_of(edit out, source, target.name)
+    stub.text(edit out, ".length\n")
+    // A list that is too short stops the program where the function itself does.
+    for i in 1..w.parameters.length {
+        if !w.parameters[i].list { continue }
+        stub.text(edit out, "if ")
+        name_of(edit out, source, w.parameters[i].name)
+        stub.text(edit out, ".length < n__ {{\n")
+        call_body(edit out, source, w, name, "")
+        stub.text(edit out, "return\n}}\n")
+    }
+    stub.text(edit out, "let body__ = choice__.pick(n__, ")
+    if on_gpu { stub.text(edit out, "true") } else { stub.text(edit out, "false") }
+    stub.text(edit out, ")\n")
+    if on_gpu {
+        // The first run of a size on the GPU is compared with the CPU's result.
+        var buffers: u64 = 1
+        for i in 1..w.parameters.length { if w.parameters[i].list { buffers += 1 } }
+        for ty in 1 as u32..4 as u32 { if has_single(w, ty) { buffers += 1 } }
+        stub.text(edit out, "if body__ == 2 && choice__.device.open(")
+        name_of(edit out, source, name)
+        stub.text(edit out, "__spirv(), ")
+        number(edit out, buffers)
+        stub.text(edit out, ") {{\n")
+        var slot: u64 = 0
+        for ty in 1 as u32..4 as u32 {
+            if !has_single(w, ty) { continue }
+            stub.text(edit out, "let values__")
+            stub.text(edit out, type_name(ty))
+            stub.text(edit out, ": List<")
+            stub.text(edit out, type_name(ty))
+            stub.text(edit out, "> = list[")
+            var first = true
+            for i in 1..w.parameters.length {
+                if w.parameters[i].list || w.parameters[i].ty != ty { continue }
+                if !first { stub.text(edit out, ", ") }
+                first = false
+                name_of(edit out, source, w.parameters[i].name)
+            }
+            stub.text(edit out, "]\nchoice__.device.put")
+            stub.text(edit out, buffer_name(ty))
+            stub.text(edit out, "(")
+            number(edit out, slot)
+            stub.text(edit out, ", view values__")
+            stub.text(edit out, type_name(ty))
+            stub.text(edit out, ")\n")
+            slot += 1
+        }
+        for i in 1..w.parameters.length {
+            if !w.parameters[i].list { continue }
+            stub.text(edit out, "choice__.device.put")
+            stub.text(edit out, buffer_name(w.parameters[i].ty))
+            stub.text(edit out, "(")
+            number(edit out, slot)
+            stub.text(edit out, ", ")
+            name_of(edit out, source, w.parameters[i].name)
+            stub.text(edit out, ")\n")
+            slot += 1
+        }
+        stub.text(edit out, "if choice__.device.run(n__) {{\nchoice__.device.get")
+        stub.text(edit out, buffer_name(target.ty))
+        stub.text(edit out, "(edit ")
+        name_of(edit out, source, target.name)
+        stub.text(edit out, ")\nchoice__.done(n__, 2)\nif !choice__.doubted(n__) {{ return }}\nvar check__: List<")
+        stub.text(edit out, type_name(target.ty))
+        stub.text(edit out, "> = ")
+        name_of(edit out, source, target.name)
+        stub.text(edit out, ".clone()\n")
+        name_of(edit out, source, name)
+        stub.text(edit out, "__wide(edit check__")
+        rest(edit out, source, w)
+        stub.text(edit out, ")\nif choice__.agree")
+        stub.text(edit out, buffer_name(target.ty))
+        stub.text(edit out, "(n__, ")
+        name_of(edit out, source, target.name)
+        stub.text(edit out, ", view check__")
+        if target.ty == TY_F32 {
+            stub.text(edit out, ", ")
+            stub.copy(edit out, source, within.start, within.end)
+        }
+        stub.text(edit out, ") {{ return }}\n")
+        call_body(edit out, source, w, name, "__wide")
+        stub.text(edit out, "return\n}}\n}}\nif body__ == 2 {{\nchoice__.lost()\n")
+        call_body(edit out, source, w, name, "__wide")
+        stub.text(edit out, "return\n}}\n")
+    }
+    stub.text(edit out, "if body__ == 1 {{ ")
+    call_body(edit out, source, w, name, "__wide")
+    stub.text(edit out, "}} else {{ ")
+    call_body(edit out, source, w, name, "")
+    stub.text(edit out, "}}\nchoice__.done(n__, body__)\n}}\n")
+}
+
+func rest(out: edit List<u8>, source: ViewSlice<u8>, w: view Write) {
+    for i in 1..w.parameters.length {
+        stub.text(edit out, ", ")
+        name_of(edit out, source, w.parameters[i].name)
+    }
+}
+
+func call_body(out: edit List<u8>, source: ViewSlice<u8>, w: view Write, name: tok.Token, tail: str) {
+    name_of(edit out, source, name)
+    stub.text(edit out, tail)
+    stub.text(edit out, "(edit ")
+    name_of(edit out, source, w.parameters[0].name)
+    rest(edit out, source, w)
+    stub.text(edit out, ")\n")
+}

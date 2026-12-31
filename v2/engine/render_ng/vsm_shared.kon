@@ -1,0 +1,299 @@
+// KonRender: the sun's shadow for wide worlds, kept in pages (FLAG_VSM). One source for its shaders and the CPU.
+//
+// LEVELS squares lie round the eye in the plane across the sun's light, each twice as wide as the one before: the first is 8 units wide, the
+// last 1024. Every one is SIDE texels a side, cut into pages of 64 x 64. A point is looked up on the finest level that reaches it, so a texel
+// of shadow is never much larger than a pixel. The squares move by whole pages: a texel always covers the same piece of the world, and
+// nothing swims when the eye moves.
+//
+// Each frame: vsm_page_comp marks the pages that seen points need and gives them a place; vsm_fill_comp (vsm_land_comp for a ground)
+// draws every triangle into those pages, small ones at once and large ones, page by page, through a list that vsm_big_comp works off.
+//
+// The table: 0 pages asked for;  from 1 how often each virtual page was;  from 1 + PAGES its place, from 1;  from 1 + 2 PAGES who has a place.
+import "../../gpu/shader.kon" as s
+import "pbr.kon" as p
+
+pub const LEVELS: u32 = 8
+pub const PAGES: u32 = 8192
+pub const SLOTS: u32 = 1024
+pub const SIDE: f32 = 2048.0
+pub const FIRST: f32 = 4.0
+/// Shadows are kept this far before and behind the eye along the light; what stands farther before still throws one.
+pub const DEEP: f32 = 1024.0
+pub const STEPS: f32 = 16777215.0
+/// How many pieces of large triangles the list holds, and how many floats each has.
+pub const LONG: u32 = 65535
+pub const PIECE: u32 = 11
+
+pub struct Caster implements Copy {
+    pub model: s.Mat4
+    pub first: u32
+    pub count: u32
+    // A ground's ring.
+    pub ring: f32
+    pub pad: u32
+}
+
+pub func texel(level: u32): f32 { return FIRST * s.exp2(level as f32) * 2.0 / SIDE }
+
+/// `pos` seen along the light: across, up, and toward the sun.
+pub func along(sun: s.Vec3, pos: s.Vec3): s.Vec3 {
+    var up = s.vec3(0.0, 1.0, 0.0)
+    if s.abs(sun.y) > 0.99 { up = s.vec3(0.0, 0.0, 1.0) }
+    let x = s.normalize3(p.cross3(up, sun))
+    return s.vec3(s.dot3(x, pos), s.dot3(p.cross3(sun, x), pos), s.dot3(sun, pos))
+}
+
+/// Where the eye stands for the pages (along()): how near the sun it is goes by steps, so that what a page holds stays right while the eye moves.
+pub const STEP: f32 = 64.0
+pub func stand(cam: p.Camera): s.Vec3 {
+    let at = along(s.xyz(cam.sun_dir), s.xyz(cam.eye))
+    return s.vec3(at.x, at.y, s.floor(at.z / STEP + 0.5) * STEP)
+}
+
+/// The low corner of level `level` round an eye at `eye` (stand()), in pages of the world.
+pub func corner(level: u32, eye: s.Vec3): s.Vec2 {
+    let page = texel(level) * 64.0
+    return s.vec2(s.floor(eye.x / page + 0.5) - 16.0, s.floor(eye.y / page + 0.5) - 16.0)
+}
+pub func low(level: u32, eye: s.Vec3): s.Vec2 {
+    let from = corner(level, eye)
+    return s.vec2(from.x * texel(level) * 64.0, from.y * texel(level) * 64.0)
+}
+
+/// Where `at` (along()) lies on level `level`: texels, and 0..1 toward the sun.
+pub func place(level: u32, at: s.Vec3, eye: s.Vec3): s.Vec3 {
+    let from = low(level, eye)
+    let t = texel(level)
+    return s.vec3((at.x - from.x) / t, (at.y - from.y) / t, (at.z - eye.z) / (2.0 * DEEP) + 0.5)
+}
+
+/// The finest level that reaches a point `far` from the eye, from LEVELS on: none does.
+pub func level_of(far: f32): u32 { return s.max(s.ceil(s.log2(s.max(far, 0.001) / (FIRST * 0.94))), 0.0) as u32 }
+
+/// In the table a page of the world has the same place wherever the eye is: where a square's low corner lies in it, a column and a row of 32.
+pub struct Turn implements Copy {
+    pub x: u32
+    pub y: u32
+}
+pub func wrap(page: f32): u32 { return (page - s.floor(page / 32.0) * 32.0) as u32 }
+pub func turned(level: u32, eye: s.Vec3): Turn {
+    let from = corner(level, eye)
+    return Turn { x: wrap(from.x), y: wrap(from.y) }
+}
+/// The page with texel (x, y) of the level's square.
+pub func page(level: u32, turn: Turn, x: u32, y: u32): u32 { return level * 1024 + (y / 64 + turn.y) % 32 * 32 + (x / 64 + turn.x) % 32 }
+
+func depth_at(pages: ViewSlice<u32>, tiles: ViewSlice<u32>, level: u32, turn: Turn, x: f32, y: f32): f32 {
+    if x < 0.0 || y < 0.0 || x >= SIDE || y >= SIDE { return 0.0 }
+    let (i, j) = (x as u32, y as u32)
+    let slot = pages[(1 + PAGES + page(level, turn, i, j)) as u64]
+    if slot == 0 { return 0.0 }
+    return tiles[((slot - 1) * 4096 + j % 64 * 64 + i % 64) as u64] as f32 / STEPS
+}
+
+/// A point on a face that looks along `n`, on the finest level that has a page for it: its texel and its depth. LEVELS: none has.
+struct Spot implements Copy {
+    level: u32
+    turn: Turn
+    q: s.Vec3
+    lean: s.Vec3
+    // How much nearer the sun the face is a texel farther on, for each part of its lean; and the depth that hides it.
+    steep: f32
+    z: f32
+}
+func spot(cam: p.Camera, pages: ViewSlice<u32>, pos: s.Vec3, n: s.Vec3): Spot {
+    let sun = s.xyz(cam.sun_dir)
+    let eye = stand(cam)
+    var out = Spot { level: level_of(s.length3(s.sub3(pos, s.xyz(cam.eye)))), turn: Turn { x: 0, y: 0 }, q: s.vec3(0.0, 0.0, 0.0), lean: along(sun, n), steep: 0.0, z: 0.0 }
+    // (A page that found no place: the next coarser one may have.)
+    var there = false
+    while out.level < LEVELS && !there {
+        out.q = place(out.level, along(sun, s.add3(pos, s.scale3(n, texel(out.level) * 2.0))), eye)
+        out.turn = turned(out.level, eye)
+        there = pages[(1 + PAGES + page(out.level, out.turn, s.clamp(out.q.x, 0.0, SIDE - 1.0) as u32, s.clamp(out.q.y, 0.0, SIDE - 1.0) as u32)) as u64] != 0
+        if !there { out.level += 1 }
+    }
+    if !there { return out }
+    // Each texel against the height that the face itself has over it, so that it never shadows itself.
+    out.steep = 1.0 / s.max(out.lean.z, 0.12) / (2.0 * DEEP) * texel(out.level)
+    out.z = out.q.z + 0.5 * texel(out.level) / DEEP
+    return out
+}
+
+/// How much of the sun reaches `pos` on a face that looks along `n`: 0 none, 1 all. Smoothed over three texels.
+pub func lit(cam: p.Camera, pages: ViewSlice<u32>, tiles: ViewSlice<u32>, pos: s.Vec3, n: s.Vec3): f32 { return smoothed(spot(cam, pages, pos, n), pages, tiles) }
+func smoothed(at: Spot, pages: ViewSlice<u32>, tiles: ViewSlice<u32>): f32 {
+    if at.level >= LEVELS { return 1.0 }
+    let (q, lean, steep, z) = (at.q, at.lean, at.steep, at.z)
+    let (x, y) = (s.floor(q.x - 0.5), s.floor(q.y - 0.5))
+    let (fx, fy) = (q.x - 0.5 - x, q.y - 0.5 - y)
+    var sum: f32 = 0.0
+    for j in 0..(4 as u32) { for i in 0..(4 as u32) {
+        var w: f32 = 1.0
+        if i == 0 { w = 1.0 - fx }
+        if i == 3 { w = fx }
+        if j == 0 { w = w * (1.0 - fy) }
+        if j == 3 { w = w * fy }
+        let (tx, ty) = (x + i as f32 - 0.5, y + j as f32 - 0.5)
+        if depth_at(pages, tiles, at.level, at.turn, tx, ty) <= z - ((tx - q.x) * lean.x + (ty - q.y) * lean.y) * steep { sum += w }
+    } }
+    return sum / 9.0
+}
+
+/// The sun at one pixel of the picture: `reach` texels round a point the shadow may ask for, `wide` how large the sun is.
+pub struct Sun implements Copy {
+    pub width: u32
+    pub height: u32
+    pub reach: f32
+    pub wide: f32
+    pub frame: u32
+    pub part: u32
+    pub pad0: u32
+    pub pad1: u32
+}
+/// lit() with an edge that is the softer the farther off what throws the shadow is.
+pub func soft(cam: p.Camera, pages: ViewSlice<u32>, tiles: ViewSlice<u32>, pos: s.Vec3, n: s.Vec3, seed: f32, pc: Sun): f32 {
+    let at = spot(cam, pages, pos, n)
+    let level = at.level
+    if level >= LEVELS { return 1.0 }
+    let (q, lean, steep, z) = (at.q, at.lean, at.steep, at.z)
+    let search = s.clamp(pc.wide * 6.0 / texel(level), 2.0, pc.reach)
+    let turn = seed * 6.2831853
+    var sum = 0.0 as f32
+    var count = 0.0 as f32
+    for i in 0..(8 as u32) {
+        let r = s.sqrt((i as f32 + 0.5) / 8.0) * search
+        let angle = turn + i as f32 * 2.399963
+        let (dx, dy) = (s.cos(angle) * r, s.sin(angle) * r)
+        let there = depth_at(pages, tiles, level, at.turn, q.x + dx, q.y + dy)
+        if there > z - (dx * lean.x + dy * lean.y) * steep {
+            sum += there
+            count += 1.0
+        }
+    }
+    if count > 0.0 {
+        let radius = s.min((sum / count - z) * 2.0 * DEEP * pc.wide / texel(level), pc.reach)
+        if radius > 1.5 {
+            var free = 0.0 as f32
+            for i in 0..(16 as u32) {
+                let r = s.sqrt((i as f32 + 0.5) / 16.0) * radius
+                let angle = turn + i as f32 * 2.399963
+                let (dx, dy) = (s.cos(angle) * r, s.sin(angle) * r)
+                if depth_at(pages, tiles, level, at.turn, q.x + dx, q.y + dy) <= z - (dx * lean.x + dy * lean.y) * steep { free += 1.0 }
+            }
+            return free / 16.0
+        }
+    }
+    return smoothed(at, pages, tiles)
+}
+/// How much of the sun is left at `pos` in something as `dense` as hair, by how far under its outside it lies: the mean over some texels.
+pub func deep(cam: p.Camera, pages: ViewSlice<u32>, tiles: ViewSlice<u32>, pos: s.Vec3, dense: f32, seed: f32): f32 {
+    let at = spot(cam, pages, pos, s.xyz(cam.sun_dir))
+    if at.level >= LEVELS { return 1.0 }
+    let z = at.q.z - texel(at.level) / DEEP
+    var sum = 0.0 as f32
+    for i in 0..(8 as u32) {
+        let r = s.sqrt((i as f32 + 0.5) / 8.0) * 2.5
+        let angle = seed * 6.2831853 + i as f32 * 2.399963
+        let there = depth_at(pages, tiles, at.level, at.turn, at.q.x + s.cos(angle) * r, at.q.y + s.sin(angle) * r)
+        sum += s.exp2(0.0 - dense * s.max(there - z, 0.0) * 2.0 * DEEP)
+    }
+    return sum * 0.125
+}
+/// Asks for the pages that the point under a pixel needs. Whoever asks first gives a page its place.
+pub func ask(cam: p.Camera, pos: s.Vec3, reach: f32, table: edit EditSlice<u32>) {
+    let level = level_of(s.length3(s.sub3(pos, s.xyz(cam.eye))))
+    if level >= LEVELS { return }
+    let eye = stand(cam)
+    let q = place(level, along(s.xyz(cam.sun_dir), pos), eye)
+    let turn = turned(level, eye)
+    var last = PAGES
+    // Its neighbours too, as far as a tap may go.
+    for k in 0..(4 as u32) {
+        let x = s.clamp(q.x + reach * ((k % 2) as f32 * 2.0 - 1.0), 0.0, SIDE - 1.0) as u32
+        let y = s.clamp(q.y + reach * ((k / 2) as f32 * 2.0 - 1.0), 0.0, SIDE - 1.0) as u32
+        let page_ = page(level, turn, x, y)
+        if page_ == last { continue }
+        last = page_
+        if s.atomicAdd(edit table, page_ + 1, 1) == 0 {
+            let slot = s.atomicAdd(edit table, 0, 1)
+            if slot < SLOTS {
+                table[(1 + PAGES + page_) as u64] = slot + 1
+                table[(1 + 2 * PAGES + slot) as u64] = page_
+            }
+        }
+    }
+}
+
+func edge(ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32): f32 { return (bx - ax) * (y - ay) - (by - ay) * (x - ax) }
+
+/// How near the sun the triangle a, b, c lies over the middle of texel (x, y), in steps of the pages; 0 where it does not cover it.
+pub func cover(a: s.Vec3, b: s.Vec3, c: s.Vec3, x: u32, y: u32): u32 {
+    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5)
+    let area = edge(a.x, a.y, b.x, b.y, c.x, c.y)
+    if s.abs(area) < 0.0000001 { return 0 }
+    let u = edge(b.x, b.y, c.x, c.y, px, py) / area
+    let v = edge(c.x, c.y, a.x, a.y, px, py) / area
+    if u < 0.0 || v < 0.0 || u + v > 1.0 { return 0 }
+    return (s.clamp(a.z * u + b.z * v + c.z * (1.0 - u - v), 0.0, 1.0) * STEPS) as u32
+}
+
+/// Draws the triangle (its corners given by along()) into every page that has a place: a small one at once, of a large one a piece for each
+/// page into `queue`. `args`: what vsm_big_comp is started with, and how many pieces there are. `levels`: a bit for each level that is drawn at all.
+pub const ALL: u32 = 255
+pub func cast(a: s.Vec3, b: s.Vec3, c: s.Vec3, eye: s.Vec3, levels: u32, pages: ViewSlice<u32>, tiles: edit EditSlice<u32>, queue: edit EditSlice<f32>, args: edit EditSlice<u32>) {
+    for level in 0..LEVELS {
+        if (levels >> level & 1) == 0 { continue }
+        let turn = turned(level, eye)
+        let (i, j, k) = (place(level, a, eye), place(level, b, eye), place(level, c, eye))
+        // The texels whose middles may lie inside.
+        let x0 = s.clamp(s.ceil(s.min(i.x, s.min(j.x, k.x)) - 0.5), 0.0, SIDE) as u32
+        let y0 = s.clamp(s.ceil(s.min(i.y, s.min(j.y, k.y)) - 0.5), 0.0, SIDE) as u32
+        let x1 = s.clamp(s.floor(s.max(i.x, s.max(j.x, k.x)) + 0.5), 0.0, SIDE) as u32
+        let y1 = s.clamp(s.floor(s.max(i.y, s.max(j.y, k.y)) + 0.5), 0.0, SIDE) as u32
+        if x1 <= x0 || y1 <= y0 { continue }
+        let small = (x1 - x0) * (y1 - y0) <= 256
+        var row = y0 / 64
+        while row * 64 < y1 {
+            var col = x0 / 64
+            while col * 64 < x1 {
+                let slot = pages[(1 + PAGES + page(level, turn, col * 64, row * 64)) as u64]
+                if slot != 0 {
+                    var at = LONG
+                    if !small { at = s.atomicAdd(edit args, 3, 1) }
+                    if at < LONG {
+                        let o = (at * PIECE) as u64
+                        queue[o] = i.x - (col * 64) as f32
+                        queue[o + 1] = i.y - (row * 64) as f32
+                        queue[o + 2] = i.z
+                        queue[o + 3] = j.x - (col * 64) as f32
+                        queue[o + 4] = j.y - (row * 64) as f32
+                        queue[o + 5] = j.z
+                        queue[o + 6] = k.x - (col * 64) as f32
+                        queue[o + 7] = k.y - (row * 64) as f32
+                        queue[o + 8] = k.z
+                        queue[o + 9] = slot as f32
+                        let more = s.atomicMax(edit args, 0, at + 1)
+                        let wide = s.atomicMax(edit args, 1, 1)
+                        let deep = s.atomicMax(edit args, 2, 1)
+                    } else {
+                        var y = y0
+                        if row * 64 > y0 { y = row * 64 }
+                        while y < y1 && y < row * 64 + 64 {
+                            var x = x0
+                            if col * 64 > x0 { x = col * 64 }
+                            while x < x1 && x < col * 64 + 64 {
+                                let z = cover(i, j, k, x, y)
+                                if z > 0 { let old = s.atomicMax(edit tiles, (slot - 1) * 4096 + y % 64 * 64 + x % 64, z) }
+                                x += 1
+                            }
+                            y += 1
+                        }
+                    }
+                }
+                col += 1
+            }
+            row += 1
+        }
+    }
+}

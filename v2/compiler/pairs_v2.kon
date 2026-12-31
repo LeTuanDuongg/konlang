@@ -1,0 +1,681 @@
+// Pass `pairs` of --kon-opt: two numbers of 64 bits that lie beside each other, as the two parts of a complex number do, are
+// calculated with one instruction.
+//
+// rows_v2.kon takes the stores of one place at a time and wants every lane to do the same step. A transform does neither: its
+// sums and differences are used by several results, none of which pays for them alone, and turning a number by another is
+//
+//     re = a.re * w.re + a.im * w.im        [a.re, a.im] * [w.re, w.re] + ([a.im, a.re] * [w.im, w.im] with the sign of
+//     im = a.im * w.re - a.re * w.im                                                              the second lane turned)
+//
+// So here all stores of a function that lie beside each other are looked at together, and what two steps are together may be
+//
+//   the same step on two pairs, whose sides change places where a sum or a product allows it
+//   a sum and a difference: a sum with one lane of the second pair negated
+//   a number and the negation of another: one lane negated
+//   a pair that is there already with its lanes the other way round
+//
+// A difference is a sum with the negated number to the last bit, but for the sign of what is no number, which nobody can read
+// (spec 26.15); the same goes for sides that change places.
+//
+// Stores that share a pair stand or fall together: what the vectors cost, times how often their blocks run, against the steps
+// nobody asks for any more. A pair stands right behind the later of the two steps it replaces, so it can be used in every block
+// they could; loads go up to the first of them, stores down to the last.
+//
+// rowed_v2.kon checks the result on its own.
+import "rows_v2.kon" as rows
+import "ssa_lanes_v2.kon" as lanes
+import "ssa_v2.kon" as s
+
+// More stores than this in one block are left as they are.
+const MANY: u64 = 256
+// The most pairs for one function.
+const MOST: u64 = 6000
+const SIGN: u64 = 9223372036854775808
+// Two lanes of 64 bits the other way round, as `lanes.Pick`: 2 3 0 1.
+const TURN: u64 = 538
+
+const WIDE: u64 = 1
+// One value in both lanes.
+const SAME: u64 = 2
+const NUMBERS: u64 = 3
+const STEP: u64 = 4
+// A sum in one lane, a difference in the other.
+const MIXED: u64 = 5
+// One lane of `a` negated.
+const NEGATED: u64 = 6
+const TURNED: u64 = 7
+// Two that have nothing in common, put beside each other.
+const BESIDE: u64 = 8
+// A lane of pair `a` and one of pair `b`; `signs`: 1 when it is the second lane of `a`, 2 when it is the second one of `b`.
+const TAKEN: u64 = 9
+
+struct Pair implements Copy {
+    kind: u64
+    x: u64
+    y: u64
+    // The step, a scalar one.
+    op: u64
+    // Pairs, plus one, or 0.
+    a: u64
+    b: u64
+    // The lanes that are negated: 1, 2.
+    signs: u64
+    // Where it goes: the block, and twice the place there, plus one when it goes behind what stands there.
+    b_at: u64
+    at: u64
+    made: u64
+    // The next one with the same `x`, plus one.
+    next: u64
+}
+struct Seed implements Copy {
+    x: u64
+    y: u64
+    b: u64
+    // Where the later one stands.
+    last: u64
+    root: u64
+    out: bool
+}
+struct Work {
+    pairs: List<Pair>
+    first: List<u64>
+    // Per scalar, a pair that has it in one of its lanes, plus one.
+    lane: List<u64>
+    home: List<u64>
+    where_: List<u64>
+    head: List<u64>
+    seeds: List<Seed>
+    full: bool
+}
+struct Sides implements Copy {
+    x: u64
+    y: u64
+}
+func placed(op: u64): bool { return !s.floating_in(op) }
+func commutes(op: u64): bool { return op == s.Fadd || op == s.Fmul }
+func adds(op: u64): bool { return op == s.Fadd || op == s.Fsub }
+func stepping(op: u64): bool { return op >= s.Fadd && op <= s.Fdiv || op == s.Fsqrt }
+// Whether nothing between two places of block `b` keeps a load or a store from going from one to the other but other loads and stores.
+func clear(g: view s.Graph, b: u64, from_: u64, to: u64): bool {
+    for p in from_..to {
+        let op = g.ins[g.blocks[b].items[p]].op
+        if op != s.Load && op != s.Store && op != s.Phi && !s.divides(op) && !s.pure(op) { return false }
+    }
+    return true
+}
+// Whether the two are loads of neighbours that one load can do.
+func neighbours(g: view s.Graph, w: view Work, x: u64, y: u64): bool {
+    if g.ins[x].op != s.Load || g.ins[y].op != s.Load || w.home[x] != w.home[y] || g.ins[x].imm >= 1 << 30 { return false }
+    if !rows.follows(rows.place_of(g, x), rows.place_of(g, y)) { return false }
+    // The address has to be known where the earlier one stands.
+    return w.where_[x] < w.where_[y] || s.meant(g, g.ins[x].a) == s.meant(g, g.ins[y].a) && g.ins[x].imm + 8 == g.ins[y].imm
+}
+// How well two values go together, looking `deep` steps further.
+func fit(g: view s.Graph, w: view Work, x: u64, y: u64, deep: u64): u64 {
+    let one = g.ins[x]
+    let two = g.ins[y]
+    if rows.worth(g, x).known && rows.worth(g, y).known { return 8 }
+    if x != y && w.lane[x] != 0 && w.lane[y] != 0 && found(w, x, y, s.none_()) == 0 && found(w, y, x, s.none_()) == 0 { return 4 }
+    if x == y {
+        if w.lane[x] != 0 { return 6 }
+        // A step in both lanes has to be made for itself as well.
+        if !placed(one.op) || w.head[w.home[x]] == s.none_() { return 6 }
+        return if one.op == s.Load { 5 } else { 1 }
+    }
+    // A pair that is there already costs nothing, and its scalars may go.
+    let there = found(w, x, y, s.none_())
+    if there != 0 && settled(w.pairs[there - 1].kind) { return 10 }
+    let other = found(w, y, x, s.none_())
+    if other != 0 && settled(w.pairs[other - 1].kind) { return 9 }
+    if one.op == s.Load && two.op == s.Load {
+        if neighbours(g, w, x, y) { return 8 }
+        if neighbours(g, w, y, x) { return 7 }
+        return 0
+    }
+    if !placed(one.op) || !placed(two.op) || w.home[x] != w.home[y] { return 0 }
+    if one.op != two.op {
+        if one.op == s.Fneg || two.op == s.Fneg { return 1 }
+        if !adds(one.op) || !adds(two.op) { return 0 }
+    } else if !stepping(one.op) && one.op != s.Fneg { return 0 }
+    if deep == 0 { return 2 }
+    if one.op == s.Fneg || one.op == s.Fsqrt { return 1 + fit(g, w, s.meant(g, one.a), s.meant(g, two.a), deep - 1) }
+    let straight = fit(g, w, s.meant(g, one.a), s.meant(g, two.a), deep - 1) + fit(g, w, s.meant(g, one.b), s.meant(g, two.b), deep - 1)
+    if !commutes(one.op) && !commutes(two.op) { return 1 + straight }
+    let crossed = fit(g, w, s.meant(g, one.a), s.meant(g, two.b), deep - 1) + fit(g, w, s.meant(g, one.b), s.meant(g, two.a), deep - 1)
+    return 1 + if crossed > straight { crossed } else { straight }
+}
+// Pairs that stand where both of their scalars are known, and not where somebody asked for them.
+func settled(kind: u64): bool { return kind != BESIDE && kind != SAME && kind != TAKEN }
+func found(w: view Work, x: u64, y: u64, b_at: u64): u64 {
+    var at = w.first[x]
+    while at != 0 {
+        let pair = w.pairs[at - 1]
+        if pair.y == y && (b_at == s.none_() || pair.b_at == b_at) { return at }
+        at = pair.next
+    }
+    return 0
+}
+func add(w: edit Work, pair: Pair): u64 {
+    var item = pair
+    item.next = w.first[pair.x]
+    w.pairs.add(item)
+    w.first[pair.x] = w.pairs.length
+    if pair.kind == WIDE || pair.kind == STEP || pair.kind == MIXED || pair.kind == NEGATED {
+        if w.lane[pair.x] == 0 { w.lane[pair.x] = w.pairs.length }
+        if w.lane[pair.y] == 0 { w.lane[pair.y] = w.pairs.length }
+    }
+    if w.pairs.length > MOST { w.full = true }
+    return w.pairs.length
+}
+func pair_of(kind: u64, x: u64, y: u64): Pair { return Pair { kind: kind, x: x, y: y, op: 0, a: 0, b: 0, signs: 0, b_at: 0, at: 0, made: 0, next: 0 } }
+// Behind the last of the values at the start of a block, or of those that one call gave back.
+func behind(g: view s.Graph, b: u64, place: u64): u64 {
+    let items = view g.blocks[b].items
+    var at = place
+    let op = g.ins[items[at]].op
+    if op == s.Phi || op == s.Result { while at + 1 < items.length && g.ins[items[at + 1]].op == op { at += 1 } }
+    return at * 2 + 1
+}
+func beginning(g: view s.Graph, b: u64): u64 {
+    let items = view g.blocks[b].items
+    var at: u64 = 0
+    while at < items.length && g.ins[items[at]].op == s.Phi { at += 1 }
+    return at * 2
+}
+// Whether pair `a` is made before place `limit` of block `b`.
+func ready(g: view s.Graph, w: view Work, a: u64, b: u64, limit: u64): bool {
+    let pair = w.pairs[a - 1]
+    if pair.b_at == b { return pair.at < limit }
+    return s.over(g, pair.b_at, b)
+}
+// Both out of pairs that are there, or 0.
+func taken(g: view s.Graph, w: edit Work, x: u64, y: u64, b: u64, limit: u64): u64 {
+    let one = w.lane[x]
+    let two = w.lane[y]
+    if one == 0 || two == 0 || !ready(g, view w, one, b, limit) || !ready(g, view w, two, b, limit) { return 0 }
+    var at = w.first[x]
+    while at != 0 {
+        let there = w.pairs[at - 1]
+        if there.kind == TAKEN && there.y == y && ready(g, view w, at, b, limit) { return at }
+        at = there.next
+    }
+    var pair = pair_of(TAKEN, x, y)
+    pair.a = one
+    pair.b = two
+    if w.pairs[one - 1].x != x { pair.signs = 1 }
+    if w.pairs[two - 1].x != y { pair.signs = pair.signs | 2 }
+    let left = w.pairs[one - 1]
+    let right = w.pairs[two - 1]
+    // Where the later one is made.
+    let later = if left.b_at == right.b_at && left.at > right.at || left.b_at != right.b_at && s.over(g, right.b_at, left.b_at) { left } else { right }
+    pair.b_at = later.b_at
+    pair.at = later.at
+    return add(edit w, pair)
+}
+// Two scalars put into one register for steps of block `b`: in front of the loops in which neither changes.
+// `limit`: the place in `b` they are wanted at.
+func beside(g: view s.Graph, w: edit Work, x: u64, y: u64, b: u64, limit: u64): u64 {
+    let given = taken(g, edit w, x, y, b, limit)
+    if given != 0 { return given }
+    let one = rows.ahead(g, b, x, view w.head)
+    let two = rows.ahead(g, b, y, view w.head)
+    // Both are over `b`, so one of them is over the other: the lower one knows both.
+    let to = if s.over(g, one, two) { two } else { one }
+    var last = s.none_()
+    if placed(g.ins[x].op) && w.home[x] == to { last = w.where_[x] }
+    if placed(g.ins[y].op) && w.home[y] == to && (last == s.none_() || w.where_[y] > last) { last = w.where_[y] }
+    let soonest = if last == s.none_() { beginning(g, to) } else { behind(g, to, last) }
+    let there = found(view w, x, y, to)
+    if there != 0 && w.pairs[there - 1].kind != TAKEN {
+        // Made for a loop behind this block it stands at the end of it, which is too late for a step in it.
+        if to == b && w.pairs[there - 1].at > soonest { w.pairs[there - 1].at = soonest }
+        return there
+    }
+    var pair = pair_of(if x == y { SAME } else { BESIDE }, x, y)
+    pair.b_at = to
+    pair.at = if to == b { soonest } else { (g.blocks[to].items.length - 1) * 2 }
+    return add(edit w, pair)
+}
+// Whether pair `a` has its lanes the other way round, or the same in both.
+func either(w: view Work, a: u64): bool { return a == 0 || w.pairs[a - 1].kind == TURNED || w.pairs[a - 1].x == w.pairs[a - 1].y }
+// The pair `[x, y]` for steps of block `b`, plus one.
+func build(g: view s.Graph, w: edit Work, x: u64, y: u64, b: u64, limit: u64, deep: u64): u64 {
+    if rows.worth(g, x).known && rows.worth(g, y).known {
+        let there = found(view w, x, y, s.none_())
+        if there != 0 { return there }
+        return add(edit w, pair_of(NUMBERS, x, y))
+    }
+    let one = g.ins[x]
+    let two = g.ins[y]
+    if x == y || !placed(one.op) || !placed(two.op) || w.home[x] != w.home[y] || deep > 200 || w.full { return beside(g, edit w, x, y, b, limit) }
+    let there = found(view w, x, y, s.none_())
+    if there != 0 && settled(w.pairs[there - 1].kind) { return there }
+    let home = w.home[x]
+    let later = if w.where_[x] > w.where_[y] { x } else { y }
+    let other = found(view w, y, x, s.none_())
+    if other != 0 && settled(w.pairs[other - 1].kind) && w.pairs[other - 1].kind != TURNED { return turned(edit w, x, y, other) }
+    let given = taken(g, edit w, x, y, b, limit)
+    if given != 0 { return given }
+    if one.op == s.Load && two.op == s.Load {
+        let straight = neighbours(g, view w, x, y)
+        if !straight && !neighbours(g, view w, y, x) { return beside(g, edit w, x, y, b, limit) }
+        let first = if w.where_[x] < w.where_[y] { x } else { y }
+        if !clear(g, home, w.where_[first], w.where_[later]) { return beside(g, edit w, x, y, b, limit) }
+        var pair = pair_of(WIDE, if straight { x } else { y }, if straight { y } else { x })
+        pair.b_at = home
+        pair.at = w.where_[first] * 2
+        let made = add(edit w, pair)
+        if straight { return made }
+        return turned(edit w, x, y, made)
+    }
+    var pair = pair_of(STEP, x, y)
+    pair.op = one.op
+    pair.b_at = home
+    pair.at = behind(g, home, w.where_[later])
+    if one.op != two.op {
+        if one.op == s.Fneg || two.op == s.Fneg {
+            pair.kind = NEGATED
+            pair.signs = if one.op == s.Fneg { 1 } else { 2 }
+        } else if adds(one.op) && adds(two.op) {
+            pair.kind = MIXED
+            pair.op = s.Fadd
+            pair.signs = if one.op == s.Fsub { 1 } else { 2 }
+        } else { return beside(g, edit w, x, y, b, limit) }
+    } else if one.op == s.Fneg {
+        pair.kind = NEGATED
+        pair.signs = 3
+    } else if !stepping(one.op) { return beside(g, edit w, x, y, b, limit) }
+    if pair.kind == NEGATED {
+        let left = if one.op == s.Fneg { s.meant(g, one.a) } else { x }
+        let right = if two.op == s.Fneg { s.meant(g, two.a) } else { y }
+        if left == right { return beside(g, edit w, x, y, b, limit) }
+        pair.a = build(g, edit w, left, right, home, pair.at, deep + 1)
+        return add(edit w, pair)
+    }
+    var left = Sides { x: s.meant(g, one.a), y: s.meant(g, two.a) }
+    if one.op == s.Fsqrt { pair.a = build(g, edit w, left.x, left.y, home, pair.at, deep + 1) } else {
+        var right = Sides { x: s.meant(g, one.b), y: s.meant(g, two.b) }
+        if commutes(one.op) || commutes(two.op) {
+            let straight = fit(g, view w, left.x, left.y, 2) + fit(g, view w, right.x, right.y, 2)
+            // The lane with the sum changes its sides.
+            var other_left = Sides { x: left.x, y: right.y }
+            var other_right = Sides { x: right.x, y: left.y }
+            if !commutes(two.op) {
+                other_left = Sides { x: right.x, y: left.y }
+                other_right = Sides { x: left.x, y: right.y }
+            }
+            if fit(g, view w, other_left.x, other_left.y, 2) + fit(g, view w, other_right.x, other_right.y, 2) > straight {
+                left = other_left
+                right = other_right
+            }
+        }
+        pair.a = build(g, edit w, left.x, left.y, home, pair.at, deep + 1)
+        pair.b = build(g, edit w, right.x, right.y, home, pair.at, deep + 1)
+    }
+    // [a1, a0] + [b1, b0] is [b, a] of one sum: the lanes change places once, and later still when the next step allows it.
+    let turns = w.pairs[pair.a - 1].kind == TURNED || pair.b != 0 && w.pairs[pair.b - 1].kind == TURNED
+    if turns && either(view w, pair.a) && either(view w, pair.b) {
+        var back = pair
+        back.x = y
+        back.y = x
+        back.signs = (pair.signs & 1) << 1 | pair.signs >> 1
+        back.a = unturned(view w, pair.a)
+        back.b = unturned(view w, pair.b)
+        let whole = add(edit w, back)
+        return turned(edit w, x, y, whole)
+    }
+    return add(edit w, pair)
+}
+func unturned(w: view Work, a: u64): u64 {
+    if a == 0 || w.pairs[a - 1].kind != TURNED { return a }
+    return w.pairs[a - 1].a
+}
+func turned(w: edit Work, x: u64, y: u64, of: u64): u64 {
+    var pair = pair_of(TURNED, x, y)
+    pair.a = of
+    pair.b_at = w.pairs[of - 1].b_at
+    pair.at = w.pairs[of - 1].at
+    return add(edit w, pair)
+}
+// What a pair costs beside a scalar step, which is 2: an instruction that has its number from memory or moves lanes is one as well.
+func cost(g: view s.Graph, pair: Pair): u64 {
+    if pair.kind == NUMBERS { return 0 }
+    if pair.kind == MIXED { return 4 }
+    if pair.kind == BESIDE { return 3 }
+    return 2
+}
+// What a step costs that nobody asks for any more. A load is part of the step that wants it.
+func worth_of(op: u64): u64 {
+    if op == s.Load { return 1 }
+    if op == s.Offset || op == s.Index { return 0 }
+    return 2
+}
+// How often a block runs.
+func often(g: view s.Graph, b: u64): u64 {
+    let deep = g.blocks[b].depth
+    return (1 as u64) << 3 * if deep > 5 { 5 } else { deep }
+}
+func mark(w: view Work, live: edit List<bool>, root: u64) {
+    var todo: List<u64> = list[root]
+    while todo.length > 0 {
+        let at = todo.pop().unwrap()
+        if at == 0 || live[at - 1] { continue }
+        live[at - 1] = true
+        todo.add(w.pairs[at - 1].a)
+        todo.add(w.pairs[at - 1].b)
+    }
+}
+// Which scalars the live pairs still ask for: `by` more for each.
+func asks(g: view s.Graph, w: view Work, uses: edit List<u64>, live: view List<bool>) {
+    for n in 0..w.pairs.length {
+        if !live[n] { continue }
+        let pair = w.pairs[n]
+        if pair.kind == SAME || pair.kind == BESIDE {
+            uses[pair.x] += 1
+            if pair.kind == BESIDE { uses[pair.y] += 1 }
+        } else if pair.kind == WIDE { uses[s.meant(g, g.ins[pair.x].a)] += 1 }
+    }
+}
+// Whether the stores of group `of` are better done in pairs.
+func pays(g: view s.Graph, w: view Work, uses: view List<u64>, group: view List<u64>, of: u64): bool {
+    var live = List<bool>.filled(w.pairs.length, false)
+    var left = uses.clone()
+    var new: u64 = 0
+    var gone: u64 = 0
+    var todo: List<u64> = list[]
+    for k in 0..w.seeds.length {
+        if group[k] != of { continue }
+        let seed = w.seeds[k]
+        mark(w, edit live, seed.root)
+        new += 2 * often(g, seed.b)
+        uses_store(g, edit left, seed.x)
+        todo.add(seed.x)
+        todo.add(seed.y)
+    }
+    for n in 0..w.pairs.length { if live[n] { new += cost(g, w.pairs[n]) * if w.pairs[n].kind == NUMBERS { 0 as u64 } else { often(g, w.pairs[n].b_at) } } }
+    asks(g, w, edit left, view live)
+    while todo.length > 0 {
+        let at = todo.pop().unwrap()
+        gone += worth_of(g.ins[at].op) * often(g, w.home[at])
+        let used = rows.each_use(g, at)
+        for j in 0..used.length {
+            left[used[j]] -= 1
+            let op = g.ins[used[j]].op
+            if left[used[j]] == 0 && placed(op) && op != s.Phi && (s.pure(op) || op == s.Load) { todo.add(used[j]) }
+        }
+    }
+    return new < gone
+}
+// The new store asks for the address of the first one.
+func uses_store(g: view s.Graph, uses: edit List<u64>, id: u64) { uses[s.meant(g, g.ins[id].a)] += 1 }
+func top(group: edit List<u64>, at: u64): u64 {
+    var x = at
+    while group[x] != x { x = group[x] }
+    return x
+}
+// Two places of block `b` whose loads or stores would change places and may be the same memory, or (none_(), 0).
+func clash(g: view s.Graph, w: view Work, b: u64, live: view List<bool>, apart: view List<rows.Apart>): Sides {
+    let items = view g.blocks[b].items
+    var ids: List<u64> = list[]
+    var now: List<u64> = list[]
+    var place = List<u64>.filled(items.length, s.none_())
+    var elements = true
+    for n in 0..w.pairs.length {
+        let pair = w.pairs[n]
+        if !live[n] || pair.kind != WIDE || pair.b_at != b { continue }
+        place[w.where_[pair.x]] = pair.at
+        place[w.where_[pair.y]] = pair.at
+    }
+    for k in 0..w.seeds.length {
+        let seed = w.seeds[k]
+        if seed.out || seed.b != b { continue }
+        place[w.where_[seed.x]] = seed.last * 2
+        place[w.where_[seed.y]] = seed.last * 2
+    }
+    var places: List<rows.Place> = list[]
+    for p in 0..items.length {
+        let op = g.ins[items[p]].op
+        if op != s.Load && op != s.Store {
+            // What it does with the heads of lists is not known.
+            if op != s.Phi && !s.pure(op) && !s.ends(op) { elements = false }
+            continue
+        }
+        if op == s.Store && g.ins[items[p]].c != 2 { elements = false }
+        ids.add(p)
+        now.add(if place[p] == s.none_() { p * 2 } else { place[p] })
+        places.add(rows.place_of(g, items[p]))
+    }
+    for m in 0..ids.length {
+        for j in 0..m {
+            // A load that goes up stands in front of a store that stays there, a store that goes down behind everything else.
+            if now[j] <= now[m] { continue }
+            if g.ins[items[ids[j]]].op == s.Load && g.ins[items[ids[m]]].op == s.Load { continue }
+            if rows.meets(g, apart, elements, places[j], places[m]) { return Sides { x: ids[j], y: ids[m] } }
+        }
+    }
+    return Sides { x: s.none_(), y: 0 }
+}
+// The stores of numbers of 64 bits that lie beside each other.
+func plant(g: view s.Graph, w: edit Work, b: u64) {
+    var stores: List<rows.Place> = list[]
+    for p in 0..g.blocks[b].items.length {
+        let id = g.blocks[b].items[p]
+        if g.ins[id].op == s.Store && g.ins[id].ty == 8 { stores.add(rows.place_of(g, id)) }
+    }
+    if stores.length < 2 || stores.length > MANY { return }
+    var next = List<u64>.filled(stores.length, s.none_())
+    var led = List<bool>.filled(stores.length, false)
+    for i in 0..stores.length {
+        for j in 0..stores.length {
+            if next[i] != s.none_() || led[j] || !rows.follows(stores[i], stores[j]) { continue }
+            next[i] = j
+            led[j] = true
+        }
+    }
+    for i in 0..stores.length {
+        if led[i] { continue }
+        var at = i
+        while at != s.none_() && next[at] != s.none_() {
+            let x = stores[at].id
+            let y = stores[next[at]].id
+            at = next[next[at]]
+            let first = if w.where_[x] < w.where_[y] { w.where_[x] } else { w.where_[y] }
+            let last = if w.where_[x] < w.where_[y] { w.where_[y] } else { w.where_[x] }
+            if g.ins[x].imm >= 1 << 30 || !clear(g, b, first, last) { continue }
+            w.seeds.add(Seed { x: x, y: y, b: b, last: last, root: 0, out: false })
+        }
+    }
+}
+// Makes pair `n`; its instructions are the last ones of block `b_at` afterwards.
+func make(g: edit s.Graph, w: edit Work, n: u64, wrong: bool) {
+    let pair = w.pairs[n]
+    let b = pair.b_at
+    var made: u64 = 0
+    let a = if pair.a == 0 { 0 as u64 } else { w.pairs[pair.a - 1].made }
+    var c = if pair.b == 0 { 0 as u64 } else { w.pairs[pair.b - 1].made }
+    var signs = pair.signs
+    // What the planted fault does: the wrong lane is negated.
+    if wrong && pair.kind != TAKEN && signs != 3 { signs = 3 - signs }
+    if pair.kind == NUMBERS {
+        let one = rows.worth(view g, pair.x).bits
+        let two = rows.worth(view g, pair.y).bits
+        w.pairs[n].made = s.wide(edit g, 12, one, two)
+        return
+    }
+    let low = if signs & 1 == 1 { SIGN } else { 0 as u64 }
+    let high = if signs & 2 == 2 { SIGN } else { 0 as u64 }
+    if pair.kind == WIDE {
+        let load = g.ins[pair.x]
+        var item = s.ins(s.Load, 12)
+        item.a = load.a
+        item.imm = load.imm
+        item.c = load.c
+        // The address of the other one when that stands first.
+        if w.where_[pair.y] < w.where_[pair.x] { item.a = g.ins[pair.y].a }
+        made = s.append(edit g, b, item)
+    } else if pair.kind == SAME { made = lanes.make(edit g, b, 12, lanes.Pick, 520, pair.x, pair.x, 0) }
+    else if pair.kind == BESIDE { made = lanes.make(edit g, b, 12, lanes.Both, 8, pair.x, pair.y, 0) }
+    else if pair.kind == TAKEN {
+        let first = pair.signs & 1
+        let second = 2 + (pair.signs >> 1)
+        made = lanes.make(edit g, b, 12, lanes.Pick, first * 2 | first * 2 + 1 << 3 | second * 2 << 6 | second * 2 + 1 << 9, a, c, 0)
+    } else if pair.kind == TURNED { made = lanes.make(edit g, b, 12, lanes.Pick, TURN, a, a, 0) }
+    else if pair.kind == NEGATED {
+        let mask = s.wide(edit g, 12, low, high)
+        made = lanes.make(edit g, b, 12, lanes.Packed, 239, a, mask, 0)
+    } else {
+        if pair.kind == MIXED {
+            let mask = s.wide(edit g, 12, low, high)
+            c = lanes.make(edit g, b, 12, lanes.Packed, 239, c, mask, 0)
+        }
+        let codes: [u64; 6] = [88, 92, 89, 94, 0, 81]
+        made = lanes.make(edit g, b, 12, lanes.Packed, codes[pair.op - s.Fadd], a, if pair.op == s.Fsqrt { a } else { c }, 0)
+    }
+    w.pairs[n].made = made
+}
+struct New implements Copy {
+    id: u64
+    b: u64
+    at: u64
+}
+// `wrong` (KON_OPT_FAULT=97) negates the other lane.
+pub func pairs(g: edit s.Graph, wrong: bool): bool {
+    var w = Work { pairs: list[], first: list[], lane: list[], home: list[], where_: list[], head: list[], seeds: list[], full: false }
+    // Cheap to say no.
+    var stores: u64 = 0
+    for i in 0..g.order.length {
+        let items = view g.blocks[g.order[i]].items
+        for p in 0..items.length { if g.ins[items[p]].op == s.Store && g.ins[items[p]].ty == 8 { stores += 1 } }
+    }
+    if stores < 2 { return false }
+    w.first = List<u64>.filled(g.ins.length, 0)
+    w.lane = List<u64>.filled(g.ins.length, 0)
+    w.home = List<u64>.filled(g.ins.length, g.order[0])
+    w.where_ = List<u64>.filled(g.ins.length, 0)
+    var uses = List<u64>.filled(g.ins.length, 0)
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for p in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[p]
+            w.home[id] = b
+            w.where_[id] = p
+            let of = rows.each_use(view g, id)
+            for j in 0..of.length { uses[of[j]] += 1 }
+        }
+    }
+    w.head = List<u64>.filled(g.blocks.length, s.none_())
+    var seen = List<u64>.filled(g.blocks.length, 0)
+    for n in 0..g.order.length {
+        let body = s.loop_blocks(view g, g.order[n], edit seen, n + 1)
+        for k in 0..body.length { w.head[body[k]] = g.order[n] }
+    }
+    for i in 0..g.order.length { plant(view g, edit w, g.order[i]) }
+    if w.seeds.length == 0 { return false }
+    for k in 0..w.seeds.length {
+        let seed = w.seeds[k]
+        w.seeds[k].root = build(view g, edit w, s.meant(view g, g.ins[seed.x].b), s.meant(view g, g.ins[seed.y].b), seed.b, seed.last * 2, 0)
+        if w.full { return false }
+    }
+    // Stores that share a pair, but for those that only put scalars into a register.
+    var group: List<u64> = list[]
+    for k in 0..w.seeds.length { group.add(k) }
+    var by = List<u64>.filled(w.pairs.length, s.none_())
+    for k in 0..w.seeds.length {
+        var live = List<bool>.filled(w.pairs.length, false)
+        mark(view w, edit live, w.seeds[k].root)
+        for n in 0..w.pairs.length {
+            let kind = w.pairs[n].kind
+            if !live[n] || kind == NUMBERS || kind == SAME || kind == BESIDE { continue }
+            if by[n] == s.none_() { by[n] = k } else {
+                let one = top(edit group, by[n])
+                let two = top(edit group, k)
+                group[one] = two
+            }
+        }
+    }
+    for k in 0..w.seeds.length { group[k] = top(edit group, k) }
+    var any = false
+    var good = List<u64>.filled(w.seeds.length, 0)
+    for k in 0..w.seeds.length {
+        let of = group[k]
+        if good[of] == 0 { good[of] = if pays(view g, view w, view uses, view group, of) { 1 } else { 2 } }
+        if good[of] == 2 { w.seeds[k].out = true } else { any = true }
+    }
+    if !any { return false }
+    // The blocks where something changes places.
+    var busy = List<bool>.filled(g.blocks.length, false)
+    for n in 0..w.pairs.length { if w.pairs[n].kind == WIDE { busy[w.pairs[n].b_at] = true } }
+    for k in 0..w.seeds.length { busy[w.seeds[k].b] = true }
+    // Whoever clashes goes with all that share a pair with it, until nobody does.
+    var live: List<bool> = list[]
+    var again = true
+    while again {
+        again = false
+        live = List<bool>.filled(w.pairs.length, false)
+        for k in 0..w.seeds.length { if !w.seeds[k].out { mark(view w, edit live, w.seeds[k].root) } }
+        for i in 0..g.order.length {
+            let b = g.order[i]
+            if !busy[b] { continue }
+            let two = clash(view g, view w, b, view live, rows.asked_apart(view g, b))
+            if two.x == s.none_() { continue }
+            again = true
+            for k in 0..w.seeds.length {
+                let seed = w.seeds[k]
+                if seed.b != b || w.where_[seed.x] != two.x && w.where_[seed.x] != two.y && w.where_[seed.y] != two.x && w.where_[seed.y] != two.y { continue }
+                good[group[k]] = 2
+            }
+            for n in 0..w.pairs.length {
+                let pair = w.pairs[n]
+                if !live[n] || pair.kind != WIDE || pair.b_at != b { continue }
+                if w.where_[pair.x] != two.x && w.where_[pair.x] != two.y && w.where_[pair.y] != two.x && w.where_[pair.y] != two.y { continue }
+                good[top(edit group, by[n])] = 2
+            }
+        }
+        any = false
+        for k in 0..w.seeds.length { if good[group[k]] == 2 { w.seeds[k].out = true } else { any = true } }
+        if !any { return false }
+    }
+    var new: List<New> = list[]
+    let old = g.ins.length
+    for n in 0..w.pairs.length {
+        if !live[n] { continue }
+        let b = w.pairs[n].b_at
+        let long = g.blocks[b].items.length
+        make(edit g, edit w, n, wrong)
+        for p in long..g.blocks[b].items.length { new.add(New { id: g.blocks[b].items[p], b: b, at: w.pairs[n].at }) }
+        while g.blocks[b].items.length > long { let gone = g.blocks[b].items.pop() }
+    }
+    for k in 0..w.seeds.length {
+        let seed = w.seeds[k]
+        if seed.out { continue }
+        var item = s.ins(s.Store, 12)
+        item.a = g.ins[seed.x].a
+        item.b = w.pairs[seed.root - 1].made
+        item.imm = g.ins[seed.x].imm
+        item.c = g.ins[seed.x].c
+        let id = s.append(edit g, seed.b, item)
+        let gone = g.blocks[seed.b].items.pop()
+        new.add(New { id: id, b: seed.b, at: seed.last * 2 })
+    }
+    rows.counted(view g, edit uses, old)
+    for k in 0..w.seeds.length {
+        if w.seeds[k].out { continue }
+        rows.drop(edit g, edit uses, w.seeds[k].x)
+        rows.drop(edit g, edit uses, w.seeds[k].y)
+    }
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        var here: List<New> = list[]
+        for k in 0..new.length { if new[k].b == b { here.add(new[k]) } }
+        let items = g.blocks[b].items.clone()
+        var left: List<u64> = list[]
+        for p in 0..items.length {
+            for k in 0..here.length { if here[k].at == p * 2 { left.add(here[k].id) } }
+            if g.ins[items[p]].op != s.Nothing { left.add(items[p]) }
+            for k in 0..here.length { if here[k].at == p * 2 + 1 { left.add(here[k].id) } }
+        }
+        g.blocks[b].items = take left
+    }
+    s.arrange(edit g)
+    return true
+}

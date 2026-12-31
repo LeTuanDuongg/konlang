@@ -1,0 +1,367 @@
+// link: v2/lib/sys.c
+// Checks std/store.kon against a plain sorted list, and what is left of it when the power goes: a disk that writes down all it
+// is asked, and from that every state the file can be in after a cut. A write that was not waited for may be there, or not, or
+// in part, in pieces of 512 bytes, or of 8 on a disk worse than any. Whatever is left has to hold the last commit, or the one that was being made.
+//
+// usage: store_test [SEEDS [CHANGES]]
+import "store.kon" as store
+import "disk.kon" as disk
+import "random.kon" as random
+import "args.kon" as args
+import "text.kon" as text
+
+func check(good: bool, what: String): bool {
+    if !good { print("wrong: {what}") }
+    return good
+}
+
+// ---- a disk that writes down what it is asked ----
+
+const WRITE: u64 = 1
+const FLUSH: u64 = 2
+const SIZE: u64 = 3
+const DONE: u64 = 4
+const ROOM: u64 = 268435456
+
+struct Taped implements disk.Disk {
+    now: List<u8>
+    // How many bytes the tape has, and then for each request its kind, its place, its length and its bytes.
+    tape: *u64
+
+    func size(view self): Option<u64> { return some(self.now.length) }
+    func read(view self, at: u64, into: edit List<u8>): bool {
+        if at + into.length > self.now.length { return false }
+        for i in 0..into.length { into[i] = self.now[at + i] }
+        return true
+    }
+    func write(edit self, at: u64, bytes: view List<u8>): bool {
+        while self.now.length < at + bytes.length { self.now.add(0) }
+        for i in 0..bytes.length { self.now[at + i] = bytes[i] }
+        note(self.tape, WRITE, at, bytes)
+        return true
+    }
+    func flush(edit self): bool {
+        note(self.tape, FLUSH, 0, list[])
+        return true
+    }
+    func resize(edit self, size: u64): bool {
+        while self.now.length > size { self.now.pop() }
+        while self.now.length < size { self.now.add(0) }
+        note(self.tape, SIZE, size, list[])
+        return true
+    }
+}
+func note(tape: *u64, kind: u64, at: u64, bytes: view List<u8>) {
+    unsafe {
+        let used = *tape
+        if used + 32 + bytes.length > ROOM { return }
+        let from_ = tape as u64 + used
+        *(from_ as *u64) = kind
+        *((from_ + 8) as *u64) = at
+        *((from_ + 16) as *u64) = bytes.length
+        for i in 0..bytes.length { *((from_ + 24 + i) as *u8) = bytes[i] }
+        *tape = used + 24 + (bytes.length + 7) / 8 * 8
+    }
+}
+
+// ---- what it should hold ----
+
+struct Pair {
+    key: List<u8>
+    value: List<u8>
+}
+func before(a: view List<u8>, b: view List<u8>): i64 {
+    let both = if a.length < b.length { a.length } else { b.length }
+    for i in 0..both { if a[i] != b[i] { return a[i] as i64 - b[i] as i64 } }
+    return a.length as i64 - b.length as i64
+}
+func same(a: view List<u8>, b: view List<u8>): bool { return a.length == b.length && before(a, b) == 0 }
+// The first place whose key is not before `key`.
+func place(all: view List<Pair>, key: view List<u8>): u64 {
+    var low: u64 = 0
+    var high = all.length
+    while low < high {
+        let middle = (low + high) / 2
+        if before(all[middle].key, key) < 0 { low = middle + 1 } else { high = middle }
+    }
+    return low
+}
+@wraps
+func mixed(sum: u64, bytes: view List<u8>): u64 {
+    var out = (sum ^ bytes.length) * 0x9E3779B97F4A7C15
+    for i in 0..bytes.length { out = (out ^ bytes[i] as u64) * 1099511628211 }
+    return out ^ out >> 29
+}
+@wraps
+func digest(trees: view List<List<Pair>>): u64 {
+    var sum: u64 = 1
+    for all in trees {
+        sum = sum * 31 + all.length
+        for pair in all { sum = mixed(mixed(sum, pair.key), pair.value) }
+    }
+    return sum
+}
+@wraps
+func digestOf(kept: edit store.Store): u64 {
+    var sum: u64 = 1
+    for t in 0..TREES {
+        let tree = kept.tree("tree {t}")
+        sum = sum * 31 + kept.count(tree)
+        var at = store.from(list[])
+        while at.next(edit kept, tree) { sum = mixed(mixed(sum, at.keyBytes()), at.valueBytes()) }
+    }
+    return sum
+}
+const TREES: u64 = 3
+
+func someBytes(from_: edit random.Random, length: u64): List<u8> {
+    var out: List<u8> = list[]
+    out.reserve(length)
+    for i in 0..length { out.add((from_.next() & 255) as u8) }
+    return take out
+}
+func someKey(from_: edit random.Random, tree: u64): List<u8> {
+    if tree == 0 {
+        // Numbers, most of them close to each other.
+        let n = from_.below(3000)
+        return list[(n >> 8) as u8, (n & 255) as u8]
+    }
+    if tree == 1 {
+        // Long ones that begin alike.
+        var out = List<u8>.filled(from_.below(20) * 50, 7)
+        out.add((from_.below(60)) as u8)
+        return take out
+    }
+    let length = from_.below(12)
+    return someBytes(edit from_, length)
+}
+func someValue(from_: edit random.Random): List<u8> {
+    let kind = from_.below(100)
+    let length = if kind < 80 { from_.below(60) } else if kind < 96 { from_.below(1100) } else { from_.below(20000) }
+    return someBytes(edit from_, length)
+}
+
+// ---- one life of a store ----
+
+// Changes it at random and keeps the list beside it. Gives what each commit held.
+func life(seed: u64, changes: u64, tape: *u64): Option<List<u64>> {
+    var from_ = random.random(seed)
+    var kept = (store.open(Box(Taped { now: list[], tape: tape }) as dyn disk.Disk)).unwrap()
+    if from_.chance(50) { kept.remember(0) }
+    var trees: List<List<Pair>> = list[list[], list[], list[]]
+    var old: List<List<Pair>> = list[list[], list[], list[]]
+    var digests: List<u64> = list[digest(view trees)]
+    note(tape, DONE, 0, list[])
+    var growing = true
+    for turn in 0..changes {
+        if from_.below(changes / 6 + 1) == 0 { growing = !growing }
+        let t = from_.below(TREES)
+        let tree = kept.tree("tree {t}")
+        let key = someKey(edit from_, t)
+        let at = place(view trees[t], view key)
+        let there = at < trees[t].length && same(view trees[t][at].key, view key)
+        let what = from_.below(100)
+        if what < 5 {
+            let got = kept.get(tree, view key)
+            if !check(got.isSome() == there, "seed {seed} turn {turn}: get finds what is there") { return none }
+            if some(value) = view got { if !check(same(value, view trees[t][at].value), "seed {seed} turn {turn}: get gives the value") { return none } }
+        } else if what < (if growing { 75 } else { 30 }) {
+            let value = someValue(edit from_)
+            if !check(kept.put(tree, view key, view value), "seed {seed} turn {turn}: put a key of {key.length} bytes and a value of {value.length}, {said(view kept)}") { return none }
+            if there { trees[t][at].value = value.clone() } else { trees[t].insert(at, Pair { key: key.clone(), value: value.clone() }) }
+        } else if what < 98 {
+            // One that is there, more often than not.
+            let i = if trees[t].length > 0 { from_.below(trees[t].length) } else { 0 }
+            let key_ = if trees[t].length > 0 && from_.chance(80) { trees[t][i].key.clone() } else { key.clone() }
+            let where_ = place(view trees[t], view key_)
+            let has = where_ < trees[t].length && same(view trees[t][where_].key, view key_)
+            if !check(kept.remove(tree, view key_) == has, "seed {seed} turn {turn}: remove says whether it was there") { return none }
+            if has { let gone = trees[t].remove(where_) }
+        } else if what == 98 {
+            let done = kept.commit()
+            if !check(done.isOk(), "seed {seed} turn {turn}: commit") { return none }
+            old = copied(view trees)
+            digests.add(digest(view trees))
+            note(tape, DONE, 0, list[])
+        } else if from_.chance(20) {
+            kept.clear(tree)
+            trees[t] = list[]
+        } else if from_.chance(40) {
+            kept.undo()
+            trees = copied(view old)
+        }
+        if turn % 97 == 0 {
+            // A walk from somewhere, both ways, with a change in the middle of it.
+            let start = someKey(edit from_, t)
+            var i = place(view trees[t], view start)
+            var up = store.from(start.clone())
+            var down = store.backFrom(start.clone())
+            var j = if i < trees[t].length && same(view trees[t][i].key, view start) { i + 1 } else { i }
+            for n in 0..(200 as u64) {
+                let more = up.next(edit kept, tree)
+                if !check(more == (i < trees[t].length), "seed {seed} turn {turn}: a walk ends at the end") { return none }
+                if more && !check(same(up.keyBytes(), view trees[t][i].key) && same(up.valueBytes(), view trees[t][i].value), "seed {seed} turn {turn}: a walk goes on with the next key") { return none }
+                if more { i += 1 }
+                let less = down.next(edit kept, tree)
+                if !check(less == (j > 0), "seed {seed} turn {turn}: a walk back ends at the start") { return none }
+                if less {
+                    j -= 1
+                    if !check(same(down.keyBytes(), view trees[t][j].key), "seed {seed} turn {turn}: a walk back goes on with the key before") { return none }
+                }
+                if n == 100 && more {
+                    let value = someValue(edit from_)
+                    if !check(kept.put(tree, up.keyBytes(), view value), "seed {seed} turn {turn}: put while walking") { return none }
+                    trees[t][i - 1].value = value.clone()
+                }
+            }
+        }
+        if turn % 500 == 0 {
+            if some(why) = kept.check() {
+                print("wrong: seed {seed} turn {turn}: check says {why}")
+                return none
+            }
+            if !check(digestOf(edit kept) == digest(view trees), "seed {seed} turn {turn}: it holds what it should") { return none }
+        }
+    }
+    return some(take digests)
+}
+func copied(trees: view List<List<Pair>>): List<List<Pair>> {
+    var out: List<List<Pair>> = list[]
+    for all in trees {
+        var one: List<Pair> = list[]
+        for pair in all { one.add(Pair { key: pair.key.clone(), value: pair.value.clone() }) }
+        out.add(take one)
+    }
+    return take out
+}
+
+// ---- the power goes ----
+
+struct Asked derive(Copy) {
+    kind: u64
+    at: u64
+    length: u64
+    bytes: *u8
+}
+struct Plain implements disk.Disk {
+    now: List<u8>
+    func size(view self): Option<u64> { return some(self.now.length) }
+    func read(view self, at: u64, into: edit List<u8>): bool {
+        if at + into.length > self.now.length { return false }
+        for i in 0..into.length { into[i] = self.now[at + i] }
+        return true
+    }
+    func write(edit self, at: u64, bytes: view List<u8>): bool {
+        while self.now.length < at + bytes.length { self.now.add(0) }
+        for i in 0..bytes.length { self.now[at + i] = bytes[i] }
+        return true
+    }
+    func flush(edit self): bool { return true }
+    func resize(edit self, size: u64): bool {
+        while self.now.length > size { self.now.pop() }
+        while self.now.length < size { self.now.add(0) }
+        return true
+    }
+}
+// Does what was asked, or of a write only the pieces that `lucky` says.
+func happen(file: edit List<u8>, one: Asked, from_: edit random.Random, percent: u64, piece: u64) {
+    if one.kind == SIZE {
+        if !from_.chance(percent) { return }
+        while file.length > one.at { file.pop() }
+        while file.length < one.at { file.add(0) }
+        return
+    }
+    if one.kind != WRITE { return }
+    var i: u64 = 0
+    while i < one.length {
+        let to = if i + piece < one.length { i + piece } else { one.length }
+        if from_.chance(percent) {
+            while file.length < one.at + to { file.add(0) }
+            unsafe { for k in i..to { file[one.at + k] = *((one.bytes as u64 + k) as *u8) } }
+        }
+        i = to
+    }
+}
+// Every cut of a life. Gives how many were tried, or none when one of them lost something.
+func cuts(seed: u64, tape: *u64, digests: view List<u64>): Option<u64> {
+    var asked: List<Asked> = list[]
+    unsafe {
+        let end = *tape
+        var at: u64 = 8
+        while at < end {
+            let from_ = tape as u64 + at
+            let length = *((from_ + 16) as *u64)
+            asked.add(Asked { kind: *(from_ as *u64), at: *((from_ + 8) as *u64), length: length, bytes: (from_ + 24) as *u8 })
+            at += 24 + (length + 7) / 8 * 8
+        }
+    }
+    var from_ = random.random(seed * 77 + 5)
+    // What is on the disk for sure, and what was asked since.
+    var sure: List<u8> = list[]
+    var open_: u64 = 0
+    var commits: u64 = 0
+    var made = false
+    var tried: u64 = 0
+    for k in 0..asked.length {
+        let one = asked[k]
+        if one.kind == DONE {
+            if made { commits += 1 }
+            made = true
+            continue
+        }
+        if one.kind == FLUSH {
+            for i in open_..k { happen(edit sure, asked[i], edit from_, 100, 65536) }
+            open_ = k + 1
+        }
+        for luck in list[0 as u64, 100, 50, 90, 60] {
+            var file = sure.clone()
+            for i in open_..k + 1 { happen(edit file, asked[i], edit from_, luck, if luck == 60 { 8 } else { 512 }) }
+            tried += 1
+            let opened = store.open(Box(Plain { now: take file }) as dyn disk.Disk)
+            if !check(opened.isOk(), "seed {seed} request {k} of {asked.length}, {luck}%: it opens") { return none }
+            var kept = (take opened).unwrap()
+            if some(why) = kept.check() {
+                print("wrong: seed {seed} request {k} of {asked.length}, {luck}%: check says {why}")
+                return none
+            }
+            let held = digestOf(edit kept)
+            let next = commits + 1 < digests.length && held == digests[commits + 1]
+            if !check(held == digests[commits] || next, "seed {seed} request {k} of {asked.length}, {luck}%: it holds neither the last commit nor the next") { return none }
+            // And it goes on from there.
+            if tried % 8 == 0 {
+                let tree = kept.tree("tree 2")
+                let key: List<u8> = list[1, 2, 3]
+                let put = kept.put(tree, view key, view key)
+                if !check(put && (kept.commit()).isOk() && kept.check().isNone(), "seed {seed} request {k}: it goes on after the cut") { return none }
+            }
+        }
+    }
+    return some(tried)
+}
+
+func main(): i32 {
+    var seeds: u64 = 6
+    var changes: u64 = 3000
+    let words = args.read()
+    if some(word) = words.positional(0) { seeds = text.parseUint(word) ?: seeds }
+    if some(word) = words.positional(1) { changes = text.parseUint(word) ?: changes }
+    var room = List<u8>.filled(ROOM, 0)
+    unsafe { return run(seeds, changes, room.data() as *u64) }
+}
+func run(seeds: u64, changes: u64, tape: *u64): i32 {
+    var tried: u64 = 0
+    var commits: u64 = 0
+    for seed in 1..seeds + 1 {
+        unsafe { *tape = 8 }
+        let digests = life(seed, changes, tape) ?: return 1
+        unsafe { if !check(*tape + 65536 < ROOM, "the tape is long enough") { return 1 } }
+        tried += cuts(seed, tape, view digests) ?: return 1
+        commits += digests.length - 1
+    }
+    print("store: {seeds} lives with {commits} commits as a plain list has them, and {tried} power cuts that lost nothing: PASS")
+    return 0
+}
+func said(kept: view store.Store): String {
+    if some(why) = kept.trouble() { return "{why}" }
+    return String("no trouble")
+}

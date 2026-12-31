@@ -1,0 +1,439 @@
+// Kon's own WebAssembly: from the module's text (llvm_native_v2.kon, the target wasm32-unknown-unknown) to a `.wasm`
+// file, without clang and without a linker (docs/v3/research/WASM_BACKEND.md).
+//
+// What stays in the file is what `main` and the exported functions can reach. A function without a body in the text is
+// imported from the page under its name, from the module `env`, as clang's builds do it.
+//
+// Memory: the stack from its top down to 0, so that one that overflows leaves memory and traps instead of writing over
+// data; then the program's constants and variables; then what the runtime hands out.
+import "cli_host_v2.kon" as host
+import "coff_v2.kon" as coff
+import "fast_dev_v2.kon" as fd
+import "ssa_v2.kon" as s
+import "wasm_bytes_v2.kon" as b
+import "wasm_code_v2.kon" as code
+import "wasm_join_v2.kon" as join
+import "wasm_told_v2.kon" as tell
+import "wasm_vectors_v2.kon" as vectors
+import "wasm_widths_v2.kon" as wd
+
+const STACK: u64 = 1048576
+const PAGE: u64 = 65536
+
+pub struct Output {
+    pub bytes: List<u8>
+    /// Why there is no file, for a person to read; empty when there is one.
+    pub problem: String
+    pub functions: u64
+    pub imports: u64
+}
+/// The state in which a text for this target is read: a pointer has four bytes in memory.
+pub func new_state(): fd.State {
+    var x = fd.new_state()
+    var pointer = x.types[6]
+    pointer.size = 4
+    pointer.align = 4
+    x.types[6] = pointer
+    return take x
+}
+
+// For the tests (v2/compiler/tests/wasm_own.kon): KON_WASM_FAULT=N makes the mistake N of wasm_code_v2.kon, and
+// KON_WASM_CASES=1 gives every function the form of a graph that has no other.
+/// The number in the variable `key`, or 0.
+pub func asked(key: str): u64 {
+    let found = host.env_var(key)
+    if found.isErr() { return 0 }
+    let text = (take found).unwrap() ?: String("")
+    var number: u64 = 0
+    for i in 0..text.byteLength {
+        let c = text.byte(i)
+        if c >= 48 && c <= 57 && number < 1000 { number = number * 10 + ((c - 48) as u64) }
+    }
+    return number
+}
+func name_of(t: view str, x: view fd.State, symbol: u64): String {
+    let called = x.symbols[symbol]
+    // The rest of a division, which has no instruction here either: the page has it (imports.txt).
+    if called.builtin == 7 { return String("fmod") }
+    if called.builtin == 8 { return String("fmodf") }
+    if called.builtin != 0 { return String("a function of the C library") }
+    return String.fromBytes(join.spelled_out(t, called.start, called.end)) ?: String("?")
+}
+func failed(problem: String): Output { return Output { bytes: list[], problem: take problem, functions: 0, imports: 0 } }
+
+// What the module reaches: functions with a body, functions without, and data, each in the order it is found.
+struct Reached {
+    seen: List<bool>
+    functions: List<u64>
+    imports: List<u64>
+    data: List<u64>
+    // Functions whose address something takes.
+    taken: List<u64>
+    problem: String
+}
+func reach(r: edit Reached, t: view str, x: view fd.State, body: view List<u64>, symbol: u64, address: bool) {
+    let called = x.symbols[symbol]
+    let is_function = body[symbol] != 0
+    if address && is_function {
+        var there = false
+        for one in r.taken { if one == symbol { there = true } }
+        if !there { r.taken.add(symbol) }
+    }
+    if r.seen[symbol] { return }
+    r.seen[symbol] = true
+    if is_function { r.functions.add(symbol) }
+    else if called.held != 0 { r.data.add(symbol) }
+    else if address {
+        let name = name_of(t, x, symbol)
+        if r.problem.byteLength == 0 { r.problem = "the address of `{name}`, which this program does not have" }
+    }
+    else { r.imports.add(symbol) }
+}
+func reach_all(r: edit Reached, t: view str, x: view fd.State, body: view List<u64>, graphs: view List<s.Graph>, object: view coff.Object, words: view List<u64>, teller: u64) {
+    var next: u64 = 0
+    var next_data: u64 = 0
+    while next < r.functions.length || next_data < r.data.length {
+        if next < r.functions.length {
+            let g = view graphs[body[r.functions[next]] - 1]
+            next += 1
+            var used = List<bool>.filled(g.ins.length, false)
+            for block in g.order {
+                for id in g.blocks[block].items {
+                    let item = g.ins[id]
+                    if item.op == s.Call && item.imm != s.none_() && item.imm > 2 && words[item.imm] == 0 { reach(edit r, t, x, body, item.imm, false) }
+                    if item.op == s.Stop && item.trap != 0 {
+                        reach(edit r, t, x, body, if teller != s.none_() && tell.tells(view g, item) { teller } else { item.trap - 1 }, false)
+                        if item.c != 0 { reach(edit r, t, x, body, item.c - 1, true) }
+                    }
+                    if item.a < used.length { used[item.a] = true }
+                    if item.op != s.Call && item.b < used.length { used[item.b] = true }
+                    if (item.op == s.Select || item.op == s.Atomic) && item.c < used.length { used[item.c] = true }
+                    for j in 0..item.count { if item.op != s.Phi || j & 1 == 1 { used[g.args[item.first + j]] = true } }
+                }
+            }
+            for i in 0..g.ins.length { if used[i] && g.ins[i].op == s.Symbol { reach(edit r, t, x, body, g.ins[i].imm, true) } }
+            continue
+        }
+        let symbol = r.data[next_data]
+        next_data += 1
+        if x.symbols[symbol].held != 4 { continue }
+        let start = x.symbols[symbol].code
+        let end = data_end(x, object, symbol)
+        for item in object.rdata_relocations { if start <= item.offset < end { reach(edit r, t, x, body, item.symbol, true) } }
+    }
+}
+// Where the bytes of a constant or variable end in their section: where the next one begins.
+func data_end(x: view fd.State, object: view coff.Object, symbol: u64): u64 {
+    let mine = x.symbols[symbol]
+    var end = section_of(object, mine.held).length
+    if mine.held == 8 { end = object.zeroed }
+    for other in x.symbols { if other.held == mine.held && other.code > mine.code && other.code < end { end = other.code } }
+    return end
+}
+func section_of(object: view coff.Object, held: u64): view List<u8> from object {
+    if held == 5 { return view object.data }
+    if held == 7 { return view object.threads }
+    return view object.rdata
+}
+
+// The types a `declare` says, by symbol, for functions that come from outside.
+func declared(t: view str, x: edit fd.State, signs: edit List<wd.Sign>, called: edit List<u64>) {
+    var line: u64 = 0
+    while line < t.byteLength {
+        let end = fd.end_of_line(t, line)
+        if fd.begins(t, line, "declare ") {
+            x.failed = 0
+            x.at = line + 8
+            fd.attributes(t, edit x, true)
+            var sign = wd.Sign { params: list[], results: list[], wide: false }
+            let result = fd.read_type(t, edit x)
+            if result != 0 { sign.results.add(result) }
+            let start = x.at
+            let symbol = if fd.here(t, view x) == 64 { fd.symbol_of(t, edit x, start, fd.name_end(t, start), false) } else { fd.missing() }
+            if symbol != fd.missing() && x.failed == 0 && symbol < called.length && called[symbol] == s.none_() {
+                x.at = fd.name_end(t, x.at)
+                fd.expect(t, edit x, 40)
+                var plain = result <= 8
+                while x.failed == 0 && fd.here(t, view x) != 41 {
+                    let kind = fd.read_type(t, edit x)
+                    if kind == 0 || kind > 8 { plain = false }
+                    sign.params.add(kind)
+                    fd.attributes(t, edit x, false)
+                    if !fd.sign(t, edit x, 44) { break }
+                }
+                if x.failed == 0 && plain {
+                    called[symbol] = signs.length
+                    signs.add(take sign)
+                }
+            }
+        }
+        line = end + 1
+    }
+    x.failed = 0
+}
+
+func instruction_name(name: view String): u64 {
+    let words: List<str> = list["kon_wasm_trap", "kon_wasm_memory_size", "kon_wasm_memory_grow", "kon_wasm_heap_base", "kon_wasm_call", "kon_wasm_memory_copy", "kon_wasm_memory_fill"]
+    for i in 0..words.length { if String(words[i]) == name { return i + 1 } }
+    return 0
+}
+/// Whether `imports` lets a module ask for whatever it declares, which a guest of std/guest.kon does. It runs without lanes.
+pub func is_guest(imports: view str): bool { return line_of(imports, "*") }
+// Whether one of the lines of `text` is `name`.
+func line_of(text: view str, name: view str): bool {
+    var line: u64 = 0
+    while line < text.byteLength {
+        let end = fd.end_of_line(text, line)
+        var stop = end
+        while stop > line && text.byte(stop - 1) == 13 { stop -= 1 }
+        var same = stop - line == name.byteLength
+        if same { for i in 0..name.byteLength { if text.byte(line + i) != name.byte(i) { same = false } } }
+        if same { return true }
+        line = end + 1
+    }
+    return false
+}
+func add_text(out: edit List<u8>, words: view str) {
+    b.unsigned(edit out, words.byteLength)
+    for i in 0..words.byteLength { out.add(words.byte(i)) }
+}
+
+/// The same after the optimizer: `ready` says which functions have a graph, and `unread` where in the text reading the others
+/// stopped.
+pub func of_module(t: view str, x: edit fd.State, graphs: edit List<s.Graph>, ready: view List<bool>, unread: view List<u64>, imports: view str): Output {
+    var body = List<u64>.filled(x.symbols.length, 0)
+    var unknown = List<u64>.filled(x.symbols.length, s.none_())
+    for f in 0..x.functions.length {
+        // Only one that something reaches is missed.
+        if ready[f] { body[x.functions[f].symbol] = f + 1 } else { unknown[x.functions[f].symbol] = unread[f] }
+    }
+    return write(t, edit x, edit graphs, view body, view unknown, imports)
+}
+
+/// The file for the graphs of the module `t`. `body` has for each symbol the graph of its function plus one, or 0;
+/// `unknown` for one that could not be read the place in the text where that stopped. `imports` are the names the page has.
+pub func write(t: view str, x: edit fd.State, graphs: edit List<s.Graph>, body: view List<u64>, unknown: view List<u64>, imports: view str): Output {
+    for i in 0..graphs.length { vectors.finish(edit graphs[i]) }
+    var object = coff.empty()
+    if !fd.hold_globals(t, edit x, edit object) { return failed(String("a constant or variable of this kind")) }
+    let symbols = x.symbols.length
+    var world = code.World { signs: list[], called: List<u64>.filled(symbols, s.none_()), function: List<u64>.filled(symbols, s.none_()), slot: List<u64>.filled(symbols, s.none_()), data: List<u64>.filled(symbols, s.none_()), word: List<u64>.filled(symbols, 0), heap: 0, heap_said: false, teller: s.none_(), texts: tell.texts(), texts_place: 0, types: list[], cased: asked("KON_WASM_CASES") == 1, fault: asked("KON_WASM_FAULT") }
+    for i in 0..symbols {
+        let called = x.symbols[i]
+        if called.builtin == 0 && body[i] == 0 && called.end > called.start { world.word[i] = instruction_name(name_of(t, view x, i)) }
+        if body[i] != 0 && fd.begins(t, called.start, join.TELLER) { world.teller = i }
+    }
+    if world.teller != s.none_() { for i in 0..graphs.length { tell.ways(edit graphs[i], world.fault == 52) } }
+    var r = Reached { seen: List<bool>.filled(symbols, false), functions: list[], imports: list[], data: list[], taken: list[], problem: String("") }
+    // `main`, and what the program exports.
+    var open: List<u64> = list[]
+    for f in x.functions { if x.symbols[f.symbol].role == 3 { open.add(f.symbol) } }
+    for symbol in open { reach(edit r, t, view x, body, symbol, false) }
+    reach_all(edit r, t, view x, body, view graphs, view object, view world.word, world.teller)
+    if r.problem.byteLength > 0 { return failed(take r.problem) }
+
+    // Who has which number and which type.
+    declared(t, edit x, edit world.signs, edit world.called)
+    for i in 0..symbols {
+        let built = x.symbols[i].builtin
+        if built != 7 && built != 8 { continue }
+        let kind: u64 = if built == 7 { 8 } else { 7 }
+        world.called[i] = world.signs.length
+        world.signs.add(wd.Sign { params: list[kind, kind], results: list[kind], wide: false })
+    }
+    for i in 0..r.imports.length {
+        let symbol = r.imports[i]
+        let name = name_of(t, view x, symbol)
+        if unknown[symbol] != s.none_() {
+            var from_ = unknown[symbol]
+            // Reading stopped behind a whole line: that one.
+            if from_ > 0 && t.byte(from_ - 1) == 10 { from_ -= 1 }
+            while from_ > 0 && t.byte(from_ - 1) != 10 { from_ -= 1 }
+            let line = t.sliceBytes(from_, fd.end_of_line(t, from_))
+            return failed("something in the function `{name}` that this backend does not read:{line}")
+        }
+        if !line_of(imports, name.sliceBytes(0, name.byteLength)) && !is_guest(imports) { return failed("undefined symbol: {name}") }
+        if world.called[symbol] == s.none_() {
+            return failed("the call of `{name}`")
+        }
+        world.function[symbol] = i
+    }
+    for i in 0..r.functions.length {
+        let symbol = r.functions[i]
+        let g = view graphs[body[symbol] - 1]
+        world.function[symbol] = r.imports.length + i
+        var wide = false
+        for one in r.taken { if one == symbol { wide = true } }
+        if wide && x.symbols[symbol].role == 3 {
+            let name = name_of(t, view x, symbol)
+            return failed("`{name}` is exported and called through a pointer")
+        }
+        // A large result is written where the caller says; the address that is handed back as well is nothing a caller takes.
+        var sign = wd.Sign { params: list[], results: list[], wide: wide }
+        if !g.hidden { sign.results = g.result.clone() }
+        for p in g.params { sign.params.add(g.ins[p].ty) }
+        world.called[symbol] = world.signs.length
+        world.signs.add(take sign)
+    }
+    // Slot 0 stays empty, so that a pointer that leads nowhere traps.
+    for i in 0..r.taken.length { world.slot[r.taken[i]] = i + 1 }
+
+    // Where each constant and variable is; those that are all zeros come last and are not in the file.
+    var bytes: List<u8> = list[]
+    var places: List<u64> = list[]
+    for turn in 0..(2 as u64) {
+        for symbol in r.data {
+            let one = x.symbols[symbol]
+            if (one.held == 8) != (turn == 1) { continue }
+            let end = data_end(view x, view object, symbol)
+            var align: u64 = 1
+            while align < 16 && one.code & align == 0 { align = align * 2 }
+            if turn == 1 {
+                while world.heap & (align - 1) != 0 { world.heap += 1 }
+                world.data[symbol] = STACK + world.heap
+                world.heap += end - one.code
+                continue
+            }
+            while bytes.length & (align - 1) != 0 { bytes.add(0) }
+            world.data[symbol] = STACK + bytes.length
+            let from_ = section_of(view object, one.held)
+            for i in one.code..end { bytes.add(from_[i]) }
+            world.heap = bytes.length
+        }
+    }
+    for symbol in r.data {
+        if x.symbols[symbol].held != 4 { continue }
+        let start = x.symbols[symbol].code
+        let end = data_end(view x, view object, symbol)
+        for item in object.rdata_relocations {
+            if !(start <= item.offset < end) { continue }
+            var value = world.data[item.symbol]
+            if value == s.none_() { value = world.slot[item.symbol] }
+            let at = world.data[symbol] - STACK + item.offset - start
+            let size: u64 = if world.fault == 16 { 2 } else { 4 }
+            for i in 0..size { bytes[at + i] = (value >> (i * 8) & 255) as u8 }
+        }
+    }
+    // What stops tell is behind the variables: the code says which texts there are, and how much memory is left.
+    let zeros_end = world.heap
+    world.texts_place = STACK + zeros_end
+
+    // The code first: it is what finds the types of calls through pointers.
+    var codes: List<List<u8>> = list[]
+    var again: List<u64> = list[]
+    for i in 0..r.functions.length {
+        let symbol = r.functions[i]
+        world.heap_said = false
+        var made = code_of(view graphs[body[symbol] - 1], edit world, symbol, x.symbols[symbol].role == 3)
+        if made.problem.byteLength > 0 {
+            let name = name_of(t, view x, symbol)
+            if made.callee >= x.symbols.length { return failed("{made.problem}, in the function `{name}`") }
+            let callee = name_of(t, view x, made.callee)
+            return failed("{made.problem}, in the function `{name}` where it calls `{callee}`")
+        }
+        if world.heap_said { again.add(i) }
+        codes.add(take made.bytes)
+    }
+    world.heap = (world.texts_place + world.texts.bytes.length + 15) / 16 * 16
+    if world.fault == 21 && world.heap > STACK + 256 { world.heap = STACK + 256 }
+    for i in again {
+        let symbol = r.functions[i]
+        var made = code_of(view graphs[body[symbol] - 1], edit world, symbol, x.symbols[symbol].role == 3)
+        codes[i] = take made.bytes
+    }
+    var bodies: List<u8> = list[]
+    b.unsigned(edit bodies, r.functions.length)
+    for one in codes { b.counted(edit bodies, view one) }
+
+    var imports: List<u8> = list[]
+    b.unsigned(edit imports, r.imports.length)
+    for symbol in r.imports {
+        add_text(edit imports, "env")
+        let name = name_of(t, view x, symbol)
+        add_text(edit imports, name.sliceBytes(0, name.byteLength))
+        imports.add(0)
+        let ty = type_for(edit world, symbol)
+        b.unsigned(edit imports, ty)
+    }
+    var functions: List<u8> = list[]
+    b.unsigned(edit functions, r.functions.length)
+    for symbol in r.functions {
+        let ty = type_for(edit world, symbol)
+        b.unsigned(edit functions, ty)
+    }
+    var types: List<u8> = list[]
+    b.unsigned(edit types, world.types.length)
+    for one in world.types { b.all_of(edit types, one) }
+
+    var out = b.head()
+    b.section(edit out, 1, view types)
+    if r.imports.length > 0 { b.section(edit out, 2, view imports) }
+    b.section(edit out, 3, view functions)
+    if r.taken.length > 0 {
+        // One table of functions, as long as it has to be.
+        var table: List<u8> = list[1, 0x70, 1]
+        b.unsigned(edit table, r.taken.length + 1)
+        b.unsigned(edit table, r.taken.length + 1)
+        b.section(edit out, 4, view table)
+    }
+    var memory: List<u8> = list[1, 0]
+    b.unsigned(edit memory, (world.heap + PAGE - 1) / PAGE)
+    b.section(edit out, 5, view memory)
+    // Global 0: where the stack is, from its top downwards.
+    var globals: List<u8> = list[1, b.I32 as u8, 1]
+    b.write(edit globals, b.with(b.I32Const, STACK))
+    b.write(edit globals, b.op(b.End))
+    b.section(edit out, 6, view globals)
+    var exports: List<u8> = list[]
+    b.unsigned(edit exports, open.length + 1)
+    add_text(edit exports, "memory")
+    exports.add(2)
+    exports.add(0)
+    for symbol in open {
+        let name = name_of(t, view x, symbol)
+        add_text(edit exports, name.sliceBytes(0, name.byteLength))
+        exports.add(0)
+        b.unsigned(edit exports, world.function[symbol])
+    }
+    b.section(edit out, 7, view exports)
+    if r.taken.length > 0 {
+        var elements: List<u8> = list[1, 0]
+        b.write(edit elements, b.with(b.I32Const, if world.fault == 17 { 0 } else { 1 }))
+        b.write(edit elements, b.op(b.End))
+        b.unsigned(edit elements, r.taken.length)
+        for symbol in r.taken { b.unsigned(edit elements, world.function[symbol]) }
+        b.section(edit out, 9, view elements)
+    }
+    b.section(edit out, 10, view bodies)
+    // Variables that begin as zeros are not in the file, so the texts behind them are a piece of their own.
+    var pieces: List<List<u8>> = list[]
+    if bytes.length > 0 && bytes.length == zeros_end {
+        bytes.addAll(world.texts.bytes.slice(0, world.texts.bytes.length))
+        world.texts.bytes.clear()
+    }
+    if bytes.length > 0 { pieces.add(piece(STACK, view bytes)) }
+    if world.texts.bytes.length > 0 { pieces.add(piece(world.texts_place, view world.texts.bytes)) }
+    if pieces.length > 0 {
+        var data: List<u8> = list[pieces.length as u8]
+        for one in pieces { b.all_of(edit data, view one) }
+        b.section(edit out, 11, view data)
+    }
+    return Output { bytes: take out, problem: String(""), functions: r.functions.length, imports: r.imports.length }
+}
+func piece(place: u64, bytes: view List<u8>): List<u8> {
+    var out: List<u8> = list[0]
+    b.write(edit out, b.with(b.I32Const, place))
+    b.write(edit out, b.op(b.End))
+    b.counted(edit out, bytes)
+    return take out
+}
+func code_of(g: view s.Graph, world: edit code.World, symbol: u64, open: bool): code.Made {
+    let of = view world.signs[world.called[symbol]]
+    let own = wd.Sign { params: of.params.clone(), results: of.results.clone(), wide: of.wide }
+    return code.function(g, edit world, take own, open)
+}
+func type_for(world: edit code.World, symbol: u64): u64 {
+    let of = view world.signs[world.called[symbol]]
+    let sign = wd.Sign { params: of.params.clone(), results: of.results.clone(), wide: of.wide }
+    return code.type_of(edit world, view sign)
+}

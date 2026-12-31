@@ -1,0 +1,1943 @@
+// kon play's host: runs a game library built with `kon build --hot-reload` at fixed ticks of 1/60 s, three ways.
+//   rehearsal  --ticks N [--inputs SPEC] [--shot-dir DIR] [--shot-every K]: N ticks with no window; PNG frames and
+//              DIR/telemetry.json, then it leaves. Same library, same inputs: same frames and checksums.
+//   serve      --session DIR: waits for commands from `kon mcp` (DIR/cmd-N.json, answered in DIR/res-N.json): step,
+//              screenshot, inspect, tweak, reload, stop. The game does not move between commands.
+//   live       --live: a window at 60 ticks a second with keys and mouse. When a .kon file under --watch changes it
+//              runs the argument list in --build FILE beside the running game (output to DIR/build.log) and swaps the
+//              new library in with the state kept; a failed build leaves the game running. --session works here too.
+// The game is told its input and whether to draw through std/play.kon; a step with dt 0 only draws.
+// Built and started by `kon play`. On Windows it links runtime/play_host.o, hot_reload.o and tweak.o (all Kon), elsewhere
+// play.c, play_host.c, hot_reload.c, tweak.c and sys.c.
+import "hot_reload.kon" as hot
+import "image.kon" as im
+import "json.kon" as json
+import "number.kon" as decimal
+import "play.kon" as play
+import "play_tools.kon" as tools
+import "replay.kon" as replay
+import "sys.kon" as sys
+import "text.kon" as text
+import "ui_layout.kon" as ui
+
+extern "C" func kon_sys_path_reset()
+extern "C" func kon_sys_path_byte(value: u8)
+extern "C" func kon_sys_start_logged(): i32
+
+/// Starts the command built with sys.commandBegin/commandArgument without waiting, its output and error text going
+/// to the file at log (made empty first); a slot for sys.commandDone, or -1. In sys.c; declared here so programs that
+/// import sys.kon do not need it.
+func startLogged(log: view List<u8>): i32 {
+    unsafe {
+        kon_sys_path_reset()
+        for i in 0..log.length { kon_sys_path_byte(log[i]) }
+        return kon_sys_start_logged()
+    }
+}
+import "tweak.kon" as tweak
+import "hot_image.kon" as image
+import "live_guard.kon" as guard
+import "hash.kon" as hash
+
+extern "C" func fflush(file: *u8): i32
+extern "C" func kon_gp_host_begin()
+extern "C" func kon_gp_now_ms(): f64
+extern "C" func kon_gp_pid(): u64
+extern "C" func kon_gp_console_line(dst: EditSlice<u8>): i64
+extern "C" func kon_gp_set_input(tick: u64, buttons: u64, moveX: f32, moveY: f32, lookDx: f32, lookDy: f32, mouse: u32, draw: i32)
+extern "C" func kon_gp_set_pointer(x: i32, y: i32, wheel: i32, keys: u32)
+extern "C" func kon_gp_typed_add(byte: u8)
+extern "C" func kon_gp_widgets_length(): u64
+extern "C" func kon_gp_widgets_copy(dst: EditSlice<u8>): u64
+extern "C" func kon_gp_event_next(): u32
+extern "C" func kon_gp_event_take()
+extern "C" func kon_gp_mouse_place(vertical: i32): i32
+extern "C" func kon_gp_wheel_take(): i32
+extern "C" func kon_gp_frame_width(): u32
+extern "C" func kon_gp_frame_height(): u32
+extern "C" func kon_gp_frames(): u64
+extern "C" func kon_gp_frame_copy(dst: EditSlice<u8>): u64
+extern "C" func kon_gp_event_count(): u32
+extern "C" func kon_gp_events_total(): u64
+extern "C" func kon_gp_event_length(at: u32): u32
+extern "C" func kon_gp_event_at(at: u32, index: u32): u8
+extern "C" func kon_gp_events_clear()
+extern "C" func kon_gp_row_count(): u64
+extern "C" func kon_gp_row_at(at: u64): play.Entity
+extern "C" func kon_gp_state(): u64
+extern "C" func kon_gp_number(which: i32): f64
+extern "C" func kon_gp_window_open(width: i32, height: i32, hidden: i32): i32
+extern "C" func kon_gp_window_title(text: ViewSlice<u8>)
+extern "C" func kon_gp_window_poll(): i32
+extern "C" func kon_gp_key(code: i32): i32
+extern "C" func kon_gp_mouse_buttons(): u32
+extern "C" func kon_gp_mouse_take_dx(): i32
+extern "C" func kon_gp_mouse_take_dy(): i32
+extern "C" func kon_gp_window_present()
+extern "C" func kon_gp_window_close()
+
+const TICK: f64 = 0.016666666666666666
+
+struct Options {
+    dll: List<u8>
+    session: List<u8>
+    shotDir: List<u8>
+    inputs: List<u8>
+    build: List<u8>
+    watch: List<u8>
+    ticks: u64
+    shotEvery: u64
+    seconds: u64
+    live: bool
+    hidden: bool
+    /// Check the last frame's layout after --ticks.
+    uiCheck: bool
+    /// Where to keep every input of the run, and a file of such inputs to run again and compare.
+    record: List<u8>
+    verify: List<u8>
+    /// With --verify: run every input, and write the file again with what this game has at each check (the edit gate
+    /// of kon mcp keeps a replay up to date after a change the agent declared).
+    rebase: List<u8>
+    /// Start from this image (hot_image.kon) instead of the game's init.
+    image: List<u8>
+    /// After --ticks: write the state here as an image.
+    freeze: List<u8>
+    /// Run the inputs of this file from there on, with no checks: a failure the guard wrote down.
+    again: List<u8>
+    /// Before --ticks: load this library as a patch, as `kon patch` tries one before a person sees it.
+    patch: List<u8>
+    /// Only a patch a person approved is loaded; no newer build, whoever asks.
+    patches: bool
+}
+
+struct Host {
+    tick: u64
+    guard: guard.Guard
+    /// The library that runs, as SHA-256 in hex; only with --patches.
+    library: String
+    /// ms per stepped tick since the last report.
+    times: List<f64>
+    allocsAtReport: u64
+    ticksAtReport: u64
+    /// The next command number in the session folder.
+    command: u64
+    shots: u64
+    reloads: u64
+    /// Every input since the start, for kon_replay_save. A person's own game, which may run all day, keeps none unless
+    /// --record asks for it.
+    logs: bool
+    log: replay.InputLog
+    pointerX: i32
+    pointerY: i32
+    /// A reload or a tweak changed the game on the way: the inputs alone no longer give this run.
+    changed: bool
+    /// A headless run with --record notes a check after every tick, so a replay that goes another way says at which
+    /// tick it first did (the edit gate of kon mcp reports it).
+    checkEvery: bool
+}
+
+func bytes(text: view str): List<u8> {
+    var out: List<u8> = list[]
+    for i in 0..text.byteLength { out.add(text.byte(i)) }
+    return out
+}
+
+func add(out: edit List<u8>, text: view str) {
+    for i in 0..text.byteLength { out.add(text.byte(i)) }
+}
+
+func addBytes(out: edit List<u8>, more: view List<u8>) {
+    out.addAll(more.slice(0, more.length))
+}
+
+func addUint(out: edit List<u8>, value: u64) {
+    if value == 0 {
+        out.add(48)
+        return
+    }
+    var digits: List<u8> = list[]
+    var v = value
+    while v > 0 {
+        let d: u64 = v % 10 + 48
+        digits.add(d as u8)
+        v = v / 10
+    }
+    var i = digits.length
+    while i > 0 {
+        i -= 1
+        out.add(digits[i])
+    }
+}
+
+@wraps
+func addInt(out: edit List<u8>, value: i64) {
+    if value < 0 {
+        out.add(45)
+        addUint(edit out, (0 - value) as u64)
+    } else {
+        addUint(edit out, value as u64)
+    }
+}
+
+/// A finite number; anything else as 0.
+func addNumber(out: edit List<u8>, value: f64) {
+    if value != value || value > 1e300 || value < -1e300 {
+        out.add(48)
+        return
+    }
+    decimal.addF64(edit out, value)
+}
+
+/// A JSON string of these bytes.
+func addQuoted(out: edit List<u8>, text: view List<u8>) {
+    out.add(34)
+    for i in 0..text.length {
+        let b = text[i]
+        if b == 34 || b == 92 {
+            out.add(92)
+            out.add(b)
+        } else if b == 10 {
+            add(edit out, "\\n")
+        } else if b == 13 {
+            add(edit out, "\\r")
+        } else if b == 9 {
+            add(edit out, "\\t")
+        } else if b < 32 {
+            add(edit out, "\\u00")
+            let hex = "0123456789abcdef"
+            out.add(hex.byte((b / 16) as u64))
+            out.add(hex.byte((b % 16) as u64))
+        } else {
+            out.add(b)
+        }
+    }
+    out.add(34)
+}
+
+func addKey(out: edit List<u8>, key: view str) {
+    out.add(34)
+    add(edit out, key)
+    add(edit out, "\":")
+}
+
+func text(data: view List<u8>): String {
+    var copy: List<u8> = list[]
+    copy.addAll(data.slice(0, data.length))
+    return String.fromBytes(take copy) ?: String("")
+}
+
+func same(word: view List<u8>, wanted: view str): bool {
+    if word.length != wanted.byteLength { return false }
+    for i in 0..word.length { if word[i] != wanted.byte(i) { return false } }
+    return true
+}
+
+func endsWith(word: view List<u8>, tail: view str): bool {
+    if word.length < tail.byteLength { return false }
+    let start = word.length - tail.byteLength
+    for i in 0..tail.byteLength { if word[start + i] != tail.byte(i) { return false } }
+    return true
+}
+
+func whole(word: view List<u8>): u64 {
+    var n: u64 = 0
+    for i in 0..word.length {
+        if 48 <= word[i] <= 57 { n = n * 10 + ((word[i] - 48) as u64) }
+    }
+    return n
+}
+
+func joined(folder: view List<u8>, name: view str): List<u8> {
+    var out: List<u8> = list[]
+    addBytes(edit out, folder)
+    if out.length > 0 && out[out.length - 1] != 47 && out[out.length - 1] != 92 { out.add(47) }
+    add(edit out, name)
+    return out
+}
+
+func numbered(folder: view List<u8>, stem: view str, n: u64, tail: view str): List<u8> {
+    var out = joined(folder, stem)
+    addUint(edit out, n)
+    add(edit out, tail)
+    return out
+}
+
+func now(): f64 {
+    unsafe { return kon_gp_now_ms() }
+}
+
+func options(): Option<Options> {
+    var o = Options { dll: list[], session: list[], shotDir: list[], inputs: list[], build: list[], watch: list[],
+        ticks: 0, shotEvery: 0, seconds: 0, live: false, hidden: false, uiCheck: false, record: list[], verify: list[], rebase: list[],
+        image: list[], freeze: list[], again: list[], patch: list[], patches: false }
+    var i: i32 = 1
+    var word: List<u8> = list[]
+    while sys.argument(i, edit word) {
+        if same(view word, "--live") {
+            o.live = true
+        } else if same(view word, "--hidden") {
+            o.hidden = true
+        } else if same(view word, "--headless") {
+            o.hidden = true
+        } else if same(view word, "--ui-check") {
+            o.uiCheck = true
+        } else if same(view word, "--patches") {
+            o.patches = true
+        } else {
+            var value: List<u8> = list[]
+            if !sys.argument(i + 1, edit value) { return none }
+            i += 1
+            if same(view word, "--dll") { o.dll = take value }
+            else if same(view word, "--session") { o.session = take value }
+            else if same(view word, "--shot-dir") { o.shotDir = take value }
+            else if same(view word, "--inputs") { o.inputs = take value }
+            else if same(view word, "--build") { o.build = take value }
+            else if same(view word, "--record") { o.record = take value }
+            else if same(view word, "--verify") { o.verify = take value }
+            else if same(view word, "--rebase") { o.rebase = take value }
+            else if same(view word, "--watch") { o.watch = take value }
+            else if same(view word, "--image") { o.image = take value }
+            else if same(view word, "--freeze") { o.freeze = take value }
+            else if same(view word, "--again") { o.again = take value }
+            else if same(view word, "--patch") { o.patch = take value }
+            else if same(view word, "--ticks") { o.ticks = whole(view value) }
+            else if same(view word, "--shot-every") { o.shotEvery = whole(view value) }
+            else if same(view word, "--seconds") { o.seconds = whole(view value) }
+            else { return none }
+        }
+        word.clear()
+        i += 1
+    }
+    if o.dll.length == 0 { return none }
+    return some(take o)
+}
+
+/// No input for so many ticks; the pointer stays.
+func zeroFrame(repeat: u64): replay.InputFrame {
+    var out = tools.rest()
+    out.repeat = repeat
+    return out
+}
+
+func buttonNamed(name: view List<u8>): u64 {
+    if same(name, "jump") { return play.JUMP }
+    if same(name, "fire") { return play.FIRE }
+    if same(name, "alt") { return play.ALT }
+    if same(name, "use") { return play.USE }
+    if same(name, "run") { return play.RUN }
+    if same(name, "menu") { return play.MENU }
+    return 0
+}
+
+func unknownInput(name: view List<u8>) {
+    let word = text.fromBytes(name) ?: String("?")
+    print("kon play: --inputs does not know `{word}`: it knows jump, fire, alt, use, run, menu, none, and moveX=, moveY=, lookDx=, lookDy=, buttons=, mouse= with a number")
+}
+
+/// --inputs: frames split by ';', each "[COUNT*]field[,field...]" where a field is a button name (jump fire alt use
+/// run menu), buttons=N, mouse=N, or moveX= moveY= lookDx= lookDy= with a number. "60*moveX=1;30*jump;30" holds
+/// right for 60 ticks, jumps for 30, then lets go for 30.
+func parseSpec(spec: view List<u8>): List<replay.InputFrame> {
+    var frames: List<replay.InputFrame> = list[]
+    var start: u64 = 0
+    while start < spec.length {
+        var end = start
+        while end < spec.length && spec[end] != 59 { end += 1 }
+        var f = zeroFrame(1)
+        var at = start
+        var star = start
+        while star < end && 48 <= spec[star] <= 57 { star += 1 }
+        // A number with `*` after it, or alone: then nothing is held for so many ticks.
+        if star > start && (star == end || spec[star] == 42) {
+            var count: List<u8> = list[]
+            count.addAll(spec.slice(start, star))
+            f.repeat = whole(view count)
+            at = star + 1
+        }
+        while at < end {
+            var stop = at
+            while stop < end && spec[stop] != 44 { stop += 1 }
+            var name: List<u8> = list[]
+            var value: List<u8> = list[]
+            var equals = at
+            while equals < stop && spec[equals] != 61 { equals += 1 }
+            name.addAll(spec.slice(at, equals))
+            if equals < stop { value.addAll(spec.slice(equals + 1, stop)) }
+            let number = sys.readFloat(view value)
+            if same(view name, "moveX") { f.moveX = number }
+            else if same(view name, "moveY") { f.moveY = number }
+            else if same(view name, "lookDx") { f.lookDx = number }
+            else if same(view name, "lookDy") { f.lookDy = number }
+            else if same(view name, "buttons") { f.buttons = f.buttons | whole(view value) }
+            else if same(view name, "mouse") { f.mouse = whole(view value) as u32 }
+            else {
+                let button = buttonNamed(view name)
+                f.buttons = f.buttons | button
+                if button == 0 && name.length > 0 && !same(view name, "none") { unknownInput(name) }
+            }
+            at = stop + 1
+        }
+        if f.repeat == 0 { f.repeat = 1 }
+        frames.add(take f)
+        start = end + 1
+    }
+    return frames
+}
+
+/// The same frames from a command's "inputs" array of objects.
+func parseInputs(doc: view json.Document, list_: u64): List<replay.InputFrame> {
+    var frames: List<replay.InputFrame> = list[]
+    if !doc.isArray(list_) { return frames }
+    let n = doc.count(list_)
+    for i in 0..n {
+        let item = doc.item(list_, i)
+        var f = zeroFrame(doc.intOr(doc.get(item, "repeat"), 1) as u64)
+        if f.repeat == 0 { f.repeat = 1 }
+        f.buttons = doc.intOr(doc.get(item, "buttons"), 0) as u64
+        let names: List<str> = list["jump", "fire", "alt", "use", "run", "menu"]
+        for name in names {
+            if !doc.boolOr(doc.get(item, name), false) { continue }
+            let named = bytes(name)
+            f.buttons = f.buttons | buttonNamed(view named)
+        }
+        f.moveX = doc.numberOr(doc.get(item, "moveX"), 0.0)
+        f.moveY = doc.numberOr(doc.get(item, "moveY"), 0.0)
+        f.lookDx = doc.numberOr(doc.get(item, "lookDx"), 0.0)
+        f.lookDy = doc.numberOr(doc.get(item, "lookDy"), 0.0)
+        f.mouse = doc.intOr(doc.get(item, "mouseBtn"), doc.intOr(doc.get(item, "mouse"), 0)) as u32
+        if doc.exists(doc.get(item, "pointerX")) {
+            f.pointerX = doc.intOr(doc.get(item, "pointerX"), 0) as i32
+            f.pointerY = doc.intOr(doc.get(item, "pointerY"), 0) as i32
+        }
+        f.wheel = doc.intOr(doc.get(item, "wheel"), 0) as i32
+        f.keys = doc.intOr(doc.get(item, "uiKeys"), 0) as u32
+        let typed = doc.textOr(doc.get(item, "typed"), "")
+        for k in 0..typed.byteLength { if k < 64 { f.typed.add(typed.byte(k)) } }
+        frames.add(take f)
+    }
+    return frames
+}
+
+func setInput(tick: u64, f: view replay.InputFrame, draw: bool) {
+    let d: i32 = if draw { 1 } else { 0 }
+    unsafe {
+        kon_gp_set_input(tick, f.buttons, f.moveX as f32, f.moveY as f32, f.lookDx as f32, f.lookDy as f32, f.mouse, d)
+        kon_gp_set_pointer(f.pointerX, f.pointerY, f.wheel, f.keys)
+        for i in 0..f.typed.length { kon_gp_typed_add(f.typed[i]) }
+    }
+}
+
+func giveQuiet(tick: u64, f: view replay.InputFrame) { setInput(tick, f, false) }
+func giveDrawn(tick: u64, f: view replay.InputFrame) { setInput(tick, f, true) }
+
+/// One tick: the input, the game's step, the time it took. The input is kept in the log. False: the step trapped, and
+/// the game is as it was before it.
+func tick(host: edit Host, given: view replay.InputFrame, draw: bool): bool {
+    var f = replay.copyFrame(given)
+    if f.pointerX == -2 {
+        f.pointerX = host.pointerX
+        f.pointerY = host.pointerY
+    }
+    host.pointerX = f.pointerX
+    host.pointerY = f.pointerY
+    let begun = now()
+    var ran = guard.Ran.Done
+    if draw { ran = guard.step(edit host.guard, host.tick, view f, giveDrawn) }
+    else { ran = guard.step(edit host.guard, host.tick, view f, giveQuiet) }
+    if ran != guard.Ran.Done { return false }
+    host.times.add(now() - begun)
+    host.tick += 1
+    if host.logs { replay.recordInput(edit host.log, view f) }
+    return true
+}
+
+/// The @tweak values a person or a tool changed, one "name value" a line: an image keeps them for the next process.
+func tweakLines(): List<u8> {
+    var out: List<u8> = list[]
+    for i in 0..tweak.count() {
+        if some(value) = tweak.valueAt(i) {
+            var line: List<u8> = list[]
+            var changed = false
+            match value {
+                tweak.TweakValue.Number(low, high, first, current) => {
+                    changed = first.bits() != current.bits()
+                    addNumber(edit line, current)
+                }
+                tweak.TweakValue.Integer(low, high, first, current) => {
+                    changed = first != current
+                    addInt(edit line, current)
+                }
+                tweak.TweakValue.Unsigned(low, high, first, current) => {
+                    changed = first != current
+                    addUint(edit line, current)
+                }
+                tweak.TweakValue.Flag(first, current) => {
+                    changed = first != current
+                    if current { add(edit line, "1") } else { add(edit line, "0") }
+                }
+            }
+            if changed {
+                let name = tweak.nameAt(i)
+                add(edit out, name.sliceBytes(0, name.byteLength))
+                out.add(32)
+                addBytes(edit out, view line)
+                out.add(10)
+            }
+        }
+    }
+    return out
+}
+/// Sets them again. One the game no longer has, or whose bounds are others now, keeps the game's own value.
+func setTweakLines(data: view List<u8>) {
+    var from_: u64 = 0
+    while from_ < data.length {
+        var end = from_
+        var space = from_
+        while end < data.length && data[end] != 10 {
+            if data[end] == 32 { space = end }
+            end += 1
+        }
+        var name: List<u8> = list[]
+        for i in from_..space { name.add(data[i]) }
+        var value = bytes("[")
+        for i in space + 1..end { value.add(data[i]) }
+        add(edit value, "]")
+        let number = json.parse(text(view value))
+        var said: List<u8> = list[]
+        if number.isValid() { setTweak(edit said, text(view name), number.numberOr(number.first(number.root()), 0.0)) }
+        from_ = end + 1
+    }
+}
+
+func freezeNow(host: view Host, path: view List<u8>, out: edit List<u8>): bool {
+    let more = tweakLines()
+    let made = image.freeze(host.tick, view more)
+    if made.isErr() {
+        let why = (take made).unwrapError()
+        let said = "the state cannot be frozen: {why}"
+        add(edit out, "\"ok\":false,\"error\":")
+        addQuoted(edit out, bytes(said.sliceBytes(0, said.byteLength)))
+        return false
+    }
+    let data = (take made).unwrap()
+    if !sys.writeFileAt(path, view data) {
+        add(edit out, "\"ok\":false,\"error\":\"cannot write the image\"")
+        return false
+    }
+    add(edit out, "\"ok\":true,\"path\":")
+    addQuoted(edit out, path)
+    add(edit out, ",\"tick\":")
+    addUint(edit out, host.tick)
+    add(edit out, ",\"bytes\":")
+    addUint(edit out, data.length)
+    return true
+}
+
+/// Puts the state of an image file into the game. Why not, or nothing.
+func resumeFrom(host: edit Host, path: view List<u8>): Option<String> {
+    var data: List<u8> = list[]
+    if !sys.readFileAt(path, edit data) { return some(String("the image cannot be read")) }
+    let done = image.resume(view data)
+    if done.isErr() {
+        let why = (take done).unwrapError()
+        return some("the image is refused: {why}")
+    }
+    let found = (take done).unwrap()
+    host.tick = found.tick
+    host.changed = true
+    if some(more) = image.extra(view data) { setTweakLines(view more) }
+    if host.guard.on { guard.keep(edit host.guard, host.tick) }
+    return none
+}
+
+func hexOf(path: view List<u8>): String {
+    var data: List<u8> = list[]
+    if !sys.readFileAt(path, edit data) { return String("") }
+    return hash.sha256(view data)
+}
+
+/// The patch in this folder (kon patch): loaded only when a person approved exactly this library, for exactly the
+/// library that runs now. On any refusal the program, its state and its library file are what they were.
+func loadPatch(host: edit Host, o: view Options, folder: view List<u8>, out: edit List<u8>) {
+    let approvedFile = joined(folder, "approved.json")
+    var raw: List<u8> = list[]
+    let read = sys.readFileAt(view approvedFile, edit raw)
+    let said = text(view raw)
+    let doc = json.parse(view said)
+    if !read || !doc.isValid() {
+        add(edit out, "\"ok\":false,\"error\":\"no person approved this patch\"")
+        return
+    }
+    let wanted = doc.textOr(doc.get(doc.root(), "library"), "")
+    let base = doc.textOr(doc.get(doc.root(), "base"), "")
+    let file = joined(folder, "game.dll")
+    var fresh: List<u8> = list[]
+    if !sys.readFileAt(view file, edit fresh) {
+        add(edit out, "\"ok\":false,\"error\":\"the patch has no library\"")
+        return
+    }
+    let given = hash.sha256(view fresh)
+    if wanted.byteLength != 64 || wanted != given {
+        add(edit out, "\"ok\":false,\"error\":\"the library is not the one that was approved\"")
+        return
+    }
+    if base != host.library {
+        add(edit out, "\"ok\":false,\"error\":\"the patch was made for another version of the program than the one that runs\"")
+        return
+    }
+    var old: List<u8> = list[]
+    if !sys.readFileAt(view o.dll, edit old) || !sys.writeFileAt(view o.dll, view fresh) {
+        add(edit out, "\"ok\":false,\"error\":\"the program's library file cannot be replaced\"")
+        return
+    }
+    let begun = now()
+    let loaded = guard.patch(edit host.guard, host.tick, giveQuiet)
+    let took = now() - begun
+    if loaded != guard.Loaded.InPlace && loaded != guard.Loaded.Migrated {
+        let back = sys.writeFileAt(view o.dll, view old)
+        add(edit out, "\"ok\":false,\"error\":")
+        let why = "refused: {loaded}"
+        addQuoted(edit out, bytes(why.sliceBytes(0, why.byteLength)))
+        return
+    }
+    host.library = take given
+    host.changed = true
+    host.reloads += 1
+    add(edit out, "\"ok\":true,\"outcome\":")
+    let how = "{loaded}"
+    addQuoted(edit out, bytes(how.sliceBytes(0, how.byteLength)))
+    add(edit out, ",\"tick\":")
+    addUint(edit out, host.tick)
+    add(edit out, ",\"swapMs\":")
+    addNumber(edit out, took)
+}
+
+/// The game from the start, by the code that runs now: what a change of `init` needs. False: it goes on as it was.
+func restartGame(host: edit Host): bool {
+    let done = guard.restart(edit host.guard, host.tick, giveQuiet)
+    if done != guard.Loaded.InPlace { return false }
+    host.tick = 0
+    host.changed = true
+    host.guard.stopped = false
+    if host.guard.on { guard.keep(edit host.guard, 0) }
+    return true
+}
+func addTrap(out: edit List<u8>, host: view Host) {
+    add(edit out, ",\"traps\":")
+    addUint(edit out, host.guard.failures)
+    add(edit out, ",\"failure\":")
+    addUint(edit out, host.guard.written)
+    if host.guard.stopped { add(edit out, ",\"stopped\":true") } else { add(edit out, ",\"stopped\":false") }
+}
+
+func widgetBytes(): List<u8> {
+    var size: u64 = 0
+    unsafe { size = kon_gp_widgets_length() }
+    var out = List<u8>.filled(size, 0 as u8)
+    unsafe { let got = kon_gp_widgets_copy(out.editSlice(0, size)) }
+    return out
+}
+
+/// The widgets the game showed last, or none when it shows none (std/play_ui.kon's publish).
+func widgets(): Option<ui.WidgetTree> {
+    let data = widgetBytes()
+    if data.length == 0 { return none }
+    return ui.decodeTree(view data)
+}
+
+@wraps
+func hashOf(data: view List<u8>): u64 {
+    var h: u64 = 14695981039346656037
+    for i in 0..data.length { h = (h ^ (data[i] as u64)) * 1099511628211 }
+    return h
+}
+
+/// What the run has now: the game's own hash, the sum of what it saves, and its widgets.
+func checkNow(tick: u64): replay.InputCheck {
+    let shown = widgetBytes()
+    var state: u64 = 0
+    unsafe { state = kon_gp_state() }
+    return replay.InputCheck { tick: tick, state: state, checkpoint: hot.stateChecksum(), widgets: hashOf(view shown) }
+}
+
+func noteNow(host: edit Host) {
+    let found = checkNow(host.log.ticks)
+    replay.noteCheck(edit host.log, found.state, found.checkpoint, found.widgets)
+}
+
+func addSum(out: edit List<u8>, name: view str, value: u64) {
+    add(edit out, ",\"")
+    add(edit out, name)
+    add(edit out, "\":\"")
+    addUint(edit out, value)
+    add(edit out, "\"")
+}
+
+func addCheck(out: edit List<u8>, check: replay.InputCheck) {
+    addSum(edit out, "stateHash", check.state)
+    addSum(edit out, "checkpointChecksum", check.checkpoint)
+    addSum(edit out, "widgetsHash", check.widgets)
+}
+
+func saveInputs(host: edit Host, path: view List<u8>, out: edit List<u8>): bool {
+    if !host.logs {
+        add(edit out, "\"ok\":false,\"error\":\"this game keeps no inputs: start it with --record FILE\"")
+        return false
+    }
+    noteNow(edit host)
+    let data = replay.encodeInputs(view host.log)
+    if !sys.writeFileAt(path, view data) {
+        add(edit out, "\"ok\":false,\"error\":\"cannot write the replay file\"")
+        return false
+    }
+    add(edit out, "\"ok\":true,\"path\":")
+    addQuoted(edit out, path)
+    add(edit out, ",\"ticks\":")
+    addUint(edit out, host.log.ticks)
+    add(edit out, ",\"checks\":")
+    addUint(edit out, host.log.checks.length)
+    add(edit out, ",\"bytes\":")
+    addUint(edit out, data.length)
+    let last = host.log.checks.length - 1
+    addCheck(edit out, host.log.checks[last])
+    if host.changed { add(edit out, ",\"note\":\"a reload or a tweak changed the game during this run, so its inputs alone may not give it again\"") }
+    return true
+}
+
+func addUnlike(out: edit List<u8>, wanted: replay.InputCheck, given: replay.InputCheck) {
+    let names: List<str> = list["state", "checkpoint", "widgets"]
+    let unlike: List<bool> = list[wanted.state != given.state, wanted.checkpoint != given.checkpoint, wanted.widgets != given.widgets]
+    add(edit out, "\"ok\":false,\"error\":\"the run differs from the file\",\"tick\":")
+    addUint(edit out, given.tick)
+    add(edit out, ",\"differs\":[")
+    var first = true
+    for n in 0..names.length {
+        if unlike[n] {
+            if !first { add(edit out, ",") }
+            first = false
+            add(edit out, "\"")
+            add(edit out, names[n])
+            add(edit out, "\"")
+        }
+    }
+    add(edit out, "],\"wanted\":{{\"tick\":")
+    addUint(edit out, wanted.tick)
+    addCheck(edit out, wanted)
+    add(edit out, "}},\"given\":{{\"tick\":")
+    addUint(edit out, given.tick)
+    addCheck(edit out, given)
+    add(edit out, "}}")
+}
+
+/// Runs the inputs of a file in a new game and compares what it has at each of the file's checks.
+func verify(host: edit Host, o: view Options): i32 {
+    var data: List<u8> = list[]
+    let read = sys.readFileAt(view o.verify, edit data)
+    let decoded = replay.decodeInputs(view data)
+    if !read || decoded.isNone() {
+        print("{{\"ok\":false,\"error\":\"not a replay file, or a changed one\"}}")
+        return 2
+    }
+    let log = (take decoded).unwrap()
+    let length: f64 = TICK
+    if log.dt.bits() != length.bits() {
+        print("{{\"ok\":false,\"error\":\"the file has ticks of another length\"}}")
+        return 2
+    }
+    var next: u64 = 0
+    var out = bytes("{{")
+    let rebasing = o.rebase.length > 0
+    var again = replay.inputLog(log.dt)
+    again.ticks = log.ticks
+    for frame in log.frames { again.frames.add(replay.copyFrame(view frame)) }
+    var differed = false
+    for frame in log.frames {
+        for k in 0..frame.repeat {
+            tick(edit host, view frame, false)
+            if next < log.checks.length && log.checks[next].tick == host.tick {
+                let wanted = log.checks[next]
+                let given = checkNow(host.tick)
+                next += 1
+                again.checks.add(given)
+                if !differed && (wanted.state != given.state || wanted.checkpoint != given.checkpoint || wanted.widgets != given.widgets) {
+                    addUnlike(edit out, wanted, given)
+                    differed = true
+                    if !rebasing {
+                        add(edit out, "}}")
+                        print(text(view out))
+                        return 1
+                    }
+                }
+            }
+        }
+    }
+    let reached = next
+    // Checks the loop did not reach (one before the first tick) stay as they were.
+    again.checks.addAll(log.checks.slice(next, log.checks.length))
+    if rebasing {
+        let data = replay.encodeInputs(view again)
+        if !sys.writeFileAt(view o.rebase, view data) {
+            print("{{\"ok\":false,\"error\":\"cannot write the rebased replay file\"}}")
+            return 2
+        }
+        if differed {
+            add(edit out, ",\"rebased\":")
+            addQuoted(edit out, view o.rebase)
+            add(edit out, "}}")
+            print(text(view out))
+            return 1
+        }
+    }
+    add(edit out, "\"ok\":true,\"ticks\":")
+    addUint(edit out, host.tick)
+    add(edit out, ",\"checks\":")
+    addUint(edit out, reached)
+    addCheck(edit out, checkNow(host.tick))
+    add(edit out, "}}")
+    print(text(view out))
+    return 0
+}
+
+func frameImage(): im.Image {
+    var w: u32 = 0
+    var h: u32 = 0
+    unsafe {
+        w = kon_gp_frame_width()
+        h = kon_gp_frame_height()
+    }
+    var image = im.imageNew(w, h)
+    let n = image.pixels.length
+    if n > 0 {
+        let slice = image.pixels.editSlice(0, n)
+        unsafe { let copied = kon_gp_frame_copy(take slice) }
+    }
+    return image
+}
+
+/// Draws the current state without moving it (a step of dt 0 with draw set) and presents it.
+func drawNow(host: view Host) {
+    var f = zeroFrame(1)
+    f.pointerX = host.pointerX
+    f.pointerY = host.pointerY
+    setInput(host.tick, view f, true)
+    hot.step(0.0)
+    hot.render()
+}
+
+/// Width, height, luminance histogram (8 bins), mean luminance and the share of pixels that are not black.
+@wraps
+func addImageStats(out: edit List<u8>, image: view im.Image) {
+    var bins: List<u64> = list[0, 0, 0, 0, 0, 0, 0, 0]
+    var lit: u64 = 0
+    var sum: u64 = 0
+    var hash: u64 = 14695981039346656037
+    let count = (image.width as u64) * (image.height as u64)
+    for p in 0..count {
+        let r = image.pixels[p * 4] as u64
+        let g = image.pixels[p * 4 + 1] as u64
+        let b = image.pixels[p * 4 + 2] as u64
+        let luma = (r * 299 + g * 587 + b * 114) / 1000
+        bins[luma / 32] = bins[luma / 32] + 1
+        sum += luma
+        if r + g + b > 24 { lit += 1 }
+        hash = (hash ^ r) * 1099511628211
+        hash = (hash ^ g) * 1099511628211
+        hash = (hash ^ b) * 1099511628211
+    }
+    addKey(edit out, "width")
+    addUint(edit out, image.width as u64)
+    add(edit out, ",")
+    addKey(edit out, "height")
+    addUint(edit out, image.height as u64)
+    add(edit out, ",")
+    addKey(edit out, "histogram")
+    add(edit out, "[")
+    for i in 0..bins.length {
+        if i > 0 { add(edit out, ",") }
+        addUint(edit out, bins[i])
+    }
+    add(edit out, "],")
+    var mean = 0.0
+    var share = 0.0
+    if count > 0 {
+        mean = (sum as f64) / (count as f64)
+        share = (lit as f64) * 100.0 / (count as f64)
+    }
+    addKey(edit out, "meanLuma")
+    addNumber(edit out, mean)
+    add(edit out, ",")
+    addKey(edit out, "nonBlackPct")
+    addNumber(edit out, share)
+    add(edit out, ",")
+    addKey(edit out, "pixelHash")
+    addUint(edit out, hash)
+}
+
+/// Writes the frame the game presented last as PNG at `path`; its stats as JSON fields, or an error field.
+func writeShot(out: edit List<u8>, path: view List<u8>) {
+    let image = frameImage()
+    if image.width == 0 {
+        add(edit out, "\"error\":\"the game presented no frame (call play.present in render)\"")
+        return
+    }
+    let encoded = im.pngEncode(view image)
+    if encoded.isErr() {
+        add(edit out, "\"error\":\"png encoding failed\"")
+        return
+    }
+    let png = (take encoded).unwrap()
+    if !sys.writeFileAt(path, view png) {
+        add(edit out, "\"error\":\"cannot write the png\"")
+        return
+    }
+    addKey(edit out, "path")
+    addQuoted(edit out, path)
+    add(edit out, ",")
+    addKey(edit out, "bytes")
+    addUint(edit out, png.length)
+    add(edit out, ",")
+    addImageStats(edit out, view image)
+}
+
+func sorted(times: view List<f64>): List<f64> {
+    var s: List<f64> = list[]
+    s.addAll(times.slice(0, times.length))
+    for i in 1..s.length {
+        let v = s[i]
+        var j = i
+        while j > 0 && s[j - 1] > v {
+            s[j] = s[j - 1]
+            j -= 1
+        }
+        s[j] = v
+    }
+    return s
+}
+
+/// What the game said since the last report, as a JSON array; the log is emptied.
+func addEvents(out: edit List<u8>) {
+    var n: u32 = 0
+    unsafe { n = kon_gp_event_count() }
+    add(edit out, "[")
+    for e in 0..(n as u64) {
+        if e > 0 { add(edit out, ",") }
+        var line: List<u8> = list[]
+        unsafe {
+            let length = kon_gp_event_length(e as u32)
+            for k in 0..(length as u64) { line.add(kon_gp_event_at(e as u32, k as u32)) }
+        }
+        addQuoted(edit out, view line)
+    }
+    add(edit out, "]")
+    unsafe { kon_gp_events_clear() }
+}
+
+func addNumbers(out: edit List<u8>) {
+    add(edit out, "[")
+    for i in 0..(16 as u64) {
+        if i > 0 { add(edit out, ",") }
+        unsafe { addNumber(edit out, kon_gp_number(i as i32)) }
+    }
+    add(edit out, "]")
+}
+
+/// Timing and memory since the last report: {tick, ticks, meanMs, p99Ms, worstMs, allocsPerFrame, allocs,
+/// liveBlocks, checkpointChecksum, stateHash, events, numbers}.
+func addReport(out: edit List<u8>, host: edit Host) {
+    let s = sorted(view host.times)
+    var mean = 0.0
+    var p99 = 0.0
+    var worst = 0.0
+    if s.length > 0 {
+        var sum = 0.0
+        for time in s { sum += time }
+        mean = sum / (s.length as f64)
+        var at = (s.length * 99) / 100
+        if at >= s.length { at = s.length - 1 }
+        p99 = s[at]
+        worst = s[s.length - 1]
+    }
+    let allocs = hot.allocations()
+    let ticks = host.tick - host.ticksAtReport
+    let fresh = allocs - host.allocsAtReport
+    var perFrame = 0.0
+    if ticks > 0 { perFrame = (fresh as f64) / (ticks as f64) }
+    addKey(edit out, "tick")
+    addUint(edit out, host.tick)
+    add(edit out, ",")
+    addKey(edit out, "ticks")
+    addUint(edit out, ticks)
+    add(edit out, ",")
+    addKey(edit out, "meanMs")
+    addNumber(edit out, mean)
+    add(edit out, ",")
+    addKey(edit out, "p99Ms")
+    addNumber(edit out, p99)
+    add(edit out, ",")
+    addKey(edit out, "worstMs")
+    addNumber(edit out, worst)
+    add(edit out, ",")
+    addKey(edit out, "allocsPerFrame")
+    addNumber(edit out, perFrame)
+    add(edit out, ",")
+    addKey(edit out, "allocs")
+    addUint(edit out, fresh)
+    add(edit out, ",")
+    addKey(edit out, "liveBlocks")
+    addUint(edit out, hot.liveBlocks())
+    add(edit out, ",")
+    addKey(edit out, "checkpointChecksum")
+    addUint(edit out, hot.stateChecksum())
+    add(edit out, ",")
+    addKey(edit out, "stateHash")
+    unsafe { addUint(edit out, kon_gp_state()) }
+    add(edit out, ",")
+    addKey(edit out, "events")
+    addEvents(edit out)
+    add(edit out, ",")
+    addKey(edit out, "numbers")
+    addNumbers(edit out)
+    host.times.clear()
+    host.allocsAtReport = allocs
+    host.ticksAtReport = host.tick
+}
+
+/// Runs `ticks` ticks over `frames` (the last frame is not held: after the frames, no input). With a shot folder,
+/// draws and writes every `every`-th tick (and the last one) as DIR/frame-TICK.png, adding the paths to `shots`.
+func run(host: edit Host, frames: view List<replay.InputFrame>, ticks: u64, shotDir: view List<u8>, every: u64, shots: edit List<u8>) {
+    var index: u64 = 0
+    var left: u64 = 0
+    if frames.length > 0 { left = frames[0].repeat }
+    for n in 0..ticks {
+        var f = zeroFrame(1)
+        if index < frames.length { f = replay.copyFrame(view frames[index]) }
+        let last = n + 1 == ticks
+        let draw = shotDir.length > 0 && (last || (every > 0 && (host.tick + 1) % every == 0))
+        if !tick(edit host, view f, draw) { return }
+        if host.checkEvery { noteNow(edit host) }
+        if draw {
+            if guard.render(edit host.guard, giveQuiet) != guard.Ran.Done { return }
+            let path = numbered(shotDir, "frame-", host.tick, ".png")
+            var one: List<u8> = list[]
+            add(edit one, "{{")
+            writeShot(edit one, view path)
+            add(edit one, "}}")
+            if shots.length > 1 { add(edit shots, ",") }
+            addBytes(edit shots, view one)
+            host.shots += 1
+        }
+        if index < frames.length {
+            left -= 1
+            if left == 0 {
+                index += 1
+                if index < frames.length { left = frames[index].repeat }
+            }
+        }
+    }
+}
+
+func addTweaks(out: edit List<u8>) {
+    add(edit out, "[")
+    let n = tweak.count()
+    for i in 0..n {
+        if i > 0 { add(edit out, ",") }
+        let name = tweak.nameAt(i)
+        let nb = bytes(name.sliceBytes(0, name.byteLength))
+        add(edit out, "{{")
+        addKey(edit out, "name")
+        addQuoted(edit out, view nb)
+        if some(value) = tweak.valueAt(i) {
+            match value {
+                tweak.TweakValue.Number(low, high, first, current) => {
+                    add(edit out, ",\"kind\":\"number\",\"min\":")
+                    addNumber(edit out, low)
+                    add(edit out, ",\"max\":")
+                    addNumber(edit out, high)
+                    add(edit out, ",\"default\":")
+                    addNumber(edit out, first)
+                    add(edit out, ",\"value\":")
+                    addNumber(edit out, current)
+                }
+                tweak.TweakValue.Integer(low, high, first, current) => {
+                    add(edit out, ",\"kind\":\"integer\",\"min\":")
+                    addInt(edit out, low)
+                    add(edit out, ",\"max\":")
+                    addInt(edit out, high)
+                    add(edit out, ",\"default\":")
+                    addInt(edit out, first)
+                    add(edit out, ",\"value\":")
+                    addInt(edit out, current)
+                }
+                tweak.TweakValue.Unsigned(low, high, first, current) => {
+                    add(edit out, ",\"kind\":\"unsigned\",\"min\":")
+                    addUint(edit out, low)
+                    add(edit out, ",\"max\":")
+                    addUint(edit out, high)
+                    add(edit out, ",\"default\":")
+                    addUint(edit out, first)
+                    add(edit out, ",\"value\":")
+                    addUint(edit out, current)
+                }
+                tweak.TweakValue.Flag(first, current) => {
+                    add(edit out, ",\"kind\":\"flag\",\"default\":")
+                    if first { add(edit out, "true") } else { add(edit out, "false") }
+                    add(edit out, ",\"value\":")
+                    if current { add(edit out, "true") } else { add(edit out, "false") }
+                }
+            }
+        }
+        add(edit out, "}}")
+    }
+    add(edit out, "]")
+}
+
+/// The game's inspector rows, @tweak values and numbers.
+func addInspect(out: edit List<u8>, host: view Host) {
+    addKey(edit out, "tick")
+    addUint(edit out, host.tick)
+    add(edit out, ",")
+    addKey(edit out, "entities")
+    add(edit out, "[")
+    var rows: u64 = 0
+    unsafe { rows = kon_gp_row_count() }
+    for i in 0..rows {
+        if i > 0 { add(edit out, ",") }
+        var row = play.Entity { entityId: 0, generation: 0, kind: 0, hp: 0, x: 0.0, y: 0.0, z: 0.0, tag: 0 }
+        unsafe { row = kon_gp_row_at(i) }
+        add(edit out, "{{\"id\":")
+        addUint(edit out, row.entityId as u64)
+        add(edit out, ",\"gen\":")
+        addUint(edit out, row.generation as u64)
+        add(edit out, ",\"kind\":")
+        addUint(edit out, row.kind as u64)
+        add(edit out, ",\"hp\":")
+        addInt(edit out, row.hp as i64)
+        add(edit out, ",\"x\":")
+        addNumber(edit out, row.x as f64)
+        add(edit out, ",\"y\":")
+        addNumber(edit out, row.y as f64)
+        add(edit out, ",\"z\":")
+        addNumber(edit out, row.z as f64)
+        add(edit out, ",\"tag\":")
+        addUint(edit out, row.tag as u64)
+        add(edit out, "}}")
+    }
+    add(edit out, "],")
+    addKey(edit out, "tweaks")
+    addTweaks(edit out)
+    add(edit out, ",")
+    addKey(edit out, "numbers")
+    addNumbers(edit out)
+    add(edit out, ",")
+    addKey(edit out, "stateHash")
+    unsafe { addUint(edit out, kon_gp_state()) }
+    add(edit out, ",")
+    addKey(edit out, "checkpointChecksum")
+    addUint(edit out, hot.stateChecksum())
+    add(edit out, ",")
+    addKey(edit out, "liveBlocks")
+    addUint(edit out, hot.liveBlocks())
+    add(edit out, ",")
+    addKey(edit out, "framesPresented")
+    unsafe { addUint(edit out, kon_gp_frames()) }
+    add(edit out, ",")
+    addKey(edit out, "frameWidth")
+    unsafe { addUint(edit out, kon_gp_frame_width() as u64) }
+    add(edit out, ",")
+    addKey(edit out, "frameHeight")
+    unsafe { addUint(edit out, kon_gp_frame_height() as u64) }
+    add(edit out, ",")
+    addKey(edit out, "reloads")
+    addUint(edit out, host.reloads)
+}
+
+func tweakError(e: tweak.TweakError): str {
+    match e {
+        tweak.TweakError.Unknown => { return "unknown tweak (the game has not read it yet)" }
+        tweak.TweakError.WrongType => { return "wrong type for this tweak" }
+        tweak.TweakError.OutOfRange => { return "value outside the tweak's declared bounds" }
+    }
+}
+
+/// Sets a running @tweak by name; JSON fields ok, name, value or error.
+func setTweak(out: edit List<u8>, name: view String, value: f64) {
+    let wanted: view str = name.sliceBytes(0, name.byteLength)
+    var found: u64 = 0xffffffffffffffff
+    let n = tweak.count()
+    for i in 0..n {
+        let at = tweak.nameAt(i)
+        if at == name { found = i }
+    }
+    var result: Result<unit, tweak.TweakError> = err(tweak.TweakError.Unknown)
+    if found != 0xffffffffffffffff {
+        if some(kind) = tweak.valueAt(found) {
+            match kind {
+                tweak.TweakValue.Number(low, high, first, current) => { result = tweak.setNumber(wanted, value) }
+                tweak.TweakValue.Integer(low, high, first, current) => { result = tweak.setInteger(wanted, value as i64) }
+                tweak.TweakValue.Unsigned(low, high, first, current) => { result = tweak.setUnsigned(wanted, value as u64) }
+                tweak.TweakValue.Flag(first, current) => { result = tweak.setFlag(wanted, value != 0.0) }
+            }
+        }
+    }
+    let nb = bytes(wanted)
+    if result.isOk() {
+        add(edit out, "\"ok\":true,\"name\":")
+        addQuoted(edit out, view nb)
+        add(edit out, ",\"value\":")
+        addNumber(edit out, value)
+    } else {
+        let why = bytes(tweakError((take result).unwrapError()))
+        add(edit out, "\"ok\":false,\"name\":")
+        addQuoted(edit out, view nb)
+        add(edit out, ",\"error\":")
+        addQuoted(edit out, view why)
+    }
+}
+
+/// Swaps in the library at the same path if it changed: {reloaded, outcome, swapMs, tickBefore, tickAfter,
+/// checksumBefore, checksumAfter, preservedState}. A refused library leaves the old one running.
+func reload(out: edit List<u8>, host: edit Host) {
+    let before = hot.stateChecksum()
+    let tickBefore = host.tick
+    let begun = now()
+    var outcome = bytes("unchanged")
+    var reloaded = false
+    if some(why) = newer(edit host) {
+        if why == guard.Loaded.InPlace || why == guard.Loaded.Migrated {
+            reloaded = true
+            host.changed = true
+            host.reloads += 1
+            outcome = if why == guard.Loaded.Migrated { bytes("migrated") } else { bytes("inPlace") }
+        } else {
+            let said = "refused: {why}"
+            outcome = bytes(said.sliceBytes(0, said.byteLength))
+        }
+    }
+    let took = now() - begun
+    let after = hot.stateChecksum()
+    if reloaded { add(edit out, "\"reloaded\":true,") } else { add(edit out, "\"reloaded\":false,") }
+    addKey(edit out, "outcome")
+    addQuoted(edit out, view outcome)
+    add(edit out, ",")
+    addKey(edit out, "swapMs")
+    addNumber(edit out, took)
+    add(edit out, ",")
+    addKey(edit out, "tickBefore")
+    addUint(edit out, tickBefore)
+    add(edit out, ",")
+    addKey(edit out, "tickAfter")
+    addUint(edit out, host.tick)
+    add(edit out, ",")
+    addKey(edit out, "checksumBefore")
+    addUint(edit out, before)
+    add(edit out, ",")
+    addKey(edit out, "checksumAfter")
+    addUint(edit out, after)
+    add(edit out, ",")
+    if before == after && tickBefore == host.tick { add(edit out, "\"preservedState\":true") }
+    else { add(edit out, "\"preservedState\":false") }
+    if reloaded && same(view outcome, "migrated") {
+        add(edit out, ",\"changes\":[")
+        let all = guard.changes()
+        for i in 0..all.length {
+            if i > 0 { add(edit out, ",") }
+            let line = bytes(all[i].sliceBytes(0, all[i].byteLength))
+            addQuoted(edit out, view line)
+        }
+        add(edit out, "]")
+    }
+}
+
+func addTick(out: edit List<u8>, host: view Host) {
+    add(edit out, "\"ok\":true,\"tick\":")
+    addUint(edit out, host.tick)
+    add(edit out, ",")
+}
+
+/// The commands about the game's widgets: ui shows them, uiCheck looks for faults, act gives an action's inputs.
+func menus(host: edit Host, op: view List<u8>, doc: view json.Document, root: u64, out: edit List<u8>) {
+    let shown = widgets()
+    if shown.isNone() {
+        add(edit out, "\"ok\":false,\"error\":\"the game shows no widgets: call play_ui.publish after ui_widgets' end, and step once\"")
+        return
+    }
+    let tree = (take shown).unwrap()
+    if same(op, "ui") {
+        addTick(edit out, view host)
+        tools.addTree(edit out, view tree)
+        return
+    }
+    if same(op, "uiCheck") {
+        addTick(edit out, view host)
+        let problems = tools.addProblems(edit out, view tree)
+        return
+    }
+    let plan = tools.plan(view tree, doc, root)
+    if plan.wrong.byteLength != 0 {
+        add(edit out, "\"ok\":false,\"error\":")
+        let why = bytes(plan.wrong.sliceBytes(0, plan.wrong.byteLength))
+        addQuoted(edit out, view why)
+        return
+    }
+    for i in 0..plan.frames.length { let went = tick(edit host, view plan.frames[i], false) }
+    noteNow(edit host)
+    addTick(edit out, view host)
+    add(edit out, "\"ticks\":")
+    addUint(edit out, plan.frames.length)
+    let last = host.log.checks.length - 1
+    addCheck(edit out, host.log.checks[last])
+    add(edit out, ",")
+    let after = widgets()
+    if after.isSome() {
+        let next = (take after).unwrap()
+        tools.addTree(edit out, view next)
+    } else { add(edit out, "\"widgets\":[]") }
+}
+
+/// One command from the session folder; true for stop.
+func images(host: edit Host, o: view Options, freeze: bool, path: view List<u8>, out: edit List<u8>) {
+    if path.length == 0 {
+        add(edit out, "\"ok\":false,\"error\":\"give the path of the image\"")
+        return
+    }
+    if freeze {
+        let made = freezeNow(view host, path, edit out)
+        return
+    }
+    if o.patches {
+        add(edit out, "\"ok\":false,\"error\":\"a program that loads only approved patches keeps its state\"")
+        return
+    }
+    let refused = resumeFrom(edit host, path)
+    if some(why) = refused {
+        add(edit out, "\"ok\":false,\"error\":")
+        let wb = bytes(why.sliceBytes(0, why.byteLength))
+        addQuoted(edit out, view wb)
+        return
+    }
+    add(edit out, "\"ok\":true,\"tick\":")
+    addUint(edit out, host.tick)
+}
+
+func command(host: edit Host, o: view Options, request: view String, out: edit List<u8>): bool {
+    let doc = json.parse(request)
+    add(edit out, "{{")
+    if !doc.isValid() || !doc.isObject(doc.root()) {
+        add(edit out, "\"ok\":false,\"error\":\"the command is not a JSON object\"}}")
+        return false
+    }
+    let root = doc.root()
+    let op = doc.textOr(doc.get(root, "op"), "")
+    let opv: view str = op.sliceBytes(0, op.byteLength)
+    let ob = bytes(opv)
+    addKey(edit out, "op")
+    addQuoted(edit out, view ob)
+    add(edit out, ",")
+    var stop = false
+    if same(view ob, "step") {
+        let frames = parseInputs(view doc, doc.get(root, "inputs"))
+        var ticks = doc.intOr(doc.get(root, "ticks"), 0) as u64
+        if ticks == 0 {
+            for i in 0..frames.length { ticks += frames[i].repeat }
+        }
+        let traps = host.guard.failures
+        let folder = doc.textOr(doc.get(root, "shotDir"), "")
+        let fb = bytes(folder.sliceBytes(0, folder.byteLength))
+        var shots = bytes("[")
+        run(edit host, view frames, ticks, view fb, doc.intOr(doc.get(root, "shotEvery"), 0) as u64, edit shots)
+        add(edit shots, "]")
+        noteNow(edit host)
+        add(edit out, "\"ok\":true,")
+        addReport(edit out, edit host)
+        add(edit out, ",\"shots\":")
+        addBytes(edit out, view shots)
+        if host.guard.failures != traps || host.guard.stopped { addTrap(edit out, view host) }
+    } else if same(view ob, "screenshot") {
+        var path = numbered(view o.session, "shot-", host.shots, ".png")
+        let given = doc.textOr(doc.get(root, "path"), "")
+        if given.byteLength > 0 { path = bytes(given.sliceBytes(0, given.byteLength)) }
+        drawNow(view host)
+        host.shots += 1
+        add(edit out, "\"ok\":true,")
+        addKey(edit out, "tick")
+        addUint(edit out, host.tick)
+        add(edit out, ",")
+        writeShot(edit out, view path)
+    } else if same(view ob, "inspect") {
+        add(edit out, "\"ok\":true,")
+        addInspect(edit out, view host)
+    } else if same(view ob, "tweak") {
+        let name = doc.textOr(doc.get(root, "name"), "")
+        host.changed = true
+        setTweak(edit out, view name, doc.numberOr(doc.get(root, "value"), 0.0))
+    } else if same(view ob, "reload") && o.patches {
+        add(edit out, "\"ok\":false,\"error\":\"this program loads only patches a person approved (kon patch)\"")
+    } else if same(view ob, "reload") {
+        add(edit out, "\"ok\":true,")
+        reload(edit out, edit host)
+    } else if same(view ob, "restart") {
+        if o.patches { add(edit out, "\"ok\":false,\"error\":\"a program that loads only approved patches keeps its state\"") }
+        else if restartGame(edit host) { add(edit out, "\"ok\":true,\"tick\":0") }
+        else { add(edit out, "\"ok\":false,\"error\":\"the game could not start again; it goes on as it was\"") }
+    } else if same(view ob, "freeze") || same(view ob, "resume") {
+        let path = doc.textOr(doc.get(root, "path"), "")
+        var pb = bytes(path.sliceBytes(0, path.byteLength))
+        // A name is a file of the session's own folder, wherever the one who asks stands.
+        let name = doc.textOr(doc.get(root, "name"), "")
+        if name.byteLength > 0 { pb = joined(view o.session, name.sliceBytes(0, name.byteLength)) }
+        images(edit host, o, same(view ob, "freeze"), view pb, edit out)
+    } else if same(view ob, "patch") {
+        let pb = numbered(view o.session, "patch-", doc.intOr(doc.get(root, "number"), 0) as u64, "")
+        if !o.patches { add(edit out, "\"ok\":false,\"error\":\"this session was not started with --patches\"") }
+        else { loadPatch(edit host, o, view pb, edit out) }
+    } else if same(view ob, "about") {
+        add(edit out, "\"ok\":true,\"tick\":")
+        addUint(edit out, host.tick)
+        add(edit out, ",\"library\":\"")
+        add(edit out, host.library.sliceBytes(0, host.library.byteLength))
+        add(edit out, "\"")
+        addTrap(edit out, view host)
+    } else if same(view ob, "ui") || same(view ob, "uiCheck") || same(view ob, "act") {
+        menus(edit host, view ob, view doc, root, edit out)
+    } else if same(view ob, "replaySave") {
+        let path = doc.textOr(doc.get(root, "path"), "")
+        if path.byteLength == 0 { add(edit out, "\"ok\":false,\"error\":\"give the path of the file to write\"") } else {
+            let saved = saveInputs(edit host, bytes(path.sliceBytes(0, path.byteLength)), edit out)
+        }
+    } else if same(view ob, "stop") {
+        add(edit out, "\"ok\":true,")
+        addKey(edit out, "tick")
+        addUint(edit out, host.tick)
+        stop = true
+    } else {
+        add(edit out, "\"ok\":false,\"error\":\"unknown op (step, screenshot, inspect, tweak, reload, ui, act, uiCheck, replaySave, restart, freeze, resume, patch, about, stop)\"")
+    }
+    add(edit out, "}}")
+    return stop
+}
+
+// How long a session without a window waits for its next command, in milliseconds.
+const UNASKED: i64 = 3600000
+
+/// Answers every waiting command in the session folder; true once one said stop.
+func serve(host: edit Host, o: view Options): bool {
+    if o.session.length == 0 { return false }
+    while true {
+        let path = numbered(view o.session, "cmd-", host.command, ".json")
+        if !sys.existsAt(view path) { return false }
+        var data: List<u8> = list[]
+        if !sys.readFileAt(view path, edit data) { return false }
+        let request = text(view data)
+        var out: List<u8> = list[]
+        let stop = command(edit host, o, view request, edit out)
+        let partial = numbered(view o.session, "res-", host.command, ".tmp")
+        let done = numbered(view o.session, "res-", host.command, ".json")
+        let wrote = sys.writeFileAt(view partial, view out) && sys.renameAt(view partial, view done)
+        let gone = sys.removeFileAt(view path)
+        host.command += 1
+        if stop { return true }
+    }
+    return false
+}
+
+func writeReady(o: view Options, host: view Host, mode: view str) {
+    if o.session.length == 0 { return }
+    var out = bytes("{{\"pid\":")
+    unsafe { addUint(edit out, kon_gp_pid()) }
+    add(edit out, ",\"mode\":\"")
+    add(edit out, mode)
+    add(edit out, "\",\"tick\":")
+    addUint(edit out, host.tick)
+    add(edit out, ",\"dll\":")
+    addQuoted(edit out, view o.dll)
+    add(edit out, "}}")
+    let partial = joined(view o.session, "ready.tmp")
+    let done = joined(view o.session, "ready.json")
+    let wrote = sys.writeFileAt(view partial, view out) && sys.renameAt(view partial, view done)
+}
+
+/// One number for the names, sizes and contents of the .kon files under `folder` (three levels deep).
+@wraps
+func sourceStamp(folder: view List<u8>, depth: u64): u64 {
+    var h: u64 = 1469598103934665603
+    let count = sys.listDirectoryAt(folder)
+    if count <= 0 { return h }
+    var names: List<List<u8>> = list[]
+    var dirs: List<bool> = list[]
+    for i in 0..(count as u64) {
+        var name: List<u8> = list[]
+        if sys.entryName(i as i32, edit name) {
+            dirs.add(sys.entryIsDirectory(i as i32))
+            names.add(take name)
+        }
+    }
+    for n in 0..names.length {
+        let path = joined(folder, "")
+        var full: List<u8> = list[]
+        addBytes(edit full, view path)
+        addBytes(edit full, view names[n])
+        if dirs[n] {
+            if depth < 3 && names[n].length > 0 && names[n][0] != 46 { h = (h ^ sourceStamp(view full, depth + 1)) * 1099511628211 }
+        } else if endsWith(view names[n], ".kon") || same(view names[n], "live.profile") {
+            for k in 0..full.length { h = (h ^ (full[k] as u64)) * 1099511628211 }
+            var data: List<u8> = list[]
+            if sys.readFileAt(view full, edit data) {
+                for k in 0..data.length { h = (h ^ (data[k] as u64)) * 1099511628211 }
+            }
+        }
+    }
+    return h
+}
+
+/// Starts the build in --build (one argument per line) with its output in SESSION/build.log; a slot or -1.
+func startBuild(o: view Options): i32 {
+    var listed: List<u8> = list[]
+    if !sys.readFileAt(view o.build, edit listed) { return -1 }
+    sys.commandBegin()
+    var start: u64 = 0
+    while start < listed.length {
+        var end = start
+        while end < listed.length && listed[end] != 10 { end += 1 }
+        var word: List<u8> = list[]
+        for k in start..end { if listed[k] != 13 { word.add(listed[k]) } }
+        if word.length > 0 { sys.commandArgument(view word) }
+        start = end + 1
+    }
+    let log = joined(view o.session, "build.log")
+    return startLogged(view log)
+}
+
+func title(words: view str) {
+    let b = bytes(words)
+    unsafe { kon_gp_window_title(b.slice(0, b.length)) }
+}
+
+func key(code: i32): bool {
+    unsafe { return kon_gp_key(code) != 0 }
+}
+
+/// The menu keys and the text of the next tick: at most one key, then what was typed after it. A widget takes its keys
+/// before its text, so this keeps the order in which they came; input methods erase and write again in one burst.
+func liveText(f: edit replay.InputFrame) {
+    let codes: List<u32> = list[37, 39, 38, 40, 36, 35, 8, 46, 13, 27, 65, 9]
+    f.keys = 0
+    f.typed.clear()
+    unsafe {
+        if kon_gp_key(16) != 0 { f.keys = play.UI_SHIFT }
+        var first = true
+        while true {
+            var next = kon_gp_event_next()
+            let isKey = next & 255 == 255
+            if next == 0 || (isKey && !first) || f.typed.length > 60 { return }
+            kon_gp_event_take()
+            first = false
+            if isKey {
+                var bit: u32 = 1
+                for i in 0..codes.length {
+                    if codes[i] == next >> 8 { f.keys = f.keys | bit }
+                    bit = bit << 1
+                }
+            } else {
+                while next != 0 {
+                    f.typed.add((next & 255) as u8)
+                    next = next >> 8
+                }
+            }
+        }
+    }
+}
+
+/// The keys and mouse as one tick's input.
+func liveInput(): replay.InputFrame {
+    var f = zeroFrame(1)
+    if key(65) || key(37) { f.moveX -= 1.0 }
+    if key(68) || key(39) { f.moveX += 1.0 }
+    if key(87) || key(38) { f.moveY += 1.0 }
+    if key(83) || key(40) { f.moveY -= 1.0 }
+    if key(32) { f.buttons = f.buttons | play.JUMP }
+    if key(74) { f.buttons = f.buttons | play.FIRE }
+    if key(75) { f.buttons = f.buttons | play.ALT }
+    if key(69) { f.buttons = f.buttons | play.USE }
+    if key(16) { f.buttons = f.buttons | play.RUN }
+    if key(9) { f.buttons = f.buttons | play.MENU }
+    unsafe {
+        f.mouse = kon_gp_mouse_buttons()
+        if (f.mouse & 1) != 0 { f.buttons = f.buttons | play.FIRE }
+        if (f.mouse & 2) != 0 { f.buttons = f.buttons | play.ALT }
+        f.lookDx = (kon_gp_mouse_take_dx() as f64) / 100.0
+        f.lookDy = (kon_gp_mouse_take_dy() as f64) / 100.0
+        f.pointerX = kon_gp_mouse_place(0)
+        f.pointerY = kon_gp_mouse_place(1)
+        f.wheel = kon_gp_wheel_take()
+    }
+    return f
+}
+
+func toldTrap(host: view Host) {
+    let n = host.guard.written
+    if host.guard.stopped {
+        print("kon play: the game trapped at tick {host.tick} (failure {n}) and its state could not be brought back; it waits for a new build")
+        title("kon play - live: STOPPED after a trap, waiting for a new build")
+    } else {
+        print("kon play: the game trapped at tick {host.tick} (failure {n}); it goes on without that tick")
+        title("kon play - live: a trap was survived (see console)")
+    }
+}
+
+/// The newer build at the library's path, if there is one, whichever layout its state has.
+func newer(host: edit Host): Option<guard.Loaded> {
+    if !host.guard.on {
+        if some(result) = hot.reloadLive() {
+            if result.isErr() {
+                let why = (take result).unwrapError()
+                return some(guard.refusal(why))
+            }
+            if (take result).unwrap() == hot.ReloadOutcome.Migrated { return some(guard.Loaded.Migrated) }
+            return some(guard.Loaded.InPlace)
+        }
+        return none
+    }
+    let loaded = guard.reload(edit host.guard, host.tick, giveQuiet)
+    // The state has grown too large for images by now: this build comes with the next look, without them.
+    if some(what) = loaded { if what == guard.Loaded.NoImage { return newer(edit host) } }
+    return loaded
+}
+
+func live(host: edit Host, o: view Options): i32 {
+    var hidden: i32 = 0
+    if o.hidden { hidden = 1 }
+    unsafe {
+        if kon_gp_window_open(960, 540, hidden) != 0 {
+            print("kon play: cannot open a window")
+            return 2
+        }
+    }
+    title("kon play - live (WASD move, mouse look, Space jump, J/K act, F5 start again, Esc quit)")
+    writeReady(o, view host, "live")
+    var stamp: u64 = 0
+    if o.watch.length > 0 { stamp = sourceStamp(view o.watch, 0) }
+    let started = now()
+    var last = started
+    var lastWatch = started
+    var carry = 0.0
+    var building: i32 = -1
+    var again = false
+    var begun = started
+    var guarded = host.guard.on
+    var pressed = false
+    while true {
+        if guarded && !host.guard.on {
+            guarded = false
+            print("kon play: the state has grown too large to keep an image of it beside the game: a trap ends the game from now on")
+        }
+        var closed: i32 = 0
+        unsafe { closed = kon_gp_window_poll() }
+        // Escape is a menu's key where there are menus; the window's own cross always closes it.
+        var shown: u64 = 0
+        unsafe { shown = kon_gp_widgets_length() }
+        if closed != 0 || (shown == 0 && key(27)) { break }
+        var offered: Option<guard.Loaded> = none
+        if !o.patches { offered = newer(edit host) }
+        if some(why) = offered {
+            if why == guard.Loaded.InPlace || why == guard.Loaded.Migrated {
+                host.reloads += 1
+                print("kon play: new build swapped in at tick {host.tick}, state kept")
+                if why == guard.Loaded.Migrated { for change in guard.changes() { print("kon play:   {change}") } }
+                title("kon play - live: swapped in")
+            } else {
+                print("kon play: new build refused ({why}); the old one goes on")
+                title("kon play - live: new build refused, old game running")
+            }
+        }
+        let frame = now()
+        carry += (frame - last) / 1000.0
+        last = frame
+        if carry > 0.25 { carry = 0.25 }
+        if carry >= TICK {
+            var f = liveInput()
+            while carry >= TICK {
+                carry -= TICK
+                liveText(edit f)
+                let told = host.guard.written
+                let went = tick(edit host, view f, carry < TICK)
+                if host.guard.written != told { toldTrap(view host) }
+                // A check a second says when a replay of this run goes another way.
+                if o.record.length > 0 && host.tick % 60 == 0 { noteNow(edit host) }
+                // What turned once is told once.
+                f.wheel = 0
+            }
+        }
+        let again_ = key(116)
+        if again_ && !pressed && !o.patches {
+            if restartGame(edit host) {
+                print("kon play: started again")
+                title("kon play - live: started again")
+            } else { print("kon play: the game could not start again; it goes on as it was") }
+        }
+        pressed = again_
+        let told = host.guard.written
+        let drawn = guard.render(edit host.guard, giveQuiet)
+        if host.guard.written != told { toldTrap(view host) }
+        unsafe { kon_gp_window_present() }
+        if serve(edit host, o) { break }
+        if frame - lastWatch >= 250.0 {
+            lastWatch = frame
+            if o.watch.length > 0 && o.build.length > 0 {
+                let next = sourceStamp(view o.watch, 0)
+                if next != stamp {
+                    stamp = next
+                    if building >= 0 { again = true } else {
+                        building = startBuild(o)
+                        begun = now()
+                        title("kon play - live: building beside the game...")
+                    }
+                }
+            }
+            if o.seconds > 0 && frame - started >= (o.seconds as f64) * 1000.0 { break }
+        }
+        if building >= 0 {
+            let status = sys.commandDone(building)
+            if status != -1 {
+                building = -1
+                let took = now() - begun
+                if status == 0 {
+                    print("kon play: built in {took} ms beside the running game")
+                } else {
+                    let log = joined(view o.session, "build.log")
+                    var said: List<u8> = list[]
+                    let read = sys.readFileAt(view log, edit said)
+                    let shown = text(view said)
+                    print("kon play: not built, the running game goes on:\n{shown}")
+                    title("kon play - live: BUILD FAILED, old game running (see console)")
+                }
+                if again {
+                    again = false
+                    building = startBuild(o)
+                    begun = now()
+                }
+            }
+        }
+        // What was printed goes out now, also into a file or a pipe that somebody reads while the game runs.
+        unsafe { let written = fflush(0 as *u8) }
+        let spent = now() - frame
+        if spent < 15.0 { sys.sleepMillis((15.0 - spent) as i32) }
+    }
+    unsafe { kon_gp_window_close() }
+    if o.record.length > 0 {
+        var said: List<u8> = list[]
+        if saveInputs(edit host, view o.record, edit said) { print("kon play: the run's inputs are in the replay file") } else { print("kon play: the replay file cannot be written") }
+    }
+    return 0
+}
+
+/// --again: the inputs of a file, from the image on. A trap ends the process, as in every run without the guard.
+func runAgain(host: edit Host, path: view List<u8>): bool {
+    var data: List<u8> = list[]
+    if !sys.readFileAt(path, edit data) { return false }
+    let decoded = replay.decodeInputs(view data)
+    if decoded.isNone() { return false }
+    let log = (take decoded).unwrap()
+    for i in 0..log.frames.length {
+        for k in 0..log.frames[i].repeat {
+            let went = tick(edit host, view log.frames[i], false)
+        }
+    }
+    return true
+}
+
+/// --patch: loads it as a running program would. From then on a trap ends the process again.
+func tryPatch(host: edit Host, o: view Options): bool {
+    var fresh: List<u8> = list[]
+    if !sys.readFileAt(view o.patch, edit fresh) || !sys.writeFileAt(view o.dll, view fresh) {
+        print("{{\"ok\":false,\"error\":\"the patch's library cannot be read\"}}")
+        return false
+    }
+    let loaded = guard.patch(edit host.guard, host.tick, giveQuiet)
+    host.guard = guard.off(TICK)
+    if loaded != guard.Loaded.InPlace && loaded != guard.Loaded.Migrated {
+        print("{{\"ok\":false,\"error\":\"{loaded}\"}}")
+        return false
+    }
+    print("{{\"ok\":true,\"outcome\":\"{loaded}\"}}")
+    return true
+}
+
+/// kon patch approve: shows what the patch is and asks at the console. Only a console will do: an answer on a pipe comes
+/// from a program, not from a person. This stops a script or an agent that answers what it is asked; it is no lock
+/// against a program that writes files of this user as it likes.
+func approve(folder: view List<u8>): i32 {
+    let factsFile = joined(folder, "patch.json")
+    var raw: List<u8> = list[]
+    if !sys.readFileAt(view factsFile, edit raw) {
+        print("kon patch: this patch was not checked to its end")
+        return 1
+    }
+    let said = text(view raw)
+    let doc = json.parse(view said)
+    let library = doc.textOr(doc.get(doc.root(), "library"), "")
+    let base = doc.textOr(doc.get(doc.root(), "base"), "")
+    let file = joined(folder, "game.dll")
+    if library.byteLength != 64 || library != hexOf(view file) {
+        print("kon patch: the library is not the one that was checked")
+        return 1
+    }
+    let summaryFile = joined(folder, "summary.txt")
+    var summary: List<u8> = list[]
+    let read = sys.readFileAt(view summaryFile, edit summary)
+    print(text(view summary))
+    let short = library.sliceBytes(0, 8)
+    print("Type {short} to load it into the running program, anything else to leave it:")
+    var line = List<u8>.filled(64, 0 as u8)
+    var got: i64 = -1
+    unsafe { got = kon_gp_console_line(line.editSlice(0, 64)) }
+    if got < 0 {
+        print("kon patch: a person approves at the console; there is none here, so nothing was loaded")
+        return 3
+    }
+    var typed: List<u8> = list[]
+    for i in 0..got as u64 { if line[i] > 32 { typed.add(line[i]) } }
+    if !same(view typed, short) {
+        print("kon patch: not approved; the program goes on as it is")
+        return 4
+    }
+    var out = bytes("{{\"library\":\"")
+    add(edit out, library.sliceBytes(0, library.byteLength))
+    add(edit out, "\",\"base\":\"")
+    add(edit out, base.sliceBytes(0, base.byteLength))
+    add(edit out, "\"}}")
+    let approved = joined(folder, "approved.json")
+    if !sys.writeFileAt(view approved, view out) { return 1 }
+    return 0
+}
+
+func rehearse(host: edit Host, o: view Options): i32 {
+    if o.patch.length > 0 && o.again.length == 0 {
+        // As the program would: the patch over a state that is there, then on.
+        if !tryPatch(edit host, o) { return 5 }
+    }
+    let frames = parseSpec(view o.inputs)
+    var shots = bytes("[")
+    let begun = now()
+    host.checkEvery = o.record.length > 0
+    run(edit host, view frames, o.ticks, view o.shotDir, o.shotEvery, edit shots)
+    add(edit shots, "]")
+    let took = now() - begun
+    var out = bytes("{{\"mode\":\"rehearsal\",")
+    addReport(edit out, edit host)
+    add(edit out, ",\"wallMs\":")
+    addNumber(edit out, took)
+    add(edit out, ",\"shots\":")
+    addBytes(edit out, view shots)
+    var faults: u64 = 0
+    if o.uiCheck {
+        let shown = widgets()
+        add(edit out, ",\"ui\":{{")
+        if shown.isNone() {
+            faults = 1
+            add(edit out, "\"clean\":false,\"error\":\"the game shows no widgets\"")
+        } else {
+            let tree = (take shown).unwrap()
+            faults = tools.addProblems(edit out, view tree)
+        }
+        add(edit out, "}}")
+    }
+    var frozen = true
+    if o.freeze.length > 0 {
+        add(edit out, ",\"image\":{{")
+        frozen = freezeNow(view host, view o.freeze, edit out)
+        add(edit out, "}}")
+    }
+    if o.record.length > 0 {
+        add(edit out, ",\"replay\":{{")
+        let saved = saveInputs(edit host, view o.record, edit out)
+        add(edit out, "}}")
+    }
+    hot.close()
+    add(edit out, ",\"liveBlocksAfterClose\":")
+    addUint(edit out, hot.liveBlocks())
+    add(edit out, "}}")
+    print(text(view out))
+    if o.shotDir.length > 0 {
+        let path = joined(view o.shotDir, "telemetry.json")
+        if !sys.writeFileAt(view path, view out) { return 3 }
+    }
+    if faults != 0 || !frozen { return 1 }
+    return 0
+}
+
+/// The host's entry: kon play builds this file into build/play/host.exe and passes the options above.
+func main(): i32 {
+    var first: List<u8> = list[]
+    if sys.argument(1, edit first) && same(view first, "--approve") {
+        var folder: List<u8> = list[]
+        if sys.argument(2, edit folder) { return approve(view folder) }
+    }
+    let parsed = options()
+    if parsed.isNone() {
+        print("usage: play_host --dll GAME.dll [--ticks N [--inputs SPEC] [--shot-dir DIR] [--shot-every K] [--ui-check]] [--record FILE] [--verify FILE]")
+        print("                 [--session DIR] [--live [--hidden] [--watch SRC --build ARGS_FILE] [--seconds N]]")
+        return 2
+    }
+    let o = (take parsed).unwrap()
+    unsafe { kon_gp_host_begin() }
+    let dll = text(view o.dll)
+    let dllPath: view str = dll.sliceBytes(0, dll.byteLength)
+    // A trap in a rehearsal or a replay is its result: only a game that serves someone survives one.
+    let guarded = o.live || (o.session.length > 0 && o.ticks == 0 && o.verify.length == 0)
+    if guarded || o.patch.length > 0 { let ready = guard.prepare() }
+    if hot.start(dllPath).isErr() {
+        print("kon play: {dll} is not a game library built with --hot-reload")
+        return 4
+    }
+    var host = Host { tick: 0, guard: guard.off(TICK), library: String(""), times: list[], allocsAtReport: hot.allocations(), ticksAtReport: 0, command: 0, shots: 0, reloads: 0, logs: !o.live || o.record.length > 0 || o.watch.length == 0, log: replay.inputLog(TICK), pointerX: -1, pointerY: -1, changed: false, checkEvery: false }
+    if o.patches { host.library = hexOf(view o.dll) }
+    if o.image.length > 0 {
+        if some(why) = resumeFrom(edit host, view o.image) {
+            print("kon play: {why}")
+            hot.close()
+            return 6
+        }
+    }
+    // The guard of a program that takes patches stays, however long an image takes; a game lets go before it is seen.
+    var limit = 4.0
+    if o.patches { limit = 0.0 }
+    if guarded || o.patch.length > 0 { host.guard = guard.begin(view o.session, TICK, host.tick, limit) }
+    if o.again.length > 0 {
+        if o.patch.length > 0 && !tryPatch(edit host, view o) { return 5 }
+        if !runAgain(edit host, view o.again) {
+            print("kon play: not a file of inputs, or a changed one")
+            hot.close()
+            return 6
+        }
+    }
+    var code: i32 = 0
+    if o.verify.length > 0 {
+        code = verify(edit host, view o)
+        hot.close()
+    } else if o.live {
+        code = live(edit host, view o)
+        hot.close()
+    } else if o.ticks > 0 || o.freeze.length > 0 || o.again.length > 0 || o.patch.length > 0 {
+        code = rehearse(edit host, view o)
+    } else if o.session.length > 0 {
+        writeReady(view o, view host, "serve")
+        // Nobody may be left to ask: the server that started it can have been stopped.
+        var asked = sys.monotonicMillis()
+        var before = host.command
+        while !serve(edit host, view o) {
+            sys.sleepMillis(1)
+            if host.command != before {
+                before = host.command
+                asked = sys.monotonicMillis()
+            } else if sys.monotonicMillis() - asked > UNASKED {
+                print("kon play: nothing was asked for an hour, so the session ends")
+                break
+            }
+        }
+        hot.close()
+    } else {
+        print("kon play: nothing to do: give --ticks, --session or --live")
+        code = 2
+    }
+    return code
+}

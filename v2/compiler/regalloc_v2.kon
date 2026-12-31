@@ -1,0 +1,4131 @@
+// From a graph (ssa_v2.kon) to machine code for Windows x86-64: which value is in which register, and the instructions.
+// spill_v2.kon divides each value's life into names, some in registers and some in the frame, so that there are always
+// registers enough; allot_v2.kon says which one each name has, and this file puts the parts together and writes the
+// instructions. A name keeps its place from where it is made to its last use. r10, r11, xmm4 and xmm5 hold nothing for
+// longer than an instruction. regcheck_v2.kon reads the result (KON_RA_CHECK=1).
+// docs/v3/research/KON_OPTIMIZER.md, "The register allocator", says how and why.
+import "early_v2.kon" as early
+import "fast_dev_v2.kon" as fd
+import "allot_v2.kon" as allot
+import "avx2_v2.kon" as avx
+import "checks_v2.kon" as checks
+import "frame_v2.kon" as frame
+import "held_v2.kon" as held
+import "opt_v2.kon" as opt
+import "regcheck_v2.kon" as regcheck
+import "spill_v2.kon" as spill
+import "tells_v2.kon" as tells
+import "told_v2.kon" as told_text
+import "trap_table_v2.kon" as table
+import "ssa_lanes_v2.kon" as lanes
+import "ssa_v2.kon" as s
+import "weigh_v2.kon" as weigh
+import "x64_v2.kon" as x
+import "coff_v2.kon" as coff
+import "../lib/text.kon" as text
+import "cli_host_v2.kon" as host
+
+// A number to make whole that did not fit at first: where the jump to its long way is made, where that goes back to, the conversion,
+// its register and the one the number is in.
+struct Late implements Copy {
+    at: u64
+    back: u64
+    id: u64
+    reg: u64
+    from_: u64
+}
+struct Fix implements Copy {
+    at: u64
+    block: u64
+}
+// Eight bytes after the code, or sixteen at a multiple of that, and the instruction that names them.
+struct Pooled implements Copy {
+    at: u64
+    low: u64
+    high: u64
+    twice: bool
+    // Bytes of the instruction behind the place.
+    tail: u64
+}
+struct Move implements Copy {
+    from_: u64
+    to: u64
+    ty: u64
+}
+// Places: 0 to 15 a general register, 16 to 31 an xmm one, 32 nowhere, 64 and more the frame at rsp + (place - 64).
+// A repeated half that a loop finds whole in the YMM register `reg` on every round.
+struct Kept implements Copy {
+    id: u64
+    reg: u64
+}
+struct Work {
+    pairs: List<u64>
+    cached4: u64
+    cached5: u64
+    kept: List<Kept>
+    place: List<u64>
+    start: List<u64>
+    end: List<u64>
+    // Makes no code of its own: it is part of the instruction that uses it.
+    part: List<bool>
+    position: List<u64>
+    layout: List<u64>
+    // Per block its first and last position.
+    opens: List<u64>
+    closes: List<u64>
+    used: List<bool>
+    // Per block whether it does rounds of SHA, so that the processor has what is older than those.
+    rounds: List<bool>
+    // Where each slot of the function is, from rsp.
+    slots: List<u64>
+    outgoing: u64
+    spare: u64
+    frame: u64
+    pushed: List<u64>
+    saved: List<u64>
+    saved_at: u64
+    calls: bool
+    labels: List<u64>
+    fixes: List<Fix>
+    // For each jump, in the order they are made: 0 four bytes, 1 one byte, 2 none, as it leads to what comes next.
+    reach: List<u64>
+    // For a block without code, the one it leads to, plus one.
+    through: List<u64>
+    pool: List<Pooled>
+    late: List<Late>
+    // Numbers are made whole the long way (KON_RA_OFF=whole).
+    slow: bool
+    // The processor's flags say of register `flags_of` whether it is zero, while no code came after `flags_at`.
+    flags_at: u64
+    flags_of: u64
+    flags_wide: bool
+    // They are those of comparison `said_of`, true when `said`, while no code came after `said_at`.
+    said_at: u64
+    said_of: u64
+    said: u64
+    // The calculations whose overflow the branch after them asks about (`s.Over` from 16 on), and which of them the flags are of.
+    // What the stops tell, and per block that stops, which of these it is, plus one.
+    tells: List<tells.Telling>
+    telling: List<u64>
+    // By block, the note of the one way that leads there, plus one, where a stop was made for it (own_stops).
+    own: List<u64>
+    asked: List<bool>
+    sum_of: u64
+    // xmm5 holds the 16 known bytes `wide_of` (`wides`), which a store took from it, while no code came after `wide_at`.
+    wide_at: u64
+    wide_of: u64
+    // The low half of the product `low_of` (Mulh) is in rax, while no code came after `low_at`.
+    low_at: u64
+    low_of: u64
+    // The answer of a comparison is wanted as the carry.
+    carry: bool
+    // KON_RA_OFF=short: every sum, mask and question about zero in full.
+    long: bool
+    // KON_RA_OFF=tails: the last bytes of a copy one by one.
+    bytewise: bool
+    // KON_RA_OFF=near: the address of a symbol always in a register first.
+    far: bool
+    how: Asked
+    // Which values of 32 bits need nothing above them in their register (`cleared`).
+    bare: List<bool>
+}
+// The last instruction left in the flags whether register `reg` is zero.
+func zero_known(w: edit Work, x_: view fd.State, reg: u64, wide: bool) {
+    w.flags_at = x_.code.length
+    w.flags_of = reg
+    w.flags_wide = wide
+}
+// The answer of comparison `id` was stored, which leaves the flags alone.
+func answered(w: edit Work, x_: view fd.State, id: u64, how: u64) {
+    w.said_at = x_.code.length
+    w.said_of = id
+    w.said = how
+}
+// A mask that only a question about zero uses: `test` asks without making it.
+func only_asked(g: view s.Graph, asker: s.Ins): bool {
+    let mask = g.ins[asker.a]
+    let zero = g.ins[asker.b]
+    if asker.op != s.Compare || mask.op != s.And || zero.op != s.Number || zero.imm != 0 { return false }
+    return asker.imm >= 4 && asker.imm <= 7 && s.size_of(mask.ty) >= 4
+}
+// `bits >> which & 1`: `bt` puts that bit into the carry flag.
+func one_bit(g: view s.Graph, mask: s.Ins): bool {
+    return g.ins[mask.a].op == s.Lshr && g.ins[mask.b].op == s.Number && g.ins[mask.b].imm == 1 && g.ins[mask.a].b != mask.a
+}
+// What the settings below say, read once for a build: `place` runs on workers, which do no I/O (optimizer_v2.kon).
+pub struct Asked {
+    avx2: bool
+    off: String
+    fault: String
+    check: bool
+    stats: bool
+    places: bool
+    shift: u64
+}
+pub func asked(): Asked {
+    var shift: u64 = 0
+    for k in 1..(4 as u64) { if says("KON_RA_SHIFT", digit(k)) { shift = k } }
+    return Asked { avx2: false, off: setting("KON_RA_OFF"), fault: setting("KON_RA_FAULT"), check: says("KON_RA_CHECK", "1"), stats: says("KON_RA_STATS", "1"), places: says("KON_RA_STATS", "2"), shift: shift }
+}
+func says(key: str, word: str): bool {
+    let text_ = setting(key)
+    return is(view text_, word)
+}
+func is(a: view String, b: str): bool {
+    let whole = a.sliceBytes(0, a.byteLength)
+    return whole == b
+}
+func setting(key: str): String {
+    let found = host.env_var(key)
+    if found.isErr() { return String("") }
+    let option = (take found).unwrap()
+    if option.isNone() { return String("") }
+    return (take option).unwrap()
+}
+// KON_RA_OFF=NAME (debugging): leaves out one of the later steps of this file, by name.
+func off(how: view Asked, name: str): bool { return is(view how.off, name) }
+// KON_RA_FAULT=NAME breaks a step on purpose, for tests/optimizer.js to show that its programs notice: `spills` lets a
+// value's place in the frame go to the next one when its time begins, `slots` takes a slot to be needed only where
+// it is first used, `turn` turns a number one bit too far, `index` gives an address an index too many, `zero` takes the flags from the end of one block into the next.
+func fault(how: view Asked, name: str): bool { return is(view how.fault, name) }
+func nowhere(): u64 { return 32 }
+func register(place: u64): bool { return place < 32 }
+func in_frame(place: u64): bool { return place >= 64 }
+func zeros(size: u64): List<u64> {
+    var out: List<u64> = list[]
+    out.reserve(size)
+    for i in 0..size { out.add(0) }
+    return take out
+}
+func falses(size: u64): List<bool> {
+    var out: List<bool> = list[]
+    out.reserve(size)
+    for i in 0..size { out.add(false) }
+    return take out
+}
+
+// ---------- what goes together ----------
+
+// A question that leads to one block whatever the answer is no question: passes that empty the blocks behind one leave it.
+func one_way(g: edit s.Graph) {
+    var changed = false
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        let to = g.blocks[b].yes
+        if g.blocks[b].no == s.none_() || g.blocks[b].no != to { continue }
+        let last = g.blocks[b].items[g.blocks[b].items.length - 1]
+        if g.ins[last].op != s.Branch { continue }
+        var jump = g.ins[last]
+        jump.op = s.Jump
+        jump.a = 0
+        g.ins[last] = jump
+        g.blocks[b].no = s.none_()
+        // One value for the one way that is left.
+        for k in 0..g.blocks[to].items.length {
+            let id = g.blocks[to].items[k]
+            var item = g.ins[id]
+            if item.op != s.Phi { break }
+            var kept: u64 = 0
+            var met = false
+            for j in 0..item.count / 2 {
+                let from_ = g.args[item.first + j * 2]
+                let value = g.args[item.first + j * 2 + 1]
+                if from_ == b && met { continue }
+                if from_ == b { met = true }
+                g.args[item.first + kept * 2] = from_
+                g.args[item.first + kept * 2 + 1] = value
+                kept += 1
+            }
+            item.count = kept * 2
+            g.ins[id] = item
+        }
+        changed = true
+    }
+    if changed { s.arrange(edit g) }
+}
+// The same for every such way to a block that others lead to as well: spill_v2.kon puts loads and stores there.
+func split_ways(g: edit s.Graph) {
+    var changed = false
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        if g.blocks[b].no == s.none_() { continue }
+        for way in 0..(2 as u64) {
+            var to = g.blocks[b].yes
+            if way == 1 { to = g.blocks[b].no }
+            let first = g.ins[g.blocks[to].items[0]].op
+            if first != s.Phi && (g.blocks[to].before.length < 2 || g.blocks[b].yes == g.blocks[b].no) { continue }
+            let made = s.new_block(edit g)
+            let last = s.make(edit g, made, s.Jump, 0, 0, 0, 0)
+            g.blocks[made].yes = to
+            if way == 0 { g.blocks[b].yes = made } else { g.blocks[b].no = made }
+            for k in 0..g.blocks[to].items.length {
+                let item = g.ins[g.blocks[to].items[k]]
+                if item.op != s.Phi { break }
+                for j in 0..item.count / 2 { if g.args[item.first + j * 2] == b { g.args[item.first + j * 2] = made } }
+            }
+            changed = true
+        }
+    }
+    if changed { s.arrange(edit g) }
+}
+func count_uses(g: view s.Graph): List<u64> {
+    var out = zeros(g.ins.length)
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let item = g.ins[g.blocks[b].items[k]]
+            if item.op != s.Result { out[item.a] = out[item.a] + 1 }
+            if item.op != s.Call { out[item.b] = out[item.b] + 1 }
+            if item.op == s.Select || item.op == s.Lanes || item.op == s.Atomic { out[item.c] = out[item.c] + 1 }
+            for j in 0..item.count {
+                if item.op == s.Phi && j & 1 == 0 { continue }
+                let y = g.args[item.first + j]
+                out[y] = out[y] + 1
+            }
+        }
+    }
+    return take out
+}
+// Whether an offset is counted from something with an index of its own: a memory operand has room for one.
+func indexed(g: view s.Graph, id: u64): bool {
+    var at = id
+    while g.ins[at].op == s.Offset { at = g.ins[at].a }
+    return g.ins[at].op == s.Index || g.ins[at].op == s.Add
+}
+// A number shifted left by one amount, joined with the same number shifted right by the rest of its bits: turned round.
+// Gives how far to the left, or 0.
+func turned(g: view s.Graph, id: u64): u64 {
+    let item = g.ins[id]
+    if item.op != s.Or && item.op != s.Add && item.op != s.Xor { return 0 }
+    let bits = s.size_of(item.ty) * 8
+    if bits < 32 || s.is_float(item.ty) { return 0 }
+    var left = g.ins[item.a]
+    var right = g.ins[item.b]
+    if left.op == s.Lshr {
+        left = right
+        right = g.ins[item.a]
+    }
+    if left.op != s.Shl || right.op != s.Lshr || left.a != right.a || left.ty != item.ty || right.ty != item.ty { return 0 }
+    let by = g.ins[left.b]
+    let rest = g.ins[right.b]
+    if by.op != s.Number || rest.op != s.Number || by.imm == 0 || by.imm >= bits || rest.imm != bits - by.imm { return 0 }
+    return by.imm
+}
+// Whether `id` turns each lane by a number of bits for which shuffles are enough, two at most, where shifts take four instructions:
+// `x << 16 | x >> 16` of 32 bits, and 16, 32 or 48 of 64 bits. 0 when not; the order of the 16 bits in a half of the vector as
+// pshuflw takes it, and 256 more when both halves of a lane of 64 bits only change places, which is one pshufd.
+@wraps
+func halves_change(g: view s.Graph, id: u64): u64 {
+    let item = g.ins[id]
+    let how = item.imm >> 8
+    if item.op != s.Lanes || item.imm & 255 != lanes.Packed || how != 235 && how != 239 && how != 254 && how != 212 { return 0 }
+    var up = g.ins[item.a]
+    var down = g.ins[item.b]
+    if up.op != s.Lanes || down.op != s.Lanes || up.a != down.a || up.imm & 255 != lanes.Shift || down.imm & 255 != lanes.Shift || g.ins[up.a].op == s.Number { return 0 }
+    if up.imm >> 8 & 255 == 2 || up.imm >> 8 & 255 == 18 {
+        up = down
+        down = g.ins[item.a]
+    }
+    let left = up.imm >> 16
+    let right = down.imm >> 16
+    let of_up = up.imm >> 8 & 255
+    let of_down = down.imm >> 8 & 255
+    if of_up == 6 && of_down == 2 && left == 16 && right == 16 { return 177 }
+    if of_up != 22 || of_down != 18 || left + right != 64 { return 0 }
+    if left == 32 { return 256 | 177 }
+    if left == 16 { return 147 }
+    return if left == 48 { 57 } else { 0 }
+}
+// Whether `id` is a value and a small number, or less such a number: `scale` times the number can be part of an address.
+@wraps
+func steps_on(g: view s.Graph, id: u64, scale: u64): bool {
+    let item = g.ins[id]
+    if item.op != s.Add && item.op != s.Sub || item.ty != 5 || g.ins[item.b].op != s.Number || g.ins[item.a].op == s.Number { return false }
+    if item.op == s.Sub { return g.ins[item.b].imm < 1048576 }
+    let much = g.ins[item.b].imm * scale
+    return g.ins[item.b].imm < 1048576 || much > 0 - (8388608 as u64)
+}
+// Whether two addresses are calculated alike from the same values.
+func same_place(g: view s.Graph, x: u64, y: u64): bool {
+    if x == y { return true }
+    let one = g.ins[x]
+    let two = g.ins[y]
+    if one.op != two.op || one.imm != two.imm || one.op != s.Offset && one.op != s.Index && one.op != s.Add { return false }
+    return same_place(g, one.a, two.a) && (one.op == s.Offset || same_place(g, one.b, two.b))
+}
+func writes(op: u64): bool { return op == s.Store || op == s.Copy || op == s.Call || op == s.Atomic }
+// Whether `id` loads, for one user, what item `k` of block `b`, a store, writes, and nothing is written in between.
+func same_loaded(g: view s.Graph, uses: view List<u64>, w: view Work, id: u64, b: u64, k: u64, careless: bool): bool {
+    let item = g.ins[id]
+    let save = g.ins[g.blocks[b].items[k]]
+    if w.part[id] || !loads(g, uses, w, id, b) || s.is_float(item.ty) || item.imm != save.imm || !same_place(g, item.a, save.a) { return false }
+    var at = k
+    while at > 0 {
+        at -= 1
+        if g.blocks[b].items[at] == id { return true }
+        if !careless && writes(g.ins[g.blocks[b].items[at]].op) { return false }
+    }
+    return false
+}
+// Whether all `many` uses of comparison `k` of block `b` are choices between numbers in a row, and perhaps the branch behind them:
+// the flags last that long, and nobody needs the answer as a number.
+func asked_at_once(g: view s.Graph, b: u64, k: u64, many: u64): bool {
+    let id = g.blocks[b].items[k]
+    var found: u64 = 0
+    for j in k + 1..g.blocks[b].items.length {
+        let item = g.ins[g.blocks[b].items[j]]
+        if (item.op == s.Select && !s.is_float(item.ty) || item.op == s.Branch) && item.a == id { found += 1 } else if found > 0 { break }
+    }
+    return found == many
+}
+// Comparisons join the branch or choice they are for, addresses the load or store, a load the arithmetic after it,
+// arithmetic the store that puts it back where that load read, and the low bytes of a number the store of just those.
+func join_parts(g: edit s.Graph, w: edit Work) {
+    let uses = count_uses(view g)
+    let no_cmpmem = off(view w.how, "cmpmem")
+    let two = fault(view w.how, "index")
+    let no_sums = off(view w.how, "sums")
+    var joined = zeros(g.ins.length)
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let item = g.ins[g.blocks[b].items[k]]
+            if item.op == s.Branch || item.op == s.Select {
+                let op = g.ins[item.a].op
+                if op == s.Compare || op == s.Fcompare || op == s.Over { joined[item.a] = joined[item.a] + 1 }
+            }
+            if item.op == s.Load || item.op == s.Store { joined[item.a] = joined[item.a] + 1 }
+        }
+    }
+    // How often a number of the shape i + 4 is the index of an address that joins: then 4 * scale joins its offset.
+    var steps = zeros(g.ins.length)
+    // An address can only join when what is counted from it does too, so from the last to the first.
+    var i = g.order.length
+    while i > 0 {
+        i -= 1
+        let b = g.order[i]
+        var k = g.blocks[b].items.length
+        while k > 0 {
+            k -= 1
+            let id = g.blocks[b].items[k]
+            let item = g.ins[id]
+            if uses[id] != 0 && steps[id] == uses[id] { w.part[id] = true }
+            if uses[id] == 0 || joined[id] != uses[id] { continue }
+            if item.op == s.Compare || item.op == s.Fcompare || item.op == s.Over { w.part[id] = uses[id] <= 2 || asked_at_once(view g, b, k, uses[id]) }
+            // The address of a table that `constants` made in front of a loop stays in a register.
+            if item.op == s.Offset && item.imm == 0 && g.ins[item.a].op == s.Symbol { continue }
+            // A sum that only says where to read or write is part of saying it.
+            if item.op == s.Offset || item.op == s.Index || !no_sums && item.op == s.Add && s.size_of(item.ty) == 8 && g.ins[item.b].op != s.Number && g.ins[item.a].op != s.Number {
+                if item.op == s.Index && g.ins[item.a].op == s.Index { w.part[id] = true }
+                else {
+                    w.part[id] = true
+                    if item.op == s.Index && !w.long && steps_on(view g, item.b, item.imm) { steps[item.b] = steps[item.b] + 1 }
+                    if item.op == s.Offset || g.ins[item.a].op == s.Offset && (two || !indexed(view g, item.a)) { joined[item.a] = joined[item.a] + 1 }
+                }
+            }
+        }
+    }
+    if !off(view w.how, "lowstore") { for j in 0..g.order.length {
+        let b = g.order[j]
+        for k in 0..g.blocks[b].items.length {
+            let save = g.ins[g.blocks[b].items[k]]
+            if save.op != s.Store { continue }
+            let low = g.ins[save.b]
+            if low.op == s.Trunc && low.ty != 1 && low.block == b && uses[save.b] == 1 { w.part[save.b] = true }
+        }
+    } }
+    // The processor takes the count of a shift modulo 64, or 32: `n & 63` has nothing to add.
+    if !off(view w.how, "count") {
+        var counts = zeros(g.ins.length)
+        for j in 0..g.order.length {
+            let b = g.order[j]
+            for k in 0..g.blocks[b].items.length {
+                let item = g.ins[g.blocks[b].items[k]]
+                if item.op < s.Shl || item.op > s.Ashr || s.size_of(item.ty) < 4 { continue }
+                let mask = g.ins[item.b]
+                var most = s.size_of(item.ty) * 8 - 1
+                if fault(view w.how, "count") { most = 7 }
+                if mask.op != s.And || mask.block != b || g.ins[mask.b].op != s.Number || g.ins[mask.b].imm != most || g.ins[mask.a].op == s.Number { continue }
+                counts[item.b] = counts[item.b] + 1
+                if counts[item.b] == uses[item.b] { w.part[item.b] = true }
+            }
+        }
+    }
+    if !w.long { for j in 0..g.order.length {
+        let b = g.order[j]
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            let item = g.ins[id]
+            if w.part[id] && only_asked(view g, item) && uses[item.a] == 1 && g.ins[item.a].block == item.block {
+                w.part[item.a] = true
+                let mask = g.ins[item.a]
+                if one_bit(view g, mask) && uses[mask.a] == 1 && g.ins[mask.a].block == item.block { w.part[mask.a] = true }
+            }
+        }
+    } }
+    if !off(view w.how, "turn") { for j in 0..g.order.length {
+        let b = g.order[j]
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            let item = g.ins[id]
+            // `rol` leaves another carry than the sum, so not where that is asked about.
+            if w.part[id] || w.asked[id] || turned(view g, id) == 0 && halves_change(view g, id) == 0 || uses[item.a] != 1 || uses[item.b] != 1 { continue }
+            w.part[item.a] = true
+            w.part[item.b] = true
+        }
+    } }
+    for j in 0..g.order.length {
+        let b = g.order[j]
+        // A comparison that joins its branch or choice is made where that is, at the end of the block or later in
+        // it; a load it reads, made after the last write of the block, can be its memory operand. So can a loaded
+        // truth value that is asked directly.
+        var final_write: u64 = 0
+        if no_cmpmem { final_write = g.blocks[b].items.length }
+        for k in 0..g.blocks[b].items.length {
+            let op = g.ins[g.blocks[b].items[k]].op
+            if op == s.Store || op == s.Copy || op == s.Call || op == s.Atomic { final_write = k + 1 }
+        }
+        for k in final_write..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            let item = g.ins[id]
+            if item.op != s.Branch && item.op != s.Select { continue }
+            // The comparison is made where its one user is, here, after the block's last write: so is its load.
+            let asked = g.ins[item.a]
+            if asked.op == s.Compare && w.part[item.a] && uses[item.a] == 1 && asked.block == b {
+                if compared_load(view g, view uses, asked.a, b, final_write) { w.part[asked.a] = true }
+                else if compared_load(view g, view uses, asked.b, b, final_write) { w.part[asked.b] = true }
+            }
+            if compared_load(view g, view uses, item.a, b, final_write) { w.part[item.a] = true }
+        }
+    }
+    // What is calculated from memory and goes back to the same place is one instruction: `add [m], x`.
+    let careless = fault(view w.how, "back")
+    if !off(view w.how, "back") { for j in 0..g.order.length {
+        let b = g.order[j]
+        for k in 0..g.blocks[b].items.length {
+            let save = g.ins[g.blocks[b].items[k]]
+            if save.op != s.Store || w.part[save.b] || uses[save.b] != 1 || g.ins[save.b].block != b { continue }
+            var item = g.ins[save.b]
+            if item.op < s.Add || item.op > s.Xor || item.op == s.Mul || item.ty != 4 && item.ty != 5 || item.a == item.b { continue }
+            if item.op != s.Sub && !same_loaded(view g, view uses, view w, item.a, b, k, careless) {
+                let y = item.a
+                item.a = item.b
+                item.b = y
+            }
+            if s.size_of(g.ins[item.a].ty) != s.size_of(item.ty) || w.part[item.b] || !same_loaded(view g, view uses, view w, item.a, b, k, careless) { continue }
+            g.ins[save.b] = item
+            w.part[item.a] = true
+            w.part[save.b] = true
+        }
+    } }
+    if !off(view w.how, "carry") { for b in g.order {
+        for id in g.blocks[b].items {
+            let item = g.ins[id]
+            if item.op == s.Select && w.part[item.a] && uses[item.b] == 1 && g.ins[item.b].block == b && one_more_or_less(view g, item) { w.part[item.b] = true }
+        }
+    } }
+    let greedy = fault(view w.how, "sum")
+    for j in 0..g.order.length {
+        let b = g.order[j]
+        // A load whose only use comes before anything is written.
+        var last_write: u64 = 0
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            var item = g.ins[id]
+            if item.op == s.Store || item.op == s.Copy || item.op == s.Call || item.op == s.Atomic { last_write = k + 1 }
+            let float = item.op >= s.Fadd && item.op <= s.Fdiv
+            let integer = item.op >= s.Add && item.op <= s.Xor && s.size_of(item.ty) >= 4
+            // What is part of an address reads its operands from registers.
+            if !float && !integer || w.part[id] && !greedy { continue }
+            if item.op != s.Fsub && item.op != s.Fdiv && item.op != s.Sub && loads(view g, view uses, view w, item.a, b) && !loads(view g, view uses, view w, item.b, b) {
+                let y = item.a
+                item.a = item.b
+                item.b = y
+                g.ins[id] = item
+            }
+            if item.a == item.b || !loads(view g, view uses, view w, item.b, b) || s.size_of(g.ins[item.b].ty) != s.size_of(item.ty) { continue }
+            var at = k
+            while g.blocks[b].items[at] != item.b { at -= 1 }
+            if at >= last_write { w.part[item.b] = true }
+        }
+    }
+}
+// An integer load of 1, 4 or 8 bytes with one use, in block `block` after its last write.
+func compared_load(g: view s.Graph, uses: view List<u64>, id: u64, block: u64, final_write: u64): bool {
+    let item = g.ins[id]
+    if item.op != s.Load || uses[id] != 1 || item.block != block || item.ty >= 11 { return false }
+    let size = s.size_of(item.ty)
+    if size != 1 && size != 4 && size != 8 { return false }
+    for k in final_write..g.blocks[block].items.length { if g.blocks[block].items[k] == id { return true } }
+    return false
+}
+func loads(g: view s.Graph, uses: view List<u64>, w: view Work, id: u64, block: u64): bool {
+    let item = g.ins[id]
+    return item.op == s.Load && uses[id] == 1 && item.block == block && s.size_of(item.ty) >= 4 && item.ty < 11
+}
+
+// ---------- how long each value is needed ----------
+
+func calls_out(item: s.Ins): bool {
+    return item.op == s.Call && item.b < 2 || item.op == s.Copy && item.imm > 128 || item.op == s.Stop && item.trap != 0
+}
+// Whether something needs the 16 bytes to pass things through: a copy, and results in x87 registers.
+func passes_through(g: view s.Graph): bool {
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let item = g.ins[g.blocks[b].items[k]]
+            if item.op == s.Copy || item.op == s.Return && item.count > 2 { return true }
+        }
+    }
+    return false
+}
+func lay_out(g: view s.Graph, w: edit Work) {
+    // Blocks that end the program are out of the way of the others.
+    for pass in 0..(2 as u64) {
+        for i in 0..g.order.length {
+            let b = g.order[i]
+            let last = g.ins[g.blocks[b].items[g.blocks[b].items.length - 1]].op
+            if (last == s.Stop && i > 0) == (pass == 1) { w.layout.add(b) }
+        }
+    }
+    var at: u64 = 2
+    for i in 0..w.layout.length {
+        let b = w.layout[i]
+        w.opens[b] = at
+        at += 2
+        var call: u64 = 0
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            let op = g.ins[id].op
+            if op == s.Phi { w.position[id] = w.opens[b] }
+            else if op == s.Result { w.position[id] = call }
+            else {
+                w.position[id] = at
+                if op == s.Call { call = at }
+                at += 2
+            }
+        }
+        w.closes[b] = at - 2
+    }
+}
+
+// ---------- places in the frame ----------
+
+// Values in the frame share their 8 or 16 bytes with others whose time there does not overlap. Times are closed spans of
+// positions, so one that ends where another begins keeps its own place, and a phi's begins at the end of the blocks
+// before it, where its place is written. allot_v2.kon gives each value (with the names that share its place) a place
+// of its own; here those become the places of the frame, given in the order their times begin.
+func pack_frame(g: view s.Graph, w: edit Work, last: u64) {
+    if w.frame == 0 || off(view w.how, "pack") { return }
+    let cells = w.frame / 8
+    var lo: List<u64> = list[]
+    for k in 0..cells { lo.add(last + 1) }
+    var hi = zeros(cells)
+    var size = zeros(cells)
+    for id in 1..g.ins.length {
+        if !in_frame(w.place[id]) { continue }
+        let k = (w.place[id] - 64) / 8
+        var from_ = w.start[id]
+        if g.ins[id].op == s.Phi {
+            let b = g.ins[id].block
+            for j in 0..g.blocks[b].before.length { if w.closes[g.blocks[b].before[j]] < from_ { from_ = w.closes[g.blocks[b].before[j]] } }
+        }
+        if from_ < lo[k] { lo[k] = from_ }
+        if w.end[id] > hi[k] { hi[k] = w.end[id] }
+        if s.size_of(g.ins[id].ty) == 16 { size[k] = 16 } else if size[k] == 0 { size[k] = 8 }
+    }
+    // Cells by the position their time begins, each a list through `after` (cell + 1, 0 at the end).
+    var bucket = zeros(last + 2)
+    var after = zeros(cells)
+    var k = cells
+    while k > 0 {
+        k -= 1
+        if size[k] == 0 { continue }
+        after[k] = bucket[lo[k]]
+        bucket[lo[k]] = k + 1
+    }
+    var final = zeros(cells)
+    let broken = fault(view w.how, "spills")
+    var frame: u64 = 0
+    var free8: List<u64> = list[]
+    var free16: List<u64> = list[]
+    var busy_at: List<u64> = list[]
+    var busy_size: List<u64> = list[]
+    var busy_until: List<u64> = list[]
+    for at in 0..last + 2 {
+        if bucket[at] == 0 { continue }
+        var i: u64 = 0
+        while i < busy_at.length {
+            if busy_until[i] >= at {
+                i += 1
+                continue
+            }
+            if busy_size[i] == 16 { free16.add(busy_at[i]) } else { free8.add(busy_at[i]) }
+            let end = busy_at.length - 1
+            busy_at[i] = busy_at[end]
+            busy_size[i] = busy_size[end]
+            busy_until[i] = busy_until[end]
+            let dropped_at = busy_at.pop()
+            let dropped_size = busy_size.pop()
+            let dropped_until = busy_until.pop()
+        }
+        var c = bucket[at]
+        while c != 0 {
+            let cell = c - 1
+            c = after[cell]
+            var offset: u64 = 0
+            if size[cell] == 16 {
+                if free16.length > 0 { offset = free16.pop().unwrap() }
+                else {
+                    if frame % 16 != 0 {
+                        free8.add(frame)
+                        frame += 8
+                    }
+                    offset = frame
+                    frame += 16
+                }
+            } else if free8.length > 0 { offset = free8.pop().unwrap() }
+            else {
+                offset = frame
+                frame += 8
+            }
+            final[cell] = offset
+            busy_at.add(offset)
+            busy_size.add(size[cell])
+            if broken { busy_until.add(lo[cell]) } else { busy_until.add(hi[cell]) }
+        }
+    }
+    for id in 1..g.ins.length { if in_frame(w.place[id]) { w.place[id] = 64 + final[(w.place[id] - 64) / 8] } }
+    w.frame = frame
+}
+
+// ---------- parts used in more than one block ----------
+
+// Every address and comparison that joins an instruction gets a copy right before it, so that each has one user.
+func separate(g: edit s.Graph, w: view Work) {
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        var any = false
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            if w.part[id] || joins(view w, g.ins[id].a) || joins(view w, g.ins[id].b) { any = true }
+        }
+        if !any { continue }
+        var items: List<u64> = list[]
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            var item = g.ins[id]
+            if w.part[id] {
+                // A joined load stays where it is: it has one user, in this block.
+                if item.op == s.Load {
+                    item.a = own_part(edit g, w, edit items, item.a, b)
+                    g.ins[id] = item
+                    items.add(id)
+                }
+                continue
+            }
+            if item.op != s.Phi && item.op != s.Call && item.op != s.Result {
+                item.a = own_part(edit g, w, edit items, item.a, b)
+                item.b = own_part(edit g, w, edit items, item.b, b)
+                g.ins[id] = item
+            }
+            items.add(id)
+        }
+        g.blocks[b].items = take items
+    }
+}
+func joins(w: view Work, id: u64): bool { return id != 0 && id < w.part.length && w.part[id] }
+func own_part(g: edit s.Graph, w: view Work, items: edit List<u64>, id: u64, b: u64): u64 {
+    if !joins(w, id) || g.ins[id].op == s.Load { return id }
+    var item = g.ins[id]
+    item.a = own_part(edit g, w, edit items, item.a, b)
+    item.b = own_part(edit g, w, edit items, item.b, b)
+    item.block = b
+    g.ins.add(item)
+    items.add(g.ins.length - 1)
+    return g.ins.length - 1
+}
+
+// ---------- operands ----------
+
+func move_int(x_: edit fd.State, to: u64, from_: u64) { if to != from_ { x.between(edit x_.code, 0, true, 137, from_, to, false) } }
+func move_float(x_: edit fd.State, to: u64, from_: u64) { if to != from_ { x.between(edit x_.code, 0, false, 3880, to, from_, false) } }
+// A number into a register, leaving the flags alone when asked.
+func number(x_: edit fd.State, reg: u64, value: u64, flags: bool) {
+    if value == 0 && !flags {
+        x.between(edit x_.code, 0, false, 49, reg, reg, false)
+        return
+    }
+    if value < 4294967296 {
+        if reg >= 8 { x_.code.add(65) }
+        x_.code.add((184 + (reg & 7)) as u8)
+        x.imm32(edit x_.code, value)
+        return
+    }
+    if x.fits32(value) {
+        x.between(edit x_.code, 0, true, 199, 0, reg, false)
+        x.imm32(edit x_.code, value)
+        return
+    }
+    var rex: u64 = 72
+    if reg >= 8 { rex = 73 }
+    x_.code.add(rex as u8)
+    x_.code.add((184 + (reg & 7)) as u8)
+    x.imm64(edit x_.code, value)
+}
+func symbol_into(x_: edit fd.State, reg: u64, index: u64) {
+    if x_.symbols[index].per_thread {
+        // A variable of each thread, in this register alone: the image's TLS index times 8, plus the thread's array of
+        // blocks (gs:[0x58]), gives where this image's block is; then the variable's offset in it.
+        x.with_memory(edit x_.code, 0, false, 139, reg, x.at(x.no_register(), 0), false)
+        x_.relocations.add(coff.Relocation { offset: x_.code.length - 4, symbol: 4, kind: 4 })
+        x.between(edit x_.code, 0, true, 193, 4, reg, false)
+        x.imm8(edit x_.code, 3)
+        x_.code.add(101)
+        var rex: u64 = 72
+        if reg >= 8 { rex += 4 }
+        x_.code.add(rex as u8)
+        x_.code.add(3)
+        x_.code.add(((reg & 7) * 8 + 4) as u8)
+        x_.code.add(37)
+        x.imm32(edit x_.code, 88)
+        x.with_memory(edit x_.code, 0, true, 139, reg, x.at(reg, 0), false)
+        x.with_memory(edit x_.code, 0, true, 141, reg, x.at(reg, 2147483648), false)
+        let at = x_.code.length - 4
+        for k in 0..(4 as u64) { x_.code[at + k] = 0 }
+        x_.relocations.add(coff.Relocation { offset: at, symbol: index, kind: 11 })
+        return
+    }
+    x.with_memory(edit x_.code, 0, true, 141, reg, x.at(x.no_register(), 0), false)
+    x_.relocations.add(coff.Relocation { offset: x_.code.length - 4, symbol: index, kind: 4 })
+}
+// The place of 8 or 16 constant bytes, for the instruction that is added next and ends with it.
+func pooled(x_: view fd.State, w: edit Work, low: u64, high: u64, twice: bool): x.Memory {
+    w.pool.add(Pooled { at: 0, low: low, high: high, twice: twice, tail: 0 })
+    return x.at(x.no_register(), 0)
+}
+func pool_here(x_: view fd.State, w: edit Work) {
+    let i = w.pool.length - 1
+    var item = w.pool[i]
+    item.at = x_.code.length - 4
+    w.pool[i] = item
+}
+// The instruction that reads the constant goes on for one byte after its place, and places are counted from the end.
+func one_more(w: edit Work) {
+    let i = w.pool.length - 1
+    var item = w.pool[i]
+    item.tail = 1
+    w.pool[i] = item
+}
+func number_at(g: view s.Graph, x_: view fd.State, w: edit Work, item: s.Ins): x.Memory {
+    if item.ty >= 11 { return pooled(x_, edit w, g.wides[item.imm], g.wides[item.imm + 1], true) }
+    return pooled(x_, edit w, item.imm, 0, false)
+}
+func frame_at(place: u64): x.Memory { return x.at(4, place - 64) }
+// An integer or pointer in a register: its own, or `spare` after loading it there.
+func int_in(g: view s.Graph, w: view Work, x_: edit fd.State, id: u64, spare: u64, flags: bool): u64 {
+    let item = g.ins[id]
+    if item.op == s.Number { number(edit x_, spare, item.imm, flags) }
+    else if item.op == s.Symbol { symbol_into(edit x_, spare, item.imm) }
+    else if item.op == s.Slot { x.with_memory(edit x_.code, 0, true, 141, spare, x.at(4, w.slots[id]), false) }
+    else if register(w.place[id]) { return w.place[id] }
+    else { x.with_memory(edit x_.code, 0, true, 139, spare, frame_at(w.place[id]), false) }
+    return spare
+}
+func int_to(g: view s.Graph, w: view Work, x_: edit fd.State, id: u64, reg: u64, flags: bool) {
+    let from_ = int_in(view g, view w, edit x_, id, reg, flags)
+    move_int(edit x_, reg, from_)
+}
+func float_prefix(ty: u64): u64 {
+    if ty == 8 { return 242 }
+    if ty >= 11 { return 0 }
+    return 243
+}
+func float_in(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64, spare: u64): u64 {
+    let item = g.ins[id]
+    if item.op == s.Number {
+        if item.imm == 0 { x.between(edit x_.code, 0, false, 3927, spare, spare, false) }
+        else {
+            let m = number_at(view g, view x_, edit w, item)
+            x.with_memory(edit x_.code, float_prefix(item.ty), false, 3856, spare, m, false)
+            pool_here(view x_, edit w)
+        }
+        return spare
+    }
+    if w.part[id] {
+        let m = operand(view g, view w, edit x_, item.a, item.imm)
+        x.with_memory(edit x_.code, float_prefix(item.ty), false, 3856, spare, m, false)
+        near_here(view g, view w, edit x_, item.a, m)
+        return spare
+    }
+    if register(w.place[id]) { return w.place[id] - 16 }
+    x.with_memory(edit x_.code, float_prefix(item.ty), false, 3856, spare, frame_at(w.place[id]), false)
+    return spare
+}
+func float_to(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64, reg: u64) {
+    let from_ = float_in(view g, edit w, edit x_, id, reg)
+    move_float(edit x_, reg, from_)
+}
+// The symbol that address `a` lies at a fixed distance from, where an instruction can name it itself: [rip + symbol + imm].
+// None (s.none_()) for every other address.
+func near(g: view s.Graph, w: view Work, x_: view fd.State, a: u64): u64 {
+    var at = a
+    while w.part[at] && g.ins[at].op == s.Offset { at = g.ins[at].a }
+    if w.far || g.ins[at].op != s.Symbol || x_.symbols[g.ins[at].imm].per_thread { return s.none_() }
+    return g.ins[at].imm
+}
+// `address` for an instruction whose last bytes are where it says this: `near_here` has to come right behind it.
+@wraps
+func operand(g: view s.Graph, w: view Work, x_: edit fd.State, a: u64, imm: u64): x.Memory {
+    if near(view g, view w, view x_, a) == s.none_() { return address(view g, view w, edit x_, a, imm) }
+    var at = a
+    var disp = imm
+    while w.part[at] {
+        disp += g.ins[at].imm
+        at = g.ins[at].a
+    }
+    if !x.fits32(disp) { return address(view g, view w, edit x_, a, imm) }
+    return x.at(x.no_register(), disp)
+}
+func near_here(g: view s.Graph, w: view Work, x_: edit fd.State, a: u64, m: x.Memory) {
+    if m.base != x.no_register() { return }
+    x_.relocations.add(coff.Relocation { offset: x_.code.length - 4, symbol: near(view g, view w, view x_, a), kind: 4 })
+}
+// [a + imm] with the parts that join it. May use r10 and r11; r11 is free again afterwards.
+@wraps
+func address(g: view s.Graph, w: view Work, x_: edit fd.State, a: u64, imm: u64): x.Memory {
+    var at = a
+    var disp = imm
+    var index: u64 = 0
+    var scale: u64 = 0
+    while w.part[at] {
+        let item = g.ins[at]
+        if item.op == s.Offset { disp += item.imm }
+        else {
+            index = item.b
+            if item.op == s.Index && w.part[index] {
+                let much = g.ins[g.ins[index].b].imm * item.imm
+                if g.ins[index].op == s.Sub { disp -= much } else { disp += much }
+                index = g.ins[index].a
+            }
+            if item.imm == 2 { scale = 1 }
+            if item.imm == 4 { scale = 2 }
+            if item.imm == 8 { scale = 3 }
+        }
+        at = item.a
+        if item.op == s.Index && g.ins[at].op == s.Index { break }
+    }
+    var m = x.at(4, disp)
+    if g.ins[at].op == s.Slot { m.disp = disp + w.slots[at] } else { m.base = int_in(view g, view w, edit x_, at, 10, false) }
+    if !x.fits32(m.disp) {
+        number(edit x_, 11, m.disp, false)
+        x.with_memory(edit x_.code, 0, true, 141, 11, x.Memory { base: 11, index: m.base, scale: 0, disp: 0 }, false)
+        move_int(edit x_, 10, 11)
+        m.base = 10
+        m.disp = 0
+    }
+    if index != 0 {
+        m.scale = scale
+        m.index = int_in(view g, view w, edit x_, index, 11, false)
+        if m.index == 11 {
+            x.with_memory(edit x_.code, 0, true, 141, 10, m, false)
+            m = x.at(10, 0)
+        }
+    }
+    return m
+}
+func target(w: view Work, id: u64, spare: u64): u64 {
+    if register(w.place[id]) { return w.place[id] & 15 }
+    return spare
+}
+func done_int(w: view Work, x_: edit fd.State, id: u64, reg: u64) {
+    if register(w.place[id]) { move_int(edit x_, w.place[id], reg) } else { x.with_memory(edit x_.code, 0, true, 137, reg, frame_at(w.place[id]), false) }
+}
+func done_float(w: view Work, x_: edit fd.State, id: u64, reg: u64, ty: u64) {
+    if register(w.place[id]) { move_float(edit x_, w.place[id] - 16, reg) }
+    else { x.with_memory(edit x_.code, float_prefix(ty), false, 3857, reg, frame_at(w.place[id]), false) }
+}
+func widen(x_: edit fd.State, to: u64, from_: u64, ty: u64) {
+    if ty <= 2 { x.between(edit x_.code, 0, false, 4022, to, from_, true) }
+    else if ty == 3 { x.between(edit x_.code, 0, false, 4023, to, from_, false) }
+    else if ty == 4 { x.between(edit x_.code, 0, false, 139, to, from_, false) }
+    else { move_int(edit x_, to, from_) }
+}
+func widen_signed(x_: edit fd.State, to: u64, from_: u64, ty: u64) {
+    if ty <= 2 { x.between(edit x_.code, 0, true, 4030, to, from_, false) }
+    else if ty == 3 { x.between(edit x_.code, 0, true, 4031, to, from_, false) }
+    else if ty == 4 { x.between(edit x_.code, 0, true, 99, to, from_, false) }
+    else { move_int(edit x_, to, from_) }
+}
+
+// ---------- several moves at once ----------
+
+func move_one(x_: edit fd.State, m: Move) {
+    if m.from_ == m.to { return }
+    if s.is_float(m.ty) {
+        if register(m.from_) && register(m.to) { move_float(edit x_, m.to - 16, m.from_ - 16) }
+        else if register(m.to) { x.with_memory(edit x_.code, float_prefix(m.ty), false, 3856, m.to - 16, frame_at(m.from_), false) }
+        else if register(m.from_) { x.with_memory(edit x_.code, float_prefix(m.ty), false, 3857, m.from_ - 16, frame_at(m.to), false) }
+        else {
+            x.with_memory(edit x_.code, float_prefix(m.ty), false, 3856, 4, frame_at(m.from_), false)
+            x.with_memory(edit x_.code, float_prefix(m.ty), false, 3857, 4, frame_at(m.to), false)
+        }
+        return
+    }
+    if register(m.from_) && register(m.to) { move_int(edit x_, m.to, m.from_) }
+    else if register(m.to) { x.with_memory(edit x_.code, 0, true, 139, m.to, frame_at(m.from_), false) }
+    else if register(m.from_) { x.with_memory(edit x_.code, 0, true, 137, m.from_, frame_at(m.to), false) }
+    else {
+        x.with_memory(edit x_.code, 0, true, 139, 10, frame_at(m.from_), false)
+        x.with_memory(edit x_.code, 0, true, 137, 10, frame_at(m.to), false)
+    }
+}
+// As if all at the same time: one whose target nobody still reads goes first, and a ring is cut with a spare register.
+func move_all(x_: edit fd.State, moves: edit List<Move>) {
+    while moves.length > 0 {
+        var found = moves.length
+        for i in 0..moves.length {
+            var read_ = false
+            for j in 0..moves.length { if j != i && moves[j].from_ == moves[i].to { read_ = true } }
+            if !read_ || moves[i].from_ == moves[i].to {
+                found = i
+                break
+            }
+        }
+        // The spare register waits for nobody, unless two values were given one place, which only a planted fault does: then any
+        // order is wrong, and this one ends.
+        if found == moves.length && (moves[0].from_ == 11 || moves[0].from_ == 21) { found = 0 }
+        if found == moves.length {
+            var m = moves[0]
+            let old = m.from_
+            var spare: u64 = 11
+            if s.is_float(m.ty) { spare = 21 }
+            move_one(edit x_, Move { from_: old, to: spare, ty: m.ty })
+            for j in 0..moves.length {
+                var other = moves[j]
+                if other.from_ == old {
+                    other.from_ = spare
+                    moves[j] = other
+                }
+            }
+            continue
+        }
+        move_one(edit x_, moves[found])
+        moves[found] = moves[moves.length - 1]
+        let gone = moves.pop()
+    }
+}
+
+// ---------- instructions ----------
+
+// Whether the carry of `sum` answers the comparison `asked`: x + y < y, or x < y beside x - y, without a sign.
+func tells(g: view s.Graph, sum: s.Ins, id: u64, asked: s.Ins): bool {
+    if asked.op != s.Compare || asked.imm != 2 && asked.imm != 3 || sum.ty != 4 && sum.ty != 5 || sum.ty != g.ins[asked.a].ty { return false }
+    return sum.op == s.Add && asked.a == id && (asked.b == sum.a || asked.b == sum.b) || sum.op == s.Sub && asked.a == sum.a && asked.b == sum.b
+}
+// The sum in front of item `k` of block `b`, a choice or a branch, whose carry answers it; 0 when there is none.
+func sum_before(g: view s.Graph, b: u64, k: u64): u64 {
+    let item = g.ins[g.blocks[b].items[k]]
+    var at = k
+    while at > 0 {
+        at -= 1
+        let id = g.blocks[b].items[at]
+        // Moves, the question itself, and what the choice adds, which is part of it.
+        if g.ins[id].op == s.Keep || id == item.a || id == item.b && item.op == s.Select && one_more_or_less(g, item) { continue }
+        return if tells(g, g.ins[id], id, g.ins[item.a]) { id } else { 0 }
+    }
+    return 0
+}
+// Whether the choice `item` is `asked ? v + 1 : v`, or v - 1, and the answer can be a carry: one `adc` or `sbb` (carries_v2.kon).
+func one_more_or_less(g: view s.Graph, item: s.Ins): bool {
+    let more = g.ins[item.b]
+    let asked = g.ins[item.a]
+    if item.op != s.Select || item.ty != 4 && item.ty != 5 || more.op != s.Add || more.ty != item.ty || more.a != item.c || asked.op != s.Compare || asked.imm != 2 && asked.imm != 3 { return false }
+    let by = g.ins[more.b]
+    return by.op == s.Number && (by.imm == 1 || by.imm == s.mask_of(item.ty)) && !s.is_float(g.ins[asked.a].ty)
+}
+// Compares, and gives the condition under which the answer is yes.
+func flags(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64): u64 {
+    let item = g.ins[id]
+    if w.said_at == x_.code.length && w.said_of == id { return w.said }
+    // The smaller and the larger of two numbers: `a < b` and `a >= b` are one `cmp`, asked in two ways.
+    if w.said_at == x_.code.length && item.op == s.Compare && w.part[id] && !off(view w.how, "again") {
+        let last = g.ins[w.said_of]
+        // Only when it was that `cmp`, as it is written and not turned round: then `said` is its own condition. Numbers of one or two
+        // bytes are widened by their sign or without it, so there both ask in the same way.
+        let alike = s.size_of(g.ins[item.a].ty) >= 4 || (last.imm >= 12) == (item.imm >= 12)
+        if alike && last.op == s.Compare && w.part[w.said_of] && last.a == item.a && last.b == item.b && w.said == last.imm && (w.said & 6 != 4 || item.imm & 6 == 4) { return if fault(view w.how, "again") { item.imm ^ 1 } else { item.imm } }
+    }
+    if w.sum_of != 0 && w.part[id] && !off(view w.how, "carry") && tells(g, g.ins[w.sum_of], w.sum_of, item) { return item.imm }
+    if w.part[id] && item.op == s.Load {
+        // A loaded truth value: against zero where it is.
+        let m = address(view g, view w, edit x_, item.a, item.imm)
+        let size = s.size_of(item.ty)
+        if size == 1 { x.with_memory(edit x_.code, 0, false, 128, 7, m, false) } else { x.with_memory(edit x_.code, 0, size == 8, 131, 7, m, false) }
+        x.imm8(edit x_.code, 0)
+        return 5
+    }
+    if !w.part[id] {
+        let reg = int_in(view g, view w, edit x_, id, 11, false)
+        if w.flags_at != x_.code.length || w.flags_of != reg { x.between(edit x_.code, 0, false, 133, reg, reg, false) }
+        return 5
+    }
+    if item.op == s.Over { return wrapped(view g, edit w, edit x_, item) }
+    let ty = g.ins[item.a].ty
+    if item.op == s.Compare && w.part[item.a] && g.ins[item.a].op == s.And {
+        let mask = g.ins[item.a]
+        let by = g.ins[mask.b]
+        if w.part[mask.a] {
+            let down = g.ins[mask.a]
+            let bits = int_in(view g, view w, edit x_, down.a, 10, false)
+            var count = down.b
+            if w.part[count] { count = g.ins[count].a }
+            let which = int_in(view g, view w, edit x_, count, 11, false)
+            x.between(edit x_.code, 0, s.size_of(ty) == 8, 4003, which, bits, false)
+            // Carry when it is set.
+            return 3 - (item.imm & 1)
+        }
+        let a = int_in(view g, view w, edit x_, mask.a, 10, false)
+        if by.op == s.Number && by.imm < 2147483648 {
+            // test, of the low byte or of the low half
+            if by.imm < 256 {
+                x.between(edit x_.code, 0, false, 246, 0, a, true)
+                x.imm8(edit x_.code, by.imm)
+            } else {
+                x.between(edit x_.code, 0, false, 247, 0, a, false)
+                x.imm32(edit x_.code, by.imm)
+            }
+        } else {
+            let c = int_in(view g, view w, edit x_, mask.b, 11, false)
+            x.between(edit x_.code, 0, s.size_of(ty) == 8, 133, c, a, false)
+        }
+        return item.imm & 1 | 4
+    }
+    if item.op == s.Compare && (w.part[item.a] || w.part[item.b]) {
+        // One side is a load that joined: cmp [m], b or cmp a, [m], in the size of the values, so that narrow signed
+        // comparisons need no widening.
+        let size = s.size_of(ty)
+        let wide = size == 8
+        let byte = size == 1
+        let load_ = g.ins[item.a]
+        if w.part[item.a] {
+            let m = address(view g, view w, edit x_, load_.a, load_.imm)
+            let b = g.ins[item.b]
+            if b.op == s.Number && (!wide || x.fits32(b.imm)) {
+                if byte {
+                    x.with_memory(edit x_.code, 0, false, 128, 7, m, false)
+                    x.imm8(edit x_.code, b.imm)
+                } else {
+                    var signed = b.imm
+                    if !wide && b.imm >= 2147483648 { signed = b.imm | 18446744069414584320 }
+                    if x.fits8(signed) {
+                        x.with_memory(edit x_.code, 0, wide, 131, 7, m, false)
+                        x.imm8(edit x_.code, signed)
+                    } else {
+                        x.with_memory(edit x_.code, 0, wide, 129, 7, m, false)
+                        x.imm32(edit x_.code, signed)
+                    }
+                }
+                return item.imm
+            }
+            let c = int_in(view g, view w, edit x_, item.b, 11, false)
+            if byte { x.with_memory(edit x_.code, 0, false, 56, c, m, c >= 4) } else { x.with_memory(edit x_.code, 0, wide, 57, c, m, false) }
+            return item.imm
+        }
+        let other = g.ins[item.b]
+        let m = operand(view g, view w, edit x_, other.a, other.imm)
+        let a = int_in(view g, view w, edit x_, item.a, 11, false)
+        if byte { x.with_memory(edit x_.code, 0, false, 58, a, m, a >= 4) } else { x.with_memory(edit x_.code, 0, wide, 59, a, m, false) }
+        near_here(view g, view w, edit x_, other.a, m)
+        return item.imm
+    }
+    if item.op == s.Fcompare {
+        let a = float_in(view g, edit w, edit x_, item.a, 4)
+        let b = float_in(view g, edit w, edit x_, item.b, 5)
+        var before: u64 = 0
+        if ty == 8 { before = 102 }
+        x.between(edit x_.code, before, false, 3886, a, b, false)
+        return item.imm
+    }
+    let wide = s.size_of(ty) == 8
+    let b = g.ins[item.b]
+    let first = g.ins[item.a]
+    if (s.has_value(first.op) || first.op == s.Param) && in_frame(w.place[item.a]) && s.size_of(ty) >= 4 {
+        // Where it is, against a number or a register.
+        let m = frame_at(w.place[item.a])
+        if b.op == s.Number && (!wide || x.fits32(b.imm)) {
+            var signed = b.imm
+            if !wide && b.imm >= 2147483648 { signed = b.imm | 18446744069414584320 }
+            if x.fits8(signed) {
+                x.with_memory(edit x_.code, 0, wide, 131, 7, m, false)
+                x.imm8(edit x_.code, signed)
+            } else {
+                x.with_memory(edit x_.code, 0, wide, 129, 7, m, false)
+                x.imm32(edit x_.code, signed)
+            }
+            return item.imm
+        }
+        if (s.has_value(b.op) || b.op == s.Param) && register(w.place[item.b]) {
+            x.with_memory(edit x_.code, 0, wide, 57, w.place[item.b], m, false)
+            return item.imm
+        }
+    }
+    var a = int_in(view g, view w, edit x_, item.a, 10, false)
+    if item.imm >= 12 && (ty == 2 || ty == 3) {
+        // In the size of the values, whose upper bits say nothing. A number of two bytes would keep the decoder waiting.
+        let byte = ty == 2
+        let before: u64 = if byte { 0 } else { 102 }
+        if b.op == s.Number {
+            if b.imm == 0 {
+                x.between(edit x_.code, before, false, if byte { 132 } else { 133 }, a, a, byte)
+                return item.imm
+            }
+            let signed: u64 = if b.imm > s.mask_of(ty) / 2 { b.imm | 18446744073709551615 - s.mask_of(ty) } else { b.imm }
+            if x.fits8(signed) {
+                x.between(edit x_.code, before, false, if byte { 128 } else { 131 }, 7, a, byte)
+                x.imm8(edit x_.code, signed)
+                return item.imm
+            }
+            widen_signed(edit x_, 10, a, ty)
+            compare_number(edit x_, true, 10, signed)
+            return item.imm
+        }
+        let c = int_in(view g, view w, edit x_, item.b, 11, false)
+        x.between(edit x_.code, before, false, if byte { 56 } else { 57 }, c, a, byte)
+        return item.imm
+    }
+    if item.imm >= 12 && s.size_of(ty) < 4 {
+        widen_signed(edit x_, 10, a, ty)
+        let c = int_in(view g, view w, edit x_, item.b, 11, false)
+        widen_signed(edit x_, 11, c, ty)
+        x.between(edit x_.code, 0, true, 57, 11, 10, false)
+        return item.imm
+    }
+    if b.op == s.Number {
+        // Without a sign, more than zero is not zero, and less than one is zero.
+        let above = item.imm == 6 || item.imm == 7
+        let below = item.imm == 2 || item.imm == 3
+        if !w.long && !w.carry && (b.imm == 0 && (above || item.imm == 4 || item.imm == 5) || b.imm == 1 && below) {
+            if w.flags_at != x_.code.length || w.flags_of != a || w.flags_wide != wide { x.between(edit x_.code, 0, wide, 133, a, a, false) }
+            if below { return item.imm + 2 }
+            return item.imm & 1 | 4
+        }
+        if b.imm == 0 && (item.imm == 4 || item.imm == 5 || item.imm >= 12) {
+            x.between(edit x_.code, 0, wide, 133, a, a, false)
+            return item.imm
+        }
+        if !wide || x.fits32(b.imm) {
+            compare_number(edit x_, wide, a, b.imm)
+            return item.imm
+        }
+    }
+    if s.has_value(b.op) && in_frame(w.place[item.b]) {
+        x.with_memory(edit x_.code, 0, wide, 59, a, frame_at(w.place[item.b]), false)
+        return item.imm
+    }
+    let c = int_in(view g, view w, edit x_, item.b, 11, false)
+    x.between(edit x_.code, 0, wide, 57, c, a, false)
+    return item.imm
+}
+// The condition under which a calculation wraps: what the flags say of the one just made, or one made in r11 for it.
+@wraps
+func wrapped(g: view s.Graph, w: edit Work, x_: edit fd.State, item: s.Ins): u64 {
+    if item.imm >= 16 {
+        // Only moves may stand between the two.
+        if w.sum_of != item.a { fd.fail(edit x_, 8) }
+        return item.imm - 16
+    }
+    let wide = s.size_of(g.ins[item.a].ty) == 8
+    let b = g.ins[item.b]
+    let a = int_in(view g, view w, edit x_, item.a, 11, false)
+    if item.imm % 3 == 1 {
+        // As `cmp`, which subtracts.
+        if b.op == s.Number && (!wide || x.fits32(b.imm)) { compare_number(edit x_, wide, a, b.imm) } else {
+            let c = int_in(view g, view w, edit x_, item.b, 10, false)
+            x.between(edit x_.code, 0, wide, 57, c, a, false)
+        }
+        if item.imm == 1 { return 2 }
+        return 0
+    }
+    if item.imm == 5 {
+        if b.op == s.Number && (!wide || x.fits32(b.imm)) {
+            x.between(edit x_.code, 0, wide, 105, 11, a, false)
+            x.imm32(edit x_.code, b.imm)
+            return 0
+        }
+        let c = int_in(view g, view w, edit x_, item.b, 10, false)
+        move_int(edit x_, 11, a)
+        x.between(edit x_.code, 0, wide, 4015, 11, c, false)
+        return 0
+    }
+    let less = 0 - b.imm & s.mask_of(b.ty)
+    if b.op == s.Number && b.imm != 0 && b.imm != s.mask_of(b.ty) / 2 + 1 && (!wide || x.fits32(less)) {
+        // a + 5 wraps when a - (-5) does, which `cmp` makes without a register; the carry then says the opposite.
+        compare_number(edit x_, wide, a, less)
+        if item.imm == 0 { return 3 }
+        return 0
+    }
+    let c = int_in(view g, view w, edit x_, item.b, 10, false)
+    move_int(edit x_, 11, a)
+    x.between(edit x_.code, 0, wide, 3, 11, c, false)
+    if item.imm == 0 { return 2 }
+    return 0
+}
+// cmp, add (0), or (1), and (4), sub (5), xor (6) with a number.
+func with_number(x_: edit fd.State, wide: bool, operation: u64, reg: u64, value: u64) {
+    var signed = value
+    if !wide && value >= 2147483648 && value < 4294967296 { signed = value | 18446744069414584320 }
+    if x.fits8(signed) {
+        x.between(edit x_.code, 0, wide, 131, operation, reg, false)
+        x.imm8(edit x_.code, signed)
+    } else {
+        x.between(edit x_.code, 0, wide, 129, operation, reg, false)
+        x.imm32(edit x_.code, signed)
+    }
+}
+func compare_number(x_: edit fd.State, wide: bool, reg: u64, value: u64) { with_number(edit x_, wide, 7, reg, value) }
+func jump_to(w: edit Work, x_: edit fd.State, code: u64, block: u64) {
+    // 16: always.
+    var how: u64 = 0
+    if w.fixes.length < w.reach.length { how = w.reach[w.fixes.length] }
+    if how != 0 {
+        if how == 1 {
+            if code == 16 { x_.code.add(235) } else { x_.code.add((112 + code) as u8) }
+            x_.code.add(0)
+        }
+        w.fixes.add(Fix { at: x_.code.length, block: block })
+        return
+    }
+    if code == 16 { x_.code.add(233) } else {
+        x_.code.add(15)
+        x_.code.add((128 + code) as u8)
+    }
+    w.fixes.add(Fix { at: x_.code.length, block: block })
+    x.imm32(edit x_.code, 0)
+}
+// A short jump over what comes next, and where it ends.
+func skip_if(x_: edit fd.State, code: u64): u64 {
+    x_.code.add((112 + code) as u8)
+    x_.code.add(0)
+    return x_.code.length
+}
+func meet(x_: edit fd.State, at: u64) {
+    let by = x_.code.length - at
+    x_.code[at - 1] = by as u8
+}
+
+// `c` times register `a` into `d` in two instructions that together are done a cycle before imul: a shift with a
+// subtraction or sum for one next to a power of two, or two leas. May use r11. False when there are no such two.
+func times(x_: edit fd.State, d: u64, a: u64, c: u64, wide: bool): bool {
+    let one: u64 = 1
+    for k in 3..(31 as u64) {
+        let less = c == (one << k) - 1
+        if !less && (c != (one << k) + 1 || k == 3) { continue }
+        // In its own register the shifted one is `a`, and what it was is in r11.
+        var once = a
+        if a == d { once = 11 }
+        if a == 11 && d == 11 { return false }
+        if a == d { move_int(edit x_, 11, a) } else { move_int(edit x_, d, a) }
+        x.between(edit x_.code, 0, wide, 193, 4, d, false)
+        x.imm8(edit x_.code, k)
+        if less { x.between(edit x_.code, 0, wide, 43, d, once, false) } else { x.between(edit x_.code, 0, wide, 3, d, once, false) }
+        return true
+    }
+    let odd: [u64; 3] = [3, 5, 9]
+    for i in 0..(3 as u64) {
+        for j in 0..(3 as u64) {
+            let step = x.Memory { base: a, index: a, scale: i + 1, disp: 0 }
+            // Three, five or nine times that.
+            if c == odd[i] * odd[j] {
+                x.with_memory(edit x_.code, 0, wide, 141, d, step, false)
+                x.with_memory(edit x_.code, 0, wide, 141, d, x.Memory { base: d, index: d, scale: j + 1, disp: 0 }, false)
+                return true
+            }
+            // Twice, four or eight times that, and once more.
+            if c == (odd[i] << (j + 1)) + 1 && a != 11 {
+                x.with_memory(edit x_.code, 0, wide, 141, 11, step, false)
+                x.with_memory(edit x_.code, 0, wide, 141, d, x.Memory { base: a, index: 11, scale: j + 1, disp: 0 }, false)
+                return true
+            }
+        }
+    }
+    return false
+}
+@wraps
+func integer(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64) {
+    var item = g.ins[id]
+    let ty = item.ty
+    let wide = s.size_of(ty) == 8
+    let d = target(view w, id, 11)
+    // The flags are asked for after it, which lea does not set.
+    let asked = w.asked[id]
+    if item.op == s.Mul && ty == 5 && w.low_at == x_.code.length && !asked {
+        // `mul` made both halves.
+        let high = g.ins[w.low_of]
+        if high.a == item.a && high.b == item.b || high.a == item.b && high.b == item.a {
+            done_int(view w, edit x_, id, 0)
+            return
+        }
+    }
+    let b = g.ins[item.b]
+    if b.op >= s.Shl && b.op <= s.Lshr && w.part[item.a] && w.part[item.b] {
+        // rol
+        int_to(view g, view w, edit x_, b.a, d, false)
+        x.between(edit x_.code, 0, wide, 193, 0, d, false)
+        var by = turned(view g, id)
+        if fault(view w.how, "turn") { by += 1 }
+        x.imm8(edit x_.code, by)
+        done_int(view w, edit x_, id, d)
+        return
+    }
+    if item.op >= s.Shl && item.op <= s.Ashr {
+        var field: u64 = 4
+        if item.op == s.Lshr { field = 5 }
+        if item.op == s.Ashr { field = 7 }
+        let narrow = s.size_of(ty) < 4
+        let from_ = g.ins[item.a]
+        // Nothing above the value goes to the right.
+        let down = item.op == s.Lshr && ty != 1 && made_clear(view w, from_.op)
+        if b.op == s.Number && item.op == s.Shl && b.imm >= 1 && b.imm <= 3 && !asked && !narrow && !w.long && (s.has_value(from_.op) || from_.op == s.Param) &&
+            register(w.place[item.a]) && w.place[item.a] != d && !off(view w.how, "double") {
+            let a = w.place[item.a]
+            if b.imm == 1 { x.with_memory(edit x_.code, 0, wide, 141, d, x.Memory { base: a, index: a, scale: 0, disp: 0 }, false) } else { x.times(edit x_.code, wide, d, a, b.imm) }
+            done_int(view w, edit x_, id, d)
+            return
+        }
+        if b.op == s.Number {
+            int_to(view g, view w, edit x_, item.a, d, false)
+            if narrow && item.op == s.Ashr { widen_signed(edit x_, d, d, ty) }
+            x.between(edit x_.code, 0, wide, 193, field, d, false)
+            x.imm8(edit x_.code, b.imm)
+            if narrow && !down { widen(edit x_, d, d, ty) }
+            if ty == 1 { with_number(edit x_, false, 4, d, 1) }
+            done_int(view w, edit x_, id, d)
+            return
+        }
+        var t = d
+        var by = item.b
+        if w.part[by] { by = g.ins[by].a }
+        if d == 1 || in_general(view g, view w, by, d) { t = 11 }
+        int_to(view g, view w, edit x_, item.a, t, false)
+        int_to(view g, view w, edit x_, by, 1, false)
+        if narrow && item.op == s.Ashr { widen_signed(edit x_, t, t, ty) }
+        x.between(edit x_.code, 0, wide, 211, field, t, false)
+        if narrow && !down { widen(edit x_, t, t, ty) }
+        if ty == 1 { with_number(edit x_, false, 4, t, 1) }
+        done_int(view w, edit x_, id, t)
+        return
+    }
+    if item.op == s.Mulh {
+        var first = item.a
+        var second = item.b
+        if in_general(view g, view w, second, 0) {
+            first = item.b
+            second = item.a
+        }
+        // mul, or imul of two numbers with a sign
+        let kind = g.ins[second].op
+        if first != second && (s.has_value(kind) || kind == s.Param) && !register(w.place[second]) && !w.long {
+            int_to(view g, view w, edit x_, first, 0, false)
+            x.with_memory(edit x_.code, 0, true, 247, 4 + (item.imm & 1), frame_at(w.place[second]), false)
+        } else {
+            let reg = int_in(view g, view w, edit x_, second, 11, false)
+            int_to(view g, view w, edit x_, first, 0, false)
+            x.between(edit x_.code, 0, true, 247, 4 + (item.imm & 1), reg, false)
+        }
+        if item.imm == 2 { done_int(view w, edit x_, id, 0) } else { done_int(view w, edit x_, id, 2) }
+        if item.imm < 2 && w.place[id] != 0 && !off(view w.how, "halves") {
+            w.low_at = x_.code.length
+            w.low_of = id
+        }
+        return
+    }
+    if s.divides(item.op) {
+        let signed = item.op == s.Sdiv || item.op == s.Srem
+        let narrow = s.size_of(ty) < 4
+        int_to(view g, view w, edit x_, item.b, 11, false)
+        int_to(view g, view w, edit x_, item.a, 0, false)
+        if signed && narrow {
+            widen_signed(edit x_, 11, 11, ty)
+            widen_signed(edit x_, 0, 0, ty)
+        }
+        if signed {
+            if wide { x_.code.add(72) }
+            x_.code.add(153)
+            x.between(edit x_.code, 0, wide, 247, 7, 11, false)
+        } else {
+            x.between(edit x_.code, 0, false, 49, 2, 2, false)
+            x.between(edit x_.code, 0, wide, 247, 6, 11, false)
+        }
+        var from_: u64 = 0
+        if item.op == s.Urem || item.op == s.Srem { from_ = 2 }
+        if narrow { widen(edit x_, from_, from_, ty) }
+        done_int(view w, edit x_, id, from_)
+        return
+    }
+    // A number of its own (`opt_v2.constants`).
+    if item.op == s.Or && b.op == s.Number && b.imm == 0 && g.ins[item.a].op == s.Number {
+        int_to(view g, view w, edit x_, item.a, d, false)
+        done_int(view w, edit x_, id, d)
+        return
+    }
+    let small = b.op == s.Number && (!wide || x.fits32(b.imm))
+    if item.op == s.Mul && small {
+        let a = int_in(view g, view w, edit x_, item.a, 11, false)
+        // Three, five or nine times a power of two: lea and a shift are done a cycle before imul.
+        if !asked && !w.long && s.size_of(ty) >= 4 && times(edit x_, d, a, b.imm, wide) {
+            done_int(view w, edit x_, id, d)
+            return
+        }
+        var odd = b.imm
+        var twos: u64 = 0
+        while odd != 0 && odd & 1 == 0 && twos < 8 {
+            odd = odd >> 1
+            twos += 1
+        }
+        if !asked && wide && (odd == 3 || odd == 5 || odd == 9) {
+            var scale: u64 = 1
+            if odd == 5 { scale = 2 }
+            if odd == 9 { scale = 3 }
+            x.with_memory(edit x_.code, 0, true, 141, d, x.Memory { base: a, index: a, scale: scale, disp: 0 }, false)
+            if twos > 0 {
+                x.between(edit x_.code, 0, true, 193, 4, d, false)
+                x.imm8(edit x_.code, twos)
+            }
+        } else {
+            x.between(edit x_.code, 0, wide, 105, d, a, false)
+            x.imm32(edit x_.code, b.imm)
+        }
+        if s.size_of(ty) < 4 { widen(edit x_, d, d, ty) }
+        if ty == 1 { with_number(edit x_, false, 4, d, 1) }
+        done_int(view w, edit x_, id, d)
+        return
+    }
+    if small {
+        var a = item.a
+        let here = (s.has_value(g.ins[a].op) || g.ins[a].op == s.Param && !w.long) && register(w.place[a])
+        if !asked && item.op == s.Add && wide && here && w.place[a] != d {
+            x.with_memory(edit x_.code, 0, true, 141, d, x.at(w.place[a], b.imm), false)
+        } else if !asked && !w.long && here && w.place[a] != d && (item.op == s.Sub || item.op == s.Add) && s.size_of(ty) >= 4 && b.imm != 2147483648 && b.imm != 18446744071562067968 {
+            // lea, with the number taken away as one added
+            var by = b.imm
+            if !wide && by >= 2147483648 { by = by | 18446744069414584320 }
+            if item.op == s.Sub { by = 0 - by }
+            x.with_memory(edit x_.code, 0, wide, 141, d, x.at(w.place[a], by), false)
+        } else if !w.long && item.op == s.And && s.size_of(ty) >= 4 && (b.imm == 255 || b.imm == 65535) {
+            let from_ = int_in(view g, view w, edit x_, a, d, false)
+            var part: u64 = 2
+            if b.imm == 65535 { part = 3 }
+            widen(edit x_, d, from_, part)
+        } else {
+            int_to(view g, view w, edit x_, a, d, false)
+            let fields: [u64; 6] = [0, 5, 0, 4, 1, 6]
+            // A mask of the low half clears the high one in either form.
+            let short_ = !w.long && item.op == s.And && b.imm < 2147483648
+            with_number(edit x_, wide && !short_, fields[item.op - s.Add], d, b.imm)
+            if s.size_of(ty) >= 4 { zero_known(edit w, view x_, d, wide) }
+        }
+    } else {
+        // add, sub, imul, and, or, xor with a register or memory as the source.
+        let codes: [u64; 6] = [3, 43, 4015, 35, 11, 51]
+        let code = codes[item.op - s.Add]
+        var first = item.a
+        var second = item.b
+        var out = d
+        let there = s.has_value(b.op) && !w.part[second] && register(w.place[second]) && w.place[second] == d || b.op == s.Param && register(w.place[second]) && w.place[second] == d
+        if there && first != second {
+            if item.op == s.Sub { out = 11 } else {
+                first = item.b
+                second = item.a
+            }
+        }
+        let other = g.ins[second]
+        if w.part[second] {
+            // The address may take r10, and r11 for a moment, so it is found before r11 gets the first operand.
+            let m = operand(view g, view w, edit x_, other.a, other.imm)
+            var mine = m
+            if m.base == out || m.index == out {
+                x.with_memory(edit x_.code, 0, true, 141, 10, m, false)
+                mine = x.at(10, 0)
+            }
+            int_to(view g, view w, edit x_, first, out, false)
+            x.with_memory(edit x_.code, 0, wide, code, out, mine, false)
+            near_here(view g, view w, edit x_, other.a, mine)
+        } else if (s.has_value(other.op) || other.op == s.Param) && in_frame(w.place[second]) {
+            int_to(view g, view w, edit x_, first, out, false)
+            x.with_memory(edit x_.code, 0, wide, code, out, frame_at(w.place[second]), false)
+        } else {
+            let c = int_in(view g, view w, edit x_, second, 10, false)
+            let one = g.ins[first]
+            if !asked && !w.long && item.op == s.Add && s.size_of(ty) >= 4 && (s.has_value(one.op) || one.op == s.Param) && register(w.place[first]) && w.place[first] != out && c != out {
+                x.with_memory(edit x_.code, 0, wide, 141, out, x.Memory { base: w.place[first], index: c, scale: 0, disp: 0 }, false)
+            } else {
+                int_to(view g, view w, edit x_, first, out, false)
+                x.between(edit x_.code, 0, wide, code, out, c, false)
+                if item.op != s.Mul && (s.size_of(ty) >= 4 || item.op > s.Mul) { zero_known(edit w, view x_, out, wide) }
+            }
+        }
+        if s.size_of(ty) < 4 && item.op <= s.Mul { widen(edit x_, out, out, ty) }
+        if ty == 1 && item.op <= s.Mul { with_number(edit x_, false, 4, out, 1) }
+        done_int(view w, edit x_, id, out)
+        return
+    }
+    if s.size_of(ty) < 4 && item.op <= s.Mul { widen(edit x_, d, d, ty) }
+    if ty == 1 && item.op <= s.Mul { with_number(edit x_, false, 4, d, 1) }
+    done_int(view w, edit x_, id, d)
+}
+func float(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64) {
+    let item = g.ins[id]
+    let codes: [u64; 4] = [3928, 3932, 3929, 3934]
+    two_floats(view g, edit w, edit x_, id, codes[item.op - s.Fadd], item.a, item.b)
+}
+// The larger or the smaller of two floats: `maxss a, b` is a > b ? a : b to the last bit, b when one is no number, and `minss a, b` is
+// a < b ? a : b. False when `id` is another choice.
+func larger(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64): bool {
+    let item = g.ins[id]
+    let ask = g.ins[item.a]
+    if ask.op != s.Fcompare || !w.part[item.a] || off(view w.how, "larger") { return false }
+    // x < 0 ? -x : x is the larger of -x and x, and so is x > 0 ? x : -x: the second for both zeros and what is no number.
+    var yes = item.b
+    var no = item.c
+    if ask.imm == 6 {
+        yes = item.c
+        no = item.b
+    } else if ask.imm != 7 { return false }
+    let above = g.ins[ask.b].op == s.Number && g.ins[ask.b].imm == 0 && yes == ask.a && g.ins[no].op == s.Fneg && g.ins[no].a == yes
+    let under = g.ins[ask.a].op == s.Number && g.ins[ask.a].imm == 0 && no == ask.b && g.ins[yes].op == s.Fneg && g.ins[yes].a == no
+    if above || under {
+        two_floats(view g, edit w, edit x_, id, 3935, yes, no)
+        return true
+    }
+    if ask.imm != 7 { return false }
+    if item.b == ask.a && item.c == ask.b { two_floats(view g, edit w, edit x_, id, 3935, item.b, item.c) }
+    else if item.b == ask.b && item.c == ask.a { two_floats(view g, edit w, edit x_, id, 3933, item.b, item.c) }
+    else { return false }
+    return true
+}
+// Whether the float `id` is in a register now, and nothing else has to be done for it to be there.
+func held(g: view s.Graph, w: view Work, id: u64): bool {
+    let op = g.ins[id].op
+    return op != s.Number && !w.part[id] && (s.has_value(op) || op == s.Param) && register(w.place[id])
+}
+// One of two floats without a jump: `cmpss` makes all ones or nothing, and no ^ ((yes ^ no) & mask) is one of them to the last bit.
+// Who chooses between floats does not do so in a way the processor could foresee. False where neither side is in a register.
+func masked(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64): bool {
+    let item = g.ins[id]
+    let ask = g.ins[item.a]
+    if ask.op != s.Fcompare || !w.part[item.a] || g.ins[ask.a].ty != item.ty || off(view w.how, "masked") { return false }
+    let how = lanes.asks(ask.imm)
+    let nothing = g.ins[item.c].op == s.Number && g.ins[item.c].imm == 0
+    if !how.known || item.b == item.c || !nothing && !held(view g, view w, item.b) && !held(view g, view w, item.c) { return false }
+    var left = ask.a
+    var right = ask.b
+    if how.turned {
+        left = ask.b
+        right = ask.a
+    }
+    float_to(view g, edit w, edit x_, left, 4)
+    let c = float_in(view g, edit w, edit x_, right, 5)
+    x.between(edit x_.code, float_prefix(item.ty), false, 4034, 4, c, false)
+    x_.code.add(how.detail as u8)
+    if nothing {
+        float_to(view g, edit w, edit x_, item.b, 5)
+        x.between(edit x_.code, 0, false, 3924, 5, 4, false)
+    } else if held(view g, view w, item.c) {
+        let no = w.place[item.c] - 16
+        float_to(view g, edit w, edit x_, item.b, 5)
+        x.between(edit x_.code, 0, false, 3927, 5, no, false)
+        x.between(edit x_.code, 0, false, 3924, 5, 4, false)
+        x.between(edit x_.code, 0, false, 3927, 5, no, false)
+    } else {
+        // yes ^ ((no ^ yes) & ~mask)
+        let yes = w.place[item.b] - 16
+        float_to(view g, edit w, edit x_, item.c, 5)
+        x.between(edit x_.code, 0, false, 3927, 5, yes, false)
+        x.between(edit x_.code, 0, false, 3925, 4, 5, false)
+        x.between(edit x_.code, 0, false, 3927, 4, yes, false)
+        done_float(view w, edit x_, id, 4, item.ty)
+        return true
+    }
+    done_float(view w, edit x_, id, 5, item.ty)
+    return true
+}
+// `code` on `first_` and `second_`.
+func two_floats(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64, code: u64, first_: u64, second_: u64) {
+    let item = g.ins[id]
+    let before = float_prefix(item.ty)
+    let d = target(view w, id, 4)
+    var first = first_
+    var second = second_
+    var out = d
+    if !s.floating_in(g.ins[second].op) && !w.part[second] && register(w.place[second]) && w.place[second] - 16 == d && first != second ||
+        g.ins[second].op == s.Param && register(w.place[second]) && w.place[second] - 16 == d && first != second {
+        if item.op == s.Fadd || item.op == s.Fmul {
+            first = second_
+            second = first_
+        } else { out = 4 }
+    }
+    let other = g.ins[second]
+    if other.op == s.Number && other.imm != 0 {
+        float_to(view g, edit w, edit x_, first, out)
+        let m = number_at(view g, view x_, edit w, other)
+        x.with_memory(edit x_.code, before, false, code, out, m, false)
+        pool_here(view x_, edit w)
+    } else if w.part[second] {
+        float_to(view g, edit w, edit x_, first, out)
+        let m = operand(view g, view w, edit x_, other.a, other.imm)
+        x.with_memory(edit x_.code, before, false, code, out, m, false)
+        near_here(view g, view w, edit x_, other.a, m)
+    } else if (s.has_value(other.op) || other.op == s.Param) && in_frame(w.place[second]) {
+        float_to(view g, edit w, edit x_, first, out)
+        x.with_memory(edit x_.code, before, false, code, out, frame_at(w.place[second]), false)
+    } else {
+        let c = float_in(view g, edit w, edit x_, second, 5)
+        float_to(view g, edit w, edit x_, first, out)
+        x.between(edit x_.code, before, false, code, out, c, false)
+    }
+    done_float(view w, edit x_, id, out, item.ty)
+}
+func atomic(g: view s.Graph, w: view Work, x_: edit fd.State, id: u64) {
+    let item = g.ins[id]
+    if item.imm >= 7 {
+        if item.imm == 7 { x.fence(edit x_.code) }
+        return
+    }
+    let wide = s.size_of(item.ty) == 8
+    int_to(view g, view w, edit x_, item.a, 10, false)
+    let m = x.at(10, 0)
+    if item.imm == 1 { x.with_memory(edit x_.code, 0, wide, 139, 11, m, false) }
+    else if item.imm == 2 {
+        int_to(view g, view w, edit x_, item.b, 11, false)
+        x.with_memory(edit x_.code, 0, wide, 137, 11, m, false)
+    } else if item.imm == 6 {
+        // rax is compared, and what was there comes back in it.
+        int_to(view g, view w, edit x_, item.c, 11, false)
+        int_to(view g, view w, edit x_, item.b, 0, false)
+        x_.code.add(240)
+        x.with_memory(edit x_.code, 0, wide, 4017, 11, m, false)
+        if w.used[id] { done_int(view w, edit x_, id, 0) }
+        return
+    } else {
+        int_to(view g, view w, edit x_, item.b, 11, false)
+        if item.imm == 5 {
+            x_.code.add(240)
+            x.with_memory(edit x_.code, 0, wide, 4033, 11, m, false)
+        } else { x.with_memory(edit x_.code, 0, wide, 135, 11, m, false) }
+    }
+    if w.used[id] { done_int(view w, edit x_, id, 11) }
+}
+// Whether the value `id` is in general register `reg`.
+func in_general(g: view s.Graph, w: view Work, id: u64, reg: u64): bool {
+    return (s.has_value(g.ins[id].op) || g.ins[id].op == s.Param) && w.place[id] == reg
+}
+// Whether the vector or float value `id` is in xmm register `reg`.
+func in_reg(g: view s.Graph, w: view Work, id: u64, reg: u64): bool {
+    let op = g.ins[id].op
+    return (s.has_value(op) || op == s.Param) && op != s.Number && register(w.place[id]) && w.place[id] == 16 + reg
+}
+// `code out, value`, with the value where it is when that can be named.
+func with_lanes(g: view s.Graph, w: edit Work, x_: edit fd.State, before: u64, code: u64, out: u64, id: u64) {
+    let item = g.ins[id]
+    if item.op == s.Number {
+        let m = number_at(view g, view x_, edit w, item)
+        x.with_memory(edit x_.code, before, false, code, out, m, false)
+        pool_here(view x_, edit w)
+    } else if in_frame(w.place[id]) { x.with_memory(edit x_.code, before, false, code, out, frame_at(w.place[id]), false) }
+    else { x.between(edit x_.code, before, false, code, out, w.place[id] - 16, false) }
+}
+func lanes_(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64) {
+    let item = g.ins[id]
+    let kind = item.imm & 255
+    let detail = item.imm >> 8
+    if kind == lanes.Signs {
+        let d = target(view w, id, 11)
+        let a = float_in(view g, edit w, edit x_, item.a, 5)
+        if detail == 1 { x.between(edit x_.code, 102, false, 4055, d, a, false) } else { x.between(edit x_.code, 0, false, 3920, d, a, false) }
+        done_int(view w, edit x_, id, d)
+        return
+    }
+    if kind == lanes.First {
+        // tzcnt, which a processor without it reads as bsf: the same for all numbers but 0.
+        let d = target(view w, id, 11)
+        let a = int_in(view g, view w, edit x_, item.a, 11, false)
+        x.between(edit x_.code, 243, false, 4028, d, a, false)
+        done_int(view w, edit x_, id, d)
+        return
+    }
+    if kind == lanes.Get {
+        if item.ty == 7 {
+            let d = target(view w, id, 5)
+            let a = float_in(view g, edit w, edit x_, item.a, 5)
+            if detail == 0 { move_float(edit x_, d, a) } else {
+                x.between(edit x_.code, 102, false, 3952, d, a, false)
+                x_.code.add(detail as u8)
+            }
+            done_float(view w, edit x_, id, d, 7)
+            return
+        }
+        let d = target(view w, id, 11)
+        var a = float_in(view g, edit w, edit x_, item.a, 5)
+        if detail != 0 {
+            x.between(edit x_.code, 102, false, 3952, 5, a, false)
+            // Two lanes from `detail` on, for a number of 64 bits.
+            if item.ty == 5 { x_.code.add((detail | (detail + 1) << 2) as u8) } else { x_.code.add(detail as u8) }
+            a = 5
+        }
+        x.between(edit x_.code, 102, item.ty == 5, 3966, a, d, false)
+        done_int(view w, edit x_, id, d)
+        return
+    }
+    if kind == lanes.Put {
+        let under = g.ins[item.a]
+        let whole = g.ins[item.b].ty != 7
+        // A whole number beside zeros: movd clears the other lanes.
+        if whole && detail == 0 && under.op == s.Number && g.wides[under.imm] == 0 && g.wides[under.imm + 1] == 0 {
+            let d = target(view w, id, 5)
+            let reg = int_in(view g, view w, edit x_, item.b, 11, false)
+            x.between(edit x_.code, 102, false, 3950, d, reg, false)
+            done_float(view w, edit x_, id, d, item.ty)
+            return
+        }
+        // The lane changes places with the first one, which a short move replaces.
+        var value: u64 = 4
+        if g.ins[item.b].ty == 7 { value = float_in(view g, edit w, edit x_, item.b, 4) } else {
+            let reg = int_in(view g, view w, edit x_, item.b, 11, false)
+            x.between(edit x_.code, 102, false, 3950, 4, reg, false)
+        }
+        let swap = detail | 228 & (255 - 3) & (255 - (3 << (detail * 2)))
+        float_to(view g, edit w, edit x_, item.a, 5)
+        if detail != 0 {
+            x.between(edit x_.code, 102, false, 3952, 5, 5, false)
+            x_.code.add(swap as u8)
+        }
+        x.between(edit x_.code, 243, false, 3856, 5, value, false)
+        if detail != 0 {
+            x.between(edit x_.code, 102, false, 3952, 5, 5, false)
+            x_.code.add(swap as u8)
+        }
+        done_float(view w, edit x_, id, 5, item.ty)
+        return
+    }
+    if kind == lanes.Mix {
+        // Two numbers that are known: ((b ^ c) & mask) ^ c, and b ^ c is known too.
+        if g.ins[item.b].op == s.Number && g.ins[item.c].op == s.Number && item.b != item.c {
+            let b = g.ins[item.b].imm
+            let c = g.ins[item.c].imm
+            let out = target(view w, id, 5)
+            float_to(view g, edit w, edit x_, item.a, out)
+            let m = pooled(view x_, edit w, g.wides[b] ^ g.wides[c], g.wides[b + 1] ^ g.wides[c + 1], true)
+            x.with_memory(edit x_.code, 0, false, 3924, out, m, false)
+            pool_here(view x_, edit w)
+            if g.wides[c] != 0 || g.wides[c + 1] != 0 { with_lanes(view g, edit w, edit x_, 0, 3927, out, item.c) }
+            done_float(view w, edit x_, id, out, item.ty)
+            return
+        }
+        // Nothing elsewhere: b and the mask, or c without the mask.
+        let b = g.ins[item.b]
+        let c = g.ins[item.c]
+        let none_b = b.op == s.Number && g.wides[b.imm] == 0 && g.wides[b.imm + 1] == 0
+        if (none_b || c.op == s.Number && g.wides[c.imm] == 0 && g.wides[c.imm + 1] == 0) && item.b != item.c {
+            var other = item.b
+            var code: u64 = 3924
+            if none_b {
+                other = item.c
+                code = 3925
+            }
+            var first = item.a
+            var second = other
+            var out = target(view w, id, 5)
+            if in_reg(view g, view w, other, out) {
+                if none_b { out = 5 } else {
+                    first = other
+                    second = item.a
+                }
+            }
+            float_to(view g, edit w, edit x_, first, out)
+            with_lanes(view g, edit w, edit x_, 0, code, out, second)
+            done_float(view w, edit x_, id, out, item.ty)
+            return
+        }
+        // c xor ((b xor c) and mask), in the result's own register when neither the mask nor c is there.
+        let own = target(view w, id, 5)
+        if own != 5 && !in_reg(view g, view w, item.a, own) && !in_reg(view g, view w, item.c, own) {
+            float_to(view g, edit w, edit x_, item.b, own)
+            with_lanes(view g, edit w, edit x_, 0, 3927, own, item.c)
+            with_lanes(view g, edit w, edit x_, 0, 3924, own, item.a)
+            with_lanes(view g, edit w, edit x_, 0, 3927, own, item.c)
+            done_float(view w, edit x_, id, own, item.ty)
+            return
+        }
+        // (b and mask) or (c and not mask).
+        float_to(view g, edit w, edit x_, item.a, 5)
+        float_to(view g, edit w, edit x_, item.b, 4)
+        x.between(edit x_.code, 0, false, 3924, 4, 5, false)
+        with_lanes(view g, edit w, edit x_, 0, 3925, 5, item.c)
+        x.between(edit x_.code, 0, false, 3926, 5, 4, false)
+        done_float(view w, edit x_, id, 5, item.ty)
+        return
+    }
+    if kind == lanes.Sha && detail == 203 && in_reg(view g, view w, item.c, 0) {
+        // The third one is in xmm0 already: the result in its own register, unless that holds the second one.
+        var d = target(view w, id, 4)
+        if d == 0 || in_reg(view g, view w, item.b, d) { d = 4 }
+        float_to(view g, edit w, edit x_, item.a, d)
+        let b = float_in(view g, edit w, edit x_, item.b, 5)
+        x.between(edit x_.code, 0, false, 997376 + 203, d, b, false)
+        done_float(view w, edit x_, id, d, item.ty)
+        return
+    }
+    if kind == lanes.Sha && detail == 203 {
+        // The third one has to be in xmm0, whose own value waits in xmm5.
+        move_float(edit x_, 5, 0)
+        float_to(view g, edit w, edit x_, item.a, 4)
+        var b = float_in(view g, edit w, edit x_, item.b, 0)
+        if register(w.place[item.b]) && w.place[item.b] == 16 { b = 5 }
+        if g.ins[item.b].op == s.Number || !register(w.place[item.b]) {
+            // Both from memory: first one half, then the other way round.
+            fd.fail(edit x_, 8)
+            return
+        }
+        float_to(view g, edit w, edit x_, item.c, 0)
+        x.between(edit x_.code, 0, false, 997376 + 203, 4, b, false)
+        move_float(edit x_, 0, 5)
+        done_float(view w, edit x_, id, 4, item.ty)
+        return
+    }
+    if kind == lanes.Pick {
+        let p0 = detail & 7
+        let p1 = detail >> 3 & 7
+        let p2 = detail >> 6 & 7
+        let p3 = detail >> 9 & 7
+        let order = p0 & 3 | (p1 & 3) << 2 | (p2 & 3) << 4 | (p3 & 3) << 6
+        if p0 < 4 && p1 < 4 && p2 < 4 && p3 < 4 {
+            let d = target(view w, id, 5)
+            let a = float_in(view g, edit w, edit x_, item.a, 5)
+            x.between(edit x_.code, 102, false, 3952, d, a, false)
+            x_.code.add(order as u8)
+            done_float(view w, edit x_, id, d, item.ty)
+            return
+        }
+        // Two lanes of each in turns: unpcklps from lane 0, unpckhps from lane 2.
+        if p0 & 3 == p1 & 3 && p2 & 3 == p3 & 3 && p0 & 1 == 0 && p2 == p0 + 1 && p0 != p1 && p2 != p3 {
+            let first = if p0 < 4 { item.a } else { item.b }
+            let other = if p0 < 4 { item.b } else { item.a }
+            let second = float_in(view g, edit w, edit x_, other, 4)
+            var out = target(view w, id, 5)
+            if second == out { out = 5 }
+            float_to(view g, edit w, edit x_, first, out)
+            x.between(edit x_.code, 0, false, 3860 + (p0 & 2) / 2, out, second, false)
+            done_float(view w, edit x_, id, out, item.ty)
+            return
+        }
+        var from_: [u64; 4] = [item.a, item.a, item.a, item.a]
+        if p0 >= 4 { from_[0] = item.b }
+        if p1 >= 4 { from_[1] = item.b }
+        if p2 >= 4 { from_[2] = item.b }
+        if p3 >= 4 { from_[3] = item.b }
+        if from_[0] == from_[1] && from_[2] == from_[3] {
+            let second = float_in(view g, edit w, edit x_, from_[2], 4)
+            var out = target(view w, id, 5)
+            if second == out && from_[0] != from_[2] { out = 5 }
+            float_to(view g, edit w, edit x_, from_[0], out)
+            x.between(edit x_.code, 0, false, 4038, out, second, false)
+            x_.code.add(order as u8)
+            done_float(view w, edit x_, id, out, item.ty)
+            return
+        }
+        // The last three lanes of one and the first of the other (palignr, which came with SSSE3).
+        if p0 & 3 == 1 && p1 == p0 + 1 & 7 && p2 == p0 + 2 & 7 && p3 == p0 + 3 & 7 && w.rounds[item.block] {
+            let low = if p0 < 4 { item.a } else { item.b }
+            let high = if p0 < 4 { item.b } else { item.a }
+            var out = target(view w, id, 5)
+            if in_reg(view g, view w, low, out) { out = 5 }
+            float_to(view g, edit w, edit x_, high, out)
+            with_lanes(view g, edit w, edit x_, 102, 997903, out, low)
+            x_.code.add(4)
+            if g.ins[low].op == s.Number { one_more(edit w) }
+            done_float(view w, edit x_, id, out, item.ty)
+            return
+        }
+        // One of them gives its lane 0 at most, and nobody asks for the other's: that lane replaced (movss), then put in order.
+        var under = item.a
+        var over = item.b
+        var clear = p0 != 0 && p0 <= 4 && p1 != 0 && p1 <= 4 && p2 != 0 && p2 <= 4 && p3 != 0 && p3 <= 4
+        if !clear {
+            under = item.b
+            over = item.a
+            clear = p0 & 3 != 0 == (p0 >= 4) && p1 & 3 != 0 == (p1 >= 4) && p2 & 3 != 0 == (p2 >= 4) && p3 & 3 != 0 == (p3 >= 4)
+        }
+        if clear {
+            float_to(view g, edit w, edit x_, under, 4)
+            let one = float_in(view g, edit w, edit x_, over, 5)
+            x.between(edit x_.code, 243, false, 3856, 4, one, false)
+            let d = target(view w, id, 5)
+            x.between(edit x_.code, 102, false, 3952, d, 4, false)
+            x_.code.add(order as u8)
+            done_float(view w, edit x_, id, d, item.ty)
+            return
+        }
+        // Two lanes each, side by side, then the four together.
+        for half in 0..(2 as u64) {
+            let x0 = from_[half * 2]
+            let x1 = from_[half * 2 + 1]
+            var i0 = p0 & 3
+            var i1 = p1 & 3
+            if half == 1 {
+                i0 = p2 & 3
+                i1 = p3 & 3
+            }
+            float_to(view g, edit w, edit x_, x0, 4 + half)
+            // Straight from memory when it is there: only one spare is left, and the other half needs it.
+            with_lanes(view g, edit w, edit x_, 0, 4038, 4 + half, x1)
+            x_.code.add((i0 | i0 << 2 | i1 << 4 | i1 << 6) as u8)
+            if g.ins[x1].op == s.Number { one_more(edit w) }
+        }
+        x.between(edit x_.code, 0, false, 4038, 4, 5, false)
+        x_.code.add(136)
+        done_float(view w, edit x_, id, 4, item.ty)
+        return
+    }
+    if kind == lanes.Shift || kind == lanes.ToFloat || kind == lanes.ToInt || kind == lanes.Swap {
+        // One operand, so its register can be the result's.
+        let d = target(view w, id, 5)
+        float_to(view g, edit w, edit x_, item.a, d)
+        if kind == lanes.Shift {
+            var width: u64 = 3954
+            if detail & 16 != 0 { width = 3955 }
+            x.between(edit x_.code, 102, false, width, detail & 15, d, false)
+            x_.code.add((detail >> 8) as u8)
+        } else if kind == lanes.ToFloat { x.between(edit x_.code, 0, false, 3931, d, d, false) }
+        else if kind == lanes.ToInt { x.between(edit x_.code, 243, false, 3931, d, d, false) }
+        else {
+            let m = pooled(view x_, edit w, 289644378169868803, 868365760874482187, true)
+            x.with_memory(edit x_.code, 102, false, 997376, d, m, false)
+            pool_here(view x_, edit w)
+        }
+        done_float(view w, edit x_, id, d, item.ty)
+        return
+    }
+    if kind == lanes.Both {
+        // unpcklps or movlhps, whose first operand becomes the result.
+        let b = float_in(view g, edit w, edit x_, item.b, 4)
+        var out = target(view w, id, 5)
+        if b == out && item.a != item.b { out = 5 }
+        float_to(view g, edit w, edit x_, item.a, out)
+        x.between(edit x_.code, 0, false, if detail == 4 { 3860 } else { 3862 }, out, b, false)
+        done_float(view w, edit x_, id, out, item.ty)
+        return
+    }
+    // A number of its own (held_v2.kon).
+    if held.itself(view g, item) {
+        let d = target(view w, id, 5)
+        float_to(view g, edit w, edit x_, item.a, d)
+        done_float(view w, edit x_, id, d, item.ty)
+        return
+    }
+    let order = if kind == lanes.Packed && w.part[item.a] { halves_change(view g, id) } else { 0 }
+    if order != 0 {
+        // pshuflw and pshufhw change places of 16 bits in four lanes of 16 each, pshufd of 32 bits (`halves_change`).
+        let d = target(view w, id, 5)
+        let from_ = float_in(view g, edit w, edit x_, g.ins[item.a].a, d)
+        let last: u8 = if fault(view w.how, "half") { 225 } else { (order & 255) as u8 }
+        if order < 256 {
+            x.between(edit x_.code, 242, false, 3952, d, from_, false)
+            x_.code.add((order & 255) as u8)
+            x.between(edit x_.code, 243, false, 3952, d, d, false)
+        } else { x.between(edit x_.code, 102, false, 3952, d, from_, false) }
+        x_.code.add(last)
+        done_float(view w, edit x_, id, d, item.ty)
+        return
+    }
+    // Packed, Single, Ask and the message words of SHA: the first operand becomes the result.
+    var before: u64 = 0
+    var code = 3840 + detail
+    if kind == lanes.Packed { before = 102 }
+    if kind == lanes.Ask {
+        code = 4034
+        if detail & 256 != 0 { before = 102 }
+    }
+    if kind == lanes.Sha { code = 997376 + detail }
+    var out = target(view w, id, 5)
+    let same = g.ins[item.b].op != s.Number && register(w.place[item.b]) && w.place[item.b] - 16 == out
+    var first = item.a
+    var second = item.b
+    // The result's register holds b: an operation that does not care about order takes b as its first operand there.
+    if same && item.a != item.b && (kind == lanes.Single || kind == lanes.Packed) && lanes.turns(kind, detail) {
+        first = item.b
+        second = item.a
+    } else if same && item.a != item.b { out = 5 }
+    float_to(view g, edit w, edit x_, first, out)
+    with_lanes(view g, edit w, edit x_, before, code, out, second)
+    if kind == lanes.Ask {
+        x_.code.add(detail as u8)
+        if g.ins[second].op == s.Number { one_more(edit w) }
+    }
+    done_float(view w, edit x_, id, out, item.ty)
+}
+func choose(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64) {
+    let item = g.ins[id]
+    if s.is_float(item.ty) && (larger(view g, edit w, edit x_, id) || masked(view g, edit w, edit x_, id)) { return }
+    if w.part[item.b] && one_more_or_less(g, item) {
+        w.carry = true
+        let code = flags(view g, edit w, edit x_, item.a)
+        w.carry = false
+        if code != 2 && code != 3 { fd.fail(edit x_, 8) }
+        let d = target(view w, id, 11)
+        int_to(view g, view w, edit x_, item.c, d, true)
+        let less = g.ins[g.ins[item.b].b].imm != 1
+        // With the carry set for a yes: v + 1 is `adc v, 0`, v - 1 is `sbb v, 0`. Set for a no: `sbb v, -1` and `adc v, -1`.
+        var operation: u64 = if (code == 2) != less { 2 } else { 3 }
+        if fault(view w.how, "carry") { operation = 5 - operation }
+        with_number(edit x_, s.size_of(item.ty) == 8, operation, d, if code == 2 { 0 } else { s.mask_of(5) })
+        done_int(view w, edit x_, id, d)
+        return
+    }
+    let code = flags(view g, edit w, edit x_, item.a)
+    chosen(view g, edit w, edit x_, id, code)
+    // Whoever asks the same next has the answer.
+    let wrong = fault(view w.how, "said")
+    if !off(view w.how, "said") { answered(edit w, view x_, item.a, if wrong { code ^ 1 } else { code }) }
+}
+// All of it moves, which leave the flags alone.
+func chosen(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64, code: u64) {
+    let item = g.ins[id]
+    if s.is_float(item.ty) || code >= 16 {
+        var yes = item.b
+        var no = item.c
+        if code == 17 {
+            yes = item.c
+            no = item.b
+        }
+        let float_ = s.is_float(item.ty)
+        if float_ { float_into(view g, edit w, edit x_, no, 5) } else { int_to(view g, view w, edit x_, no, 11, true) }
+        var first = code ^ 1
+        if code >= 16 { first = 5 }
+        let end = skip_if(edit x_, first)
+        var odd: u64 = 0
+        if code >= 16 { odd = skip_if(edit x_, 10) }
+        if float_ { float_into(view g, edit w, edit x_, yes, 5) } else { int_to(view g, view w, edit x_, yes, 11, true) }
+        meet(edit x_, end)
+        if odd != 0 { meet(edit x_, odd) }
+        if float_ { done_float(view w, edit x_, id, 5, item.ty) } else { done_int(view w, edit x_, id, 11) }
+        return
+    }
+    // In the result's own register when neither side is lost by it.
+    let d = target(view w, id, 11)
+    if d != 11 && in_general(view g, view w, item.b, d) {
+        let no = int_in(view g, view w, edit x_, item.c, 11, true)
+        x.between(edit x_.code, 0, true, 3904 + (code ^ 1), d, no, false)
+        return
+    }
+    int_to(view g, view w, edit x_, item.c, d, true)
+    let yes = int_in(view g, view w, edit x_, item.b, 10, true)
+    x.between(edit x_.code, 0, true, 3904 + code, d, yes, false)
+    done_int(view w, edit x_, id, d)
+}
+func float_into(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64, reg: u64) {
+    // xorps and loads do not touch the flags.
+    float_to(view g, edit w, edit x_, id, reg)
+}
+// Which values of 32 bits need nothing above those bits in their register: what becomes 64 bits, or a float, and what such
+// values come from. The others leave there what was there, and no instruction clears it.
+func cleared(g: view s.Graph): List<bool> {
+    var out = falses(g.ins.length)
+    var work: List<u64> = list[]
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let item = g.ins[g.blocks[b].items[k]]
+            if (item.op == s.Zext || item.op == s.Uitofp) && g.ins[item.a].ty == 4 { work.add(item.a) }
+        }
+    }
+    while work.length > 0 {
+        let v = work.pop().unwrap()
+        if out[v] { continue }
+        out[v] = true
+        let item = g.ins[v]
+        if item.op == s.Keep { work.add(item.a) }
+        if item.op == s.Select {
+            work.add(item.b)
+            work.add(item.c)
+        }
+        if item.op == s.Phi { for j in 0..item.count / 2 { work.add(g.args[item.first + j * 2 + 1]) } }
+    }
+    return take out
+}
+// Whether `op` leaves nothing in its register above a value of 8 or 16 bits, or beside a yes or no.
+func made_clear(w: view Work, op: u64): bool { return !w.long && (op == s.Compare || op == s.Fcompare || op == s.Over || op == s.Load || op >= s.Add && op <= s.Srem || op == s.Trunc || op == s.Zext || op == s.Swap) }
+// Whether a comparison is `x & 1 != 0`, which is `x & 1`.
+func is_bit(g: view s.Graph, w: view Work, item: s.Ins): bool {
+    let mask = g.ins[item.a]
+    if item.op != s.Compare || item.imm != 5 || w.part[item.a] || mask.op != s.And || w.long { return false }
+    return number_is(g, item.b, 0) && number_is(g, mask.b, 1)
+}
+func number_is(g: view s.Graph, id: u64, value: u64): bool { return g.ins[id].op == s.Number && g.ins[id].imm == value }
+// Made by an instruction that may leave something above 32 bits.
+func clear_above(w: view Work, x_: edit fd.State, id: u64, ty: u64) {
+    if ty != 4 || w.long || !w.bare[id] { return }
+    var reg: u64 = 11
+    if register(w.place[id]) { reg = w.place[id] } else { x.with_memory(edit x_.code, 0, true, 139, 11, frame_at(w.place[id]), false) }
+    widen(edit x_, reg, reg, 4)
+    done_int(w, edit x_, id, reg)
+}
+func convert(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64) {
+    let item = g.ins[id]
+    let from_ = g.ins[item.a].ty
+    if item.op == s.Zext || item.op == s.Trunc {
+        let d = target(view w, id, 11)
+        let a = int_in(view g, view w, edit x_, item.a, d, false)
+        // Nothing is above these bits, or nobody looks (`cleared`): there is nothing to clear.
+        let maker = g.ins[item.a].op
+        if !w.long && a == d && (item.op == s.Zext && (from_ == 4 || made_clear(view w, maker)) || item.op == s.Trunc && item.ty == 4 && !w.bare[id]) {
+            done_int(view w, edit x_, id, d)
+            return
+        }
+        if item.op == s.Zext { widen(edit x_, d, a, 4) } else { widen(edit x_, d, a, item.ty) }
+        if item.op == s.Trunc && item.ty == 1 { with_number(edit x_, false, 4, d, 1) }
+        done_int(view w, edit x_, id, d)
+        return
+    }
+    if item.op == s.Sext {
+        let d = target(view w, id, 11)
+        let a = int_in(view g, view w, edit x_, item.a, d, false)
+        if from_ == 1 {
+            move_int(edit x_, d, a)
+            x.between(edit x_.code, 0, true, 247, 3, d, false)
+        } else { widen_signed(edit x_, d, a, from_) }
+        if s.size_of(item.ty) < 8 { widen(edit x_, d, d, item.ty) }
+        done_int(view w, edit x_, id, d)
+        return
+    }
+    if item.op == s.Fpext || item.op == s.Fptrunc {
+        let d = target(view w, id, 5)
+        let a = float_in(view g, edit w, edit x_, item.a, 5)
+        x.between(edit x_.code, float_prefix(from_), false, 3930, d, a, false)
+        done_float(view w, edit x_, id, d, item.ty)
+        return
+    }
+    if item.op == s.Swap {
+        let d = target(view w, id, 11)
+        let a = int_in(view g, view w, edit x_, item.a, 11, false)
+        move_int(edit x_, d, a)
+        x.turned(edit x_.code, s.size_of(item.ty) == 8, d)
+        if s.size_of(item.ty) == 2 {
+            // The two bytes are at the top of 32 bits, and what was above them is below.
+            x.between(edit x_.code, 0, false, 193, 5, d, false)
+            x_.code.add(16)
+        }
+        done_int(view w, edit x_, id, d)
+        return
+    }
+    if item.op == s.Bits {
+        if s.is_float(item.ty) == s.is_float(from_) {
+            if s.is_float(from_) {
+                let a = float_in(view g, edit w, edit x_, item.a, 5)
+                done_float(view w, edit x_, id, a, item.ty)
+            } else {
+                let a = int_in(view g, view w, edit x_, item.a, 11, false)
+                done_int(view w, edit x_, id, a)
+                clear_above(view w, edit x_, id, item.ty)
+            }
+            return
+        }
+        let wide = s.size_of(item.ty) == 8
+        if s.is_float(item.ty) {
+            let d = target(view w, id, 5)
+            let a = int_in(view g, view w, edit x_, item.a, 11, false)
+            x.between(edit x_.code, 102, wide, 3950, d, a, false)
+            done_float(view w, edit x_, id, d, item.ty)
+        } else {
+            let d = target(view w, id, 11)
+            let a = float_in(view g, edit w, edit x_, item.a, 5)
+            x.between(edit x_.code, 102, wide, 3966, a, d, false)
+            done_int(view w, edit x_, id, d)
+        }
+        return
+    }
+    if item.op == s.Sitofp || item.op == s.Uitofp {
+        let d = target(view w, id, 5)
+        var a = int_in(view g, view w, edit x_, item.a, 11, false)
+        // The instruction keeps the rest of the register, so it would wait for whatever was there.
+        x.between(edit x_.code, 0, false, 3927, d, d, false)
+        let before = float_prefix(item.ty)
+        if item.op == s.Sitofp && s.size_of(from_) < 8 {
+            if from_ == 1 {
+                move_int(edit x_, 11, a)
+                x.between(edit x_.code, 0, true, 247, 3, 11, false)
+            } else { widen_signed(edit x_, 11, a, from_) }
+            a = 11
+        }
+        if item.op == s.Uitofp && s.size_of(from_) == 8 {
+            // Half of it, with the last bit kept for rounding, then twice that.
+            x.between(edit x_.code, 0, true, 133, a, a, false)
+            let large = skip_if(edit x_, 8)
+            x.between(edit x_.code, before, true, 3882, d, a, false)
+            x_.code.add(235)
+            x_.code.add(0)
+            let end = x_.code.length
+            meet(edit x_, large)
+            move_int(edit x_, 10, a)
+            move_int(edit x_, 11, a)
+            x.between(edit x_.code, 0, true, 209, 5, 11, false)
+            with_number(edit x_, false, 4, 10, 1)
+            x.between(edit x_.code, 0, true, 11, 11, 10, false)
+            x.between(edit x_.code, before, true, 3882, d, 11, false)
+            x.between(edit x_.code, before, false, 3928, d, d, false)
+            meet(edit x_, end)
+        } else { x.between(edit x_.code, before, true, 3882, d, a, false) }
+        done_float(view w, edit x_, id, d, item.ty)
+        return
+    }
+    to_integer(view g, edit w, edit x_, id)
+}
+// The bits of the whole number `n`, 1 to 2^52, as f64.
+func double(n: u64): u64 {
+    var top: u64 = 0
+    while n >> top > 1 { top += 1 }
+    let one: u64 = 1
+    return (1023 + top) << 52 | n << (52 - top) & (one << 52) - 1
+}
+// An operation of xmm register `reg` with an f64.
+func with_double(x_: edit fd.State, w: edit Work, before: u64, code: u64, reg: u64, bits: u64) {
+    let m = pooled(view x_, edit w, bits, 0, false)
+    x.with_memory(edit x_.code, before, false, code, reg, m, false)
+    pool_here(view x_, edit w)
+}
+// A float to an integer: towards zero, the nearest end of the range when it does not fit, 0 for a NaN. The processor's own
+// conversion says when it did not: what comes out then is no number of the range. That is looked at behind the function's code.
+func to_integer(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64) {
+    let item = g.ins[id]
+    let size = s.size_of(item.ty)
+    let d = target(view w, id, 11)
+    let v = float_in(view g, edit w, edit x_, item.a, 5)
+    if w.slow {
+        the_long_way(view g, edit w, edit x_, item, d, v)
+        done_int(view w, edit x_, id, d)
+        return
+    }
+    let signed = item.op == s.Fptosi
+    // cvttss2si or cvttsd2si, to 64 bits but for an i32
+    x.between(edit x_.code, if g.ins[item.a].ty == 7 { 243 } else { 242 }, !(signed && size == 4), 3884, d, v, false)
+    var misses: u64 = 7
+    if signed && size >= 4 {
+        // Only the least number of all is one less than no number: jo.
+        compare_number(edit x_, size == 8, d, 1)
+        misses = 0
+    } else if signed {
+        let half: u64 = if size == 1 { 128 } else { 32768 }
+        x.with_memory(edit x_.code, 0, true, 141, 10, x.at(d, half), false)
+        compare_number(edit x_, true, 10, half * 2 - 1)
+    } else if size == 8 {
+        x.between(edit x_.code, 0, true, 133, d, d, false)
+        misses = 8
+    } else if size == 4 {
+        x.between(edit x_.code, 0, false, 139, 10, d, false)
+        x.between(edit x_.code, 0, true, 57, 10, d, false)
+        misses = 5
+    } else { compare_number(edit x_, true, d, if size == 1 { 255 } else { 65535 }) }
+    if !fault(view w.how, "whole") {
+        x_.code.add(15)
+        x_.code.add((128 + misses) as u8)
+        x.imm32(edit x_.code, 0)
+        w.late.add(Late { at: x_.code.length - 4, back: 0, id: id, reg: d, from_: v })
+    }
+    if signed && size < 4 { widen(edit x_, d, d, item.ty) }
+    if !fault(view w.how, "whole") {
+        let i = w.late.length - 1
+        var mine = w.late[i]
+        mine.back = x_.code.length
+        w.late[i] = mine
+    }
+    done_int(view w, edit x_, id, d)
+}
+@wraps
+func late_ones(g: view s.Graph, w: edit Work, x_: edit fd.State) {
+    for i in 0..w.late.length {
+        let l = w.late[i]
+        let here = x_.code.length
+        patch(edit x_.code, l.at, here - l.at - 4)
+        the_long_way(view g, edit w, edit x_, g.ins[l.id], l.reg, l.from_)
+        x_.code.add(233)
+        x.imm32(edit x_.code, 0)
+        let at = x_.code.length - 4
+        patch(edit x_.code, at, l.back - at - 4)
+    }
+}
+func the_long_way(g: view s.Graph, w: edit Work, x_: edit fd.State, item: s.Ins, d: u64, from_: u64) {
+    let size = s.size_of(item.ty)
+    var v = from_
+    if g.ins[item.a].ty == 7 {
+        if v != 5 { x.between(edit x_.code, 0, false, 3927, 5, 5, false) }
+        x.between(edit x_.code, 243, false, 3930, 5, v, false)
+        v = 5
+    }
+    // 2^63 as f64.
+    let far: u64 = 4890909195324358656
+    if item.op == s.Fptosi && size == 8 {
+        // What does not fit becomes the least number, which is right when it is too small.
+        x.between(edit x_.code, 242, true, 3884, d, v, false)
+        number(edit x_, 10, 9223372036854775807, true)
+        with_double(edit x_, edit w, 102, 3886, v, far)
+        x.between(edit x_.code, 0, true, 3907, d, 10, false)
+        number(edit x_, 10, 0, true)
+        x.between(edit x_.code, 0, true, 3914, d, 10, false)
+        return
+    }
+    let one: u64 = 1
+    if item.op == s.Fptosi {
+        let end = one << (size * 8 - 1)
+        // Whether it is a NaN; what follows leaves the flags alone.
+        x.between(edit x_.code, 102, false, 3886, v, v, false)
+        move_float(edit x_, 5, v)
+        with_double(edit x_, edit w, 242, 3933, 5, double(end - 1))
+        with_double(edit x_, edit w, 242, 3935, 5, double(end) | 9223372036854775808)
+        x.between(edit x_.code, 242, false, 3884, d, 5, false)
+        number(edit x_, 10, 0, true)
+        x.between(edit x_.code, 0, true, 3914, d, 10, false)
+        if size < 4 { widen(edit x_, d, d, item.ty) }
+        return
+    }
+    // The greater of it and 0, which is 0 for a NaN.
+    move_float(edit x_, 5, v)
+    x.between(edit x_.code, 0, false, 3927, 4, 4, false)
+    x.between(edit x_.code, 242, false, 3935, 5, 4, false)
+    if size < 8 {
+        with_double(edit x_, edit w, 242, 3933, 5, double((one << (size * 8)) - 1))
+        x.between(edit x_.code, 242, true, 3884, d, 5, false)
+        return
+    }
+    with_double(edit x_, edit w, 102, 3886, 5, far)
+    let large = skip_if(edit x_, 3)
+    x.between(edit x_.code, 242, true, 3884, d, 5, false)
+    x_.code.add(235)
+    x_.code.add(0)
+    let end = x_.code.length
+    meet(edit x_, large)
+    // From 2^63 on: that taken away, and its bit put back. From 2^64 on every bit is set.
+    with_double(edit x_, edit w, 242, 3932, 5, far)
+    x.between(edit x_.code, 242, true, 3884, d, 5, false)
+    // btc
+    x.between(edit x_.code, 0, true, 4026, 7, d, false)
+    x.imm8(edit x_.code, 63)
+    with_double(edit x_, edit w, 102, 3886, 5, far)
+    let fits = skip_if(edit x_, 2)
+    x.between(edit x_.code, 0, true, 131, 1, d, false)
+    x.imm8(edit x_.code, 255)
+    meet(edit x_, fits)
+    meet(edit x_, end)
+}
+func load(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64) {
+    let item = g.ins[id]
+    let m = operand(view g, view w, edit x_, item.a, item.imm)
+    if s.is_float(item.ty) {
+        let d = target(view w, id, 5)
+        x.with_memory(edit x_.code, float_prefix(item.ty), false, 3856, d, m, false)
+        near_here(view g, view w, edit x_, item.a, m)
+        done_float(view w, edit x_, id, d, item.ty)
+        return
+    }
+    let d = target(view w, id, 11)
+    let size = s.size_of(item.ty)
+    if size == 1 { x.with_memory(edit x_.code, 0, false, 4022, d, m, false) }
+    else if size == 2 { x.with_memory(edit x_.code, 0, false, 4023, d, m, false) }
+    else { x.with_memory(edit x_.code, 0, size == 8, 139, d, m, false) }
+    near_here(view g, view w, edit x_, item.a, m)
+    done_int(view w, edit x_, id, d)
+}
+func put_int(x_: edit fd.State, reg: u64, m: x.Memory, size: u64) {
+    if size == 1 { x.with_memory(edit x_.code, 0, false, 136, reg, m, true) }
+    else if size == 2 { x.with_memory(edit x_.code, 102, false, 137, reg, m, false) }
+    else { x.with_memory(edit x_.code, 0, size == 8, 137, reg, m, false) }
+}
+func store(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64) {
+    let item = g.ins[id]
+    let value = g.ins[item.b]
+    let size = s.size_of(value.ty)
+    let again = size == 16 && value.op == s.Number && w.wide_at == x_.code.length && w.wide_of == value.imm && !w.long
+    let m = address(view g, view w, edit x_, item.a, item.imm)
+    if w.part[item.b] && value.op == s.Trunc {
+        // The low bytes of what is there; nobody has to clear the others.
+        let low = int_in(view g, view w, edit x_, value.a, 11, false)
+        put_int(edit x_, low, m, size)
+        return
+    }
+    if w.part[item.b] {
+        // Calculated where it is.
+        let other = g.ins[value.b]
+        if other.op == s.Number && (size == 4 || x.fits32(other.imm)) {
+            let fields: [u64; 6] = [0, 5, 0, 4, 1, 6]
+            var by = other.imm
+            if size == 4 && by >= 2147483648 { by = by | 18446744069414584320 }
+            if x.fits8(by) {
+                x.with_memory(edit x_.code, 0, size == 8, 131, fields[value.op - s.Add], m, false)
+                x.imm8(edit x_.code, by)
+            } else {
+                x.with_memory(edit x_.code, 0, size == 8, 129, fields[value.op - s.Add], m, false)
+                x.imm32(edit x_.code, by)
+            }
+            return
+        }
+        let codes: [u64; 6] = [1, 41, 0, 33, 9, 49]
+        let from_ = int_in(view g, view w, edit x_, value.b, 11, false)
+        x.with_memory(edit x_.code, 0, size == 8, codes[value.op - s.Add], from_, m, false)
+        return
+    }
+    if value.op == s.Number && size < 16 && (size < 8 || x.fits32(value.imm)) {
+        if size == 1 {
+            x.with_memory(edit x_.code, 0, false, 198, 0, m, false)
+            x.imm8(edit x_.code, value.imm)
+        } else if size == 2 {
+            x.with_memory(edit x_.code, 102, false, 199, 0, m, false)
+            x_.code.add((value.imm & 255) as u8)
+            x_.code.add((value.imm >> 8 & 255) as u8)
+        } else {
+            x.with_memory(edit x_.code, 0, size == 8, 199, 0, m, false)
+            x.imm32(edit x_.code, value.imm)
+        }
+        return
+    }
+    if s.is_float(value.ty) && value.op != s.Number {
+        let reg = float_in(view g, edit w, edit x_, item.b, 5)
+        x.with_memory(edit x_.code, float_prefix(value.ty), false, 3857, reg, m, false)
+        return
+    }
+    if size == 16 {
+        let half: u64 = if again { 5 } else { float_in(view g, edit w, edit x_, item.b, 5) }
+        x.with_memory(edit x_.code, 0, false, 3857, half, m, false)
+        if value.op == s.Number {
+            w.wide_at = x_.code.length
+            w.wide_of = value.imm
+        }
+        return
+    }
+    let whole = int_in(view g, view w, edit x_, item.b, 11, false)
+    put_int(edit x_, whole, m, size)
+}
+func copy(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64) {
+    let item = g.ins[id]
+    if item.imm > 128 {
+        var moves: List<Move> = list[]
+        var late: List<u64> = list[]
+        argument(view g, view w, edit x_, edit moves, edit late, item.a, 0, 0)
+        argument(view g, view w, edit x_, edit moves, edit late, item.b, 1, 0)
+        move_all(edit x_, edit moves)
+        for i in 0..late.length / 2 { int_to(view g, view w, edit x_, late[i * 2], fd.argument_register(late[i * 2 + 1]), false) }
+        number(edit x_, 8, item.imm, false)
+        // memmove
+        x_.code.add(232)
+        x_.relocations.add(coff.Relocation { offset: x_.code.length, symbol: 1, kind: 4 })
+        x.imm32(edit x_.code, 0)
+        return
+    }
+    let to = plain(view g, view w, edit x_, item.a, 10)
+    // Constant bytes are named by the moves themselves. The way through rax below names nothing.
+    let named = near(view g, view w, view x_, item.b) != s.none_() && !w.bytewise && to.base != 11
+    var from_ = x.at(x.no_register(), 0)
+    if !named { from_ = plain(view g, view w, edit x_, item.b, 11) }
+    // The last bytes go with some that went before, in one move: the two places do not overlap (ssa_read_v2.kon, and
+    // opt_v2.visit for memmove). Two or three bytes alone go through a register nobody holds: r11 where the place they
+    // come from does not need it, or is not needed again.
+    let spare_free = from_.base != 11
+    var at: u64 = 0
+    while at < item.imm {
+        var left = item.imm - at
+        if !w.bytewise {
+            if left > 8 && left < 16 && item.imm > 16 { at = item.imm - 16 }
+            else if left > 4 && left < 8 && item.imm > 8 { at = item.imm - 8 }
+            else if left < 4 && item.imm > 4 { at = item.imm - 4 }
+            left = item.imm - at
+        }
+        var source = from_
+        var out = to
+        source.disp += at
+        out.disp += at
+        if left >= 16 {
+            x.with_memory(edit x_.code, 0, false, 3856, 5, source, false)
+            near_here(view g, view w, edit x_, item.b, source)
+            x.with_memory(edit x_.code, 0, false, 3857, 5, out, false)
+            at += 16
+        } else if left >= 8 {
+            x.with_memory(edit x_.code, 242, false, 3856, 5, source, false)
+            near_here(view g, view w, edit x_, item.b, source)
+            x.with_memory(edit x_.code, 242, false, 3857, 5, out, false)
+            at += 8
+        } else if left >= 4 {
+            x.with_memory(edit x_.code, 243, false, 3856, 5, source, false)
+            near_here(view g, view w, edit x_, item.b, source)
+            x.with_memory(edit x_.code, 243, false, 3857, 5, out, false)
+            at += 4
+        } else if !w.bytewise && to.base != 11 && (spare_free || left <= 2) {
+            if left >= 2 {
+                x.with_memory(edit x_.code, 0, false, 4023, 11, source, false)
+                near_here(view g, view w, edit x_, item.b, source)
+                x.with_memory(edit x_.code, 102, false, 137, 11, out, false)
+                at += 2
+            } else {
+                x.with_memory(edit x_.code, 0, false, 4022, 11, source, false)
+                near_here(view g, view w, edit x_, item.b, source)
+                x.with_memory(edit x_.code, 0, false, 136, 11, out, true)
+                at += 1
+            }
+        } else {
+            // A byte through the stack of general registers: both spares may be addresses, so through xmm5 is not
+            // possible; rax is saved around it.
+            x.with_memory(edit x_.code, 0, true, 137, 0, x.at(4, w.spare), false)
+            var again = source
+            if source.base == 0 { again.base = 0 }
+            x.with_memory(edit x_.code, 0, false, 4022, 0, again, false)
+            if out.base == 0 {
+                x.with_memory(edit x_.code, 0, true, 137, 1, x.at(4, w.spare + 8), false)
+                x.between(edit x_.code, 0, true, 137, 0, 1, false)
+                x.with_memory(edit x_.code, 0, true, 139, 0, x.at(4, w.spare), false)
+                x.with_memory(edit x_.code, 0, false, 136, 1, out, true)
+                x.with_memory(edit x_.code, 0, true, 139, 1, x.at(4, w.spare + 8), false)
+            } else {
+                x.with_memory(edit x_.code, 0, false, 136, 0, out, true)
+                x.with_memory(edit x_.code, 0, true, 139, 0, x.at(4, w.spare), false)
+            }
+            at += 1
+        }
+    }
+}
+// The address itself, which no index joins.
+func plain(g: view s.Graph, w: view Work, x_: edit fd.State, id: u64, spare: u64): x.Memory {
+    if g.ins[id].op == s.Slot { return x.at(4, w.slots[id]) }
+    return x.at(int_in(view g, view w, edit x_, id, spare, false), 0)
+}
+
+// ---------- calls ----------
+
+// Value `id` as the argument at `position`: a move, or something to make after the moves.
+func argument(g: view s.Graph, w: view Work, x_: edit fd.State, moves: edit List<Move>, late: edit List<u64>, id: u64, position: u64, above: u64) {
+    let item = g.ins[id]
+    if s.floating_in(item.op) && item.op != s.Param {
+        late.add(id)
+        late.add(position)
+        return
+    }
+    var to = position_of(item.ty, position)
+    if position >= 4 { to += above }
+    moves.add(Move { from_: w.place[id], to: to, ty: item.ty })
+}
+func position_of(ty: u64, position: u64): u64 {
+    if position >= 4 { return 64 + position * 8 }
+    if s.is_float(ty) { return 16 + position }
+    return fd.argument_register(position)
+}
+func call(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64, block: u64, index: u64) {
+    let item = g.ins[id]
+    var moves: List<Move> = list[]
+    var late: List<u64> = list[]
+    // The last thing this function does (last_v2.kon): what is called finds its arguments where this one's caller put this
+    // one's, and returns to that caller. The fifth and later ones have room there, as this function has as many.
+    let last = item.b >= 2
+    var above: u64 = 0
+    if last { above = w.frame + w.pushed.length * 8 + 8 }
+    for i in 0..item.count { argument(view g, view w, edit x_, edit moves, edit late, g.args[item.first + i], i, above) }
+    if item.imm == s.none_() {
+        let callee = g.ins[item.a]
+        if s.floating_in(callee.op) && callee.op != s.Param {
+            late.add(item.a)
+            late.add(s.none_())
+        } else { moves.add(Move { from_: w.place[item.a], to: 0, ty: 6 }) }
+    }
+    move_all(edit x_, edit moves)
+    for i in 0..late.length / 2 {
+        let value = g.ins[late[i * 2]]
+        let position = late[i * 2 + 1]
+        if position == s.none_() { int_to(view g, view w, edit x_, late[i * 2], 0, false) }
+        else if position >= 4 {
+            if value.op == s.Number && x.fits32(value.imm) {
+                x.with_memory(edit x_.code, 0, true, 199, 0, x.at(4, position * 8 + above), false)
+                x.imm32(edit x_.code, value.imm)
+            } else {
+                int_to(view g, view w, edit x_, late[i * 2], 10, false)
+                x.with_memory(edit x_.code, 0, true, 137, 10, x.at(4, position * 8 + above), false)
+            }
+        } else if s.is_float(value.ty) { float_to(view g, edit w, edit x_, late[i * 2], position) }
+        else { int_to(view g, view w, edit x_, late[i * 2], fd.argument_register(position), false) }
+    }
+    if item.b == 1 {
+        // A function with `...` looks for floating point in the general registers.
+        for i in 0..item.count {
+            if i < 4 && s.is_float(g.ins[g.args[item.first + i]].ty) { x.between(edit x_.code, 102, true, 3966, i, fd.argument_register(i), false) }
+        }
+    }
+    var jump: u8 = 232
+    if last {
+        undo_frame(view w, edit x_)
+        if item.imm == s.none_() {
+            x.between(edit x_.code, 0, false, 255, 4, 0, false)
+            return
+        }
+        jump = 233
+    }
+    if item.imm == s.none_() { x.between(edit x_.code, 0, false, 255, 2, 0, false) } else {
+        x_.code.add(jump)
+        x_.relocations.add(coff.Relocation { offset: x_.code.length, symbol: item.imm, kind: 4 })
+        x.imm32(edit x_.code, 0)
+    }
+    if last { return }
+    if item.line != 0 && item.desc != 0 {
+        x_.sites.add(x_.code.length)
+        x_.sites.add(item.line)
+        x_.sites.add(item.desc - 1)
+    }
+    // What came back: up to three integers, two floating-point values in registers and two on the x87 stack.
+    let count = g.returns[item.c]
+    var back: List<u64> = list[]
+    var integers: u64 = 0
+    var floats: u64 = 0
+    var stacked: u64 = 0
+    for i in 0..count {
+        let ty = g.returns[item.c + 1 + i]
+        if !s.is_float(ty) {
+            let reg = fd.returned(integers)
+            integers += 1
+            if s.size_of(ty) < 4 || ty == 4 && (w.long || came_back_bare(view g, view w, id, block, index, i)) { widen(edit x_, reg, reg, ty) }
+            if ty == 1 { with_number(edit x_, false, 4, reg, 1) }
+            back.add(reg)
+        } else if floats < 2 || ty >= 11 {
+            back.add(16 + floats)
+            floats += 1
+        } else {
+            let place = w.spare + stacked * 8
+            stacked += 1
+            x.x87_pop(edit x_.code, 4, place, ty == 8)
+            back.add(64 + place)
+        }
+    }
+    moves.clear()
+    for k in index + 1..g.blocks[block].items.length {
+        let result = g.blocks[block].items[k]
+        let r = g.ins[result]
+        if r.op != s.Result || r.a != id { break }
+        if w.used[result] { moves.add(Move { from_: back[r.imm], to: w.place[result], ty: r.ty }) }
+    }
+    move_all(edit x_, edit moves)
+}
+// Whether somebody needs nothing above the 32 bits of what call `id` returned in field `field`.
+func came_back_bare(g: view s.Graph, w: view Work, id: u64, block: u64, index: u64, field: u64): bool {
+    for k in index + 1..g.blocks[block].items.length {
+        let result = g.blocks[block].items[k]
+        let r = g.ins[result]
+        if r.op != s.Result || r.a != id { break }
+        if r.imm == field && w.bare[result] { return true }
+    }
+    return false
+}
+func give_back(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64) {
+    let item = g.ins[id]
+    var moves: List<Move> = list[]
+    var late: List<u64> = list[]
+    var integers: u64 = 0
+    var floats: u64 = 0
+    var stacked: List<u64> = list[]
+    for i in 0..item.count {
+        let value = g.args[item.first + i]
+        let ty = g.ins[value].ty
+        var to: u64 = 0
+        if !s.is_float(ty) {
+            to = fd.returned(integers)
+            integers += 1
+        } else {
+            if floats >= 2 && ty < 11 {
+                stacked.add(value)
+                continue
+            }
+            to = 16 + floats
+            floats += 1
+        }
+        if s.floating_in(g.ins[value].op) && g.ins[value].op != s.Param {
+            late.add(value)
+            late.add(to)
+        } else { moves.add(Move { from_: w.place[value], to: to, ty: ty }) }
+    }
+    // The first of them is on top of the x87 stack, so it goes last.
+    var i = stacked.length
+    while i > 0 {
+        i -= 1
+        let ty = g.ins[stacked[i]].ty
+        let reg = float_in(view g, edit w, edit x_, stacked[i], 5)
+        x.with_memory(edit x_.code, float_prefix(ty), false, 3857, reg, x.at(4, w.spare), false)
+        x.x87_push(edit x_.code, 4, w.spare, ty == 8)
+    }
+    move_all(edit x_, edit moves)
+    for k in 0..late.length / 2 {
+        let to = late[k * 2 + 1]
+        if to >= 16 { float_to(view g, edit w, edit x_, late[k * 2], to - 16) } else { int_to(view g, view w, edit x_, late[k * 2], to, false) }
+    }
+    undo_frame(view w, edit x_)
+    x_.code.add(195)
+}
+// Gives the caller's registers and the frame back.
+func undo_frame(w: view Work, x_: edit fd.State) {
+    for k in 0..w.saved.length { x.with_memory(edit x_.code, 0, false, 3880, w.saved[k], x.at(4, w.saved_at + k * 16), false) }
+    if w.frame > 0 { with_number(edit x_, true, 0, 4, w.frame) }
+    var k = w.pushed.length
+    while k > 0 {
+        k -= 1
+        let reg = w.pushed[k]
+        if reg >= 8 { x_.code.add(65) }
+        x_.code.add((88 + (reg & 7)) as u8)
+    }
+}
+
+// ---------- the whole function ----------
+
+// The blocks in the order a profile gives them.
+func usual_first(g: view s.Graph, order: view List<u64>): List<u64> {
+    let l = spill.loops(g)
+    let freq = spill.frequencies(g, view l)
+    return weigh.layout(g, order, view freq)
+}
+// In a loop that need not call anybody, the blocks that do (a list that has to grow) are behind the others: the usual round
+// then falls from block to block and jumps once. What only they lead to goes with them.
+func rare_last(g: view s.Graph, order: view List<u64>): List<u64> {
+    var rare = falses(g.blocks.length)
+    var calls_ = falses(g.blocks.length)
+    var any = false
+    for i in 0..order.length {
+        let b = order[i]
+        if g.blocks[b].depth == 0 { continue }
+        for k in 0..g.blocks[b].items.length { if calls_out(g.ins[g.blocks[b].items[k]]) { calls_[b] = true } }
+        if calls_[b] { any = true }
+    }
+    if !any { return order.clone() }
+    let l = spill.loops(g)
+    // Loops, by their first block, that call somebody every round, and those whose usual round is long: its jumps do not count.
+    var always = falses(g.blocks.length)
+    var work = zeros(g.blocks.length)
+    for i in 0..order.length {
+        let b = order[i]
+        if l.inner[b] == 0 { continue }
+        if calls_[b] && every_round(g, b, l.inner[b] - 1) { always[l.inner[b] - 1] = true }
+        if !calls_[b] { work[l.inner[b] - 1] = work[l.inner[b] - 1] + g.blocks[b].items.length }
+    }
+    for i in 0..always.length { if work[i] > 26 { always[i] = true } }
+    // Every block comes after the one that all ways to it go through.
+    for i in 1..g.order.length {
+        let b = g.order[i]
+        let over_ = g.blocks[b].parent
+        if calls_[b] && l.inner[b] != 0 && !always[l.inner[b] - 1] || rare[over_] && spill.within(view l, b, l.inner[over_]) { rare[b] = true }
+    }
+    // So is what leads to nothing else but traps.
+    var trap = falses(g.blocks.length)
+    var i = g.order.length
+    while i > 1 {
+        i -= 1
+        let b = g.order[i]
+        let yes = g.blocks[b].yes
+        let no = g.blocks[b].no
+        if yes == s.none_() {
+            trap[b] = g.ins[g.blocks[b].items[g.blocks[b].items.length - 1]].op == s.Stop
+            continue
+        }
+        trap[b] = trap[yes] && (no == s.none_() || trap[no])
+        if l.inner[b] == 0 || rare[b] || trap[b] { continue }
+        if (rare[yes] || trap[yes]) && (no == s.none_() || rare[no] || trap[no]) { rare[b] = true }
+    }
+    var out: List<u64> = list[]
+    for turn in 0..(3 as u64) {
+        for i in 0..order.length {
+            let b = order[i]
+            if rare[b] && turn == 1 || !rare[b] && trap[b] && turn == 2 || !rare[b] && !trap[b] && turn == 0 { out.add(b) }
+        }
+    }
+    return take out
+}
+// Whether each round of the loop goes through `b`.
+func every_round(g: view s.Graph, b: u64, head: u64): bool {
+    for k in 0..g.blocks[head].before.length {
+        let from_ = g.blocks[head].before[k]
+        if g.blocks[from_].place >= g.blocks[head].place && !s.over(g, b, from_) { return false }
+    }
+    return true
+}
+// A way that tells values of its own to a stop it shares (Graph.owns) gets a block for it, now that every decision about the
+// function is made: the instructions a program executes are the same whether its stops tell or not. `before` is what
+// regcheck_v2.kon compares with, and learns of those blocks.
+func own_stops(g: edit s.Graph, w: edit Work, before: edit regcheck.Before) {
+    if g.owns.length == 0 { return }
+    let first = g.blocks.length
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        let by = g.blocks[b].items[g.blocks[b].items.length - 1]
+        for side in 0..(2 as u64) {
+            let next = if side == 0 { g.blocks[b].yes } else { g.blocks[b].no }
+            if next == s.none_() || g.blocks[b].yes == g.blocks[b].no { continue }
+            // Mostly there is an empty block on the way (split_ways), which nobody comes to any more then.
+            let empty = g.blocks[next].items.length == 1 && g.blocks[next].no == s.none_() && g.blocks[next].yes != s.none_() && g.blocks[next].before.length == 1
+            let to = if empty { g.blocks[next].yes } else { next }
+            let id = g.blocks[to].items[g.blocks[to].items.length - 1]
+            if g.ins[id].op != s.Stop || g.blocks[to].items.length != 1 { continue }
+            let note = s.own_note(view g, by, id)
+            if note == 0 { continue }
+            if g.blocks[to].before.length == 1 {
+                w.own[to] = note
+                continue
+            }
+            let made = s.new_block(edit g)
+            g.blocks[made].items.add(id)
+            g.blocks[made].before.add(b)
+            g.blocks[made].reached = true
+            g.blocks[made].place = g.blocks[to].place
+            g.blocks[made].parent = g.blocks[to].parent
+            g.blocks[made].depth = g.blocks[to].depth
+            var others: List<u64> = list[]
+            for from_ in view g.blocks[to].before { if from_ != (if empty { next } else { b }) { others.add(from_) } }
+            g.blocks[to].before = take others
+            if side == 0 { g.blocks[b].yes = made } else { g.blocks[b].no = made }
+            if before.items.length == made {
+                before.items.add(list[id])
+                before.yes.add(s.none_())
+                before.no.add(s.none_())
+                if side == 0 { before.yes[b] = made } else { before.no[b] = made }
+            }
+            w.opens.add(w.opens[to])
+            w.closes.add(w.closes[to])
+            w.labels.add(0)
+            w.through.add(0)
+            w.telling.add(0)
+            w.own.add(note)
+            w.rounds.add(false)
+            w.layout.add(made)
+        }
+    }
+    for b in first..g.blocks.length { g.order.add(b) }
+}
+// Blocks that only jump, with nothing to move on the way, leave the layout; jumps to them go where they lead.
+func skip_empty(g: view s.Graph, w: edit Work) {
+    for i in 1..w.layout.length {
+        let b = w.layout[i]
+        if g.blocks[b].no != s.none_() || g.blocks[b].yes == s.none_() || g.blocks[b].yes == b { continue }
+        var empty = true
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            let op = g.ins[id].op
+            if op == s.Jump || idle(view g, view w, id) { continue }
+            if op == s.Keep && kept_in(view g, view w, id) == w.place[g.ins[id].a] { continue }
+            empty = false
+        }
+        let to = g.blocks[b].yes
+        for k in 0..g.blocks[to].items.length {
+            let item = g.ins[g.blocks[to].items[k]]
+            if item.op != s.Phi { break }
+            if !w.used[g.blocks[to].items[k]] { continue }
+            for j in 0..item.count / 2 {
+                if g.args[item.first + j * 2] != b { continue }
+                let value = g.args[item.first + j * 2 + 1]
+                let op = g.ins[value].op
+                if s.floating_in(op) && op != s.Param || w.place[value] != w.place[g.blocks[to].items[k]] { empty = false }
+            }
+        }
+        if empty { w.through[b] = to + 1 }
+    }
+    share_stops(view g, edit w)
+    var kept: List<u64> = list[]
+    for i in 0..w.layout.length { if lands(view w, w.layout[i]) == w.layout[i] { kept.add(w.layout[i]) } }
+    w.layout = take kept
+}
+// Makes no code: a part of another instruction, or a value nothing uses.
+func idle(g: view s.Graph, w: view Work, id: u64): bool {
+    let item = g.ins[id]
+    return w.part[id] || s.has_value(item.op) && !w.used[id] && item.op != s.Atomic && !spill.stores_it(item)
+}
+// Where a Keep puts the value.
+func kept_in(g: view s.Graph, w: view Work, id: u64): u64 {
+    if spill.stores_it(g.ins[id]) { return w.place[g.ins[id].b] }
+    return w.place[id]
+}
+// Blocks that only stop, with the same report to the letter (kind, place and frame, or none at all), are one block: the
+// first of them. A trap of another kind or another line keeps its own, and so does one that tells something else.
+func share_stops(g: view s.Graph, w: edit Work) {
+    var stops: List<u64> = list[]
+    w.tells.clear()
+    for i in 1..w.layout.length {
+        let b = w.layout[i]
+        if w.through[b] != 0 || g.blocks[b].yes != s.none_() || g.blocks[b].no != s.none_() { continue }
+        let count = g.blocks[b].items.length
+        if count == 0 { continue }
+        let stop = g.ins[g.blocks[b].items[count - 1]]
+        if stop.op != s.Stop || stop.trap != 0 && g.ins[stop.a].op != s.Number { continue }
+        var alone = true
+        for k in 0..count - 1 {
+            if !idle(view g, view w, g.blocks[b].items[k]) { alone = false }
+        }
+        if !alone { continue }
+        var same = b
+        let mine = tells.telling(g, view w.place, view w.part, view w.slots, b, true, w.own[b])
+        for k in 0..stops.length {
+            let other = g.ins[g.blocks[stops[k]].items[g.blocks[stops[k]].items.length - 1]]
+            // The frame's line is the trap's own where they are the same function (fast_dev_v2.hold_lines).
+            if other.imm == stop.imm && other.c == stop.c && other.desc == stop.desc && other.trap == stop.trap &&
+                (other.line == stop.line || stop.c != 0 && stop.c == stop.desc) && (stop.trap == 0 || g.ins[other.a].imm == g.ins[stop.a].imm) && tells.same(view mine, view w.tells[k]) {
+                same = stops[k]
+                break
+            }
+        }
+        if same != b {
+            w.through[b] = same + 1
+            continue
+        }
+        stops.add(b)
+        w.tells.add(take mine)
+        w.telling[b] = w.tells.length
+    }
+}
+func lands(w: view Work, b: u64): u64 {
+    var at = b
+    for i in 0..w.through.length {
+        if w.through[at] == 0 { return at }
+        at = w.through[at] - 1
+        // A ring of empty blocks: an endless loop, which stays as it is.
+        if at == b { return b }
+    }
+    return b
+}
+// What a loop's way back may make again of the block it goes to (see the Jump in `emit`): integer calculations without
+// division, loads, conversions and copies.
+func again_able(op: u64): bool {
+    return op >= s.Add && op <= s.Ashr || op == s.Load || op >= s.Zext && op <= s.Swap || op == s.Keep
+}
+// What may come between a calculation and the jump that asks for its flags: moves, and loads from an address that is made
+// without a calculation, as those of a thread's variables are not.
+func leaves_flags(g: view s.Graph, x_: view fd.State, item: s.Ins): bool {
+    if item.op == s.Keep || item.op == s.Branch { return true }
+    if item.op != s.Load { return false }
+    var at = item.a
+    while g.ins[at].op == s.Offset || g.ins[at].op == s.Index || g.ins[at].op == s.Add {
+        if g.ins[at].op != s.Offset && !steady(view g, view x_, g.ins[at].b) { return false }
+        at = g.ins[at].a
+    }
+    return steady(view g, view x_, at)
+}
+func steady(g: view s.Graph, x_: view fd.State, id: u64): bool {
+    let item = g.ins[id]
+    return item.op != s.Number && !(item.op == s.Symbol && x_.symbols[item.imm].per_thread)
+}
+// KON_OPT_STEPS=1: what a program runs, counted exactly on a machine as busy as it likes. Every block of machine code
+// adds one to a number of its own, in r11, which nothing keeps from one instruction to the next, and without touching the
+// flags. benchmarks/v3/steps/run.js reads the numbers when the program ends and multiplies.
+const Steps: u64 = 4194304
+func step(x_: edit fd.State, at: u64) {
+    if at >= Steps {
+        x_.failed = 10
+        return
+    }
+    let made: [u64; 3] = [139, 141, 137]
+    for opcode in made {
+        if opcode == 141 {
+            x.with_memory(edit x_.code, 0, true, opcode, 11, x.at(11, 1), false)
+            continue
+        }
+        x.with_memory(edit x_.code, 0, true, opcode, 11, x.at(x.no_register(), at * 8), false)
+        x_.relocations.add(coff.Relocation { offset: x_.code.length - 4, symbol: x_.steps_symbol, kind: 4 })
+    }
+}
+// Duplicate a common half into a spare. XMM4/5 are never allocated.
+func wide_input(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64, spare: u64): u64 {
+    let item = g.ins[id]
+    if w.pairs[id] != 0 && w.pairs[id] <= g.ins.length { return w.place[id] - 16 }
+    for i in 0..w.kept.length { if w.kept[i].id == id { return w.kept[i].reg } }
+    if spare == 4 {
+        if w.cached4 == id { return 4 }
+        w.cached4 = id
+    } else if spare == 5 {
+        if w.cached5 == id { return 5 }
+        w.cached5 = id
+    }
+    if item.op == s.Number {
+        let m = number_at(view g, view x_, edit w, item)
+        // VPBROADCASTQ for a splat, VBROADCASTF128 for an arbitrary repeated half.
+        let opcode: u64 = if g.wides[item.imm] == g.wides[item.imm + 1] { 89 } else { 26 }
+        avx.memory(edit x_.code, opcode, spare, m)
+        pool_here(view x_, edit w)
+        return spare
+    }
+    let reg = w.place[id] - 16
+    avx.registers(edit x_.code, 24, spare, reg, reg)
+    return spare
+}
+// In a rotated, single-block loop the first iteration falls through from
+// the test. Only integer work can intervene between successive groups.
+// Then the backedge can skip what is made once in front of the loop. A value that the loop only reads is repeated in the upper half of
+// its own register, which holds nothing. A literal takes YMM4, YMM5 or a register that the high halves gave back.
+func wide_loop(g: view s.Graph, w: edit Work, x_: edit fd.State, head: u64, b: u64): bool {
+    let test = view g.blocks[head]
+    let body_ = view g.blocks[b]
+    if test.yes != b || test.no == b || test.place > body_.place || body_.yes != head || body_.items.length == 0 { return false }
+    if g.ins[body_.items[body_.items.length - 1]].op != s.Jump || test.items.length < 2 { return false }
+    let last = g.ins[test.items[test.items.length - 1]]
+    if last.op != s.Branch || g.ins[last.a].op != s.Compare || !w.part[last.a] { return false }
+    for i in 0..test.items.length - 1 {
+        let id = test.items[i]
+        if id == last.a { continue }
+        if g.ins[id].op != s.Phi || g.ins[id].ty != 5 { return false }
+    }
+    var stored = false
+    var steady: List<u64> = list[]
+    var literals: List<u64> = list[]
+    var high_regs: u64 = 0
+    var occupied: u64 = 0
+    for i in 0..body_.items.length - 1 {
+        let id = body_.items[i]
+        let item = g.ins[id]
+        let pair = w.pairs[id]
+        if pair == 0 {
+            if item.op == s.Add || item.op == s.Shl || item.op == s.Index || item.op == s.Offset { continue }
+            return false
+        }
+        if pair == s.none_() {
+            if item.op != s.Store { high_regs = high_regs | (1 as u64) << w.place[id] }
+            continue
+        }
+        if pair > g.ins.length { return false }
+        if item.op == s.Store { stored = true }
+        else { occupied = occupied | (1 as u64) << w.place[id] }
+        if item.op != s.Lanes { continue }
+        for part in [item.a, item.b] {
+            if w.pairs[part] != 0 && w.pairs[part] <= g.ins.length { continue }
+            let input = g.ins[part]
+            if input.op == s.Number {
+                if !(part in literals) { literals.add(part) }
+                continue
+            }
+            if input.block == b { return false }
+            occupied = occupied | (1 as u64) << w.place[part]
+            if !(part in steady) { steady.add(part) }
+        }
+    }
+    if !stored { return false }
+    for id in steady {
+        let own = w.place[id] - 16
+        let reg = wide_input(g, edit w, edit x_, id, own)
+        w.kept.add(Kept { id: id, reg: reg })
+    }
+    // A register written by a removed high half cannot be live through the
+    // loop. Reuse it only if no remaining result or invariant needs it.
+    let free = high_regs & (occupied ^ 18446744073709551615)
+    var regs: List<u64> = list[4]
+    for r in 16..(32 as u64) { if (free & ((1 as u64) << r)) != 0 { regs.add(r - 16) } }
+    // YMM5 is left for the literals that found no place, where there are more.
+    if literals.length <= regs.length + 1 { regs.add(5) }
+    for k, id in literals {
+        if k == regs.length { break }
+        let reg = wide_input(g, edit w, edit x_, id, regs[k])
+        w.kept.add(Kept { id: id, reg: reg })
+    }
+    w.cached4 = s.none_()
+    w.cached5 = s.none_()
+    return true
+}
+func clear_upper(x_: edit fd.State) {
+    x_.code.add(197)
+    x_.code.add(248)
+    x_.code.add(119)
+}
+func wide_pair(g: view s.Graph, w: edit Work, x_: edit fd.State, id: u64, looping: bool) {
+    let mark = w.pairs[id]
+    if mark == s.none_() { return }
+    let item = g.ins[id]
+    if item.op == s.Load || item.op == s.Store {
+        let m = address(g, view w, edit x_, item.a, item.imm)
+        if item.op == s.Load { avx.memory(edit x_.code, 16, w.place[id] - 16, m) }
+        else { avx.memory(edit x_.code, 17, w.place[item.b] - 16, m) }
+        near_here(g, view w, edit x_, item.a, m)
+    } else {
+        // Exactly one input at most is a broadcast. Keep a register and a
+        // literal in separate spares when both recur in the same expression.
+        let a = wide_input(g, edit w, edit x_, item.a, if g.ins[item.a].op == s.Number { 5 } else { 4 })
+        let b = wide_input(g, edit w, edit x_, item.b, if g.ins[item.b].op == s.Number { 5 } else { 4 })
+        let dst = w.place[id] - 16
+        avx.registers(edit x_.code, item.imm >> 8, dst, a, b)
+        if mark > g.ins.length {
+            let high = mark - g.ins.length - 1
+            avx.registers(edit x_.code, 25, dst, 0, w.place[high] - 16)
+        }
+    }
+    if !looping && (item.op == s.Store || mark > g.ins.length) {
+        w.cached4 = s.none_()
+        w.cached5 = s.none_()
+        // vzeroupper before returning to ordinary SSE instructions.
+        clear_upper(edit x_)
+    }
+}
+@wraps
+func emit(g: view s.Graph, w: edit Work, x_: edit fd.State) {
+    w.late.clear()
+    // KON_RA_OFF=rotate: a way back makes nothing again (only blocks that only ask go round in one jump).
+    let rotate_off = off(view w.how, "rotate")
+    // The arguments, from where the caller put them.
+    var moves: List<Move> = list[]
+    for i in 0..g.params.length {
+        let id = g.params[i]
+        let ty = g.ins[id].ty
+        if !w.used[id] { continue }
+        var from_ = position_of(ty, i)
+        if i >= 4 { from_ = 64 + w.frame + w.pushed.length * 8 + 8 + i * 8 }
+        moves.add(Move { from_: from_, to: w.place[id], ty: ty })
+    }
+    move_all(edit x_, edit moves)
+    for i in 0..g.params.length {
+        let id = g.params[i]
+        let ty = g.ins[id].ty
+        if !w.used[id] || s.is_float(ty) || s.size_of(ty) == 8 { continue }
+        // The caller leaves anything above the argument's own width.
+        if ty == 4 && !w.long && !w.bare[id] { continue }
+        let reg = int_in(view g, view w, edit x_, id, 11, false)
+        widen(edit x_, reg, reg, ty)
+        if ty == 1 { with_number(edit x_, false, 4, reg, 1) }
+        done_int(view w, edit x_, id, reg)
+    }
+    let careless = fault(view w.how, "zero")
+    for i in 0..w.layout.length {
+        let b = w.layout[i]
+        var next = s.none_()
+        if i + 1 < w.layout.length { next = w.layout[i + 1] }
+        w.labels[b] = x_.code.length
+        w.sum_of = 0
+        w.low_at = s.none_()
+        w.wide_at = s.none_()
+        w.kept.clear()
+        w.cached4 = s.none_()
+        w.cached5 = s.none_()
+        // Another way may lead here, unless only the block in front of it does.
+        let next_to = i > 0 && g.blocks[b].before.length == 1 && g.blocks[b].before[0] == w.layout[i - 1]
+        let looping = next_to && !rotate_off && w.pairs.length != 0 && x_.steps_symbol == fd.missing() &&
+            wide_loop(g, edit w, edit x_, w.layout[i - 1], b)
+        // Only the rotated backedge skips the broadcasts. Other entries, including
+        // a jump from another rotated block, still use the regular block label.
+        let loop_start = x_.code.length
+        if !careless && !next_to {
+            w.flags_at = s.none_()
+            w.said_at = s.none_()
+        }
+        if x_.steps_symbol != fd.missing() {
+            let counter = x_.steps + i
+            step(edit x_, counter)
+        }
+        // The source line where it changes (-g, codeview_v2.kon): offset, line and descriptor.
+        var shown_line: u64 = 0
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            let item = g.ins[id]
+            if item.op == s.Phi || item.op == s.Result || idle(view g, view w, id) { continue }
+            if item.line != 0 && item.desc != 0 && item.line != shown_line {
+                x_.marks.add(x_.code.length)
+                x_.marks.add(item.line)
+                x_.marks.add(item.desc - 1)
+                shown_line = item.line
+            }
+            let still = leaves_flags(view g, view x_, item)
+            if !still && item.op != s.Select { w.sum_of = 0 }
+            // A branch may ask something else, and then the flags say that.
+            let known = still && w.said_at == x_.code.length && (item.op != s.Branch || item.a == w.said_of) && !off(view w.how, "said")
+            if w.pairs.length != 0 && w.pairs[id] != 0 { wide_pair(view g, edit w, edit x_, id, looping) }
+            else if item.op == s.Load { load(view g, edit w, edit x_, id) }
+            else if item.op == s.Store { store(view g, edit w, edit x_, id) }
+            else if item.op == s.Copy { copy(view g, edit w, edit x_, id) }
+            else if item.op == s.Offset {
+                let d = target(view w, id, 11)
+                if item.imm == 0 { int_to(view g, view w, edit x_, item.a, d, false) }
+                else if x.fits32(item.imm) {
+                    if g.ins[item.a].op == s.Slot { x.with_memory(edit x_.code, 0, true, 141, d, x.at(4, w.slots[item.a] + item.imm), false) }
+                    else {
+                        let a = int_in(view g, view w, edit x_, item.a, 11, false)
+                        x.with_memory(edit x_.code, 0, true, 141, d, x.at(a, item.imm), false)
+                    }
+                } else {
+                    let a = int_in(view g, view w, edit x_, item.a, 10, false)
+                    number(edit x_, 11, item.imm, false)
+                    x.with_memory(edit x_.code, 0, true, 141, d, x.Memory { base: a, index: 11, scale: 0, disp: 0 }, false)
+                }
+                done_int(view w, edit x_, id, d)
+            } else if item.op == s.Index {
+                let d = target(view w, id, 11)
+                let a = int_in(view g, view w, edit x_, item.a, 10, false)
+                let c = int_in(view g, view w, edit x_, item.b, 11, false)
+                var scale: u64 = 0
+                if item.imm == 2 { scale = 1 }
+                if item.imm == 4 { scale = 2 }
+                if item.imm == 8 { scale = 3 }
+                x.with_memory(edit x_.code, 0, true, 141, d, x.Memory { base: a, index: c, scale: scale, disp: 0 }, false)
+                done_int(view w, edit x_, id, d)
+            } else if item.op >= s.Add && item.op <= s.Mulh {
+                integer(view g, edit w, edit x_, id)
+                if w.asked[id] { w.sum_of = id }
+            }
+            else if item.op == s.Compare || item.op == s.Fcompare || item.op == s.Over {
+                // On its own: as 0 or 1.
+                if is_bit(view g, view w, item) {
+                    let to = target(view w, id, 11)
+                    int_to(view g, view w, edit x_, item.a, to, false)
+                    done_int(view w, edit x_, id, to)
+                    continue
+                }
+                let clear = target(view w, id, 11)
+                if item.op == s.Compare && clear != 11 && !asks(view g, view w, id, clear) {
+                    // Nothing it compares is in the result's register: that is zero before, and its low byte set after.
+                    x.between(edit x_.code, 0, false, 49, clear, clear, false)
+                    w.part[id] = true
+                    let how = flags(view g, edit w, edit x_, id)
+                    w.part[id] = false
+                    x.between(edit x_.code, 0, false, 3984 + how, 0, clear, true)
+                    answered(edit w, view x_, id, how)
+                    continue
+                }
+                w.part[id] = true
+                let code = flags(view g, edit w, edit x_, id)
+                w.part[id] = false
+                var first = code
+                if code == 16 { first = 4 }
+                if code == 17 { first = 5 }
+                x.between(edit x_.code, 0, false, 3984 + first, 0, 11, true)
+                if code >= 16 {
+                    x.between(edit x_.code, 0, false, 3984 + 27 - code, 0, 10, true)
+                    if code == 16 { x.between(edit x_.code, 0, false, 33, 10, 11, false) } else { x.between(edit x_.code, 0, false, 9, 10, 11, false) }
+                }
+                let d = target(view w, id, 11)
+                widen(edit x_, d, 11, 1)
+                done_int(view w, edit x_, id, d)
+                if code < 16 { answered(edit w, view x_, id, code) }
+            } else if item.op == s.Select {
+                choose(view g, edit w, edit x_, id)
+                w.sum_of = 0
+            }
+            else if item.op >= s.Fadd && item.op <= s.Fdiv { float(view g, edit w, edit x_, id) }
+            else if item.op == s.Fneg || item.op == s.Fabs {
+                // In the result's own register when it has one.
+                let d = target(view w, id, 5)
+                float_to(view g, edit w, edit x_, item.a, d)
+                var mask: u64 = 9223372036854775808
+                if item.ty == 7 { mask = 2147483648 }
+                var code: u64 = 3927
+                if item.op == s.Fabs {
+                    code = 3924
+                    if item.ty == 7 { mask = 2147483647 } else { mask = 9223372036854775807 }
+                }
+                if item.ty == 11 {
+                    mask = 9223372039002259456
+                    if item.op == s.Fabs { mask = 9223372034707292159 }
+                }
+                let m = pooled(view x_, edit w, mask, mask, true)
+                x.with_memory(edit x_.code, 0, false, code, d, m, false)
+                pool_here(view x_, edit w)
+                done_float(view w, edit x_, id, d, item.ty)
+            } else if item.op == s.Fsqrt {
+                let a = float_in(view g, edit w, edit x_, item.a, 5)
+                let d = target(view w, id, 5)
+                x.between(edit x_.code, float_prefix(item.ty), false, 3921, d, a, false)
+                done_float(view w, edit x_, id, d, item.ty)
+            } else if item.op >= s.Zext && item.op <= s.Swap { convert(view g, edit w, edit x_, id) }
+            else if item.op == s.Keep { move_one(edit x_, Move { from_: w.place[item.a], to: kept_in(view g, view w, id), ty: item.ty }) }
+            else if item.op == s.Atomic {
+                atomic(view g, view w, edit x_, id)
+                clear_above(view w, edit x_, id, item.ty)
+            } else if item.op == s.Lanes {
+                lanes_(view g, edit w, edit x_, id)
+                clear_above(view w, edit x_, id, item.ty)
+            }
+            else if item.op == s.Call {
+                call(view g, edit w, edit x_, id, b, k)
+                if item.b >= 2 { break }
+            }
+            else if item.op == s.Return { give_back(view g, edit w, edit x_, id) }
+            else if item.op == s.Stop {
+                if item.trap != 0 && item.trap - 1 == x_.here_symbol {
+                    // A call that says nothing: the reporter finds the site in its table by the return address.
+                    if g.ins[item.a].op != s.Number { x_.failed = 9 }
+                    x_.code.add(232)
+                    x_.relocations.add(coff.Relocation { offset: x_.code.length, symbol: item.trap - 1, kind: 4 })
+                    x.imm32(edit x_.code, 0)
+                    x_.traps.add(x_.sites.length / 3)
+                    x_.traps.add(g.ins[item.a].imm)
+                    x_.traps.add(item.c - 1)
+                    x_.traps.add(item.imm)
+                    var record: u64 = 0
+                    if w.telling[b] == 0 {
+                        w.tells.add(tells.telling(g, view w.place, view w.part, view w.slots, b, false, w.own[b]))
+                        w.telling[b] = w.tells.length
+                    }
+                    let mine = view w.tells[w.telling[b] - 1]
+                    if mine.text.length > 0 { record = table.keep(edit x_.told, view mine.text, mine.count, view mine.places) }
+                    x_.traps.add(record)
+                    x_.sites.add(x_.code.length)
+                    x_.sites.add(item.line)
+                    x_.sites.add(item.desc - 1)
+                } else if item.trap != 0 {
+                    // @kon.j2.trap.at(kind, line, descriptor) or @kon.j2.trap(kind), which do not come back.
+                    // The kind first: the line and the descriptor (a symbol) need no register of their own.
+                    int_to(view g, view w, edit x_, item.a, 1, false)
+                    number(edit x_, 2, item.imm, false)
+                    if item.c != 0 { symbol_into(edit x_, 8, item.c - 1) } else { number(edit x_, 8, 0, false) }
+                    x_.code.add(232)
+                    x_.relocations.add(coff.Relocation { offset: x_.code.length, symbol: item.trap - 1, kind: 4 })
+                    x.imm32(edit x_.code, 0)
+                    // The frame the trap happens in, for the reporter's walk, as for a call.
+                    if item.line != 0 && item.desc != 0 {
+                        x_.sites.add(x_.code.length)
+                        x_.sites.add(item.line)
+                        x_.sites.add(item.desc - 1)
+                    }
+                }
+                x_.code.add(15)
+                x_.code.add(11)
+            } else if item.op == s.Jump {
+                phi_moves(view g, edit w, edit x_, b, g.blocks[b].yes)
+                let to = lands(view w, g.blocks[b].yes)
+                if to != next {
+                    // Back to a block that only asks whether to go on, perhaps after a few calculations: made and asked
+                    // here, with one jump a round instead of two. After the phi moves every place holds what it holds
+                    // on the way into that block, so making its instructions again here does what going there would.
+                    let last = g.ins[g.blocks[to].items[g.blocks[to].items.length - 1]]
+                    var short_ = last.op == s.Branch && g.blocks[to].place <= g.blocks[b].place
+                    var again: u64 = 0
+                    for j in 0..g.blocks[to].items.length - 1 {
+                        let other = g.blocks[to].items[j]
+                        if g.ins[other].op == s.Phi || idle(view g, view w, other) { continue }
+                        if !again_able(g.ins[other].op) || rotate_off { short_ = false }
+                        again += 1
+                    }
+                    if again > 6 { short_ = false }
+                    if short_ {
+                        for j in 0..g.blocks[to].items.length - 1 {
+                            let other = g.blocks[to].items[j]
+                            let op = g.ins[other].op
+                            if op == s.Phi || idle(view g, view w, other) { continue }
+                            if op == s.Load { load(view g, edit w, edit x_, other) }
+                            else if op >= s.Zext && op <= s.Swap { convert(view g, edit w, edit x_, other) }
+                            else if op == s.Keep { move_one(edit x_, Move { from_: w.place[g.ins[other].a], to: kept_in(view g, view w, other), ty: g.ins[other].ty }) }
+                            else { integer(view g, edit w, edit x_, other) }
+                            if w.asked[other] { w.sum_of = other } else if !leaves_flags(view g, view x_, g.ins[other]) { w.sum_of = 0 }
+                        }
+                        let yes = lands(view w, g.blocks[to].yes)
+                        let no = lands(view w, g.blocks[to].no)
+                        if looping {
+                            let code = flags(g, edit w, edit x_, last.a)
+                            let back = loop_start - x_.code.length
+                            if x.fits8(back - 2) {
+                                x_.code.add((112 + code) as u8)
+                                x.imm8(edit x_.code, back - 2)
+                            } else {
+                                x_.code.add(15)
+                                x_.code.add((128 + code) as u8)
+                                x.imm32(edit x_.code, back - 6)
+                            }
+                            clear_upper(edit x_)
+                            if no != next { jump_to(edit w, edit x_, 16, no) }
+                        } else { branch(view g, edit w, edit x_, last.a, yes, no, next) }
+                    } else { jump_to(edit w, edit x_, 16, to) }
+                }
+            } else if item.op == s.Branch {
+                let yes = lands(view w, g.blocks[b].yes)
+                let no = lands(view w, g.blocks[b].no)
+                branch(view g, edit w, edit x_, item.a, yes, no, next)
+            }
+            else { fd.fail(edit x_, 3) }
+            if known { w.said_at = x_.code.length }
+        }
+    }
+    late_ones(view g, edit w, edit x_)
+}
+// Whether comparison `id` reads register `reg`.
+func asks(g: view s.Graph, w: view Work, id: u64, reg: u64): bool {
+    var uses: List<spill.Use> = list[]
+    spill.each_use(g, view w.part, id, edit uses)
+    for i in 0..uses.length { if w.place[uses[i].value] == reg { return true } }
+    return false
+}
+func branch(g: view s.Graph, w: edit Work, x_: edit fd.State, asked: u64, yes: u64, no: u64, next: u64) {
+    let code = flags(view g, edit w, edit x_, asked)
+    if code == 16 {
+        jump_to(edit w, edit x_, 5, no)
+        jump_to(edit w, edit x_, 10, no)
+        if yes != next { jump_to(edit w, edit x_, 16, yes) }
+    } else if code == 17 {
+        jump_to(edit w, edit x_, 5, yes)
+        jump_to(edit w, edit x_, 10, yes)
+        if no != next { jump_to(edit w, edit x_, 16, no) }
+    } else if yes == next { jump_to(edit w, edit x_, code ^ 1, no) }
+    else {
+        jump_to(edit w, edit x_, code, yes)
+        if no != next { jump_to(edit w, edit x_, 16, no) }
+    }
+}
+func phi_moves(g: view s.Graph, w: edit Work, x_: edit fd.State, from_: u64, to: u64) {
+    var moves: List<Move> = list[]
+    var late: List<u64> = list[]
+    for k in 0..g.blocks[to].items.length {
+        let id = g.blocks[to].items[k]
+        let item = g.ins[id]
+        if item.op != s.Phi { break }
+        if !w.used[id] { continue }
+        for j in 0..item.count / 2 {
+            if g.args[item.first + j * 2] != from_ { continue }
+            let value = g.args[item.first + j * 2 + 1]
+            let op = g.ins[value].op
+            if s.floating_in(op) && op != s.Param {
+                late.add(value)
+                late.add(id)
+            } else { moves.add(Move { from_: w.place[value], to: w.place[id], ty: item.ty }) }
+        }
+    }
+    move_all(edit x_, edit moves)
+    for i in 0..late.length / 2 {
+        let id = late[i * 2 + 1]
+        if s.is_float(g.ins[id].ty) {
+            let d = target(view w, id, 5)
+            float_to(view g, edit w, edit x_, late[i * 2], d)
+            done_float(view w, edit x_, id, d, g.ins[id].ty)
+        } else {
+            let d = target(view w, id, 11)
+            int_to(view g, view w, edit x_, late[i * 2], d, false)
+            done_int(view w, edit x_, id, d)
+        }
+    }
+}
+
+func blank(g: view s.Graph, how: view Asked): Work {
+    let count = g.ins.length
+    let blocks = g.blocks.length
+    var w = Work { cached4: s.none_(), cached5: s.none_(), kept: list[], place: list[], start: zeros(count), end: zeros(count), part: falses(count), position: zeros(count), layout: list[],
+        opens: zeros(blocks), closes: zeros(blocks), used: falses(count), rounds: falses(blocks), slots: zeros(count), outgoing: 0, spare: 0, frame: 0, pushed: list[], saved: list[],
+        saved_at: 0, calls: false, labels: zeros(blocks), fixes: list[], reach: list[], through: zeros(blocks), pool: list[], late: list[], slow: off(how, "whole"), flags_at: s.none_(), flags_of: 0, flags_wide: false, said_at: s.none_(), said_of: 0, said: 0, asked: falses(count), tells: list[], telling: zeros(blocks), own: zeros(blocks), sum_of: 0, wide_at: s.none_(), wide_of: 0, low_at: s.none_(), low_of: 0, carry: false, long: off(how, "short"), bytewise: off(how, "tails"), far: off(how, "near"), pairs: list[], how: Asked { avx2: how.avx2, off: how.off.clone(), fault: how.fault.clone(), check: how.check, stats: how.stats, places: how.places, shift: how.shift }, bare: list[] }
+    for i in 0..count { w.place.add(nowhere()) }
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let item = g.ins[g.blocks[b].items[k]]
+            if item.op == s.Over && item.imm >= 16 { w.asked[item.a] = true }
+            if (item.op == s.Select || item.op == s.Branch) && !off(how, "carry") {
+                let sum = sum_before(g, b, k)
+                if sum != 0 { w.asked[sum] = true }
+            }
+            if item.op == s.Lanes && item.imm & 255 == lanes.Sha { w.rounds[b] = true }
+        }
+    }
+    return take w
+}
+// Which register or place in the frame has each value: spill_v2.kon makes names so that there are never more in
+// registers than there are registers, allot_v2.kon gives the registers out. `slots` is where the slots are.
+func given(g: edit s.Graph, slots: edit frame.Packed, before: edit regcheck.Before, value_of: edit List<u64>, how: view Asked): Work {
+    var w = blank(view g, how)
+    join_parts(edit g, edit w)
+    separate(edit g, view w)
+    w = blank(view g, how)
+    join_parts(edit g, edit w)
+    lay_out(view g, edit w)
+    // Slots are used by the function's own instructions alone, so their times are known before the values'.
+    let needed = asked_for(view g)
+    slots = frame.pack(view g, view needed, view w.position, view w.opens, view w.closes, view w.part, fault(how, "slots"))
+    if how.check { before = regcheck.keep(view g, view w.part) }
+    var made = spill.run(edit g, view w.part, off(how, "again"), fault(how, "again"), off(how, "later"), off(how, "hand"))
+    w = blank(view g, how)
+    w.part = take made.part
+    lay_out(view g, edit w)
+    let at = allot.Layout { order: take w.layout, position: take w.position, opens: take w.opens, closes: take w.closes }
+    var widening: u64 = 1
+    if off(how, "widened") { widening = 0 }
+    if fault(how, "widened") { widening = 2 }
+    let counting: u64 = if fault(how, "counts") { 2 } else if off(how, "counts") { 0 } else { 1 }
+    var found = allot.run(view g, view w.part, view made.framed, view made.home, view made.freq, view at, off(how, "trade"), !off(how, "saves"), widening, counting)
+    w.layout = take at.order
+    w.position = take at.position
+    w.opens = take at.opens
+    w.closes = take at.closes
+    w.place = take found.place
+    w.used = take found.used
+    w.start = take found.start
+    w.end = take found.end
+    w.pushed = take found.pushed
+    w.saved = take found.saved
+    w.frame = found.frame
+    value_of = take made.value_of
+    save_over_calls(edit g, edit w, edit value_of, view found.saves)
+    let last = w.closes[w.layout[w.layout.length - 1]] + 2
+    pack_frame(view g, edit w, last)
+    plant(edit g, edit w)
+    return take w
+}
+// A value in a register that a call destroys (`saves` of allot_v2.kon): stored before the call to a place in the frame that is its
+// own for so long, and loaded after what the call gives.
+func save_over_calls(g: edit s.Graph, w: edit Work, value_of: edit List<u64>, saves: view List<allot.Save>) {
+    if saves.length == 0 { return }
+    var first = zeros(g.ins.length)
+    var next: List<u64> = list[]
+    var open = falses(g.blocks.length)
+    for i in 0..saves.length {
+        next.add(first[saves[i].call])
+        first[saves[i].call] = i + 1
+        open[g.ins[saves[i].call].block] = true
+    }
+    var forgets = fault(view w.how, "saves")
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        if !open[b] { continue }
+        var items: List<u64> = list[]
+        var back: List<u64> = list[]
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            if back.length > 0 && g.ins[id].op != s.Result {
+                for j in 0..back.length { items.add(back[j]) }
+                back.clear()
+            }
+            var at: u64 = 0
+            if id < first.length { at = first[id] }
+            while at != 0 {
+                let v = saves[at - 1].value
+                at = next[at - 1]
+                let size = s.size_of(g.ins[v].ty)
+                if size == 16 { w.frame = (w.frame + 15) / 16 * 16 }
+                var there = s.ins(s.Keep, g.ins[v].ty)
+                there.a = v
+                there.imm = 1
+                there.block = b
+                let place_ = 64 + w.frame
+                let m = one_more(edit g, edit w, edit value_of, there, place_, id)
+                w.frame += 8
+                if size == 16 { w.frame += 8 }
+                var one = there
+                one.b = m
+                one.imm = 3
+                let away = one_more(edit g, edit w, edit value_of, one, nowhere(), id)
+                items.add(away)
+                one.a = m
+                one.b = v
+                let again = one_more(edit g, edit w, edit value_of, one, nowhere(), id)
+                if !forgets { back.add(again) }
+                forgets = false
+            }
+            items.add(id)
+        }
+        g.blocks[b].items = take items
+    }
+}
+// An instruction made after the places were given, at the time of call `call`.
+func one_more(g: edit s.Graph, w: edit Work, value_of: edit List<u64>, item: s.Ins, place_: u64, call: u64): u64 {
+    let at = w.position[call]
+    g.ins.add(item)
+    w.part.add(false)
+    w.used.add(place_ != nowhere())
+    w.asked.add(false)
+    w.place.add(place_)
+    w.position.add(at)
+    w.start.add(at)
+    w.end.add(at + 2)
+    value_of.add(0)
+    return g.ins.length - 1
+}
+// KON_RA_FAULT breaks the result on purpose, for tests/regcheck.js to show that regcheck_v2.kon notices: `register` puts a
+// value into the register of another one that is still needed, `reload` and `store` leave out the first load from the frame
+// and the first store to it, `kept` a register the prologue saves, `saves` the first load after a call that destroyed the register, `widened`
+// (allot_v2.kon) a number shortened where it is still needed whole, `count` a mask of 7 before a shift. `again` (spill_v2.kon) loads past a write, and
+// `spills` (pack_frame) shares a place in the frame too early, `sum` (join_parts) lets an address read from memory, and `back`
+// calculates in memory what was loaded before something was written.
+func plant(g: edit s.Graph, w: edit Work) {
+    if fault(view w.how, "register") {
+        for id in 1..g.ins.length {
+            if !s.has_value(g.ins[id].op) || !w.used[id] || w.place[id] >= 16 { continue }
+            for other in 1..id {
+                if g.ins[other].block != g.ins[id].block || !w.used[other] || w.place[other] >= 16 || w.place[other] == w.place[id] || !s.has_value(g.ins[other].op) { continue }
+                if w.start[other] < w.start[id] && w.end[other] > w.start[id] {
+                    w.place[id] = w.place[other]
+                    return
+                }
+            }
+        }
+    }
+    if fault(view w.how, "kept") && w.pushed.length > 0 { let gone = w.pushed.pop() }
+    let loads_ = fault(view w.how, "reload")
+    let stores = fault(view w.how, "store")
+    if !loads_ && !stores { return }
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            let item = g.ins[id]
+            if item.op != s.Keep || w.place[item.a] == kept_in(view g, view w, id) { continue }
+            if stores && item.imm == 3 || loads_ && item.imm == 2 && w.used[id] {
+                var items: List<u64> = list[]
+                for j in 0..g.blocks[b].items.length { if j != k { items.add(g.blocks[b].items[j]) } }
+                g.blocks[b].items = take items
+                return
+            }
+        }
+    }
+}
+// KON_RA_STATS=1 prints, per function, how often it loads from the frame, stores to it, reads it as an operand and moves
+// between registers, in runs of the function by the estimate of spill.frequencies.
+func count_costs(g: view s.Graph, w: view Work, symbol: u64, said: edit String) {
+    let l = spill.loops(view g)
+    let freq = spill.frequencies(view g, view l)
+    // Load, store, operand, move; then of those, for phis: from frame to frame, a register's to the frame, the frame's to a register.
+    var cost = zeros(7)
+    var uses: List<spill.Use> = list[]
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        let f = freq[b]
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            let item = g.ins[id]
+            if item.op == s.Phi {
+                if !w.used[id] { continue }
+                for j in 0..item.count / 2 {
+                    let v = g.args[item.first + j * 2 + 1]
+                    let p = freq[g.args[item.first + j * 2]]
+                    if !s.has_value(g.ins[v].op) && g.ins[v].op != s.Param || w.place[v] == w.place[id] { continue }
+                    if in_frame(w.place[v]) && in_frame(w.place[id]) { cost[4] = cost[4] + p }
+                    else if in_frame(w.place[id]) { cost[5] = cost[5] + p }
+                    else if in_frame(w.place[v]) { cost[6] = cost[6] + p }
+                    if in_frame(w.place[v]) { cost[0] = cost[0] + p }
+                    if in_frame(w.place[id]) { cost[1] = cost[1] + p }
+                    if register(w.place[v]) && register(w.place[id]) { cost[3] = cost[3] + p }
+                }
+                continue
+            }
+            if idle(view g, view w, id) || item.op == s.Result { continue }
+            if item.op == s.Keep {
+                let to = kept_in(view g, view w, id)
+                if to == w.place[item.a] { continue }
+                if in_frame(w.place[item.a]) { cost[0] = cost[0] + f }
+                if in_frame(to) { cost[1] = cost[1] + f }
+                if register(to) && register(w.place[item.a]) { cost[3] = cost[3] + f }
+                continue
+            }
+            uses.clear()
+            spill.each_use(view g, view w.part, id, edit uses)
+            for j in 0..uses.length { if in_frame(w.place[uses[j].value]) { cost[2] = cost[2] + f } }
+            if s.has_value(item.op) && in_frame(w.place[id]) { cost[1] = cost[1] + f }
+            let two = item.op >= s.Add && item.op <= s.Ashr || item.op >= s.Fadd && item.op <= s.Fabs || item.op == s.Lanes
+            if two && register(w.place[id]) && register(w.place[item.a]) && w.place[id] != w.place[item.a] && !(register(w.place[item.b]) && w.place[item.b] == w.place[id]) { cost[3] = cost[3] + f }
+        }
+    }
+    var line = String("KON-RA-STATS ")
+    let name = text.fromUint(symbol)
+    line.append(name.sliceBytes(0, name.byteLength))
+    for i in 0..(7 as u64) {
+        line.append(" ")
+        let n = text.fromUint(cost[i] / 65536)
+        line.append(n.sliceBytes(0, n.byteLength))
+    }
+    line.append("\n")
+    said.append(line.sliceBytes(0, line.byteLength))
+}
+// KON_RA_STATS=2 prints the function as the registers were given, one line per instruction: the value, where it is (a register, `f`
+// and a place in the frame, `-` for a part of its user), the operation, then what it reads and where that is.
+func show_places(g: view s.Graph, w: view Work, symbol: u64, said: edit String) {
+    let l = spill.loops(view g)
+    let freq = spill.frequencies(view g, view l)
+    say(edit said, "KON-RA-PLACES {symbol}\n")
+    var uses: List<spill.Use> = list[]
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        var yes = g.blocks[b].yes
+        var no = g.blocks[b].no
+        if yes == s.none_() { yes = 0 }
+        if no == s.none_() { no = 0 }
+        say(edit said, "b{b}: runs {freq[b]} -> {yes} {no}\n")
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            let item = g.ins[id]
+            let at = place_name(view w, id)
+            say(edit said, "  v{id}[{at}] = op{item.op}:{item.ty} #{item.imm}")
+            if item.op == s.Phi {
+                for j in 0..item.count / 2 {
+                    let v = g.args[item.first + j * 2 + 1]
+                    let from_ = g.args[item.first + j * 2]
+                    let of = place_name(view w, v)
+                    say(edit said, " b{from_}:v{v}[{of}]")
+                }
+            } else {
+                uses.clear()
+                spill.each_use(view g, view w.part, id, edit uses)
+                for j in 0..uses.length {
+                    let v = uses[j].value
+                    let of = place_name(view w, v)
+                    say(edit said, " v{v}[{of}]")
+                }
+                if item.op == s.Stop && item.first != 0 {
+                    // What it would tell (tells_v2.kon).
+                    let note = g.told[item.first - 1]
+                    say(edit said, " tells for v{note.of}:")
+                    for v in note.values {
+                        let now = s.meant(g, v)
+                        say(edit said, " v{v}=v{now}")
+                    }
+                }
+                if (item.op == s.Compare || item.op == s.Fcompare) && g.ins[item.b].op == s.Number {
+                    let than = g.ins[item.b].imm
+                    say(edit said, " than {than}")
+                }
+                if item.op == s.Compare || item.op == s.Fcompare {
+                    let ty = g.ins[item.a].ty
+                    say(edit said, " of {ty}")
+                }
+            }
+            say(edit said, "\n")
+        }
+    }
+}
+func say(out: edit String, piece: String) { out.append(piece.sliceBytes(0, piece.byteLength)) }
+func place_name(w: view Work, id: u64): String {
+    if w.part[id] { return String("-") }
+    if register(w.place[id]) {
+        let reg = w.place[id]
+        return "r{reg}"
+    }
+    if in_frame(w.place[id]) {
+        let at = w.place[id] - 64
+        return "f{at}"
+    }
+    return String("?")
+}
+// Values that some instruction names.
+func asked_for(g: view s.Graph): List<bool> {
+    var needed = falses(g.ins.length)
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let item = g.ins[g.blocks[b].items[k]]
+            needed[item.a] = true
+            if item.op != s.Call { needed[item.b] = true }
+            if item.op == s.Select || item.op == s.Lanes || item.op == s.Atomic { needed[item.c] = true }
+            for j in 0..item.count { if item.op != s.Phi || j & 1 == 1 { needed[g.args[item.first + j]] = true } }
+        }
+    }
+    return take needed
+}
+// Makes the function at the end of .text. The graph has to be one `verify` accepts.
+// `said` gets the lines of KON_RA_CHECK and KON_RA_STATS, for the caller to print.
+//
+// A function that saves registers and has an early way out gets a front before it (early_v2.kon), at the same symbol.
+@wraps
+pub func place(g: edit s.Graph, x_: edit fd.State, object: edit coff.Object, symbol: u64, how: view Asked, said: edit String): bool {
+    var first: Option<s.Graph> = none
+    // One with more ways in it, for a function that saves many registers.
+    var wide: Option<s.Graph> = none
+    if !off(how, "front") {
+        first = early.front(view g, symbol, early.Room, fault(how, "front"))
+        if !off(how, "wide_front") { wide = early.front(view g, symbol, early.Wide, fault(how, "front")) }
+    }
+    if how.check && !(sound(view g, view first, symbol, edit said) && sound(view g, view wide, symbol, edit said)) { return false }
+    var made = Made { size: 0, body: 0, codes: list[], cost: 0 }
+    if !code_of(edit g, edit x_, symbol, how, edit said, edit made) { return false }
+    // Where the function itself begins, behind its front.
+    var begins: u64 = 0
+    var before = Made { size: 0, body: 0, codes: list[], cost: 0 }
+    if made.cost >= Many {
+        if some(f) = take wide { begins = put_front(take f, edit x_, symbol, how, edit said, edit before, made.cost / 2) }
+    }
+    if begins > 0 { first = none }
+    if some(f) = take first {
+        // Each register is saved and given back; the way that goes on has the front's questions twice, and a jump.
+        let least = early.vain(view f) / 2 + Heavy
+        if made.cost >= least { begins = put_front(take f, edit x_, symbol, how, edit said, edit before, made.cost - least) }
+    }
+    while object.text.length % 16 != 0 { object.text.add(204) }
+    // KON_RA_SHIFT=1 to 3 moves all code by 16 bytes each: how fast a loop is depends on where it happens to be, by up to
+    // a seventh, so passes are compared over all four places.
+    if object.text.length == 0 { for j in 0..how.shift * 16 { object.text.add(204) } }
+    let start = object.text.length
+    for i in 0..x_.code.length { object.text.add(x_.code[i]) }
+    for i in 0..x_.relocations.length {
+        var item = x_.relocations[i]
+        item.offset += start
+        object.text_relocations.add(item)
+    }
+    var changed = x_.symbols[symbol]
+    changed.native = true
+    changed.code = start
+    x_.symbols[symbol] = changed
+    // A front that moves no stack pointer needs no entry.
+    if begins > 0 && before.body > 0 { put_entry(edit object, symbol, 0, view before) }
+    put_entry(edit object, symbol, begins, view made)
+    return true
+}
+// Whether a front does what the function does; otherwise KON_RA_CHECK says what is wrong.
+func sound(g: view s.Graph, front: view Option<s.Graph>, symbol: u64, said: edit String): bool {
+    if some(f) = front {
+        let wrong = early.check(g, f, symbol)
+        if wrong.byteLength != 0 {
+            say(edit said, "KON-RA-CHECK: function {symbol}: {wrong}\n")
+            return false
+        }
+    }
+    return true
+}
+// How Windows leaves the code at `begins` behind the symbol: an entry of .pdata and what it names in .xdata.
+func put_entry(object: edit coff.Object, symbol: u64, begins: u64, made: view Made) {
+    for part in 0..(3 as u64) {
+        var named = symbol
+        if part == 2 { named = 5 }
+        object.pdata_relocations.add(coff.Relocation { offset: object.pdata.length, symbol: named, kind: 3 })
+        var addend = begins
+        if part == 1 { addend = begins + made.size }
+        if part == 2 { addend = object.xdata.length }
+        x.imm32(edit object.pdata, addend)
+    }
+    object.xdata.add(1)
+    object.xdata.add(made.body as u8)
+    object.xdata.add((made.codes.length / 2) as u8)
+    object.xdata.add(0)
+    for i in 0..made.codes.length { object.xdata.add(made.codes[i]) }
+    while object.xdata.length % 4 != 0 { object.xdata.add(0) }
+}
+// How many registers fewer than the function a front has to save to be worth its place, and one more for two instructions done in vain.
+const Heavy: u64 = 3
+// From how many saved registers on a front may be large. It has to do with half of them.
+const Many: u64 = 10
+// The code of one graph in `x_.code`, and what its entry in the tables needs.
+struct Made {
+    size: u64
+    // Of the prologue, and how it is undone.
+    body: u64
+    codes: List<u8>
+    cost: u64
+}
+// Puts the front before the code in `x_`, and says where that begins now: 0 when the front saves more than `most` registers.
+@wraps
+func put_front(front: s.Graph, x_: edit fd.State, symbol: u64, how: view Asked, said: edit String, made: edit Made, most: u64): u64 {
+    let whole = x_.code.clone()
+    let sites = x_.sites.clone()
+    let traps = x_.traps.clone()
+    let told = x_.told.clone()
+    let marks = x_.marks.clone()
+    let relocations = x_.relocations.clone()
+    var g = take front
+    let fine = code_of(edit g, edit x_, symbol, how, edit said, edit made) && made.cost <= most && x_.sites.length == 0 && x_.traps.length == 0
+    var code: List<u8> = list[]
+    var moved: List<coff.Relocation> = list[]
+    var marked: List<u64> = list[]
+    var begins: u64 = 0
+    if fine {
+        code = x_.code.clone()
+        begins = (code.length + 15) / 16 * 16
+        while code.length < begins { code.add(204) }
+        marked = x_.marks.clone()
+        for item in x_.relocations {
+            // The jump to the function itself.
+            if item.kind == 4 && item.symbol == symbol && item.offset > 0 && code[item.offset - 1] == 233 { patch(edit code, item.offset, begins - item.offset - 4) } else { moved.add(item) }
+        }
+    }
+    for one in whole { code.add(one) }
+    for item in relocations {
+        var there = item
+        there.offset += begins
+        moved.add(there)
+    }
+    for k in 0..marks.length { marked.add(if k % 3 == 0 { marks[k] + begins } else { marks[k] }) }
+    x_.code = take code
+    x_.relocations = take moved
+    x_.marks = take marked
+    x_.sites.clear()
+    for k in 0..sites.length { x_.sites.add(if k % 3 == 0 { sites[k] + begins } else { sites[k] }) }
+    x_.traps = traps.clone()
+    x_.told = told.clone()
+    x_.failed = 0
+    return begins
+}
+@wraps
+func code_of(g: edit s.Graph, x_: edit fd.State, symbol: u64, how: view Asked, said: edit String, made: edit Made): bool {
+    opt.leads(edit g)
+    one_way(edit g)
+    checks.settle(edit g)
+    var packed = frame.Packed { at: list[], bytes: 0 }
+    var w = blank(view g, how)
+    // KON_RA_CHECK=1: regcheck_v2.kon reads the result, and refuses it when a value could be lost.
+    var before = regcheck.Before { ins: list[], args: list[], items: list[], yes: list[], no: list[], part: list[] }
+    var value_of: List<u64> = list[]
+    split_ways(edit g)
+    w = given(edit g, edit packed, edit before, edit value_of, how)
+    if how.avx2 { w.pairs = avx.plan_pairs(view g, view w.part, view w.place, count_uses(view g)) }
+    let count = g.ins.length
+    w.bare = cleared(view g)
+    if fault(view w.how, "above") { w.bare = falses(count) }
+    // The frame from rsp up: what calls need, 16 bytes to pass things through, variables, values without a register, and
+    // the caller's xmm registers.
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let item = g.ins[g.blocks[b].items[k]]
+            if calls_out(item) {
+                var bytes_: u64 = 32
+                if item.op == s.Call && item.count > 4 { bytes_ = item.count * 8 }
+                if bytes_ > w.outgoing { w.outgoing = bytes_ }
+            }
+        }
+    }
+    let spilled = w.frame
+    w.spare = (w.outgoing + 15) / 16 * 16
+    var at = w.spare + 16
+    // Slots share bytes by time where frame_v2.kon knows it (`frame.mark`).
+    for i in 0..packed.at.length { if g.ins[i].op == s.Slot { w.slots[i] = at + packed.at[i] } }
+    at += packed.bytes
+    at = (at + 15) / 16 * 16
+    for i in 0..count { if in_frame(w.place[i]) { w.place[i] = w.place[i] + at } }
+    let low = 64 + at
+    at += spilled
+    at = (at + 15) / 16 * 16
+    w.saved_at = at
+    at += w.saved.length * 16
+    // rsp is a multiple of 16 after the return address, the pushes and the frame. Who calls nobody and keeps nothing there
+    // has no frame at all.
+    if !w.long && w.outgoing == 0 && packed.bytes == 0 && spilled == 0 && w.saved.length == 0 && !passes_through(view g) { at = 0 }
+    else if w.pushed.length & 1 == 0 { at += 8 }
+    w.frame = at
+    if at >= 1048576 { return false }
+    if how.stats { count_costs(view g, view w, symbol, edit said) }
+    if how.places { show_places(view g, view w, symbol, edit said) }
+    if weigh.known(view g) { w.layout = usual_first(view g, view w.layout) }
+    else if !off(how, "rare") { w.layout = rare_last(view g, view w.layout) }
+    own_stops(edit g, edit w, edit before)
+    skip_empty(view g, edit w)
+    if how.check {
+        var after = regcheck.After { place: list[], part: list[], used: list[], value_of: take value_of, through: list[], saved: list[], low: low, high: low + spilled }
+        for i in 0..count {
+            after.place.add(w.place[i])
+            after.part.add(w.part[i])
+            after.used.add(w.used[i])
+        }
+        for i in 0..w.through.length { after.through.add(w.through[i]) }
+        for i in 0..w.pushed.length { after.saved.add(w.pushed[i]) }
+        for i in 0..w.saved.length { after.saved.add(w.saved[i] + 16) }
+        let wrong = regcheck.check(view before, view g, view after)
+        if wrong.byteLength != 0 {
+            var line = String("KON-RA-CHECK: function ")
+            let number_ = text.fromUint(symbol)
+            line.append(number_.sliceBytes(0, number_.byteLength))
+            line.append(": ")
+            line.append(wrong.sliceBytes(0, wrong.byteLength))
+            line.append("\n")
+            said.append(line.sliceBytes(0, line.byteLength))
+            return false
+        }
+    }
+    x_.code.clear()
+    x_.sites.clear()
+    x_.traps.clear()
+    x_.told.clear()
+    x_.marks.clear()
+    x_.relocations.clear()
+    x_.failed = 0
+    var codes: List<u8> = list[]
+    prologue(view w, edit x_, edit codes)
+    let body = x_.code.length
+    if body > 255 { return false }
+    emit(view g, edit w, edit x_)
+    if x_.failed != 0 { return false }
+    // Made again now that it is known which jumps are short, which brings places closer together and may make more of them
+    // short. Loops do not start at round addresses: over 60 programs that gained nothing, and it was 2% of the compiler.
+    for again in 0..(3 as u64) {
+        var gains = false
+        for i in 0..w.fixes.length {
+            let f = w.fixes[i]
+            let by = w.labels[f.block] - f.at - 4
+            if again == 0 { w.reach.add(0) }
+            if w.reach[i] != 0 { continue }
+            if by == 0 { w.reach[i] = 2 } else if x.fits8(by) && x.fits8(by + 4) { w.reach[i] = 1 } else { continue }
+            gains = true
+        }
+        if !gains { break }
+        x_.code.clear()
+        x_.sites.clear()
+        x_.traps.clear()
+        x_.told.clear()
+        x_.marks.clear()
+        x_.relocations.clear()
+        codes.clear()
+        w.fixes.clear()
+        w.pool.clear()
+        prologue(view w, edit x_, edit codes)
+        emit(view g, edit w, edit x_)
+    }
+    for i in 0..w.fixes.length {
+        let f = w.fixes[i]
+        if w.reach[i] == 2 { continue }
+        if w.reach[i] == 1 {
+            let by = w.labels[f.block] - f.at
+            if !x.fits8(by) { return false }
+            x_.code[f.at - 1] = (by & 255) as u8
+            continue
+        }
+        patch(edit x_.code, f.at, w.labels[f.block] - f.at - 4)
+    }
+    x_.steps += w.layout.length
+    let size = x_.code.length
+    if w.pool.length > 0 {
+        while x_.code.length % 16 != 0 { x_.code.add(204) }
+        constants(edit w, edit x_)
+    }
+    made.size = size
+    made.body = body
+    made.codes = take codes
+    made.cost = w.pushed.length + w.saved.length
+    return true
+}
+func digit(k: u64): str {
+    if k == 1 { return "1" }
+    if k == 2 { return "2" }
+    return "3"
+}
+func patch(code: edit List<u8>, at: u64, value: u64) {
+    for i in 0..(4 as u64) { code[at + i] = (value >> (i * 8) & 255) as u8 }
+}
+func constants(w: edit Work, x_: edit fd.State) {
+    // The pairs first, as they ask for a multiple of 16. Equal ones share a place.
+    var values: List<u64> = list[]
+    var places: List<u64> = list[]
+    var highs: List<u64> = list[]
+    for pass in 0..(2 as u64) {
+        for i in 0..w.pool.length {
+            let item = w.pool[i]
+            if item.twice != (pass == 0) { continue }
+            var found = s.none_()
+            for k in 0..values.length { if values[k] == item.low && (!item.twice || highs[k] == item.high && places[k] % 16 == 0) { found = places[k] } }
+            if found == s.none_() {
+                found = x_.code.length
+                values.add(item.low)
+                places.add(found)
+                highs.add(item.high)
+                x.imm64(edit x_.code, item.low)
+                if item.twice { x.imm64(edit x_.code, item.high) }
+            }
+            patch(edit x_.code, item.at, found - item.at - 4 - item.tail)
+        }
+    }
+}
+func prologue(w: view Work, x_: edit fd.State, codes: edit List<u8>) {
+    // What to undo, last step first, each with the offset behind it.
+    var steps: List<List<u8>> = list[]
+    for i in 0..w.pushed.length {
+        let reg = w.pushed[i]
+        if reg >= 8 { x_.code.add(65) }
+        x_.code.add((80 + (reg & 7)) as u8)
+        steps.add(list[x_.code.length as u8, (reg * 16) as u8])
+    }
+    if w.frame >= 4096 {
+        // A page at a time.
+        number(edit x_, 0, w.frame, false)
+        x_.code.add(232)
+        x_.relocations.add(coff.Relocation { offset: x_.code.length, symbol: 3, kind: 4 })
+        x.imm32(edit x_.code, 0)
+        x.between(edit x_.code, 0, true, 41, 0, 4, false)
+    } else if w.frame > 0 { with_number(edit x_, true, 5, 4, w.frame) }
+    if w.frame > 0 {
+        if w.frame <= 128 { steps.add(list[x_.code.length as u8, (2 + (w.frame / 8 - 1) * 16) as u8]) }
+        else if w.frame < 524288 { steps.add(list[x_.code.length as u8, 1, (w.frame / 8 & 255) as u8, (w.frame / 8 >> 8) as u8]) }
+        else { steps.add(list[x_.code.length as u8, 17, (w.frame & 255) as u8, (w.frame >> 8 & 255) as u8, (w.frame >> 16 & 255) as u8, (w.frame >> 24) as u8]) }
+    }
+    for i in 0..w.saved.length {
+        let offset = w.saved_at + i * 16
+        x.with_memory(edit x_.code, 0, false, 3881, w.saved[i], x.at(4, offset), false)
+        if offset < 1048576 { steps.add(list[x_.code.length as u8, (8 + w.saved[i] * 16) as u8, (offset / 16 & 255) as u8, (offset / 16 >> 8) as u8]) }
+    }
+    var i = steps.length
+    while i > 0 {
+        i -= 1
+        for k in 0..steps[i].length { codes.add(steps[i][k]) }
+    }
+}

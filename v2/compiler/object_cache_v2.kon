@@ -1,0 +1,573 @@
+// Prod-2: reuses compiled C link inputs between builds.
+//
+// An entry is named by everything that selects it except file contents: the Clang build, the exact
+// compile arguments and the source path. Its manifest lists a SHA-256 for the object, the source and
+// every project header Clang read, and of the header names in each folder they came from, because a new
+// file can hide an old one. Any difference, or anything unreadable, means compiling again, so a damaged
+// entry costs time and never changes a build. System headers are covered by the Clang build.
+// A header added to a folder that no include used and that is not an -I folder goes unnoticed.
+import "../lib/sys.kon" as sys
+import "cli_host_v2.kon" as host
+import "source_hash_v2.kon" as hash
+
+func textOf(bytes: List<u8>): String {
+    let made = host.from_bytes(take bytes)
+    if made.isErr() { return String("") }
+    return (take made).unwrap()
+}
+
+func digestOf(bytes: view List<u8>): String {
+    let print_ = hash.digest(bytes.slice(0, bytes.length))
+    var out = host.format_u64(print_.a)
+    let parts: List<u64> = list[print_.b, print_.c, print_.d]
+    for i in 0..parts.length {
+        out.append("-")
+        let next = host.format_u64(parts[i])
+        out.append(next.sliceBytes(0, next.byteLength))
+    }
+    return take out
+}
+
+func same(left: view String, right: view String): bool {
+    if left.byteLength != right.byteLength { return false }
+    let a = left.sliceBytes(0, left.byteLength)
+    let b = right.sliceBytes(0, right.byteLength)
+    for i in 0..a.byteLength { if a.byte(i) != b.byte(i) { return false } }
+    return true
+}
+
+func startsWith(value: view String, word: str): bool {
+    if value.byteLength < word.byteLength { return false }
+    let text = value.sliceBytes(0, value.byteLength)
+    for i in 0..word.byteLength { if text.byte(i) != word.byte(i) { return false } }
+    return true
+}
+
+pub func isSource(value: view String): bool {
+    let count = value.byteLength
+    if count < 3 { return false }
+    let text = value.sliceBytes(0, count)
+    return text.byte(0) != 45 && text.byte(count - 2) == 46 && text.byte(count - 1) == 99
+}
+
+// A source of another language stays on the link line, where Clang compiles it and needs the compile flags too.
+func isOther(value: view String): bool {
+    let count = value.byteLength
+    if count < 4 { return false }
+    let text = value.sliceBytes(0, count)
+    if text.byte(0) == 45 { return false }
+    if text.byte(count - 3) == 46 && text.byte(count - 2) == 99 && text.byte(count - 1) == 99 { return true }
+    return count >= 5 && text.byte(count - 4) == 46 && text.byte(count - 3) == 99 && text.byte(count - 2) == 112 && text.byte(count - 1) == 112
+}
+
+func joined(left: view String, right: str): String {
+    var out = String(left.sliceBytes(0, left.byteLength))
+    out.append(right)
+    return take out
+}
+
+// Creates the last folder of `path` when it is missing.
+func folder(path: view String): bool {
+    let name = path.sliceBytes(0, path.byteLength)
+    let found = host.metadata_view(name)
+    if !found.isErr() { return found.unwrap().kind == 2 }
+    if !host.create_dir_view(name).isErr() { return true }
+    // Another build may have created it first.
+    let again = host.metadata_view(name)
+    return !again.isErr() && again.unwrap().kind == 2
+}
+
+func setting(key: str): String {
+    let found = host.env_var(key)
+    if found.isErr() { return String("") }
+    let value = (take found).unwrap()
+    if value.isNone() { return String("") }
+    return (take value).unwrap()
+}
+
+// KON_OBJECT_CACHE names another folder, and 0 turns the cache off. None when there is no usable folder.
+pub func location(windows: bool): Option<String> {
+    let chosen = setting("KON_OBJECT_CACHE")
+    if chosen.byteLength > 0 {
+        if (chosen.byteLength == 1 && startsWith(view chosen, "0")) || !folder(view chosen) { return none }
+        return some(take chosen)
+    }
+    var root = setting("HOME")
+    var steps: List<str> = list["/.kon", "/cache", "/objects"]
+    if windows {
+        root = setting("LOCALAPPDATA")
+        steps = list["/Kon", "/cache", "/objects"]
+    }
+    if root.byteLength == 0 { return none }
+    for i in 0..steps.length {
+        root.append(steps[i])
+        if !folder(view root) { return none }
+    }
+    return some(take root)
+}
+
+// Where lld keeps ThinLTO's compiled modules between release links: `thinlto` inside the object cache, so a link
+// after an edit recompiles only the modules whose summaries changed. Off with the object cache (KON_OBJECT_CACHE=0).
+pub func thinLtoLocation(windows: bool): Option<String> {
+    let found = location(windows)
+    if found.isNone() { return none }
+    var root = (take found).unwrap()
+    root.append("/thinlto")
+    if !folder(view root) { return none }
+    return some(take root)
+}
+
+// Arguments that only matter to the linker. Everything else is also a compile argument.
+func linkOnly(value: view String): bool {
+    return startsWith(value, "-Wl,") || startsWith(value, "-l") || startsWith(value, "-shared") ||
+        startsWith(value, "-fuse-ld") || startsWith(value, "-nostdlib") || startsWith(value, "-nodefaultlibs")
+}
+
+// Arguments that only matter when C is compiled. Kon's linker refuses them, so they stop at the compile step.
+func compileOnly(value: view String): bool {
+    return value.byteLength > 2 && (startsWith(value, "-I") || startsWith(value, "-D") || startsWith(value, "-Xclang="))
+}
+
+pub func compileFlags(arguments: view List<String>): List<String> {
+    var out: List<String> = list[]
+    var i: u64 = 0
+    while i < arguments.length {
+        let dash = startsWith(view arguments[i], "-")
+        // -Xlinker consumes a separate argument. A PDB path depends on the
+        // output name and must not affect compilation of an unchanged C file.
+        if (startsWith(view arguments[i], "-o") && arguments[i].byteLength == 2) ||
+            (startsWith(view arguments[i], "-Xlinker") && arguments[i].byteLength == 8) {
+            i += 2
+            continue
+        }
+        if dash && !linkOnly(view arguments[i]) { out.add(joined(view arguments[i], "")) }
+        i += 1
+    }
+    return take out
+}
+
+// The paths in a Make rule written by Clang: `kon: a.c dir\with\ space\b.h \`.
+func dependencies(rule: view List<u8>): List<String> {
+    var out: List<String> = list[]
+    var word: List<u8> = list[]
+    // Skip the target and its colon.
+    var i: u64 = 4
+    while i <= rule.length {
+        var byte: u8 = 10 as u8
+        if i < rule.length { byte = rule[i] }
+        if byte == 92 && i + 1 < rule.length {
+            let after = rule[i + 1]
+            if after == 32 || after == 35 {
+                word.add(after)
+                i += 2
+                continue
+            }
+            if after == 10 || after == 13 { byte = 32 as u8 }
+        }
+        if byte == 36 && i + 1 < rule.length && rule[i + 1] == 36 {
+            word.add(36 as u8)
+            i += 2
+            continue
+        }
+        if byte == 32 || byte == 10 || byte == 13 {
+            if word.length > 0 { out.add(textOf(take word)) }
+            word = list[]
+        } else { word.add(byte) }
+        i += 1
+    }
+    return take out
+}
+
+// __DATE__, __TIME__ and __TIMESTAMP__ change without any file changing.
+func usesClock(bytes: view List<u8>): bool {
+    let words: List<str> = list["__DATE__", "__TIME__", "__TIMESTAMP__"]
+    var i: u64 = 0
+    while i + 8 <= bytes.length {
+        if bytes[i] == 95 && bytes[i + 1] == 95 {
+            for w in 0..words.length {
+                let word = words[w]
+                var matches = i + word.byteLength <= bytes.length
+                var k: u64 = 0
+                while matches && k < word.byteLength {
+                    if bytes[i + k] != word.byte(k) { matches = false }
+                    k += 1
+                }
+                if matches { return true }
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+func read(path: view String): Option<List<u8>> {
+    let loaded = host.read_bytes_view(path.sliceBytes(0, path.byteLength))
+    if loaded.isErr() { return none }
+    return some((take loaded).unwrap())
+}
+
+// Build products come and go beside sources, so only folders and C-like names count.
+func matters(name: view String, isFolder: bool): bool {
+    if startsWith(name, ".") { return false }
+    if isFolder { return true }
+    let text = name.sliceBytes(0, name.byteLength)
+    let ends: List<str> = list[".h", ".c", ".hh", ".hpp", ".inc", ".inl", ".def"]
+    for i in 0..ends.length {
+        let end = ends[i]
+        if text.byteLength <= end.byteLength { continue }
+        var matches = true
+        for k in 0..end.byteLength { if text.byte(text.byteLength - end.byteLength + k) != end.byte(k) { matches = false } }
+        if matches { return true }
+    }
+    return false
+}
+
+// A digest of the names in a folder that an include could find.
+func namesDigest(path: view String): String {
+    var place: List<u8> = list[]
+    let text = path.sliceBytes(0, path.byteLength)
+    for i in 0..text.byteLength { place.add(text.byte(i)) }
+    // The names come sorted.
+    let count = sys.listDirectoryAt(view place)
+    var all: List<u8> = list[]
+    // A missing folder differs from an empty one.
+    if count < 0 { all.add(1 as u8) }
+    var at: i32 = 0
+    while at < count {
+        var bytes: List<u8> = list[]
+        if sys.entryName(at, edit bytes) {
+            let name = textOf(take bytes)
+            if matters(view name, sys.entryIsDirectory(at)) {
+                let text_name = name.sliceBytes(0, name.byteLength)
+                for k in 0..text_name.byteLength { all.add(text_name.byte(k)) }
+                all.add(0 as u8)
+            }
+        }
+        at += 1
+    }
+    return digestOf(view all)
+}
+
+func parentOf(path: view String): String {
+    let text = path.sliceBytes(0, path.byteLength)
+    var end = text.byteLength
+    while end > 0 && text.byte(end - 1) != 47 && text.byte(end - 1) != 92 { end -= 1 }
+    if end == 0 { return String(".") }
+    return String(text.sliceBytes(0, end))
+}
+
+func addOnce(target: edit List<String>, value: String) {
+    for i in 0..target.length { if same(view target[i], view value) { return } }
+    target.add(take value)
+}
+
+// Every folder an include was or could have been found in.
+func searched(files: view List<String>, flags: view List<String>): List<String> {
+    var out: List<String> = list[]
+    for i in 0..flags.length {
+        if startsWith(view flags[i], "-I") { addOnce(edit out, String(flags[i].sliceBytes(2, flags[i].byteLength))) }
+    }
+    for i in 0..files.length { addOnce(edit out, parentOf(view files[i])) }
+    return take out
+}
+
+func lines(bytes: view List<u8>): List<String> {
+    var out: List<String> = list[]
+    var line: List<u8> = list[]
+    for i in 0..bytes.length {
+        if bytes[i] == 10 {
+            out.add(textOf(take line))
+            line = list[]
+        } else { line.add(bytes[i]) }
+    }
+    // Text after the last newline means a cut-off manifest, so leave it out and let the count fail.
+    return take out
+}
+
+// The manifest is: version, number of files, number of folders, object digest, then a digest and a path
+// for each file and each folder.
+// Copies a still valid object to `output`.
+func reuse(entry: view String, output: view String): bool {
+    let list_path = joined(entry, ".txt")
+    let manifest = read(view list_path)
+    if manifest.isNone() { return false }
+    let stored = (take manifest).unwrap()
+    let rows = lines(view stored)
+    let version = String("kon-object 1")
+    if rows.length < 6 || rows.length % 2 != 0 || !same(view rows[0], view version) { return false }
+    let pairs = (rows.length - 4) / 2
+    // Take the file count from the rows themselves, so a damaged number cannot be trusted.
+    var files: u64 = 0
+    while files < pairs {
+        let count = host.format_u64(files)
+        if same(view rows[1], view count) { break }
+        files += 1
+    }
+    let folders = host.format_u64(pairs - files)
+    if files == 0 || !same(view rows[2], view folders) { return false }
+    for i in 0..pairs {
+        let path = view rows[5 + i * 2]
+        if i < files {
+            let bytes = read(path)
+            if bytes.isNone() { return false }
+            let content = (take bytes).unwrap()
+            let digest = digestOf(view content)
+            if !same(view digest, view rows[4 + i * 2]) { return false }
+        } else {
+            let digest = namesDigest(path)
+            if !same(view digest, view rows[4 + i * 2]) { return false }
+        }
+    }
+    let object_path = joined(entry, ".o")
+    let object = read(view object_path)
+    if object.isNone() { return false }
+    let content = (take object).unwrap()
+    let digest = digestOf(view content)
+    if !same(view digest, view rows[3]) { return false }
+    // Link a private copy, so another build replacing the entry cannot change this one.
+    return !host.write_bytes_view(output.sliceBytes(0, output.byteLength), view content).isErr()
+}
+
+func publish(content: view List<u8>, staging: view String, target: view String): bool {
+    let temporary = staging.sliceBytes(0, staging.byteLength)
+    if host.write_bytes_view(temporary, content).isErr() ||
+        !host.publish(temporary, target.sliceBytes(0, target.byteLength)) {
+        let _ = host.remove_file_view(temporary)
+        return false
+    }
+    return true
+}
+
+// A file's modification time as the file system gives it, or 0 when it cannot be read.
+func modified(path: view String): u64 {
+    let stamp = host.file_stamp(path.sliceBytes(0, path.byteLength))
+    if stamp.isNone() { return 0 }
+    let line = (take stamp).unwrap()
+    var at = line.byteLength
+    while at > 0 && line.byte(at - 1) != 124 { at -= 1 }
+    var value: u64 = 0
+    for i in at..line.byteLength {
+        let digit = line.byte(i)
+        if digit < 48 || digit > 57 { return 0 }
+        value = value * 10 + (digit - 48) as u64
+    }
+    return value
+}
+
+// The file system's time now: the modification time of a marker written beside `object`, rewritten until that time
+// moves past the first write's. File times move in ticks (about 16 ms on Windows), so a file written in the first
+// tick, before Clang starts, is older than the result, and only a file written in the later tick or after it counts as
+// changed while Clang ran. 0 when unknown.
+func now(object: view String): u64 {
+    let marker = joined(object, ".start")
+    let name = marker.sliceBytes(0, marker.byteLength)
+    if host.write_text_view(name, "").isErr() { return 0 }
+    let first = modified(view marker)
+    var when_: u64 = 0
+    var tries: u64 = 0
+    while first != 0 && when_ <= first && tries < 1000000 {
+        if host.write_text_view(name, "").isErr() { break }
+        let later = modified(view marker)
+        if later > first { when_ = later }
+        tries += 1
+    }
+    let _ = host.remove_file_view(name)
+    return when_
+}
+
+// Keeps a fresh object. Failing to store it is harmless. `started` is the file system's time before Clang ran: a
+// source or header changed since then may differ from what Clang read, so its hash now would name an object made from
+// other text, and the next build would reuse a stale object. Such an entry is not kept (spec 20 item 7).
+func store(entry: view String, object: view String, rule: view String, flags: view List<String>, started: u64) {
+    if started == 0 { return }
+    let written = read(rule)
+    let compiled = read(object)
+    if written.isNone() || compiled.isNone() { return }
+    let ruleBytes = (take written).unwrap()
+    let objectBytes = (take compiled).unwrap()
+    let files = dependencies(view ruleBytes)
+    if files.length == 0 { return }
+    var manifest = String("kon-object 1\n")
+    let count = host.format_u64(files.length)
+    manifest.append(count.sliceBytes(0, count.byteLength))
+    manifest.append("\n")
+    let folders = searched(view files, flags)
+    let folderCount = host.format_u64(folders.length)
+    manifest.append(folderCount.sliceBytes(0, folderCount.byteLength))
+    manifest.append("\n")
+    let objectDigest = digestOf(view objectBytes)
+    manifest.append(objectDigest.sliceBytes(0, objectDigest.byteLength))
+    manifest.append("\n")
+    for i in 0..files.length {
+        let when_ = modified(view files[i])
+        if when_ == 0 || when_ >= started { return }
+        let bytes = read(view files[i])
+        if bytes.isNone() { return }
+        let content = (take bytes).unwrap()
+        if usesClock(view content) { return }
+        let digest = digestOf(view content)
+        manifest.append(digest.sliceBytes(0, digest.byteLength))
+        manifest.append("\n")
+        manifest.append(files[i].sliceBytes(0, files[i].byteLength))
+        manifest.append("\n")
+    }
+    for i in 0..folders.length {
+        let digest = namesDigest(view folders[i])
+        manifest.append(digest.sliceBytes(0, digest.byteLength))
+        manifest.append("\n")
+        manifest.append(folders[i].sliceBytes(0, folders[i].byteLength))
+        manifest.append("\n")
+    }
+    // The manifest goes last: until it matches the object, the entry does not validate.
+    var staging = joined(entry, ".")
+    let process = host.format_u64(host.process_id())
+    staging.append(process.sliceBytes(0, process.byteLength))
+    let object_path = joined(entry, ".o")
+    if !publish(view objectBytes, view staging, view object_path) { return }
+    var text: List<u8> = list[]
+    let body = manifest.sliceBytes(0, manifest.byteLength)
+    for i in 0..body.byteLength { text.add(body.byte(i)) }
+    let list_path = joined(entry, ".txt")
+    let kept = publish(view text, view staging, view list_path)
+}
+
+func entryFor(root: view String, stamp: view String, flags: view List<String>, source: view String): String {
+    var key: List<u8> = list[]
+    var parts: List<String> = list[joined(stamp, "")]
+    for i in 0..flags.length { parts.add(joined(view flags[i], "")) }
+    parts.add(joined(source, ""))
+    for i in 0..parts.length {
+        let part = parts[i].sliceBytes(0, parts[i].byteLength)
+        for k in 0..part.byteLength { key.add(part.byte(k)) }
+        key.add(0 as u8)
+    }
+    var entry = joined(root, "/")
+    let name = digestOf(view key)
+    entry.append(name.sliceBytes(0, name.byteLength))
+    return take entry
+}
+
+// The C text between a program and its extern functions changes only with their signatures, and includes nothing but the
+// compiler's own <stdint.h>. So with its path and debug information out of the way, its object is known by the text.
+func adapterEntry(root: view String, stamp: view String, flags: view List<String>, source: view String): String {
+    let text = read(source)
+    if text.isNone() { return String("") }
+    let content = (take text).unwrap()
+    var named = String("kon-adapter 1 ")
+    let digest = digestOf(view content)
+    named.append(digest.sliceBytes(0, digest.byteLength))
+    return entryFor(root, stamp, flags, view named)
+}
+func reuseAdapter(entry: view String, output: view String): bool {
+    let list_path = joined(entry, ".txt")
+    let object_path = joined(entry, ".o")
+    let wanted = read(view list_path)
+    let object = read(view object_path)
+    if wanted.isNone() || object.isNone() { return false }
+    let digest = textOf((take wanted).unwrap())
+    let content = (take object).unwrap()
+    let found = digestOf(view content)
+    if !same(view digest, view found) { return false }
+    return !host.write_bytes_view(output.sliceBytes(0, output.byteLength), view content).isErr()
+}
+func storeAdapter(entry: view String, object: view String) {
+    let compiled = read(object)
+    if compiled.isNone() { return }
+    let content = (take compiled).unwrap()
+    var staging = joined(entry, ".")
+    let process = host.format_u64(host.process_id())
+    staging.append(process.sliceBytes(0, process.byteLength))
+    let object_path = joined(entry, ".o")
+    if !publish(view content, view staging, view object_path) { return }
+    let digest = digestOf(view content)
+    var text: List<u8> = list[]
+    let body = digest.sliceBytes(0, digest.byteLength)
+    for i in 0..body.byteLength { text.add(body.byte(i)) }
+    let list_path = joined(entry, ".txt")
+    let kept = publish(view text, view staging, view list_path)
+}
+
+pub struct Objects {
+    // The link arguments with each C source replaced by an object and no compile-only flag unless C++ is left, and the files to delete afterwards.
+    pub arguments: List<String>
+    pub files: List<String>
+    pub failed: bool
+}
+
+/// Replaces C sources in a link command by cached or freshly compiled objects in `directory`.
+/// `skip` names the generated ABI adapter; `keep_adapter` also keeps its object, for builds without debug information. On a compile error `failed` is set and Clang has
+/// already printed why.
+pub func prepare(compiler: view str, arguments: List<String>, directory: view str, root: view String, skip: view str, keep_adapter: bool): Objects {
+    var out = Objects { arguments: list[], files: list[], failed: false }
+    let stamp = host.file_stamp(compiler)
+    // These add include folders that the arguments do not show.
+    let shared_path = setting("CPATH")
+    let c_path = setting("C_INCLUDE_PATH")
+    let cacheable = root.byteLength > 0 && stamp.isSome() && shared_path.byteLength == 0 && c_path.byteLength == 0
+    var build = String("")
+    if cacheable { build = (take stamp).unwrap() }
+    let flags = compileFlags(view arguments)
+    let untouched = String(skip)
+    var others = false
+    for i in 0..arguments.length { if isOther(view arguments[i]) { others = true } }
+    for i in 0..arguments.length {
+        if !out.failed && untouched.byteLength > 0 && same(view arguments[i], view untouched) {
+            // The ABI adapter changes with the program, so it is not cached; it is still compiled to a fixed name
+            // here, because the linker writes object paths into the PDB, and Clang's own would be a new temporary
+            // name every build.
+            var adapter = String(directory)
+            adapter.append("/abi.o")
+            var command: List<String> = list[]
+            for k in 0..flags.length { command.add(joined(view flags[k], "")) }
+            command.add(String("-c"))
+            command.add(joined(view arguments[i], ""))
+            command.add(String("-o"))
+            command.add(joined(view adapter, ""))
+            var entry = String("")
+            if cacheable && keep_adapter { entry = adapterEntry(root, view build, view flags, view arguments[i]) }
+            if entry.byteLength == 0 || !reuseAdapter(view entry, view adapter) {
+                let run = host.run_process(compiler, take command)
+                if run.isErr() || run.unwrap().code != 0 { out.failed = true }
+                else if entry.byteLength > 0 { storeAdapter(view entry, view adapter) }
+            }
+            out.arguments.add(joined(view adapter, ""))
+            out.files.add(take adapter)
+            continue
+        }
+        if compileOnly(view arguments[i]) && !others { continue }
+        if out.failed || !isSource(view arguments[i]) {
+            out.arguments.add(joined(view arguments[i], ""))
+            continue
+        }
+        var object = String(directory)
+        object.append("/c")
+        let number = host.format_u64(out.files.length)
+        object.append(number.sliceBytes(0, number.byteLength))
+        let rule = joined(view object, ".d")
+        object.append(".o")
+        var entry = String("")
+        if cacheable { entry = entryFor(root, view build, view flags, view arguments[i]) }
+        if !cacheable || !reuse(view entry, view object) {
+            var started: u64 = 0
+            if cacheable { started = now(view object) }
+            var command: List<String> = list[]
+            for k in 0..flags.length { command.add(joined(view flags[k], "")) }
+            command.add(String("-c"))
+            command.add(String("-MMD"))
+            command.add(String("-MT"))
+            command.add(String("kon"))
+            command.add(String("-MF"))
+            command.add(joined(view rule, ""))
+            command.add(joined(view arguments[i], ""))
+            command.add(String("-o"))
+            command.add(joined(view object, ""))
+            let run = host.run_process(compiler, take command)
+            if run.isErr() || run.unwrap().code != 0 { out.failed = true }
+            else if cacheable { store(view entry, view object, view rule, view flags, started) }
+        }
+        out.arguments.add(joined(view object, ""))
+        out.files.add(take object)
+        out.files.add(take rule)
+    }
+    return take out
+}

@@ -1,0 +1,326 @@
+// Text in other encodings, into Kon's UTF-8 and back: UTF-8 that may be damaged, UTF-16 and UTF-32 in either order of bytes,
+// and Latin-1.
+//
+//     let text = utf.file(data.slice(0, data.length))          // what a file holds, by the mark at its start
+//     let sent = utf.encode(view text, utf.Encoding.Utf16)
+//
+// `decode` takes only what is right in every byte, `faultAt` says where it is not, and `repair` puts U+FFFD in place of each
+// fault, as web browsers do. Nothing here looks past the end of what it is given.
+//
+// After the portable part of simdutf (THIRD_PARTY_NOTICES.md), compared with it by v2/absorb/simdutf.
+import "bytes.kon" as bytes
+
+pub enum Encoding derive(Copy, Show, Order) {
+    Utf8
+    // The lower byte first, as Windows has it.
+    Utf16
+    Utf16Big
+    Utf32
+    Utf32Big
+    // Each byte is the scalar of that number.
+    Latin1
+}
+
+const HIGH: u64 = 0x8080808080808080
+const REPLACEMENT: u32 = 0xfffd
+
+// ---- UTF-8 ----
+
+// How many bytes from `at` on belong together, and whether they are a scalar. When they are not, it is the longest beginning
+// of one, or a single byte.
+struct Piece implements Copy {
+    size: u64
+    good: bool
+}
+func piece(data: ViewSlice<u8>, at: u64): Piece {
+    let first = data[at]
+    if first < 0x80 { return Piece { size: 1, good: true } }
+    if first < 0xc2 || first > 0xf4 { return Piece { size: 1, good: false } }
+    var size: u64 = 4
+    if first < 0xe0 { size = 2 } else if first < 0xf0 { size = 3 }
+    // What the second byte may be keeps out long forms, surrogates and what is past the last scalar.
+    var least: u8 = 0x80
+    var most: u8 = 0xbf
+    if first == 0xe0 { least = 0xa0 }
+    if first == 0xed { most = 0x9f }
+    if first == 0xf0 { least = 0x90 }
+    if first == 0xf4 { most = 0x8f }
+    let left = data.length - at
+    if left < 2 || data[at + 1] < least || data[at + 1] > most { return Piece { size: 1, good: false } }
+    for i in 2..size {
+        if i >= left || data[at + i] & 0xc0 != 0x80 { return Piece { size: i, good: false } }
+    }
+    return Piece { size: size, good: true }
+}
+// The scalar of a good piece.
+func scalar(data: ViewSlice<u8>, at: u64, size: u64): u32 {
+    let first = data[at] as u32
+    if size == 1 { return first }
+    if size == 2 { return (first & 31) << 6 | (data[at + 1] & 63) as u32 }
+    if size == 3 { return (first & 15) << 12 | ((data[at + 1] & 63) as u32) << 6 | (data[at + 2] & 63) as u32 }
+    return (first & 7) << 18 | ((data[at + 1] & 63) as u32) << 12 | ((data[at + 2] & 63) as u32) << 6 | (data[at + 3] & 63) as u32
+}
+// The place after the ASCII that begins at `at`, in steps of eight bytes.
+func pastAscii(data: ViewSlice<u8>, at: u64): u64 {
+    var i = at
+    while data.length - i >= 8 && bytes.u64At(data, i) & HIGH == 0 { i += 8 }
+    return i
+}
+
+func add(out: edit List<u8>, value: u32) {
+    if value < 0x80 {
+        out.add(value as u8)
+        return
+    }
+    if value < 0x800 {
+        out.add((0xc0 | value >> 6) as u8)
+    } else {
+        if value < 0x10000 {
+            out.add((0xe0 | value >> 12) as u8)
+        } else {
+            out.add((0xf0 | value >> 18) as u8)
+            out.add((0x80 | (value >> 12 & 63)) as u8)
+        }
+        out.add((0x80 | (value >> 6 & 63)) as u8)
+    }
+    out.add((0x80 | (value & 63)) as u8)
+}
+
+// ---- Units of two and four bytes ----
+
+func unit2(data: ViewSlice<u8>, at: u64, big: bool): u32 {
+    let word = bytes.u16At(data, at) as u32
+    if big { return (word & 255) << 8 | word >> 8 }
+    return word
+}
+func unit4(data: ViewSlice<u8>, at: u64, big: bool): u32 {
+    let word = bytes.u32At(data, at)
+    if big { return word << 24 | (word & 0xff00) << 8 | (word >> 8 & 0xff00) | word >> 24 }
+    return word
+}
+func isScalar(value: u32): bool { return value < 0xd800 || value > 0xdfff && value <= 0x10ffff }
+// Two units that belong together.
+func isPair(first: u32, second: u32): bool { return first & 0xfc00 == 0xd800 && second & 0xfc00 == 0xdc00 }
+func paired(first: u32, second: u32): u32 { return ((first & 0x3ff) << 10) + (second & 0x3ff) + 0x10000 }
+
+// ---- Reading ----
+
+// What `walk` found: the text, and the place where it stopped, which is the length when it went through.
+struct Walk {
+    out: List<u8>
+    fault: u64
+}
+// Goes through `data` from `start` on. At a fault it stops, or puts U+FFFD there and goes on. Without `keep` nothing is written.
+func walk(data: ViewSlice<u8>, start: u64, from: Encoding, repairs: bool, keep: bool): Walk {
+    var w = Walk { out: list[], fault: data.length }
+    let n = data.length
+    var at = start
+    let big = from == Encoding.Utf16Big || from == Encoding.Utf32Big
+    let wide = from == Encoding.Utf32 || from == Encoding.Utf32Big
+    if from == Encoding.Utf8 {
+        while at < n {
+            let next = pastAscii(data, at)
+            if keep { for i in at..next { w.out.add(data[i]) } }
+            at = next
+            // Up to the next eight bytes that may all be ASCII.
+            let stop = at + 8
+            while at < n && at < stop {
+                let p = piece(data, at)
+                if p.good {
+                    if keep { for i in at..(at + p.size) { w.out.add(data[i]) } }
+                } else {
+                    if !repairs {
+                        w.fault = at
+                        return take w
+                    }
+                    add(edit w.out, REPLACEMENT)
+                }
+                at += p.size
+            }
+        }
+        return take w
+    }
+    if from == Encoding.Latin1 {
+        if keep { for i in start..n { add(edit w.out, data[i] as u32) } }
+        return take w
+    }
+    var unit_: u64 = 2
+    if wide { unit_ = 4 }
+    while n - at >= unit_ {
+        var value: u32 = 0
+        var size = unit_
+        if wide { value = unit4(data, at, big) } else {
+            value = unit2(data, at, big)
+            if value & 0xfc00 == 0xd800 && n - at >= 4 {
+                let second = unit2(data, at + 2, big)
+                if isPair(value, second) {
+                    value = paired(value, second)
+                    size = 4
+                }
+            }
+        }
+        if !isScalar(value) {
+            if !repairs {
+                w.fault = at
+                return take w
+            }
+            value = REPLACEMENT
+        }
+        if keep { add(edit w.out, value) }
+        at += size
+    }
+    // Part of a unit at the end.
+    if at < n {
+        if repairs { add(edit w.out, REPLACEMENT) } else { w.fault = at }
+    }
+    return take w
+}
+
+func read(data: ViewSlice<u8>, start: u64, from: Encoding): Option<String> {
+    if from == Encoding.Utf8 && start == 0 {
+        // One look and one copy.
+        if walk(data, 0, from, false, false).fault != data.length { return none }
+        var out: List<u8> = list[]
+        out.addAll(data)
+        return String.fromBytes(take out)
+    }
+    var w = walk(data, start, from, false, true)
+    if w.fault != data.length { return none }
+    return String.fromBytes(take w.out)
+}
+
+/// The text that `data` is in the encoding `from`. None when a single byte of it is wrong.
+pub func decode(data: ViewSlice<u8>, from: Encoding): Option<String> { return read(data, 0, from) }
+/// The same, with U+FFFD in place of what is wrong: one for each beginning of a UTF-8 sequence that does not go on, for
+/// each half of a pair in UTF-16, for each number that is no scalar, and for a cut end.
+pub func repair(data: ViewSlice<u8>, from: Encoding): String {
+    var w = walk(data, 0, from, true, true)
+    return String.fromBytes(take w.out).unwrap()
+}
+/// The place of the first byte that belongs to a fault, or the length of `data` when nothing is wrong.
+pub func faultAt(data: ViewSlice<u8>, from: Encoding): u64 {
+    let w = walk(data, 0, from, false, false)
+    return w.fault
+}
+
+/// What the mark at the start of a file says about it, and how long the mark is.
+pub struct Mark implements Copy {
+    pub encoding: Encoding
+    pub size: u64
+}
+pub func markOf(data: ViewSlice<u8>): Option<Mark> {
+    let n = data.length
+    if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { return some(Mark { encoding: Encoding.Utf8, size: 3 }) }
+    if n >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0xfe && data[3] == 0xff { return some(Mark { encoding: Encoding.Utf32Big, size: 4 }) }
+    if n < 2 { return none }
+    if data[0] == 0xfe && data[1] == 0xff { return some(Mark { encoding: Encoding.Utf16Big, size: 2 }) }
+    if data[0] != 0xff || data[1] != 0xfe { return none }
+    if n >= 4 && data[2] == 0 && data[3] == 0 { return some(Mark { encoding: Encoding.Utf32, size: 4 }) }
+    return some(Mark { encoding: Encoding.Utf16, size: 2 })
+}
+/// The text of a file by its mark, without the mark. It is read as UTF-8 when there is none.
+pub func file(data: ViewSlice<u8>): Option<String> {
+    var at: u64 = 0
+    var from = Encoding.Utf8
+    if some(mark) = markOf(data) {
+        at = mark.size
+        from = mark.encoding
+    }
+    return read(data, at, from)
+}
+
+// ---- Writing ----
+
+func addUnit(out: edit List<u8>, value: u32, big: bool) {
+    if big { out.add((value >> 8) as u8) }
+    out.add((value & 255) as u8)
+    if !big { out.add((value >> 8) as u8) }
+}
+
+/// The bytes of a text in the encoding `to`, without a mark. None only for Latin-1, when the text has more than its 256 scalars.
+pub func encode(value: view String, to: Encoding): Option<List<u8>> {
+    var data: List<u8> = list[]
+    data.addAll(value)
+    if to == Encoding.Utf8 { return some(take data) }
+    let from = data.slice(0, data.length)
+    var out: List<u8> = list[]
+    let big = to == Encoding.Utf16Big || to == Encoding.Utf32Big
+    var at: u64 = 0
+    while at < from.length {
+        let size = piece(from, at).size
+        let one = scalar(from, at, size)
+        at += size
+        if to == Encoding.Latin1 {
+            if one > 255 { return none }
+            out.add(one as u8)
+        } else if to == Encoding.Utf32 || to == Encoding.Utf32Big {
+            if big { addUnit(edit out, one >> 16, big) }
+            addUnit(edit out, one & 0xffff, big)
+            if !big { addUnit(edit out, one >> 16, big) }
+        } else if one >= 0x10000 {
+            addUnit(edit out, 0xd800 + ((one - 0x10000) >> 10), big)
+            addUnit(edit out, 0xdc00 + (one & 0x3ff), big)
+        } else { addUnit(edit out, one, big) }
+    }
+    return some(take out)
+}
+
+// ---- Units as numbers ----
+
+/// A text as the units of UTF-16 that Windows, Java and JavaScript count in.
+pub func units(value: view String): List<u16> {
+    var data: List<u8> = list[]
+    data.addAll(value)
+    let from = data.slice(0, data.length)
+    var out: List<u16> = list[]
+    var at: u64 = 0
+    while at < from.length {
+        let size = piece(from, at).size
+        let one = scalar(from, at, size)
+        at += size
+        if one >= 0x10000 {
+            out.add((0xd800 + ((one - 0x10000) >> 10)) as u16)
+            out.add((0xdc00 + (one & 0x3ff)) as u16)
+        } else { out.add(one as u16) }
+    }
+    return take out
+}
+/// The text of such units. None when a half of a pair stands alone.
+pub func ofUnits(from: ViewSlice<u16>): Option<String> {
+    var out: List<u8> = list[]
+    var at: u64 = 0
+    while at < from.length {
+        var value = from[at] as u32
+        at += 1
+        if at < from.length && isPair(value, from[at] as u32) {
+            value = paired(value, from[at] as u32)
+            at += 1
+        }
+        add(edit out, value)
+    }
+    // A half alone was written as no UTF-8 is.
+    return String.fromBytes(take out)
+}
+/// The scalars of a text.
+pub func scalars(value: view String): List<u32> {
+    var data: List<u8> = list[]
+    data.addAll(value)
+    let from = data.slice(0, data.length)
+    var out: List<u32> = list[]
+    var at: u64 = 0
+    while at < from.length {
+        let size = piece(from, at).size
+        out.add(scalar(from, at, size))
+        at += size
+    }
+    return take out
+}
+/// The text of such scalars. None when one of them is a surrogate or past U+10FFFF.
+pub func ofScalars(from: ViewSlice<u32>): Option<String> {
+    var out: List<u8> = list[]
+    for i in 0..from.length {
+        if !isScalar(from[i]) { return none }
+        add(edit out, from[i])
+    }
+    return String.fromBytes(take out)
+}

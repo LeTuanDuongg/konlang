@@ -1,0 +1,945 @@
+// Ownership and memory-safety checks over the ownership CFG (own_ir.kon).
+//
+//   moves    forward maybe/must-moved dataflow per place: use after move
+//            (K2-OWN-001, K2-DEFER-003 in deferred code), partial moves, drop plan
+//   loans    field- and flow-sensitive provenance: (loan, holder place) pairs
+//            forward, holder-place liveness backward (NLL: a loan ends at the
+//            last use of every place holding it); conflicting accesses
+//            (K2-BORROW-001), drops of borrowed owners (K2-BORROW-004)
+//   writes   edits through views and of immutable bindings (K2-BORROW-002),
+//            `take` through a borrow (K2-CALL-001)
+//   returns  returned loans must come from `from` parameters (K2-BORROW-003);
+//            implicit return moves must be safe (K2-OWN-004); per-output-field
+//            origins of the returned value are recorded (b.outputs)
+//   calls    signature-guided elaboration of arguments and transfers
+//            (autoborrow of `view`, K2-CALL-001, K2-OWN-002)
+//
+// Bridge implementation: compiled by frozen v1; models canonical v2 semantics.
+import "own_ir.kon" as o;
+
+pub struct Order { list:Vec<u64>, starts:Vec<u64>, preds:Vec<u64>, pred_starts:Vec<u64>, succs:Vec<u64>, succ_starts:Vec<u64>, loans:Vec<u64>, loan_starts:Vec<u64> }
+
+fn bits(n:u64, value:bool)->Vec<bool> {
+    let mut result:Vec<bool>=vec();
+    let mut i:u64=0;
+    while i<n { push(result,value);i=i+1; }
+    return result;
+}
+
+pub struct Groups { list:Vec<u64>, starts:Vec<u64> }
+
+// Values grouped by key, keeping their order: group k is list[starts[k]..starts[k+1]].
+fn group(keys:Ref<Vec<u64>>, values:Ref<Vec<u64>>, groups:u64)->Groups {
+    let mut starts:Vec<u64>=vec();
+    let mut k:u64=0;
+    while k<=groups { push(starts,0);k=k+1; }
+    let mut i:u64=0;
+    while i<len(keys) {
+        let key:u64=get(keys,i);
+        set(starts,key,get(starts,key)+1);
+        i=i+1;
+    }
+    let mut next:Vec<u64>=vec();
+    let mut total:u64=0;
+    k=0;
+    while k<=groups {
+        let count:u64=get(starts,k);
+        set(starts,k,total);
+        push(next,total);
+        total=total+count;
+        k=k+1;
+    }
+    let mut list:Vec<u64>=vec();
+    i=0;
+    while i<total { push(list,0);i=i+1; }
+    i=0;
+    while i<len(keys) {
+        let key:u64=get(keys,i);
+        let at:u64=get(next,key);
+        set(list,at,get(values,i));
+        set(next,key,at+1);
+        i=i+1;
+    }
+    return Groups{list:list,starts:starts};
+}
+
+// Instruction indices grouped by block; block k uses list[starts[k-1]..starts[k]].
+// Edges by target and by source, loans by the local they borrow, in the same form.
+pub fn order(b:Ref<o::Body>)->Order {
+    let mut keys:Vec<u64>=vec();
+    let mut values:Vec<u64>=vec();
+    let mut i:u64=0;
+    while i<len(b.insts) {
+        let block:u64=get(b.insts,i).block;
+        if block!=0 { push(keys,block-1);push(values,i); }
+        i=i+1;
+    }
+    let mut to:Vec<u64>=vec();
+    let mut from:Vec<u64>=vec();
+    let mut targets:Vec<u64>=vec();
+    let mut sources:Vec<u64>=vec();
+    i=0;
+    while i<len(b.edges) {
+        let edge:o::Edge=get(b.edges,i);
+        push(to,edge.to-1);push(sources,edge.from);
+        push(from,edge.from-1);push(targets,edge.to);
+        i=i+1;
+    }
+    let mut owners:Vec<u64>=vec();
+    let mut ids:Vec<u64>=vec();
+    i=0;
+    while i<len(b.loans) {
+        push(owners,o::place_at(b,get(b.loans,i).place).local-1);
+        push(ids,i);
+        i=i+1;
+    }
+    let key_view:Ref<Vec<u64>>=borrow(keys);
+    let value_view:Ref<Vec<u64>>=borrow(values);
+    let to_view:Ref<Vec<u64>>=borrow(to);
+    let source_view:Ref<Vec<u64>>=borrow(sources);
+    let from_view:Ref<Vec<u64>>=borrow(from);
+    let target_view:Ref<Vec<u64>>=borrow(targets);
+    let owner_view:Ref<Vec<u64>>=borrow(owners);
+    let id_view:Ref<Vec<u64>>=borrow(ids);
+    let insts:Groups=group(key_view,value_view,b.blocks);
+    let incoming:Groups=group(to_view,source_view,b.blocks);
+    let outgoing:Groups=group(from_view,target_view,b.blocks);
+    let lent:Groups=group(owner_view,id_view,len(b.locals));
+    return Order{list:insts.list,starts:insts.starts,preds:incoming.list,pred_starts:incoming.starts,
+        succs:outgoing.list,succ_starts:outgoing.starts,loans:lent.list,loan_starts:lent.starts};
+}
+
+fn has_pred(ord:Ref<Order>, k:u64)->bool {
+    return get(ord.pred_starts,k)>get(ord.pred_starts,k-1);
+}
+
+fn defer_code(inst:o::Inst)->o::Code {
+    if (inst.flags & o::flag_defer())!=0 { return o::Code::Defer003; }
+    return o::Code::Own001;
+}
+
+// ---- Moves --------------------------------------------------------------------
+
+// site: span of a move/drop that may have reached each place (0 = none), the
+// related site of a use-after-move diagnostic.
+pub struct Moves { maybe:Vec<bool>, must:Vec<bool>, site:Vec<u64> }
+
+// Some maybe-moved place overlapping p (place id), or 0.
+fn moved_overlap(b:Ref<o::Body>, s:Ref<Moves>, p:u64)->u64 {
+    let mut q:u64=0;
+    while q<len(s.maybe) {
+        if get(s.maybe,q) && o::overlap(b,p,q+1) { return q+1; }
+        q=q+1;
+    }
+    return 0;
+}
+
+fn strict_ancestor_moved(b:Ref<o::Body>, s:Ref<Moves>, p:u64)->u64 {
+    let mut current:u64=o::place_at(b,p).parent;
+    while current!=0 {
+        if get(s.maybe,current-1) { return current; }
+        current=o::place_at(b,current).parent;
+    }
+    return 0;
+}
+
+fn mark(s:RefMut<Moves>, q:u64, value:bool, site:u64) {
+    set(s.maybe,q,value);set(s.must,q,value);set(s.site,q,site);
+}
+
+fn plan(b:RefMut<o::Body>, s:Ref<Moves>, inst:o::Inst, index:u64) {
+    let p:u64=inst.place;
+    let mut kind:o::DropKind=o::DropKind::Static;
+    if get(s.must,p-1) { kind=o::DropKind::Skip; }
+    else if get(s.maybe,p-1) { kind=o::DropKind::Flagged; }
+    else {
+        let mut q:u64=0;
+        while q<len(s.maybe) {
+            if get(s.maybe,q) && q+1!=p && o::prefix(b,p,q+1) {
+                kind=o::DropKind::Partial;
+                push(b.partial_moves,o::PartialMove{inst:index+1,place:q+1,certain:get(s.must,q)});
+            }
+            q=q+1;
+        }
+    }
+    push(b.drops,o::DropPlan{local:inst.local,span:inst.span,kind:kind,inst:index+1});
+}
+
+fn step(b:RefMut<o::Body>, s:RefMut<Moves>, inst:o::Inst, index:u64, final:bool) {
+    if inst.op==o::Op::Init {
+        let mut q:u64=0;
+        while q<len(b.places) {
+            if o::place_at(b,q+1).local==inst.local { mark(s,q,false,0); }
+            q=q+1;
+        }
+        return;
+    }
+    if inst.op!=o::Op::Access { return; }
+    let p:u64=inst.place;
+    if inst.access==o::Access::Write {
+        let moved:u64=strict_ancestor_moved(b,s,p);
+        if final && moved!=0 { o::report(b,defer_code(inst),inst.span,p,get(s.site,moved-1)); }
+        let mut q:u64=0;
+        while q<len(b.places) {
+            if o::prefix(b,p,q+1) { mark(s,q,false,0); }
+            q=q+1;
+        }
+        return;
+    }
+    if inst.access==o::Access::Drop {
+        if final { plan(b,s,inst,index); }
+        mark(s,p-1,true,inst.span);
+        return;
+    }
+    let moved:u64=moved_overlap(b,s,p);
+    if final && moved!=0 { o::report(b,defer_code(inst),inst.span,p,get(s.site,moved-1)); }
+    if inst.access==o::Access::Move { mark(s,p-1,true,inst.span); }
+}
+
+// Joined entry state of block k from the predecessors' exit states.
+fn entry_state(b:Ref<o::Body>, ord:Ref<Order>, outs:Ref<Moves>, reachable:Ref<Vec<bool>>, k:u64)->Moves {
+    let n:u64=len(b.places);
+    let mut maybe:Vec<bool>=bits(n,false);
+    let mut must:Vec<bool>=bits(n,k!=1 && has_pred(ord,k));
+    let mut site:Vec<u64>=vec();
+    let mut q:u64=0;
+    while q<n { push(site,0);q=q+1; }
+    let mut i:u64=get(ord.pred_starts,k-1);
+    let end:u64=get(ord.pred_starts,k);
+    while i<end {
+        let predecessor:u64=get(ord.preds,i);
+        if !get(reachable,predecessor-1) { i=i+1;continue; }
+        let base:u64=(predecessor-1)*n;
+        let mut q:u64=0;
+        while q<n {
+            if get(outs.maybe,base+q) {
+                set(maybe,q,true);
+                if get(site,q)==0 { set(site,q,get(outs.site,base+q)); }
+            }
+            if !get(outs.must,base+q) { set(must,q,false); }
+            q=q+1;
+        }
+        i=i+1;
+    }
+    return Moves{maybe:maybe,must:must,site:site};
+}
+
+fn run_block(b:RefMut<o::Body>, ord:Ref<Order>, s:RefMut<Moves>, k:u64, final:bool) {
+    let mut j:u64=get(ord.starts,k-1);
+    let end:u64=get(ord.starts,k);
+    while j<end {
+        let index:u64=get(ord.list,j);
+        let inst:o::Inst=get(b.insts,index);
+        step(b,s,inst,index,final);
+        j=j+1;
+    }
+}
+
+pub fn check_moves(b:RefMut<o::Body>, ord:Ref<Order>) {
+    let n:u64=len(b.places);
+    // Dead edges after return/break cannot contribute to reachable joins.
+    let mut reachable:Vec<bool>=bits(b.blocks,false);
+    let mut pending:Vec<u64>=vec();
+    if b.blocks>0 { set(reachable,0,true);push(pending,1); }
+    let mut cursor:u64=0;
+    while cursor<len(pending) {
+        let block:u64=get(pending,cursor);
+        let mut edge:u64=get(ord.succ_starts,block-1);
+        let end:u64=get(ord.succ_starts,block);
+        while edge<end {
+            let next:u64=get(ord.succs,edge);
+            if !get(reachable,next-1) { set(reachable,next-1,true);push(pending,next); }
+            edge=edge+1;
+        }
+        cursor=cursor+1;
+    }
+    let reachable_view:Ref<Vec<bool>>=borrow(reachable);
+    let mut sites:Vec<u64>=vec();
+    let mut i:u64=0;
+    while i<n*b.blocks { push(sites,0);i=i+1; }
+    let mut outs:Moves=Moves{maybe:bits(n*b.blocks,false),must:bits(n*b.blocks,true),site:sites};
+    let mut changed:bool=true;
+    while changed {
+        changed=false;
+        let mut k:u64=1;
+        while k<=b.blocks {
+            let mut state:Moves=Moves{maybe:vec(),must:vec(),site:vec()};
+            { let joined:Ref<Moves>=borrow(outs);state=entry_state(b,ord,joined,reachable_view,k); }
+            { let current:RefMut<Moves>=borrow_mut(state);run_block(b,ord,current,k,false); }
+            let base:u64=(k-1)*n;
+            let mut q:u64=0;
+            while q<n {
+                let maybe:bool=get(state.maybe,q);
+                let must:bool=get(state.must,q);
+                let site:u64=get(state.site,q);
+                if get(outs.maybe,base+q)!=maybe { set(outs.maybe,base+q,maybe);changed=true; }
+                if get(outs.must,base+q)!=must { set(outs.must,base+q,must);changed=true; }
+                if get(outs.site,base+q)!=site { set(outs.site,base+q,site);changed=true; }
+                q=q+1;
+            }
+            k=k+1;
+        }
+    }
+    let mut k:u64=1;
+    while k<=b.blocks {
+        let mut state:Moves=Moves{maybe:vec(),must:vec(),site:vec()};
+        { let joined:Ref<Moves>=borrow(outs);state=entry_state(b,ord,joined,reachable_view,k); }
+        { let current:RefMut<Moves>=borrow_mut(state);run_block(b,ord,current,k,true); }
+        k=k+1;
+    }
+}
+
+// ---- Provenance: (loan, holder place) pairs -----------------------------------------
+//
+// pairs[(loan-1)*P + place-1]: the loan may be held by that place at this point.
+// Forward: loan instructions add pairs, Flow relocates the source's pairs below
+// the holder, Write/Kill of a place drops pairs held under it; joins union.
+// Backward: holder-place liveness; reading a place keeps every overlapping holder
+// place live, (re)definition kills. A loan is live after an instruction when a
+// pair holding it sits on a live place (NLL: it ends at the last use).
+
+fn implicit(inst:o::Inst)->bool { return (inst.flags & o::flag_implicit_return())!=0; }
+
+// Creates every place a Flow can relocate into, so the pair space is fixed.
+pub fn close_places(b:RefMut<o::Body>) {
+    let mut rounds:u32=0;
+    let mut changed:bool=true;
+    while changed && rounds<16 {
+        changed=false;
+        let before:u64=len(b.places);
+        let mut i:u64=0;
+        while i<len(b.insts) {
+            let inst:o::Inst=get(b.insts,i);
+            if inst.op==o::Op::Flow && !o::prefix(b,inst.source,inst.holder) {
+                let level:u64=o::depth(b,inst.source);
+                let mut q:u64=o::first_of(b,o::place_at(b,inst.source).local);
+                while q!=0 {
+                    if o::depth(b,q)>level {
+                        let top:u64=o::ancestor_at(b,q,level);
+                        if o::overlap(b,top,inst.source) { let mapped:u64=o::relocate(b,top,inst.holder,q); }
+                    }
+                    q=o::next_of(b,q);
+                }
+            }
+            i=i+1;
+        }
+        if len(b.places)!=before { changed=true; }
+        rounds=rounds+1;
+    }
+}
+
+fn find_place(b:Ref<o::Body>, parent:u64, name:u64, dynamic:bool)->u64 {
+    let mut i:u64=o::first_of(b,o::place_at(b,parent).local);
+    while i!=0 {
+        let value:o::Place=get(b.places,i-1);
+        if value.parent==parent && value.field==name && value.dynamic==dynamic { return i; }
+        i=o::next_of(b,i);
+    }
+    return 0;
+}
+
+// Existing place under `holder` matching q under `source`, or 0.
+fn located(b:Ref<o::Body>, source:u64, holder:u64, q:u64)->u64 {
+    if q==source { return holder; }
+    let parent:u64=located(b,source,holder,o::place_at(b,q).parent);
+    if parent==0 { return 0; }
+    let step:o::Place=o::place_at(b,q);
+    return find_place(b,parent,step.field,step.dynamic);
+}
+
+// A sparse set over a dense universe: membership in bits, candidates in list.
+pub struct Pairs { bits:Vec<bool>, listed:Vec<bool>, list:Vec<u64> }
+
+fn pairs_of(size:u64)->Pairs { return Pairs{bits:bits(size,false),listed:bits(size,false),list:vec()}; }
+
+fn add_pair(s:RefMut<Pairs>, id:u64) {
+    set(s.bits,id,true);
+    if !get(s.listed,id) { set(s.listed,id,true);push(s.list,id); }
+}
+
+// The members, leaving the set empty.
+fn drain(s:RefMut<Pairs>)->Vec<u64> {
+    let mut out:Vec<u64>=vec();
+    let mut i:u64=0;
+    while i<len(s.list) {
+        let id:u64=get(s.list,i);
+        if get(s.bits,id) { push(out,id); }
+        set(s.bits,id,false);
+        set(s.listed,id,false);
+        i=i+1;
+    }
+    s.list=vec();
+    return out;
+}
+
+fn clear_under(b:Ref<o::Body>, s:RefMut<Pairs>, p:u64) {
+    let np:u64=len(b.places);
+    let mut i:u64=0;
+    while i<len(s.list) {
+        let id:u64=get(s.list,i);
+        if get(s.bits,id) && o::prefix(b,p,id%np+1) { set(s.bits,id,false); }
+        i=i+1;
+    }
+}
+
+// Forward transfer of one instruction over pairs.
+fn reach_step(b:Ref<o::Body>, s:RefMut<Pairs>, inst:o::Inst) {
+    let np:u64=len(b.places);
+    if inst.op==o::Op::Access && inst.loan!=0 && inst.holder!=0 {
+        add_pair(s,(inst.loan-1)*np+inst.holder-1);
+        return;
+    }
+    if inst.op==o::Op::Kill { clear_under(b,s,inst.holder);return; }
+    if inst.op==o::Op::Access && inst.access==o::Access::Write {
+        // Writing through an edit root preserves the capability's own loans.
+        if o::local_at(b,inst.local).class==o::Class::Edit && o::place_at(b,inst.place).parent==0 { return; }
+        // A write to one unknown element leaves the other elements holding theirs.
+        if !o::has_dynamic(b,inst.place) { clear_under(b,s,inst.place); }
+        return;
+    }
+    if inst.op!=o::Op::Flow { return; }
+    let nested:bool=o::prefix(b,inst.source,inst.holder);
+    let level:u64=o::depth(b,inst.source);
+    let mut targets:Vec<u64>=vec();
+    let mut i:u64=0;
+    while i<len(s.list) {
+        let id:u64=get(s.list,i);
+        let q:u64=id%np+1;
+        if get(s.bits,id) && o::overlap(b,q,inst.source) {
+            let mut target:u64=0;
+            // Below the source: keep the relative path below the holder.
+            if !nested && o::depth(b,q)>level { target=located(b,o::ancestor_at(b,q,level),inst.holder,q); }
+            if target==0 { target=inst.holder; }
+            push(targets,id-id%np+target-1);
+        }
+        i=i+1;
+    }
+    let mut t:u64=0;
+    while t<len(targets) { add_pair(s,get(targets,t));t=t+1; }
+}
+
+fn entry_pairs(b:Ref<o::Body>, ord:Ref<Order>, outs:Ref<Vec<Vec<u64>>>, s:RefMut<Pairs>, k:u64) {
+    if k==1 {
+        let np:u64=len(b.places);
+        let mut l:u64=0;
+        while l<len(b.loans) {
+            let loan:o::Loan=get(b.loans,l);
+            if loan.external { add_pair(s,l*np+loan.place-1); }
+            l=l+1;
+        }
+    }
+    let mut i:u64=get(ord.pred_starts,k-1);
+    let end:u64=get(ord.pred_starts,k);
+    while i<end {
+        let from:Ref<Vec<u64>>=borrow(outs[get(ord.preds,i)-1]);
+        let mut j:u64=0;
+        while j<len(from) { add_pair(s,get(from,j));j=j+1; }
+        i=i+1;
+    }
+}
+
+fn reach_block(b:Ref<o::Body>, ord:Ref<Order>, s:RefMut<Pairs>, k:u64) {
+    let mut j:u64=get(ord.starts,k-1);
+    let end:u64=get(ord.starts,k);
+    while j<end {
+        let inst:o::Inst=get(b.insts,get(ord.list,j));
+        reach_step(b,s,inst);
+        j=j+1;
+    }
+}
+
+// Converged exit pairs of every block. The transfer is monotone, so a block's set
+// only grows and its size tells whether it changed.
+pub fn reach(b:Ref<o::Body>, ord:Ref<Order>)->Vec<Vec<u64>> {
+    let mut outs:Vec<Vec<u64>>=vec();
+    let mut k:u64=1;
+    while k<=b.blocks { let empty:Vec<u64>=vec();push(outs,empty);k=k+1; }
+    let mut state:Pairs=pairs_of(len(b.loans)*len(b.places));
+    let mut changed:bool=true;
+    while changed {
+        changed=false;
+        k=1;
+        while k<=b.blocks {
+            let mut fresh:Vec<u64>=vec();
+            {
+                let joined:Ref<Vec<Vec<u64>>>=borrow(outs);
+                let current:RefMut<Pairs>=borrow_mut(state);
+                entry_pairs(b,ord,joined,current,k);
+                reach_block(b,ord,current,k);
+                fresh=drain(current);
+            }
+            if len(fresh)!=len(outs[k-1]) { set(outs,k-1,fresh);changed=true; } else { drop(fresh); }
+            k=k+1;
+        }
+    }
+    return outs;
+}
+
+// ---- Holder-place liveness ------------------------------------------------------
+
+fn mark_overlapping(b:Ref<o::Body>, live:RefMut<Pairs>, p:u64) {
+    let mut q:u64=o::first_of(b,o::place_at(b,p).local);
+    while q!=0 {
+        if o::overlap(b,p,q) { add_pair(live,q-1); }
+        q=o::next_of(b,q);
+    }
+}
+
+fn mark_local(b:Ref<o::Body>, live:RefMut<Pairs>, local_id:u64, value:bool) {
+    let mut q:u64=o::first_of(b,local_id);
+    while q!=0 {
+        if value { add_pair(live,q-1); } else { set(live.bits,q-1,false); }
+        q=o::next_of(b,q);
+    }
+}
+
+fn unmark_under(b:Ref<o::Body>, live:RefMut<Pairs>, p:u64) {
+    let mut q:u64=o::first_of(b,o::place_at(b,p).local);
+    while q!=0 {
+        if o::prefix(b,p,q) { set(live.bits,q-1,false); }
+        q=o::next_of(b,q);
+    }
+}
+
+fn listed(values:Ref<Vec<u64>>, value:u64)->bool {
+    let mut i:u64=0;
+    while i<len(values) {
+        if get(values,i)==value { return true; }
+        i=i+1;
+    }
+    return false;
+}
+
+// Backward transfer of one instruction over live holder places.
+fn live_step(b:Ref<o::Body>, live:RefMut<Pairs>, inst:o::Inst) {
+    if inst.op==o::Op::Init { mark_local(b,live,inst.local,false);return; }
+    if inst.op==o::Op::Kill { unmark_under(b,live,inst.holder);return; }
+    if inst.op==o::Op::Use || inst.op==o::Op::Return {
+        if inst.local!=0 { mark_local(b,live,inst.local,true); }
+        return;
+    }
+    if inst.op==o::Op::Flow { mark_overlapping(b,live,inst.source);return; }
+    if inst.op!=o::Op::Access { return; }
+    if inst.access==o::Access::Write {
+        if o::local_at(b,inst.local).class==o::Class::Edit {
+            if o::place_at(b,inst.place).parent!=0 && !o::has_dynamic(b,inst.place) { unmark_under(b,live,inst.place); }
+            add_pair(live,o::ancestor_at(b,inst.place,0)-1);
+            return;
+        }
+        if !o::has_dynamic(b,inst.place) { unmark_under(b,live,inst.place); }
+        return;
+    }
+    if inst.access==o::Access::Drop {
+        // Only a custom destructor observes the loans its owner holds.
+        let custom:Ref<Vec<u64>>=borrow(b.destructors);
+        if listed(custom,inst.local) { mark_local(b,live,inst.local,true); }
+        return;
+    }
+    mark_overlapping(b,live,inst.place);
+}
+
+fn live_out(ord:Ref<Order>, ins:Ref<Vec<Vec<u64>>>, live:RefMut<Pairs>, k:u64) {
+    let mut e:u64=get(ord.succ_starts,k-1);
+    let end:u64=get(ord.succ_starts,k);
+    while e<end {
+        let to:Ref<Vec<u64>>=borrow(ins[get(ord.succs,e)-1]);
+        let mut q:u64=0;
+        while q<len(to) { add_pair(live,get(to,q));q=q+1; }
+        e=e+1;
+    }
+}
+
+// Converged live-in places of every block.
+pub fn liveness(b:Ref<o::Body>, ord:Ref<Order>)->Vec<Vec<u64>> {
+    let mut ins:Vec<Vec<u64>>=vec();
+    let mut k:u64=1;
+    while k<=b.blocks { let empty:Vec<u64>=vec();push(ins,empty);k=k+1; }
+    let mut state:Pairs=pairs_of(len(b.places));
+    let mut changed:bool=true;
+    while changed {
+        changed=false;
+        k=b.blocks;
+        while k>=1 {
+            let mut fresh:Vec<u64>=vec();
+            {
+                let joined:Ref<Vec<Vec<u64>>>=borrow(ins);
+                let live:RefMut<Pairs>=borrow_mut(state);
+                live_out(ord,joined,live,k);
+                let start:u64=get(ord.starts,k-1);
+                let mut j:u64=get(ord.starts,k);
+                while j>start {
+                    j=j-1;
+                    live_step(b,live,get(b.insts,get(ord.list,j)));
+                }
+                fresh=drain(live);
+            }
+            if len(fresh)!=len(ins[k-1]) { set(ins,k-1,fresh);changed=true; } else { drop(fresh); }
+            k=k-1;
+        }
+    }
+    return ins;
+}
+
+// For each instruction of one block, by position, the places live after it.
+pub struct After { from:Vec<u64>, to:Vec<u64>, list:Vec<u64> }
+
+fn after_block(b:Ref<o::Body>, ord:Ref<Order>, ins:Ref<Vec<Vec<u64>>>, live:RefMut<Pairs>, k:u64)->After {
+    live_out(ord,ins,live,k);
+    let start:u64=get(ord.starts,k-1);
+    let end:u64=get(ord.starts,k);
+    let mut from:Vec<u64>=vec();
+    let mut to:Vec<u64>=vec();
+    let mut i:u64=start;
+    while i<end { push(from,0);push(to,0);i=i+1; }
+    let mut list:Vec<u64>=vec();
+    let mut j:u64=end;
+    while j>start {
+        j=j-1;
+        set(from,j-start,len(list));
+        let mut q:u64=0;
+        while q<len(live.list) {
+            let place:u64=get(live.list,q);
+            if get(live.bits,place) { push(list,place); }
+            q=q+1;
+        }
+        set(to,j-start,len(list));
+        live_step(b,live,get(b.insts,get(ord.list,j)));
+    }
+    let rest:Vec<u64>=drain(live);
+    return After{from:from,to:to,list:list};
+}
+
+// ---- Checks over pairs and liveness ------------------------------------------------
+
+fn loan_live(b:Ref<o::Body>, pairs:Ref<Vec<bool>>, after:Ref<After>, position:u64, loan:u64)->bool {
+    let np:u64=len(b.places);
+    let mut i:u64=get(after.from,position);
+    let end:u64=get(after.to,position);
+    while i<end {
+        if get(pairs,(loan-1)*np+get(after.list,i)) { return true; }
+        i=i+1;
+    }
+    return false;
+}
+
+fn held_by(b:Ref<o::Body>, pairs:Ref<Vec<bool>>, local_id:u64, loan:u64)->bool {
+    let np:u64=len(b.places);
+    let mut q:u64=o::first_of(b,local_id);
+    while q!=0 {
+        if get(pairs,(loan-1)*np+q-1) { return true; }
+        q=o::next_of(b,q);
+    }
+    return false;
+}
+
+fn conflicts(edit:bool, access:o::Access)->bool {
+    if edit { return true; }
+    return access==o::Access::Write || access==o::Access::Move ||
+        access==o::Access::EditLoan || access==o::Access::Drop;
+}
+
+fn loan_checks(b:RefMut<o::Body>, ord:Ref<Order>, pairs:Ref<Vec<bool>>, after:Ref<After>, position:u64, inst:o::Inst) {
+    if inst.op!=o::Op::Access || implicit(inst) { return; }
+    // The Write that follows an assignment's drop reports any conflict once.
+    if (inst.flags & o::flag_assign_drop())!=0 || inst.place==0 { return; }
+    let owner:u64=o::place_at(b,inst.place).local;
+    let mut i:u64=get(ord.loan_starts,owner-1);
+    let end:u64=get(ord.loan_starts,owner);
+    while i<end {
+        let l:u64=get(ord.loans,i);
+        let loan:o::Loan=get(b.loans,l);
+        // Accesses through a holder of the loan use it, not against it.
+        if l+1!=inst.loan && conflicts(loan.edit,inst.access) && o::overlap(b,loan.place,inst.place) &&
+           !held_by(b,pairs,inst.local,l+1) && loan_live(b,pairs,after,position,l+1) {
+            let mut code:o::Code=o::Code::Borrow001;
+            if inst.access==o::Access::Drop { code=o::Code::Borrow004; }
+            o::report(b,code,inst.span,inst.place,loan.span);
+        }
+        i=i+1;
+    }
+}
+
+// ---- Writes through views and immutable bindings ---------------------------------
+
+pub fn check_writes(b:RefMut<o::Body>) {
+    let mut i:u64=0;
+    while i<len(b.insts) {
+        let inst:o::Inst=get(b.insts,i);
+        if inst.op==o::Op::Access && (inst.access==o::Access::Write || inst.access==o::Access::EditLoan) {
+            let owner:o::Local=o::local_at(b,inst.local);
+            let mut denied:bool=false;
+            if owner.class==o::Class::View { denied=true; }
+            else if owner.class!=o::Class::Edit && !owner.mutable {
+                // Bindings initialize with Op::Init; Access::Write always replaces a value.
+                denied=true;
+            }
+            if denied { o::report(b,o::Code::Borrow002,inst.span,inst.place,owner.span); }
+        }
+        // A borrowed place cannot supply ownership: `take` through a view or edit
+        // holder (including a closure environment received by view/edit).
+        if inst.op==o::Op::Access && inst.access==o::Access::Move {
+            let owner:o::Local=o::local_at(b,inst.local);
+            if owner.class==o::Class::View || owner.class==o::Class::Edit {
+                o::report(b,o::Code::Call001,inst.span,inst.place,owner.span);
+            }
+        }
+        i=i+1;
+    }
+}
+
+
+// ---- Returns ------------------------------------------------------------------------
+
+fn origin(b:Ref<o::Body>, local_id:u64)->bool {
+    let mut i:u64=0;
+    while i<len(b.origins) {
+        if get(b.origins,i)==local_id { return true; }
+        i=i+1;
+    }
+    return false;
+}
+
+// Span of an access to p by a defer still pending at the return that follows
+// instruction `from`, or 0. The return cleanup is lowered, in instruction order,
+// between the move and its Return (defer bodies cannot contain a Return).
+fn deferred_reference(b:Ref<o::Body>, from:u64, p:u64)->u64 {
+    let mut i:u64=from+1;
+    while i<len(b.insts) {
+        let inst:o::Inst=get(b.insts,i);
+        if inst.op==o::Op::Return { return 0; }
+        if (inst.flags & o::flag_defer())!=0 && inst.op==o::Op::Access && o::overlap(b,inst.place,p) { return inst.span; }
+        i=i+1;
+    }
+    return 0;
+}
+
+pub fn parameter_index(b:Ref<o::Body>, id:u64)->u64 {
+    let mut index:u64=0;
+    let mut i:u64=1;
+    while i<id {
+        if o::local_at(b,i).param { index=index+1; }
+        i=i+1;
+    }
+    return index;
+}
+
+// Field of p's first projection below its root, or 0 (whole, index or constant index).
+pub fn first_field(b:Ref<o::Body>, p:u64)->u64 {
+    if o::place_at(b,p).parent==0 { return 0; }
+    let mut current:u64=p;
+    while o::place_at(b,o::place_at(b,current).parent).parent!=0 { current=o::place_at(b,current).parent; }
+    let top:o::Place=o::place_at(b,current);
+    if top.dynamic || top.field>=o::index_key() { return 0; }
+    return top.field;
+}
+
+fn add_output(b:RefMut<o::Body>, output:o::Path, parameter:u64, field:u64) {
+    let mut i:u64=0;
+    while i<len(b.outputs) {
+        let old:o::Output=get(b.outputs,i);
+        if o::same_path(old.output,output) && old.parameter==parameter {
+            if old.field!=field { set(b.outputs,i,o::Output{output:output,parameter:parameter,field:0}); }
+            return;
+        }
+        i=i+1;
+    }
+    push(b.outputs,o::Output{output:output,parameter:parameter,field:field});
+}
+
+// Another loan is held on a place overlapping `p` (p's local is a holder).
+fn reborrowed(b:Ref<o::Body>, pairs:Ref<Vec<bool>>, loan:u64, p:u64)->bool {
+    let np:u64=len(b.places);
+    let mut l:u64=0;
+    while l<len(b.loans) {
+        if l+1!=loan {
+            let mut q:u64=1;
+            while q<=np {
+                if get(pairs,l*np+q-1) && o::overlap(b,q,p) { return true; }
+                q=q+1;
+            }
+        }
+        l=l+1;
+    }
+    return false;
+}
+
+// The field of parameter `owner` that loans in the returned local project, or 0.
+fn parameter_field(b:Ref<o::Body>, pairs:Ref<Vec<bool>>, result:u64, owner:u64)->u64 {
+    let np:u64=len(b.places);
+    let mut field:u64=0;
+    let mut seen:bool=false;
+    let mut l:u64=0;
+    while l<len(b.loans) {
+        let loan:o::Loan=get(b.loans,l);
+        if !loan.external && o::place_at(b,loan.place).local==owner {
+            let mut q:u64=1;
+            while q<=np {
+                if get(pairs,l*np+q-1) && o::place_at(b,q).local==result {
+                    let f:u64=first_field(b,loan.place);
+                    if !seen { field=f;seen=true; } else if field!=f { field=0; }
+                }
+                q=q+1;
+            }
+        }
+        l=l+1;
+    }
+    return field;
+}
+
+fn return_checks(b:RefMut<o::Body>, pairs:Ref<Vec<bool>>, after:Ref<After>, index:u64, position:u64, inst:o::Inst) {
+    let np:u64=len(b.places);
+    if inst.op==o::Op::Return && inst.local!=0 {
+        let mut l:u64=0;
+        while l<len(b.loans) {
+            let loan:o::Loan=get(b.loans,l);
+            let owner:u64=o::place_at(b,loan.place).local;
+            let mut q:u64=1;
+            while q<=np {
+                if get(pairs,l*np+q-1) && o::place_at(b,q).local==inst.local {
+                    // A reborrow through a holder is judged by the loans it inherited.
+                    let mut bad:bool=!loan.external && !reborrowed(b,pairs,l+1,loan.place);
+                    if loan.external && len(b.origins)>0 && !origin(b,owner) { bad=true; }
+                    // A returned borrow must declare its origin: valid input storage
+                    // alone does not supply the mandatory `from` (spec 4.3).
+                    if loan.external && len(b.origins)==0 { bad=true; }
+                    if bad { o::report(b,o::Code::Borrow003,inst.span,loan.place,loan.span); }
+                    if loan.external {
+                        let field:u64=parameter_field(b,pairs,inst.local,owner);
+                        add_output(b,o::path_of(b,q),parameter_index(b,owner),field);
+                    }
+                }
+                q=q+1;
+            }
+            l=l+1;
+        }
+    }
+    if inst.op==o::Op::Access && inst.access==o::Access::Move && implicit(inst) {
+        let p:u64=inst.place;
+        let owner:o::Local=o::local_at(b,inst.local);
+        let mut safe:bool=o::place_at(b,p).parent==0 && owner.class==o::Class::Owned;
+        let mut related:u64=owner.span;
+        let deferred:u64=deferred_reference(b,index,p);
+        if safe && deferred!=0 { safe=false;related=deferred; }
+        let mut l:u64=0;
+        while safe && l<len(b.loans) {
+            let loan:o::Loan=get(b.loans,l);
+            if o::overlap(b,loan.place,p) && !held_by(b,pairs,inst.local,l+1) && loan_live(b,pairs,after,position,l+1) {
+                safe=false;related=loan.span;
+            }
+            l=l+1;
+        }
+        if !safe { o::report(b,o::Code::Own004,inst.span,p,related); }
+    }
+}
+
+// ---- Driver -----------------------------------------------------------------------
+
+// Runs every check on one body; results land in b.diagnostics, b.drops, b.outputs.
+pub fn check(b:RefMut<o::Body>) {
+    close_places(b);
+    let ord:Order=order(b);
+    let blocks:Ref<Order>=borrow(ord);
+    check_moves(b,blocks);
+    let ins:Vec<Vec<u64>>=liveness(b,blocks);
+    let outs:Vec<Vec<u64>>=reach(b,blocks);
+    let mut state:Pairs=pairs_of(len(b.loans)*len(b.places));
+    let mut live_state:Pairs=pairs_of(len(b.places));
+    let mut k:u64=1;
+    while k<=b.blocks {
+        {
+            let joined:Ref<Vec<Vec<u64>>>=borrow(outs);
+            let current:RefMut<Pairs>=borrow_mut(state);
+            entry_pairs(b,blocks,joined,current,k);
+        }
+        let mut after_here:After=After{from:vec(),to:vec(),list:vec()};
+        {
+            let joined:Ref<Vec<Vec<u64>>>=borrow(ins);
+            let live:RefMut<Pairs>=borrow_mut(live_state);
+            after_here=after_block(b,blocks,joined,live,k);
+        }
+        let start:u64=get(blocks.starts,k-1);
+        let mut j:u64=start;
+        let end:u64=get(blocks.starts,k);
+        while j<end {
+            let index:u64=get(blocks.list,j);
+            let inst:o::Inst=get(b.insts,index);
+            {
+                let pairs:Ref<Vec<bool>>=borrow(state.bits);
+                let after:Ref<After>=borrow(after_here);
+                loan_checks(b,blocks,pairs,after,j-start,inst);
+                return_checks(b,pairs,after,index,j-start,inst);
+            }
+            { let current:RefMut<Pairs>=borrow_mut(state);reach_step(b,current,inst); }
+            j=j+1;
+        }
+        { let current:RefMut<Pairs>=borrow_mut(state);let rest:Vec<u64>=drain(current); }
+        k=k+1;
+    }
+    check_writes(b);
+    merge_return_moves(b);
+}
+
+// A deferred use after a rejected implicit return move has one cause: the
+// implicit move, already reported as K2-OWN-004.
+fn merge_return_moves(b:RefMut<o::Body>) {
+    let mut kept:Vec<o::Diagnostic>=vec();
+    let mut i:u64=0;
+    while i<len(b.diagnostics) {
+        let value:o::Diagnostic=get(b.diagnostics,i);
+        let mut consequence:bool=false;
+        if value.code==o::Code::Defer003 {
+            let mut j:u64=0;
+            while j<len(b.diagnostics) {
+                let other:o::Diagnostic=get(b.diagnostics,j);
+                if other.code==o::Code::Own004 && other.span==value.related { consequence=true; }
+                j=j+1;
+            }
+        }
+        if !consequence { push(kept,value); }
+        i=i+1;
+    }
+    b.diagnostics=kept;
+}
+
+// ---- Call and transfer elaboration (spec 2.3, 3.4, 25.1) ----------------------------
+
+// Formal parameter capability from the callee signature.
+pub enum Formal { View, Edit, Owned }
+// How the argument is written at the call site. Bare = a plain place without a
+// capability; Value = a temporary or literal.
+pub enum Actual { Bare, View, Edit, Take, Value }
+// What the argument lowers to.
+pub enum Lower { Copy, Move, ViewLoan, EditLoan, Value, Reject }
+pub struct Elaborated { lower:Lower, code:o::Code }
+
+fn reject(code:o::Code)->Elaborated { return Elaborated{lower:Lower::Reject,code:code}; }
+fn accept(lower:Lower)->Elaborated { return Elaborated{lower:lower,code:o::Code::Own001}; }
+
+// `copy`: the argument's type implements Copy. Only `view` is ever inferred.
+pub fn argument(formal:Formal, actual:Actual, copy:bool)->Elaborated {
+    if formal==Formal::View {
+        if actual==Actual::Bare || actual==Actual::View { return accept(Lower::ViewLoan); }
+        // Autoborrow needs an addressable argument: a temporary is not one.
+        return reject(o::Code::Call001);
+    }
+    if formal==Formal::Edit {
+        if actual==Actual::Edit { return accept(Lower::EditLoan); }
+        return reject(o::Code::Call001);
+    }
+    return transfer(actual,copy);
+}
+
+// Owned destinations: owned parameters, bindings, assignments, record fields,
+// constructor payloads, returns and take captures.
+pub fn transfer(actual:Actual, copy:bool)->Elaborated {
+    if actual==Actual::Value { return accept(Lower::Value); }
+    if actual==Actual::Take {
+        if copy { return accept(Lower::Copy); }
+        return accept(Lower::Move);
+    }
+    if actual==Actual::Bare {
+        if copy { return accept(Lower::Copy); }
+        return reject(o::Code::Own002);
+    }
+    return reject(o::Code::Call001);
+}

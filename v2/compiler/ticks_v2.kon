@@ -1,0 +1,640 @@
+// `kon check FILE --ticks N` (spec 26.78, docs/v3/language/RULES_OVER_TIME.md): whether some input breaks a rule over time, or
+// stops the program, in the first N ticks of a `@deterministic @simulation(start: begin)`.
+//
+// The file gets another `main`, the harness: it makes the first state and calls `step` N times with inputs nobody knows.
+// A build of that which ends before an image is made (KON_TICKS_OUT) follows every run at once and asks z3
+// (ticks_exec_v2.kon). A break z3 finds is not believed: the same file gets a `main` that makes those calls with the values
+// z3 named, is built with the rules in it and run. Only what then breaks is reported, with the program and its recording.
+import "../ir/model_v2.kon" as ir
+import "../lib/sys.kon" as sys
+import "../lib/text.kon" as text
+import "attributes_v2.kon" as decl_attrs
+import "constant_bytes_v2.kon" as constants
+import "cli_host_v2.kon" as host
+import "replay_glue_v2.kon" as glue
+import "overflow_words_v2.kon" as overflow_words
+
+const Most: u64 = 100000
+
+func say(line: view String) { let _ = host.print_text(line.sliceBytes(0, line.byteLength)) }
+func warn(line: view String) { let _ = host.error_text(line.sliceBytes(0, line.byteLength)) }
+func put(out: edit String, more: view String) { out.append(more.sliceBytes(0, more.byteLength)) }
+func setting(key: str): String {
+    let found = host.env_var(key)
+    if found.isErr() { return String("") }
+    let option = (take found).unwrap()
+    if option.isNone() { return String("") }
+    return (take option).unwrap()
+}
+func name_text(m: view ir.Module, name: u64): String {
+    if name == 0 || name > m.names.length { return String("") }
+    let range = m.names[name - 1]
+    var bytes: List<u8> = list[]
+    for i in 0..range.count { bytes.add(m.bytes[range.start + i]) }
+    let made = text.fromBytes(view bytes)
+    if made.isNone() { return String("") }
+    return (take made).unwrap()
+}
+func symbol_text(m: view ir.Module, symbol: u64): String {
+    if symbol == 0 { return String("") }
+    return name_text(m, m.symbols[symbol - 1].name)
+}
+func source_of(m: view ir.Module, symbol: u64): String {
+    if symbol == 0 { return String("") }
+    let source = m.symbols[symbol - 1].source
+    if source == 0 || source > m.sources.length { return String("") }
+    return name_text(m, m.sources[source - 1].uri)
+}
+
+// ---------- the file and its harness ----------
+
+struct Plan {
+    // The program's own file: its text, and how it names other modules.
+    path: String
+    body: String
+    // What cannot be done, or empty.
+    problem: String
+    // Of each unknown the harness asks for, how it is said: `fire`, `input.dx`.
+    labels: List<String>
+    kinds: List<u64>
+    // Of an enum: its type, whose cases are named in the report.
+    enums: List<u64>
+    helpers: String
+}
+const Truth: u64 = 1
+const Whole: u64 = 2
+// Plus how many bits it has.
+const Signed: u64 = 64
+const Single: u64 = 4
+const Double: u64 = 5
+
+func same(a: view str, b: str): bool {
+    if a.byteLength != b.byteLength { return false }
+    for i in 0..a.byteLength { if a.byte(i) != b.byte(i) { return false } }
+    return true
+}
+func word_byte(c: u8): bool { return c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95 || c >= 128 }
+func at_word(body: view String, at: u64, word: str): bool {
+    if at + word.byteLength > body.byteLength { return false }
+    if at > 0 && word_byte(body.byte(at - 1)) { return false }
+    if at + word.byteLength < body.byteLength && word_byte(body.byte(at + word.byteLength)) { return false }
+    return same(body.sliceBytes(at, at + word.byteLength), word)
+}
+// Where the code of a file goes on after a comment or a text that begins at `at`; `at` itself for anything else.
+func passed(body: view String, at: u64): u64 {
+    let c = body.byte(at)
+    var i = at
+    if c == 47 && at + 1 < body.byteLength && body.byte(at + 1) == 47 {
+        while i < body.byteLength && body.byte(i) != 10 { i += 1 }
+        return i
+    }
+    if c == 47 && at + 1 < body.byteLength && body.byte(at + 1) == 42 {
+        i += 2
+        while i + 1 < body.byteLength && (body.byte(i) != 42 || body.byte(i + 1) != 47) { i += 1 }
+        return i + 2
+    }
+    if c == 34 {
+        i += 1
+        while i < body.byteLength && body.byte(i) != 34 {
+            if body.byte(i) == 92 { i += 1 }
+            i += 1
+        }
+        return i + 1
+    }
+    return at
+}
+// The file with its `main` under another name: the harness brings its own.
+func without_main(body: view String): String {
+    var out = String("")
+    var at: u64 = 0
+    var from_: u64 = 0
+    while at < body.byteLength {
+        let next = passed(body, at)
+        if next != at {
+            at = next
+            continue
+        }
+        if at_word(body, at, "func") {
+            var i = at + 4
+            while i < body.byteLength && (body.byte(i) == 32 || body.byte(i) == 9) { i += 1 }
+            if at_word(body, i, "main") {
+                out.append(body.sliceBytes(from_, i))
+                out.append("konOwnMain")
+                from_ = i + 4
+                at = from_
+                continue
+            }
+        }
+        at += 1
+    }
+    out.append(body.sliceBytes(from_, body.byteLength))
+    return take out
+}
+func last_part(path: view String): String {
+    var at = path.byteLength
+    while at > 0 && path.byte(at - 1) != 47 && path.byte(at - 1) != 92 { at -= 1 }
+    return String(path.sliceBytes(at, path.byteLength))
+}
+// How this file names what `path` declares: nothing for its own, `alias.` for an import, `?` when it cannot.
+func prefix(p: view Plan, path: view String): String {
+    if host.same_file(path.sliceBytes(0, path.byteLength), p.path.sliceBytes(0, p.path.byteLength)) { return String("") }
+    let wanted = last_part(path)
+    var at: u64 = 0
+    while at < p.body.byteLength {
+        var end = at
+        while end < p.body.byteLength && p.body.byte(end) != 10 { end += 1 }
+        let line = String(p.body.sliceBytes(at, end))
+        at = end + 1
+        if !at_word(view line, 0, "import") { continue }
+        var i: u64 = 0
+        while i < line.byteLength && line.byte(i) != 34 { i += 1 }
+        var k = i + 1
+        while k < line.byteLength && line.byte(k) != 34 { k += 1 }
+        if k >= line.byteLength { continue }
+        let named = String(line.sliceBytes(i + 1, k))
+        if last_part(view named) != wanted { continue }
+        while k < line.byteLength && !at_word(view line, k, "as") { k += 1 }
+        k += 2
+        while k < line.byteLength && line.byte(k) == 32 { k += 1 }
+        var stop = k
+        while stop < line.byteLength && word_byte(line.byte(stop)) { stop += 1 }
+        if stop > k {
+            var out = String(line.sliceBytes(k, stop))
+            out.append(".")
+            return take out
+        }
+    }
+    return String("?")
+}
+// How many values a fixed array has; 0 when `t` is no array or its length is not known here.
+func array_length(m: view ir.Module, t: ir.Type): u64 {
+    if t.kind != ir.TypeKind.Array || t.length == 0 || t.length > m.constants.length { return 0 }
+    let c = m.constants[t.length - 1]
+    if c.kind != ir.ConstantKind.Value || c.bytes.count == 0 { return 0 }
+    let found = constants.decode_bits(m.bytes.slice(c.bytes.start, c.bytes.start + c.bytes.count), 64)
+    if found.isErr() { return 0 }
+    return (take found).unwrap()
+}
+// An expression for a value of type `ty`; `values` is empty for unknowns, else the bits each has.
+func value(p: edit Plan, m: view ir.Module, ty: u64, label: String, values: view List<u64>): String {
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Bool || t.kind == ir.TypeKind.Integer || t.kind == ir.TypeKind.Float {
+        let n = p.labels.length
+        var kind = Whole
+        if t.kind == ir.TypeKind.Bool { kind = Truth } else if t.kind == ir.TypeKind.Float {
+            kind = Double
+            if t.bits == 32 { kind = Single }
+        } else if t.signed { kind = Signed + t.bits as u64 }
+        p.labels.add(take label)
+        p.kinds.add(kind)
+        p.enums.add(0)
+        var bits = String("konTicksBits()")
+        if values.length > 0 {
+            var given: u64 = 0
+            if n < values.length { given = values[n] }
+            bits = "konWord({given})"
+        }
+        if kind == Truth { return "({bits} & 1 == 1)" }
+        if kind == Single { return "f32.fromBits({bits} as u32)" }
+        if kind == Double { return "f64.fromBits({bits})" }
+        var word = String("u")
+        if kind >= Signed { word = String("i") }
+        return "({bits} as {word}{t.bits})"
+    }
+    let many = array_length(m, t)
+    if many > 0 && many <= 64 {
+        var out = String("[")
+        for i in 0..many {
+            if i > 0 { out.append(", ") }
+            let one = value(edit p, m, t.element, "{label}[{i}]", values)
+            put(edit out, view one)
+        }
+        out.append("]")
+        return take out
+    }
+    if t.kind == ir.TypeKind.Struct && t.arguments.count == 0 && t.value_arguments.count == 0 && t.symbol != 0 {
+        let path = source_of(m, t.symbol)
+        let before = prefix(view p, view path)
+        let name = symbol_text(m, t.symbol)
+        if before != String("?") {
+            var out = "{before}{name} {{ "
+            for i in 0..t.fields.count {
+                let field = m.fields[t.fields.start + i]
+                let called = name_text(m, field.name)
+                if i > 0 { out.append(", ") }
+                let one = value(edit p, m, field.ty, "{label}.{called}", values)
+                let piece = "{called}: {one}"
+                put(edit out, view piece)
+            }
+            out.append(" }}")
+            return take out
+        }
+    }
+    if t.kind == ir.TypeKind.Enum && t.arguments.count == 0 && t.variants.count > 0 && t.variants.count <= 64 && t.symbol != 0 {
+        let path = source_of(m, t.symbol)
+        let before = prefix(view p, view path)
+        let name = symbol_text(m, t.symbol)
+        var plain = before != String("?")
+        for i in 0..t.variants.count { if m.variants[t.variants.start + i].fields.count != 0 { plain = false } }
+        if plain {
+            // One unknown says which, by a function that goes to the file with the harness.
+            let one = t.variants.count
+            let pick = "func konEnum{ty}("
+            if !holds(view p.helpers, view pick) {
+                var body = "{pick}n: u64): {before}{name} {{\n"
+                for i in 0..one {
+                    let called = name_text(m, m.variants[t.variants.start + i].name)
+                    var piece = "    if n == {i} {{ return {before}{name}.{called} }}\n"
+                    if i + 1 == one { piece = "    return {before}{name}.{called}\n}}\n" }
+                    put(edit body, view piece)
+                }
+                put(edit p.helpers, view body)
+            }
+            let n = p.labels.length
+            p.labels.add(take label)
+            p.kinds.add(Whole)
+            p.enums.add(ty)
+            var bits = String("konTicksBits()")
+            if values.length > 0 {
+                var given: u64 = 0
+                if n < values.length { given = values[n] }
+                bits = "konWord({given})"
+            }
+            return "konEnum{ty}({bits} % {one})"
+        }
+    }
+    if p.problem.byteLength == 0 { p.problem = "the input `{label}` is not made of numbers, bools, fixed arrays and structs or plain enums this file can name, so the checker cannot make every value of it" }
+    return String("0")
+}
+// The arguments of one call of the tick function `d`.
+func arguments(p: edit Plan, m: view ir.Module, d: u64, tick: view String, values: view List<u64>): String {
+    let parameters = m.signatures[m.declarations[d - 1].signature - 1].parameters
+    let clock = glue.tick_parameter(m, d)
+    let state = glue.state_parameter(m, d)
+    var out = String("")
+    for i in 0..parameters.count {
+        if i > 0 { out.append(", ") }
+        let held = m.parameters[parameters.start + i]
+        if i + 1 == state { out.append("edit konState") } else if i + 1 == clock { put(edit out, tick) } else {
+            let t = m.types[held.ty - 1]
+            let called = name_text(m, held.name)
+            var ty = held.ty
+            if t.kind == ir.TypeKind.View { ty = t.element }
+            let one = value(edit p, m, ty, take called, values)
+            if t.kind == ir.TypeKind.View { out.append("view ") }
+            put(edit out, view one)
+        }
+    }
+    return take out
+}
+func holds(body: view String, word: view String): bool {
+    var at: u64 = 0
+    while at + word.byteLength <= body.byteLength {
+        var here = true
+        for i in 0..word.byteLength { if here && body.byte(at + i) != word.byte(i) { here = false } }
+        if here { return true }
+        at += 1
+    }
+    return false
+}
+func files(word: str, end: str): String {
+    var temp = setting("TEMP")
+    if temp.byteLength == 0 { temp = setting("TMPDIR") }
+    if temp.byteLength == 0 { temp = String(".") }
+    let pid = host.process_id()
+    return "{temp}/kon-ticks-{word}-{pid}.{end}"
+}
+func write(path: view String, body: view String): bool { return host.write_text_view(path.sliceBytes(0, path.byteLength), body.sliceBytes(0, body.byteLength)).isOk() }
+func remove(path: view String) { let _ = host.remove_file_view(path.sliceBytes(0, path.byteLength)) }
+func env(key: str, value_: view String) { let done = host.set_env(key, value_.sliceBytes(0, value_.byteLength)) }
+func read(path: view String): Option<String> {
+    let found = host.read_bytes_view(path.sliceBytes(0, path.byteLength))
+    if found.isErr() { return none }
+    let bytes = (take found).unwrap()
+    return text.fromBytes(view bytes)
+}
+// Runs a program and keeps what it says; its exit status, or -1 when it did not start.
+func run_quietly(program: view String, given: view List<String>, said: edit String): i32 {
+    let path = text.toBytes(program)
+    sys.commandBegin()
+    sys.commandArgument(view path)
+    for i in 0..given.length {
+        let one = text.toBytes(view given[i])
+        sys.commandArgument(view one)
+    }
+    var output: List<u8> = list[]
+    if !sys.runCommand(true, edit output) { return -1 }
+    let words = text.fromBytes(view output)
+    if words.isSome() { said = (take words).unwrap() }
+    return sys.commandExitCode()
+}
+// Builds the program's file as `body` instead of what is on disk.
+func build(p: view Plan, body: view String, image: view String, flags: List<String>, said: edit String): i32 {
+    let me = host.executable()
+    if me.isErr() { return -1 }
+    let kon = (take me).unwrap()
+    let changed = files("source", "kon")
+    if !write(view changed, body) { return -1 }
+    let overlay = "{p.path}|{changed}"
+    let before = setting("KON_SOURCE_OVERLAY")
+    env("KON_SOURCE_OVERLAY", view overlay)
+    var given: List<String> = list[String("build"), p.path.clone(), String("-o"), image.clone()]
+    for i in 0..flags.length { given.add(flags[i].clone()) }
+    overflow_words.hand_on(edit given)
+    let status = run_quietly(view kon, view given, edit said)
+    env("KON_SOURCE_OVERLAY", view before)
+    remove(view changed)
+    return status
+}
+
+// ---------- what was found ----------
+
+struct Found {
+    held: u64
+    broken: Option<u64>
+    start: bool
+    nothing: bool
+    unknown: String
+    values: List<u64>
+}
+func read_answer(answer: view String): Found {
+    var out = Found { held: 0, broken: none, start: false, nothing: false, unknown: String(""), values: list[] }
+    var at: u64 = 0
+    while at < answer.byteLength {
+        var end = at
+        while end < answer.byteLength && answer.byte(end) != 10 { end += 1 }
+        var stop = at
+        while stop < end && answer.byte(stop) != 32 { stop += 1 }
+        let word = answer.sliceBytes(at, stop)
+        var rest = String("")
+        if stop < end { rest = String(answer.sliceBytes(stop + 1, end)) }
+        var n: u64 = 0
+        for i in 0..rest.byteLength { if rest.byte(i) >= 48 && rest.byte(i) <= 57 { n = n * 10 + ((rest.byte(i) - 48) as u64) } }
+        if same(word, "held") { out.held = n }
+        if same(word, "broken") { out.broken = some(n) }
+        if same(word, "input") { out.values.add(n) }
+        if same(word, "start") { out.start = true }
+        if same(word, "nothing") { out.nothing = true }
+        if same(word, "unknown") { out.unknown = rest.clone() }
+        at = end + 1
+    }
+    return take out
+}
+func shown(kind: u64, bits: u64): String {
+    if kind == Truth {
+        if bits & 1 == 1 { return String("true") }
+        return String("false")
+    }
+    if kind == Single {
+        let value_ = f32.fromBits(bits as u32)
+        return "{value_}"
+    }
+    if kind == Double {
+        let value_ = f64.fromBits(bits)
+        return "{value_}"
+    }
+    if kind >= Signed {
+        let above = 64 - (kind - Signed)
+        let value_ = (bits << above) as i64 >> (above as i64)
+        return "{value_}"
+    }
+    return "{bits}"
+}
+// The first line of `said` that begins with `word`, without it.
+func line_of(said: view String, word: str): Option<String> {
+    var at: u64 = 0
+    while at < said.byteLength {
+        var end = at
+        while end < said.byteLength && said.byte(end) != 10 && said.byte(end) != 13 { end += 1 }
+        if end - at >= word.byteLength && same(said.sliceBytes(at, at + word.byteLength), word) { return some(String(said.sliceBytes(at + word.byteLength, end))) }
+        at = end + 1
+    }
+    return none
+}
+func ticks_word(n: u64): String {
+    if n == 1 { return String("1 tick") }
+    return "{n} ticks"
+}
+// One tick function. 0: no break in all the ticks asked for; 1: one was found and played back; 5: unknown from some tick on.
+func check_one(p: edit Plan, m: view ir.Module, d: u64, begin: view String, ticks: u64, seconds: u64): i32 {
+    let called = symbol_text(m, m.declarations[d - 1].symbol)
+    let none_: List<u64> = list[]
+    let clock = String("konTick")
+    let given = arguments(edit p, m, d, view clock, view none_)
+    if p.problem.byteLength > 0 {
+        let line = "unknown: {p.problem}\n"
+        say(view line)
+        return 5
+    }
+    let each = p.labels.length
+    let own = without_main(view p.body)
+    let harness = "{own}\n{p.helpers}extern \"C\" func kon_ticks_next(more: u64)\nextern \"C\" func kon_ticks_bits(): u64\nfunc konTicksNext(more: u64) {{ unsafe {{ kon_ticks_next(more) }} }}\nfunc konTicksBits(): u64 {{ unsafe {{ return kon_ticks_bits() }} }}\nfunc main() {{\n    konTicksNext(1)\n    var konState = {begin}()\n    for konTick in 0..({ticks} as u64) {{\n        konTicksNext(1)\n        {called}({given})\n    }}\n    konTicksNext(0)\n}}\n"
+    let answer_path = files("answer", "txt")
+    remove(view answer_path)
+    let image = files("none", "exe")
+    var said = String("")
+    env("KON_TICKS_OUT", view answer_path)
+    let limit = "{seconds}"
+    env("KON_TICKS_SECONDS", view limit)
+    let status = build(view p, view harness, view image, list[String("--kon-opt"), String("--check-temporal")], edit said)
+    let nothing = String("")
+    env("KON_TICKS_OUT", view nothing)
+    remove(view image)
+    let answer = read(view answer_path)
+    remove(view answer_path)
+    if answer.isNone() {
+        let line = "unknown: the program of the check could not be made\n{said}"
+        say(view line)
+        return 5
+    }
+    let words = (take answer).unwrap()
+    let found = read_answer(view words)
+    if found.nothing {
+        let long = ticks_word(ticks)
+        let line = "nothing was shown: no input keeps every `@requires` of `{called}` for {long}\n"
+        say(view line)
+        return 5
+    }
+    if found.start {
+        let line = "the start of the simulation, `{begin}`, stops the program\n"
+        say(view line)
+        return 1
+    }
+    if found.broken.isSome() { return play(edit p, m, d, begin, view own, found.broken.unwrap(), each, view found.values) }
+    if found.held > 0 {
+        let long = ticks_word(found.held)
+        let line = "no break in {long}, whatever the inputs of `{called}` are\n"
+        say(view line)
+    }
+    if found.unknown.byteLength > 0 {
+        let line = "unknown from tick {found.held} on: {found.unknown}\n"
+        say(view line)
+        return 5
+    }
+    if found.held < ticks {
+        let line = "unknown from tick {found.held} on: the check ended before it\n"
+        say(view line)
+        return 5
+    }
+    return 0
+}
+// Makes the calls z3 named and looks whether the program breaks as it said.
+func play(p: edit Plan, m: view ir.Module, d: u64, begin: view String, own: view String, broken: u64, each: u64, values: view List<u64>): i32 {
+    let called = symbol_text(m, m.declarations[d - 1].symbol)
+    var body = "{own}\nfunc main() {{\n    var konState = {begin}()\n"
+    var lines = String("")
+    var last: List<String> = list[]
+    for i in 0..each { last.add(String("")) }
+    for k in 0..broken + 1 {
+        var now_: List<u64> = list[]
+        for i in 0..each {
+            var one: u64 = 0
+            if k * each + i < values.length { one = values[k * each + i] }
+            now_.add(one)
+        }
+        if each == 0 { now_.add(0) }
+        p.labels.clear()
+        p.kinds.clear()
+        p.enums.clear()
+        let clock = "{k}"
+        let given = arguments(edit p, m, d, view clock, view now_)
+        let call = "    {called}({given})\n"
+        put(edit body, view call)
+        var line = String("")
+        for i in 0..each {
+            var one = shown(p.kinds[i], now_[i])
+            if p.enums[i] != 0 {
+                let t = m.types[p.enums[i] - 1]
+                one = name_text(m, m.variants[t.variants.start + now_[i] % t.variants.count].name)
+            }
+            if one == last[i] { continue }
+            let piece = "  {p.labels[i]} = {one}"
+            put(edit line, view piece)
+            last[i] = take one
+        }
+        if line.byteLength > 0 {
+            let row = "  tick {k}:{line}\n"
+            put(edit lines, view row)
+        }
+    }
+    body.append("}}\n")
+    put(edit body, view p.helpers)
+    // A number of a u64 parameter may be any of 64 bits; one that stands alone is an i64.
+    body.append("func konWord(n: u64): u64 {{ return n }}\n")
+    var before = String("")
+    if broken > 0 {
+        let long = ticks_word(broken)
+        before = "no break in {long}, whatever the inputs of `{called}` are\n"
+    }
+    // The program and its recording stay, beside where the command runs.
+    let _ = host.create_dir_view(".kon")
+    let _ = host.create_dir_view(".kon/ticks")
+    let stem = stem_of(view p.path)
+    let image = ".kon/ticks/{stem}.exe"
+    let report = ".kon/ticks/{stem}.json"
+    let trace = ".kon/ticks/{stem}.ktr"
+    remove(view trace)
+    remove(view image)
+    var said = String("")
+    let status = build(view p, view body, view image, list[String("--fast-dev"), String("--check-temporal")], edit said)
+    if status != 0 {
+        let line = "{before}unknown from tick {broken} on: z3 found a break, and the program that plays it could not be made\n{said}"
+        say(view line)
+        return 5
+    }
+    env("KON_FAILURE_TRACE", view report)
+    let none_: List<String> = list[]
+    var output = String("")
+    // On Windows a relative path with these slashes is looked for as a bare name.
+    var program = String("")
+    for i in 0..image.byteLength { if image.byte(i) == 47 && sys.isWindows() { program.append("\\") } else { program.append(image.sliceBytes(i, i + 1)) } }
+    let ended = run_quietly(view program, view none_, edit output)
+    let nothing = String("")
+    env("KON_FAILURE_TRACE", view nothing)
+    let rule = line_of(view output, "rule broken in tick ")
+    let trap = line_of(view output, "trap: ")
+    if ended == -1 && output.byteLength == 0 {
+        let line = "{before}unknown from tick {broken} on: z3 found a break, and the program that plays it did not start\n"
+        say(view line)
+        return 5
+    }
+    if ended == 0 || rule.isNone() && trap.isNone() {
+        let line = "{before}unknown from tick {broken} on: z3 named inputs that break it, and the program does not break on them\n"
+        say(view line)
+        remove(view image)
+        return 5
+    }
+    var what = String("")
+    if rule.isSome() {
+        let words = (take rule).unwrap()
+        what = "rule broken in tick {words}\n"
+    } else {
+        let words = (take trap).unwrap()
+        what = "the program stops in tick {broken}: {words}\n"
+    }
+    say(view what)
+    if lines.byteLength > 0 {
+        let head = String("with these inputs, each until the next line that names it:\n")
+        say(view head)
+        say(view lines)
+    }
+    if broken > 0 {
+        let long = ticks_word(broken)
+        let line = "no break in the {long} before it, whatever the inputs are\n"
+        say(view line)
+    }
+    let where_ = "the program was run with them and stopped there; `kon replay {trace}` shows the tick\n"
+    say(view where_)
+    return 1
+}
+func stem_of(path: view String): String {
+    let name = last_part(path)
+    var end = name.byteLength
+    if end > 4 { end -= 4 }
+    return String(name.sliceBytes(0, end))
+}
+/// The number after `--ticks`.
+pub func number(word: view String): Option<u64> { return text.parseUint(word) }
+/// The whole command: `m` is the checked program of the file `source`.
+pub func run(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, source: view str, ticks: u64, seconds: u64): i32 {
+    if ticks == 0 || ticks > Most {
+        let line = "K2-USAGE: --ticks takes a number from 1 to {Most}\n"
+        warn(view line)
+        return 2
+    }
+    var p = Plan { path: String(source), body: String(""), problem: String(""), labels: list[], kinds: list[], enums: list[], helpers: String("") }
+    let body = read(view p.path)
+    if body.isNone() { return 2 }
+    p.body = (take body).unwrap()
+    var status: i32 = 0
+    var count: u64 = 0
+    for d in 1..m.declarations.length + 1 {
+        if !decl_attrs.has(attributes, d, "simulation") { continue }
+        let path = source_of(m, m.declarations[d - 1].symbol)
+        if !host.same_file(path.sliceBytes(0, path.byteLength), source) { continue }
+        let named = decl_attrs.text_of(attributes, d, "simulation")
+        if named.isNone() { continue }
+        let letters = (take named).unwrap()
+        let begin = text.fromBytes(view letters)
+        if begin.isNone() { continue }
+        count += 1
+        if !decl_attrs.has(attributes, d, "deterministic") {
+            let line = String("K2-USAGE: --ticks follows only a `@deterministic` tick function: write `@deterministic` before `step`, so that its inputs are all that differs between two runs\n")
+            warn(view line)
+            return 2
+        }
+        p.labels.clear()
+        p.kinds.clear()
+        p.enums.clear()
+        p.problem = String("")
+        let first = (take begin).unwrap()
+        let one = check_one(edit p, m, d, view first, ticks, seconds)
+        if one == 1 || status == 0 { status = one }
+    }
+    if count == 0 {
+        let line = String("K2-USAGE: --ticks needs a `step` in this file with `@simulation(start: begin)`, which names the function that makes the first state\n")
+        warn(view line)
+        return 2
+    }
+    return status
+}

@@ -1,0 +1,230 @@
+// Interprocedural effect inference and `when` guard validation (spec 8.2, 25.3).
+//
+// Each declaration gets a transitive effect set:
+//   mutation  edits, writes or takes reaching a parameter (state outside the call)
+//   io        input/output (from verified summaries, e.g. builtins)
+//   allocate  heap allocation (constructing String/List/Map/Set/Box/Shared/AllocList)
+//   unknown   unsafe code, foreign or unsummarized callees (fail closed)
+// Bodies in the module are summarized from their typed IR, callees without a
+// body from a Known, hash-verified ImportedSummary; recursion reaches a fixed point.
+// A guard may only read: K2-GUARD-001 (state/ownership change, escape, defer),
+// -002 (I/O), -003 (allocation), -004 (unverified effects).
+//
+// Bridge implementation: compiled by frozen v1; models canonical v2 semantics.
+import "../ir/model.kon" as ir;
+
+pub fn mutation()->u64 { return 1; }
+pub fn io()->u64 { return 2; }
+pub fn allocate()->u64 { return 4; }
+pub fn unknown()->u64 { return 8; }
+
+// Guard problem: code 1..4 = K2-GUARD-001..004 at a typed-IR span.
+pub struct Issue { code:u32, span:u64 }
+
+fn push_node(out:RefMut<Vec<u64>>, id:u64) { if id!=0 { push(out,id); } }
+
+fn place_nodes(m:Ref<ir::Module>, place_id:u64, out:RefMut<Vec<u64>>) {
+    if place_id==0 || place_id>len(m.places) { return; }
+    let value:ir::Place=get(m.places,place_id-1);
+    let mut i:u64=0;
+    while i<value.projections.count {
+        let step:ir::Projection=get(m.projections,value.projections.start+i);
+        if step.kind==ir::ProjectionKind::Index { push_node(out,step.index_node); }
+        i=i+1;
+    }
+}
+
+// Executable children of a node (not nested closure bodies: those are functions).
+pub fn children(m:Ref<ir::Module>, id:u64)->Vec<u64> {
+    let mut out:Vec<u64>=vec();
+    {
+        let list:RefMut<Vec<u64>>=borrow_mut(out);
+        let n:ir::Node=get(m.nodes,id-1);
+        let mut i:u64=0;
+        while i<n.operands.count { push_node(list,get(m.node_inputs,n.operands.start+i));i=i+1; }
+        let k:ir::NodeKind=n.kind;
+        if k==ir::NodeKind::Read || k==ir::NodeKind::LoanIntent || k==ir::NodeKind::TransferIntent { place_nodes(m,n.a,list); }
+        else if k==ir::NodeKind::Assign { place_nodes(m,n.a,list);push_node(list,n.b); }
+        else if k==ir::NodeKind::Bind { push_node(list,n.b); }
+        else if k==ir::NodeKind::Call {
+            if n.call_target==ir::CallTargetKind::Place { place_nodes(m,n.a,list); }
+            else if n.call_target==ir::CallTargetKind::Value { push_node(list,n.a); }
+            else { push_node(list,n.c); }
+        }
+        else if k==ir::NodeKind::If || k==ir::NodeKind::While || k==ir::NodeKind::Binary ||
+                k==ir::NodeKind::IndexValue || k==ir::NodeKind::RawStore {
+            push_node(list,n.a);push_node(list,n.b);
+            if k==ir::NodeKind::If { push_node(list,n.c); }
+        }
+        else if k==ir::NodeKind::For { push_node(list,n.b);push_node(list,n.c); }
+        else if k==ir::NodeKind::Return || k==ir::NodeKind::Try || k==ir::NodeKind::Defer || k==ir::NodeKind::Unsafe ||
+                k==ir::NodeKind::Unary || k==ir::NodeKind::Cast || k==ir::NodeKind::Dereference ||
+                k==ir::NodeKind::Extract || k==ir::NodeKind::Match {
+            push_node(list,n.a);
+        }
+        if k==ir::NodeKind::Match {
+            let mut j:u64=0;
+            while j<n.arms.count {
+                let arm:ir::Arm=get(m.arms,n.arms.start+j);
+                push_node(list,arm.guard);push_node(list,arm.body);
+                j=j+1;
+            }
+        }
+    }
+    return out;
+}
+
+// Every node of the tree rooted at `root` (breadth first, root first).
+pub fn subtree(m:Ref<ir::Module>, root:u64)->Vec<u64> {
+    let mut out:Vec<u64>=vec();
+    if root!=0 { push(out,root); }
+    let mut i:u64=0;
+    while i<len(out) {
+        let next:Vec<u64>=children(m,get(out,i));
+        let mut j:u64=0;
+        while j<len(next) { push(out,get(next,j));j=j+1; }
+        i=i+1;
+    }
+    return out;
+}
+
+fn heap(m:Ref<ir::Module>, ty:u64)->bool {
+    if ty==0 || ty>len(m.types) { return false; }
+    let k:ir::TypeKind=get(m.types,ty-1).kind;
+    return k==ir::TypeKind::String || k==ir::TypeKind::List || k==ir::TypeKind::Map || k==ir::TypeKind::Set ||
+        k==ir::TypeKind::Box || k==ir::TypeKind::Shared || k==ir::TypeKind::AllocList;
+}
+
+fn parameter_place(m:Ref<ir::Module>, place_id:u64)->bool {
+    if place_id==0 || place_id>len(m.places) { return false; }
+    let root:u64=get(m.places,place_id-1).root;
+    return root!=0 && root<=len(m.locals) && get(m.locals,root-1).role==ir::LocalRole::Parameter;
+}
+
+fn zero(hash:ir::Fingerprint)->bool { return hash.a==0 && hash.b==0 && hash.c==0 && hash.d==0; }
+
+// Effects of a declaration without a body: its verified Known summary, else unknown.
+fn summarized(m:Ref<ir::Module>, declaration:u64)->u64 {
+    let mut i:u64=0;
+    while i<len(m.imported_summaries) {
+        let value:ir::ImportedSummary=get(m.imported_summaries,i);
+        if value.declaration==declaration && value.knowledge==ir::Knowledge::Known &&
+           !zero(value.module_hash) && !zero(value.interface_hash) && !zero(value.target_hash) {
+            let mut flags:u64=0;
+            let mut j:u64=0;
+            while j<value.effects.count && value.effects.start+j<len(m.effects) {
+                let e:ir::EffectKind=get(m.effects,value.effects.start+j).kind;
+                if e==ir::EffectKind::Edit || e==ir::EffectKind::Transfer || e==ir::EffectKind::Escape { flags=flags | mutation(); }
+                else if e==ir::EffectKind::Io { flags=flags | io(); }
+                else if e==ir::EffectKind::Allocate { flags=flags | allocate(); }
+                else if e!=ir::EffectKind::Read { flags=flags | unknown(); }
+                j=j+1;
+            }
+            return flags;
+        }
+        i=i+1;
+    }
+    return unknown();
+}
+
+fn body_of(m:Ref<ir::Module>, declaration:u64)->u64 {
+    let mut f:u64=0;
+    while f<len(m.functions) {
+        let value:ir::Function=get(m.functions,f);
+        if value.declaration==declaration { return value.body; }
+        f=f+1;
+    }
+    return 0;
+}
+
+// Direct effects of a body (callees excluded).
+fn direct(m:Ref<ir::Module>, body:u64)->u64 {
+    let nodes:Vec<u64>=subtree(m,body);
+    let mut flags:u64=0;
+    let mut i:u64=0;
+    while i<len(nodes) {
+        let n:ir::Node=get(m.nodes,get(nodes,i)-1);
+        if n.kind==ir::NodeKind::Construct && heap(m,n.ty) { flags=flags | allocate(); }
+        if n.kind==ir::NodeKind::Unsafe || n.kind==ir::NodeKind::Dereference || n.kind==ir::NodeKind::RawStore { flags=flags | unknown(); }
+        // A dynamic callable's body is not known here.
+        if n.kind==ir::NodeKind::Call && n.call_target!=ir::CallTargetKind::Declaration { flags=flags | unknown(); }
+        if (n.kind==ir::NodeKind::Assign || n.kind==ir::NodeKind::TransferIntent ||
+            n.kind==ir::NodeKind::LoanIntent && n.op==ir::Operator::Edit) && parameter_place(m,n.a) {
+            flags=flags | mutation();
+        }
+        i=i+1;
+    }
+    return flags;
+}
+
+fn callees(m:Ref<ir::Module>, body:u64)->Vec<u64> {
+    let nodes:Vec<u64>=subtree(m,body);
+    let mut out:Vec<u64>=vec();
+    let mut i:u64=0;
+    while i<len(nodes) {
+        let n:ir::Node=get(m.nodes,get(nodes,i)-1);
+        if n.kind==ir::NodeKind::Call && n.call_target==ir::CallTargetKind::Declaration && n.a!=0 { push(out,n.a); }
+        i=i+1;
+    }
+    return out;
+}
+
+// Transitive effect flags per DeclarationId-1.
+pub fn infer(m:Ref<ir::Module>)->Vec<u64> {
+    let mut flags:Vec<u64>=vec();
+    let mut d:u64=0;
+    while d<len(m.declarations) {
+        let body:u64=body_of(m,d+1);
+        if body!=0 { push(flags,direct(m,body)); } else { push(flags,summarized(m,d+1)); }
+        d=d+1;
+    }
+    let mut changed:bool=true;
+    while changed {
+        changed=false;
+        let mut e:u64=0;
+        while e<len(m.declarations) {
+            let body:u64=body_of(m,e+1);
+            if body!=0 {
+                let called:Vec<u64>=callees(m,body);
+                let mut value:u64=get(flags,e);
+                let mut i:u64=0;
+                while i<len(called) { value=value | get(flags,get(called,i)-1);i=i+1; }
+                if value!=get(flags,e) { set(flags,e,value);changed=true; }
+            }
+            e=e+1;
+        }
+    }
+    return flags;
+}
+
+fn issue(out:RefMut<Vec<Issue>>, code:u32, span:u64) { push(out,Issue{code:code,span:span}); }
+
+// Problems of a `when` guard expression.
+pub fn guard(m:Ref<ir::Module>, flags:Ref<Vec<u64>>, root:u64)->Vec<Issue> {
+    let mut issues:Vec<Issue>=vec();
+    let nodes:Vec<u64>=subtree(m,root);
+    {
+        let out:RefMut<Vec<Issue>>=borrow_mut(issues);
+        let mut i:u64=0;
+        while i<len(nodes) {
+            let n:ir::Node=get(m.nodes,get(nodes,i)-1);
+            let k:ir::NodeKind=n.kind;
+            if k==ir::NodeKind::TransferIntent || k==ir::NodeKind::Assign || k==ir::NodeKind::Defer ||
+               k==ir::NodeKind::Closure || k==ir::NodeKind::LoanIntent && n.op==ir::Operator::Edit {
+                issue(out,1,n.span);
+            }
+            if k==ir::NodeKind::Construct && heap(m,n.ty) { issue(out,3,n.span); }
+            if k==ir::NodeKind::Unsafe || k==ir::NodeKind::Dereference || k==ir::NodeKind::RawStore { issue(out,4,n.span); }
+            if k==ir::NodeKind::Call && n.call_target!=ir::CallTargetKind::Declaration { issue(out,4,n.span); }
+            if k==ir::NodeKind::Call && n.call_target==ir::CallTargetKind::Declaration && n.a!=0 && n.a<=len(flags) {
+                let callee:u64=get(flags,n.a-1);
+                if (callee & mutation())!=0 { issue(out,1,n.span); }
+                if (callee & io())!=0 { issue(out,2,n.span); }
+                if (callee & allocate())!=0 { issue(out,3,n.span); }
+                if (callee & unknown())!=0 { issue(out,4,n.span); }
+            }
+            i=i+1;
+        }
+    }
+    return issues;
+}

@@ -1,0 +1,906 @@
+// Pure Kon JPEG decoder: baseline and progressive Huffman JPEG, 8-bit, greyscale and YCbCr (or Adobe RGB), any
+// sampling factors from 1 to 4 (4:4:4, 4:2:2, 4:2:0 and the rest), restart markers. The integer IDCT, the "fancy"
+// upsampling of 2:1 chroma and the YCbCr conversion follow libjpeg (jidctint.c, jdsample.c, jdcolor.c), so the pixels match it within a level or two.
+// Every length and index is checked and the pixel limit holds before anything is allocated: a malformed file gives an
+// error, never a trap. Not supported: arithmetic coding, lossless and hierarchical JPEG, 12-bit samples, CMYK.
+
+import "bytes.kon" as bytes
+import "image.kon" as img
+import "simd.kon" as simd
+
+// The position of each coefficient of the zigzag order in the 8x8 block.
+const ZIGZAG: [u8; 64] = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21,
+    28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+
+// How many bits the tables of a code look at.
+const LOOK: u64 = 10
+// The most scans one picture may have; files made by people have about ten.
+const MAX_SCANS: u64 = 128
+
+// A Huffman code in canonical form: the symbols in code order, and for each length the smallest and largest code.
+struct Huff {
+    present: bool
+    symbols: List<u8>
+    mincode: List<i64>
+    maxcode: List<i64>
+    valptr: List<i64>
+    // For the next bits: the symbol and, from bit 8 on, the length of its code; 0 when the code is longer.
+    short: List<u16>
+    // For the next bits, where they hold a coefficient with its code and all: how many bits these are, from bit 8 on how many zeros come
+    // before it, and from bit 16 on itself; else 0.
+    whole: List<i32>
+}
+
+func emptyHuff(): Huff {
+    return Huff {
+        present: false, symbols: list[], mincode: List<i64>.filled(17, 0), maxcode: List<i64>.filled(17, -1), valptr: List<i64>.filled(17, 0),
+        short: List<u16>.filled(1024, 0), whole: List<i32>.filled(1024, 0)
+    }
+}
+
+// Reads entropy-coded bits, removing stuffed zero bytes. At a marker or the end it gives zero bits for ever.
+struct Bits {
+    pos: u64
+    // The next ones, from the highest on. `left` of them count, and those behind them are 0 or already right.
+    bits: u64
+    left: u64
+}
+
+func turned(x: u64): u64 {
+    let pairs = x << 32 | x >> 32
+    let words = (pairs & 0x0000ffff0000ffff) << 16 | pairs >> 16 & 0x0000ffff0000ffff
+    return (words & 0x00ff00ff00ff00ff) << 8 | words >> 8 & 0x00ff00ff00ff00ff
+}
+
+// At least 56 bits.
+@wraps
+func fill(data: ViewSlice<u8>, r: edit Bits) {
+    if data.length >= 8 && r.pos <= data.length - 8 {
+        let word = bytes.u64At(data, r.pos)
+        // Nothing is stuffed where no byte is 255.
+        if ((word ^ 0xffffffffffffffff) - 0x0101010101010101) & word & 0x8080808080808080 == 0 {
+            r.bits = r.bits | turned(word) >> r.left
+            r.pos += (63 - r.left) >> 3
+            r.left = r.left | 56
+            return
+        }
+    }
+    while r.left <= 56 {
+        let byte = if r.pos < data.length { data[r.pos] as u64 } else { 255 }
+        if byte == 255 {
+            if r.pos + 1 >= data.length || data[r.pos + 1] != 0 {
+                r.left = 64
+                return
+            }
+            r.pos += 1
+        }
+        r.pos += 1
+        r.bits = r.bits | byte << (56 - r.left)
+        r.left += 8
+    }
+}
+
+// The next `n` bits, at most 32.
+func receive(data: ViewSlice<u8>, r: edit Bits, n: u64): u64 {
+    if n == 0 { return 0 }
+    if r.left < 32 { fill(data, edit r) }
+    let v = r.bits >> (64 - n)
+    r.bits = r.bits << n
+    r.left -= n
+    return v
+}
+func bit(data: ViewSlice<u8>, r: edit Bits): u64 { return receive(data, edit r, 1) }
+
+// What `n` bits mean: those that begin with 0 are the negative numbers.
+func signed(v: u64, n: u64): i64 {
+    if n == 0 { return 0 }
+    return if v >> (n - 1) == 0 { v as i64 - ((1 as i64) << n as i64) + 1 } else { v as i64 }
+}
+
+// The next symbol, or -1 when no code matches.
+func decode(data: ViewSlice<u8>, r: edit Bits, h: view Huff): i64 {
+    if r.left < 32 { fill(data, edit r) }
+    let found = h.short[r.bits >> (64 - LOOK)] as u64
+    if found != 0 {
+        r.bits = r.bits << (found >> 8)
+        r.left -= found >> 8
+        return (found & 255) as i64
+    }
+    if !h.present { return -1 }
+    for l in (LOOK + 1)..(17 as u64) {
+        let code = (r.bits >> (64 - l)) as i64
+        if h.maxcode[l] >= 0 && code <= h.maxcode[l] && code >= h.mincode[l] {
+            r.bits = r.bits << l
+            r.left -= l
+            let at = h.valptr[l] + code - h.mincode[l]
+            return if at < 0 || at as u64 >= h.symbols.length { -1 } else { h.symbols[at as u64] as i64 }
+        }
+    }
+    return -1
+}
+
+// Fills the tables of a code from its lengths.
+func looks(h: edit Huff) {
+    for l in 1..(LOOK + 1) {
+        if h.maxcode[l] < 0 { continue }
+        for code in (h.mincode[l] as u64)..(h.maxcode[l] as u64 + 1) {
+            let symbol = h.symbols[(h.valptr[l] + code as i64 - h.mincode[l]) as u64] as u64
+            let size = symbol & 15
+            let first = code << (LOOK - l)
+            for i in 0..(1 << (LOOK - l)) {
+                let at = first + i
+                if at >= 1024 { return }
+                h.short[at] = (l << 8 | symbol) as u16
+                if size != 0 && l + size <= LOOK {
+                    let value = signed(at >> (LOOK - l - size) & ((1 << size) - 1), size)
+                    h.whole[at] = (value << 16 | ((symbol >> 4) << 8 | l + size) as i64) as i32
+                }
+            }
+        }
+    }
+}
+
+// What the frame and scans have read.
+struct Frame {
+    width: u64
+    height: u64
+    progressive: bool
+    hmax: u64
+    vmax: u64
+    mcusX: u64
+    mcusY: u64
+    ids: List<u64>
+    h: List<u64>
+    v: List<u64>
+    tq: List<u64>
+    blocksW: List<u64>
+    blocksH: List<u64>
+    // The coefficients of a progressive file, whose scans each bring a part of them, and the samples of any other.
+    coefs: List<List<i32>>
+    planes: List<List<u8>>
+    // In the order of the file.
+    quant: List<List<u64>>
+    quantSeen: List<bool>
+    dc: List<Huff>
+    ac: List<Huff>
+    restart: u64
+    adobeRgb: bool
+
+    // Whether a component has as many samples as the picture has pixels.
+    func isFull(view self, c: u64): bool { return self.h[c] == self.hmax && self.v[c] == self.vmax }
+}
+
+func be16(data: view List<u8>, at: u64): u64 {
+    return ((data[at] as u64) << 8) | (data[at + 1] as u64)
+}
+
+func readQuant(data: view List<u8>, s: u64, e: u64, f: edit Frame): bool {
+    var p = s
+    while p < e {
+        let pq = (data[p] as u64) >> 4
+        let tq = (data[p] as u64) & 15
+        p += 1
+        if tq > 3 || pq > 1 { return false }
+        let size: u64 = 64 * (pq + 1)
+        if p + size > e { return false }
+        var table = List<u64>.filled(64, 1)
+        for k in 0..table.length {
+            let q = if pq == 0 { data[p + k] as u64 } else { be16(data, p + 2 * k) }
+            if q == 0 { return false }
+            table[k] = q
+        }
+        f.quant[tq] = take table
+        f.quantSeen[tq] = true
+        p += size
+    }
+    return true
+}
+
+func readHuffman(data: view List<u8>, s: u64, e: u64, f: edit Frame): bool {
+    var p = s
+    while p < e {
+        if p + 17 > e { return false }
+        let tc = (data[p] as u64) >> 4
+        let th = (data[p] as u64) & 15
+        if tc > 1 || th > 3 { return false }
+        var counts = List<u64>.filled(17, 0)
+        var total: u64 = 0
+        for l in 1..counts.length {
+            counts[l] = data[p + l] as u64
+            total += counts[l]
+        }
+        p += 17
+        if total > 256 || p + total > e { return false }
+        var h = emptyHuff()
+        h.present = true
+        h.symbols.addAll(data.slice(p, p + total))
+        p += total
+        // Canonical codes: each length continues from the last code of the shorter ones, shifted.
+        var code: i64 = 0
+        var k: i64 = 0
+        for l in 1..counts.length {
+            if counts[l] > 0 {
+                h.valptr[l] = k
+                h.mincode[l] = code
+                code += counts[l] as i64
+                k += counts[l] as i64
+                h.maxcode[l] = code - 1
+                if code > ((1 as i64) << (l as i64)) { return false }
+            }
+            code = code << 1
+        }
+        looks(edit h)
+        if tc == 0 {
+            f.dc[th] = take h
+        } else {
+            f.ac[th] = take h
+        }
+    }
+    return true
+}
+
+func readFrame(data: view List<u8>, s: u64, e: u64, f: edit Frame, maxPixels: u64): Result<unit, img.ImageError> {
+    if e - s < 6 { return err(img.ImageError.Truncated) }
+    if data[s] != 8 { return err(img.ImageError.UnsupportedFormat) }
+    f.height = be16(data, s + 1)
+    f.width = be16(data, s + 3)
+    let n = data[s + 5] as u64
+    if f.width == 0 || f.height == 0 { return err(img.ImageError.InvalidDimensions) }
+    if f.width > maxPixels || f.height > maxPixels / f.width { return err(img.ImageError.Overflow) }
+    if (n != 1 && n != 3) || e - s != 6 + 3 * n || f.ids.length > 0 { return err(img.ImageError.UnsupportedFormat) }
+    for c in 0..n {
+        let at = s + 6 + 3 * c
+        let hv = data[at + 1] as u64
+        let hs = hv >> 4
+        let vs = hv & 15
+        if hs < 1 || hs > 4 || vs < 1 || vs > 4 || (data[at + 2] as u64) > 3 {
+            return err(img.ImageError.CorruptData)
+        }
+        f.ids.add(data[at] as u64)
+        f.h.add(hs)
+        f.v.add(vs)
+        f.tq.add(data[at + 2] as u64)
+        if hs > f.hmax { f.hmax = hs }
+        if vs > f.vmax { f.vmax = vs }
+    }
+    f.mcusX = (f.width + 8 * f.hmax - 1) / (8 * f.hmax)
+    f.mcusY = (f.height + 8 * f.vmax - 1) / (8 * f.vmax)
+    for c in 0..n {
+        let bw = f.mcusX * f.h[c]
+        let bh = f.mcusY * f.v[c]
+        f.blocksW.add(bw)
+        f.blocksH.add(bh)
+        if f.progressive { f.coefs.add(List<i32>.filled(bw * bh * 64, 0)) }
+        f.planes.add(List<u8>.filled(bw * bh * 64 + SPARE, 128))
+    }
+    return ok(())
+}
+
+// One block of a scan that is not progressive, times its table, into `out`, which is 0. Gives how far it goes in the order of the
+// file, or 64 when the data is corrupt.
+func baseline(data: ViewSlice<u8>, r: edit Bits, dc: view Huff, ac: view Huff, quant: view List<u64>, pred: edit i64, space: edit List<i32>): u64 {
+    var out = space.editSlice(0, 64)
+    let t = decode(data, edit r, dc)
+    if t < 0 || t > 16 { return 64 }
+    let first = receive(data, edit r, t as u64)
+    pred += signed(first, t as u64)
+    out[0] = (pred * quant[0] as i64) as i32
+    let whole = ac.whole.slice(0, 1024)
+    var k: u64 = 1
+    var last: u64 = 0
+    while k < 64 {
+        // The state in places of its own while coefficients are short.
+        var bits = r.bits
+        var left = r.left
+        while k < 64 && left >= 32 {
+            let found = whole[bits >> (64 - LOOK)]
+            if found == 0 { break }
+            k += (found >> 8) as u64 & 255
+            if k > 63 { return 64 }
+            bits = bits << (found as u64 & 255)
+            left -= found as u64 & 255
+            out[ZIGZAG[k] as u64] = ((found >> 16) as i64 * quant[k] as i64) as i32
+            last = k
+            k += 1
+        }
+        r.bits = bits
+        r.left = left
+        if k > 63 { break }
+        if left < 32 {
+            fill(data, edit r)
+            continue
+        }
+        let rs = decode(data, edit r, ac)
+        if rs < 0 { return 64 }
+        let run = (rs >> 4) as u64
+        let size = rs as u64 & 15
+        if size == 0 {
+            if run != 15 { break }
+            k += 16
+            continue
+        }
+        k += run
+        if k > 63 { return 64 }
+        let value = receive(data, edit r, size)
+        out[ZIGZAG[k] as u64] = (signed(value, size) * quant[k] as i64) as i32
+        last = k
+        k += 1
+    }
+    return last
+}
+
+// One block of one of the four kinds of a progressive scan. Returns false when the data is corrupt.
+func block(data: ViewSlice<u8>, r: edit Bits, coefs: edit EditSlice<i32>, at: u64, ss: u64, se: u64, ah: u64, al: u64, dc: view Huff, ac: view Huff, pred: edit i64, eobrun: edit u64): bool {
+    let base = at * 64
+    if ss == 0 {
+        if ah == 0 {
+            let t = decode(data, edit r, dc)
+            if t < 0 || t > 16 { return false }
+            let first = receive(data, edit r, t as u64)
+            pred += signed(first, t as u64)
+            coefs[base] = (pred << (al as i64)) as i32
+        } else if bit(data, edit r) == 1 {
+            coefs[base] = coefs[base] | ((1 as i32) << (al as i32))
+        }
+        return true
+    }
+    if ah == 0 {
+        if eobrun > 0 {
+            eobrun -= 1
+            return true
+        }
+        var k = ss
+        while k <= se {
+            let rs = decode(data, edit r, ac)
+            if rs < 0 { return false }
+            let run = (rs >> 4) as u64
+            let s = (rs & 15) as u64
+            if s == 0 {
+                if run < 15 {
+                    eobrun = ((1 as u64) << run) - 1
+                    if run > 0 { eobrun += receive(data, edit r, run) }
+                    break
+                }
+                k += 16
+                continue
+            }
+            k += run
+            if k > 63 { return false }
+            let value = receive(data, edit r, s)
+            coefs[base + ZIGZAG[k] as u64] = (signed(value, s) * ((1 as i64) << (al as i64))) as i32
+            k += 1
+        }
+        return true
+    }
+    // Refinement of AC coefficients (libjpeg's decode_mcu_AC_refine).
+    let p1: i32 = (1 as i32) << (al as i32)
+    let m1: i32 = -p1
+    var k = ss
+    if eobrun == 0 {
+        while k <= se {
+            let rs = decode(data, edit r, ac)
+            if rs < 0 { return false }
+            var run = (rs >> 4) as i64
+            var s = (rs & 15) as i32
+            if s != 0 {
+                if bit(data, edit r) == 1 { s = p1 } else { s = m1 }
+            } else if run != 15 {
+                eobrun = (1 as u64) << (run as u64)
+                if run > 0 { eobrun += receive(data, edit r, run as u64) }
+                break
+            }
+            while k <= se {
+                let z = base + ZIGZAG[k] as u64
+                let coef = coefs[z]
+                if coef != 0 {
+                    if bit(data, edit r) == 1 && (coef & p1) == 0 {
+                        if coef >= 0 { coefs[z] = coef + p1 } else { coefs[z] = coef + m1 }
+                    }
+                } else {
+                    run -= 1
+                    if run < 0 { break }
+                }
+                k += 1
+            }
+            if s != 0 {
+                if k > se { return false }
+                coefs[base + ZIGZAG[k] as u64] = s
+            }
+            k += 1
+        }
+    }
+    if eobrun > 0 {
+        while k <= se {
+            let z = base + ZIGZAG[k] as u64
+            let coef = coefs[z]
+            if coef != 0 && bit(data, edit r) == 1 && (coef & p1) == 0 {
+                if coef >= 0 { coefs[z] = coef + p1 } else { coefs[z] = coef + m1 }
+            }
+            k += 1
+        }
+        eobrun -= 1
+    }
+    return true
+}
+
+// Skips to just after the restart marker that should come next, and resets what a restart resets.
+func restartAt(data: ViewSlice<u8>, r: edit Bits) {
+    r.bits = 0
+    r.left = 0
+    while r.pos + 1 < data.length {
+        if data[r.pos] == 255 && data[r.pos + 1] >= 208 && data[r.pos + 1] <= 215 {
+            r.pos += 2
+            return
+        }
+        r.pos += 1
+    }
+}
+
+// One block of any scan: into the coefficients, or at once into samples.
+func unit(data: ViewSlice<u8>, r: edit Bits, f: edit Frame, c: u64, at: u64, ss: u64, se: u64, ah: u64, al: u64, dcTable: u64, acTable: u64, pred: edit List<i64>, eobrun: edit u64, space: edit List<i32>, turn: edit List<i32>): bool {
+    var before = pred[c]
+    var good = true
+    if f.progressive {
+        var coefs = f.coefs[c].editSlice(0, f.coefs[c].length)
+        good = block(data, edit r, edit coefs, at, ss, se, ah, al, view f.dc[dcTable], view f.ac[acTable], edit before, edit eobrun)
+    } else {
+        let last = baseline(data, edit r, view f.dc[dcTable], view f.ac[acTable], view f.quant[f.tq[c]], edit before, edit space)
+        good = last < 64
+        if good {
+            let across = f.blocksW[c]
+            var out = f.planes[c].editSlice(0, f.planes[c].length)
+            idct(edit space, edit turn, last, edit out, at / across * 64 * across + at % across * 8, across * 8)
+        }
+    }
+    pred[c] = before
+    return good
+}
+
+// Decodes one scan starting at pos; returns where its entropy-coded data ends, or none when it is corrupt.
+func scan(data: view List<u8>, s: u64, e: u64, f: edit Frame): Option<u64> {
+    if f.ids.length == 0 || e - s < 1 {
+        return none
+    }
+    let n = data[s] as u64
+    if n < 1 || n > f.ids.length || e - s != 1 + 2 * n + 3 {
+        return none
+    }
+    var comps: List<u64> = list[]
+    var dcs: List<u64> = list[]
+    var acs: List<u64> = list[]
+    for i in 0..n {
+        let id = data[s + 1 + 2 * i] as u64
+        let tables = data[s + 2 + 2 * i] as u64
+        var found = f.ids.length
+        for c in 0..f.ids.length { if f.ids[c] == id { found = c } }
+        if found == f.ids.length || (tables >> 4) > 3 || (tables & 15) > 3 { return none }
+        comps.add(found)
+        dcs.add(tables >> 4)
+        acs.add(tables & 15)
+    }
+    let ss = data[e - 3] as u64
+    let se = data[e - 2] as u64
+    let ah = (data[e - 1] as u64) >> 4
+    let al = (data[e - 1] as u64) & 15
+    if f.progressive {
+        if ss > se || se > 63 || al > 13 || (ss == 0 && se != 0) || (ss > 0 && n != 1) {
+            return none
+        }
+    } else if ss != 0 || se != 63 || ah != 0 || al != 0 {
+        return none
+    }
+    var pred = List<i64>.filled(f.ids.length, 0)
+    var eobrun: u64 = 0
+    var r = Bits { pos: e, bits: 0, left: 0 }
+    var units: u64 = 0
+    let all = data.slice(0, data.length)
+    var space = List<i32>.filled(64, 0)
+    var turn = List<i32>.filled(64, 0)
+    if !f.progressive { for k in 0..n { if !f.quantSeen[f.tq[comps[k]]] { return none } } }
+    if n == 1 {
+        // A scan of one component goes block by block over the component's own area.
+        let c = comps[0]
+        let cw = (f.width * f.h[c] + f.hmax - 1) / f.hmax
+        let ch = (f.height * f.v[c] + f.vmax - 1) / f.vmax
+        let bw = (cw + 7) / 8
+        let bh = (ch + 7) / 8
+        for by in 0..bh {
+            for bx in 0..bw {
+                if f.restart > 0 && units > 0 && units % f.restart == 0 {
+                    restartAt(all, edit r)
+                    pred = List<i64>.filled(f.ids.length, 0)
+                    eobrun = 0
+                }
+                let at = by * f.blocksW[c] + bx
+                if !unit(all, edit r, edit f, c, at, ss, se, ah, al, dcs[0], acs[0], edit pred, edit eobrun, edit space, edit turn) { return none }
+                units += 1
+            }
+        }
+    } else {
+        for my in 0..f.mcusY {
+            for mx in 0..f.mcusX {
+                if f.restart > 0 && units > 0 && units % f.restart == 0 {
+                    restartAt(all, edit r)
+                    pred = List<i64>.filled(f.ids.length, 0)
+                    eobrun = 0
+                }
+                for k in 0..n {
+                    let c = comps[k]
+                    for y in 0..f.v[c] {
+                        for x in 0..f.h[c] {
+                            let at = (my * f.v[c] + y) * f.blocksW[c] + mx * f.h[c] + x
+                            if !unit(all, edit r, edit f, c, at, ss, se, ah, al, dcs[k], acs[k], edit pred, edit eobrun, edit space, edit turn) { return none }
+                        }
+                    }
+                }
+                units += 1
+            }
+        }
+    }
+    // The entropy-coded data ends at the next marker that is not a restart.
+    var p = r.pos
+    while p + 1 < data.length {
+        if data[p] == 255 && data[p + 1] != 0 && !(208 <= data[p + 1] <= 215) { return some(p) }
+        p += 1
+    }
+    return some(data.length)
+}
+
+func clamp(v: i32): u8 {
+    if v < 0 { return 0 }
+    if v > 255 { return 255 }
+    return v as u8
+}
+
+// libjpeg's jpeg_idct_islow (jidctint.c: CONST_BITS 13, PASS1_BITS 2) of the eight columns of `s`, all at once.
+func islow(s: edit List<i32>, round: i32, down: u32) {
+    let from = s.slice(0, 64)
+    let s0 = simd.i32x8Load(from, 0)
+    let s1 = simd.i32x8Load(from, 8)
+    let s2 = simd.i32x8Load(from, 16)
+    let s3 = simd.i32x8Load(from, 24)
+    let s4 = simd.i32x8Load(from, 32)
+    let s5 = simd.i32x8Load(from, 40)
+    let s6 = simd.i32x8Load(from, 48)
+    let s7 = simd.i32x8Load(from, 56)
+    let half = simd.i32x8Of(round)
+    let z1 = (s2 + s6) * simd.i32x8Of(4433)
+    let tmp2 = z1 - s6 * simd.i32x8Of(15137)
+    let tmp3 = z1 + s2 * simd.i32x8Of(6270)
+    let tmp0 = (s0 + s4).shl(13) + half
+    let tmp1 = (s0 - s4).shl(13) + half
+    let e0 = tmp0 + tmp3
+    let e3 = tmp0 - tmp3
+    let e1 = tmp1 + tmp2
+    let e2 = tmp1 - tmp2
+    let z3 = s7 + s3
+    let z4 = s5 + s1
+    let z5 = (z3 + z4) * simd.i32x8Of(9633)
+    let y1 = (s7 + s1) * simd.i32x8Of(7373)
+    let y2 = (s5 + s3) * simd.i32x8Of(20995)
+    let y3 = z5 - z3 * simd.i32x8Of(16069)
+    let y4 = z5 - z4 * simd.i32x8Of(3196)
+    let o0 = s7 * simd.i32x8Of(2446) - y1 + y3
+    let o1 = s5 * simd.i32x8Of(16819) - y2 + y4
+    let o2 = s3 * simd.i32x8Of(25172) - y2 + y3
+    let o3 = s1 * simd.i32x8Of(12299) - y1 + y4
+    var to = s.editSlice(0, 64)
+    (e0 + o3).shr(down).store(edit to, 0)
+    (e0 - o3).shr(down).store(edit to, 56)
+    (e1 + o2).shr(down).store(edit to, 8)
+    (e1 - o2).shr(down).store(edit to, 48)
+    (e2 + o1).shr(down).store(edit to, 16)
+    (e2 - o1).shr(down).store(edit to, 40)
+    (e3 + o0).shr(down).store(edit to, 24)
+    (e3 - o0).shr(down).store(edit to, 32)
+}
+
+// Four columns of the samples as bytes, one row in each lane.
+func joined(s: ViewSlice<i32>, at: u64): simd.I32x8 {
+    let low = simd.i32x8Of(0)
+    let high = simd.i32x8Of(255)
+    let a = (simd.i32x8Load(s, at) + simd.i32x8Of(128)).clamp(low, high)
+    let b = (simd.i32x8Load(s, at + 8) + simd.i32x8Of(128)).clamp(low, high)
+    let c = (simd.i32x8Load(s, at + 16) + simd.i32x8Of(128)).clamp(low, high)
+    let d = (simd.i32x8Load(s, at + 24) + simd.i32x8Of(128)).clamp(low, high)
+    return a.or(b.shl(8)).or(c.shl(16)).or(d.shl(24))
+}
+
+// The samples of the block in the first half of `s`, whose last coefficient in the order of the file is `last`, into `out`. After it
+// the block is 0 again; the second half is a place to work.
+@wraps
+func idct(s: edit List<i32>, turn: edit List<i32>, last: u64, out: edit EditSlice<u8>, start: u64, stride: u64) {
+    if last == 0 {
+        let v = clamp(((s[0] << 2) + 16 >> 5) + 128) as u64 * 0x0101010101010101
+        for row in 0..(8 as u64) { bytes.setU64At(edit out, start + row * stride, v) }
+        s[0] = 0
+        return
+    }
+    islow(edit s, 1024, 11)
+    for i in 0..(8 as u64) {
+        turn[i] = s[i * 8]
+        turn[i + 8] = s[i * 8 + 1]
+        turn[i + 16] = s[i * 8 + 2]
+        turn[i + 24] = s[i * 8 + 3]
+        turn[i + 32] = s[i * 8 + 4]
+        turn[i + 40] = s[i * 8 + 5]
+        turn[i + 48] = s[i * 8 + 6]
+        turn[i + 56] = s[i * 8 + 7]
+    }
+    islow(edit turn, 131072, 18)
+    let left = joined(turn.slice(0, 64), 0)
+    let right = joined(turn.slice(0, 64), 32)
+    var place = start
+    for row in 0..(8 as u64) {
+        bytes.setU64At(edit out, place, left.v[row] as u32 as u64 | (right.v[row] as u32 as u64) << 32)
+        place += stride
+    }
+    var all = s.editSlice(0, 64)
+    let zero = simd.i32x8Of(0)
+    for row in 0..(8 as u64) { zero.store(edit all, row * 8) }
+}
+
+// The samples of one component of a progressive file.
+func plane(f: edit Frame, c: u64, space: edit List<i32>, turn: edit List<i32>) {
+    let across = f.blocksW[c]
+    let q = view f.quant[f.tq[c]]
+    let coefs = view f.coefs[c]
+    var natural: [i64; 64] = [0; 64]
+    for k in 0..(64 as u64) { natural[ZIGZAG[k] as u64] = q[k] as i64 }
+    var out = f.planes[c].editSlice(0, f.planes[c].length)
+    for at in 0..(across * f.blocksH[c]) {
+        var any: i32 = 0
+        for k in 0..(64 as u64) {
+            let value = coefs[at * 64 + k]
+            space[k] = (value as i64 * natural[k]) as i32
+            if k != 0 { any = any | value }
+        }
+        idct(edit space, edit turn, if any == 0 { 0 } else { 63 }, edit out, at / across * 64 * across + at % across * 8, across * 8)
+    }
+}
+
+// Room behind the samples of a component and of a row, because 32 of them are read or written at once.
+const SPARE: u64 = 80
+
+// 32 bytes as eight numbers of four.
+func four(data: ViewSlice<u8>, at: u64): simd.U32x8 { return simd.U32x8 { v: data.simdLoadBytes32(at) } }
+// Every second byte of one row three times and of the other once, two in each number.
+func mixed(near: simd.U32x8, far: simd.U32x8): simd.U32x8 {
+    let mask = simd.u32x8Of(0x00ff00ff)
+    let one = near.and(mask)
+    return one + one.shl(1) + far.and(mask)
+}
+
+// Two rows to one of twice as many samples, as libjpeg's fancy (triangle) upsampling does it: each sample counts three times and the one
+// beside it once, and before that the nearer row three times and the other one once. `even` and `odd` are what the sums are rounded
+// with. Writes into spare room behind the row.
+func doubled(near: ViewSlice<u8>, far: ViewSlice<u8>, even: u32, odd: u32, line: edit List<u8>) {
+    let count = near.length
+    var to = line.editSlice(0, line.length)
+    var this = near[0] as u32 * 3 + far[0] as u32
+    var last = this
+    var i: u64 = 0
+    while i < count {
+        // The samples before and behind 32 of them are there too.
+        while i != 0 && count - i > 32 {
+            let mask = simd.u32x8Of(0x00ff00ff)
+            let a = four(near, i)
+            let b = four(far, i)
+            let first = mixed(a, b)
+            let second = mixed(a.shr(8), b.shr(8))
+            let before = mixed(four(near, i - 1), four(far, i - 1))
+            let behind = mixed(four(near, i + 1).shr(8), four(far, i + 1).shr(8))
+            let e = simd.u32x8Of(even * 0x10001)
+            let o = simd.u32x8Of(odd * 0x10001)
+            let first3 = first + first.shl(1)
+            let second3 = second + second.shl(1)
+            // For each sample its two in 16 bits.
+            let p = (first3 + before + e).shr(4).and(mask).or((first3 + second + o).shr(4).and(mask).shl(8))
+            let q = (second3 + first + e).shr(4).and(mask).or((second3 + behind + o).shr(4).and(mask).shl(8))
+            let low = p.and(simd.u32x8Of(0xffff)).or(q.shl(16))
+            let high = p.shr(16).or(q.and(simd.u32x8Of(0xffff0000)))
+            for k in 0..(8 as u64) { bytes.setU64At(edit to, i * 2 + k * 8, low.v[k] as u64 | (high.v[k] as u64) << 32) }
+            i += 32
+            last = near[i - 1] as u32 * 3 + far[i - 1] as u32
+            this = near[i] as u32 * 3 + far[i] as u32
+        }
+        let next = if i + 1 < count { near[i + 1] as u32 * 3 + far[i + 1] as u32 } else { this }
+        to[i * 2] = (this * 3 + last + even >> 4) as u8
+        to[i * 2 + 1] = (this * 3 + next + odd >> 4) as u8
+        last = this
+        this = next
+        i += 1
+    }
+}
+
+// Row `y` of a component at full size: where it begins in its samples when these are of full size, or else 0 and in `line`. 2:1
+// horizontally, and 2:1 both ways, are smooth; other ratios repeat samples.
+func fullRow(f: view Frame, c: u64, y: u64, line: edit List<u8>): u64 {
+    let w = f.width
+    let stride = f.blocksW[c] * 8
+    if f.isFull(c) { return y * stride }
+    let cw = (w * f.h[c] + f.hmax - 1) / f.hmax
+    let ch = (f.height * f.v[c] + f.vmax - 1) / f.vmax
+    let src = view f.planes[c]
+    let sy = f.vmax / f.v[c]
+    if f.hmax == f.h[c] * 2 && cw > 1 && (sy == 1 || f.vmax == f.v[c] * 2) {
+        let near = y / sy
+        var far = near
+        if sy == 2 { if y % 2 == 0 { if near > 0 { far = near - 1 } } else if near + 1 < ch { far = near + 1 } }
+        // In one direction the sums are a quarter of those in two, and so is what they are rounded with.
+        doubled(src.slice(near * stride, near * stride + cw), src.slice(far * stride, far * stride + cw), if sy == 2 { 8 } else { 4 }, if sy == 2 { 7 } else { 8 }, edit line)
+        return 0
+    }
+    var syi = y * f.v[c] / f.vmax
+    if syi >= ch { syi = ch - 1 }
+    for x in 0..w {
+        var sxi = x * f.h[c] / f.hmax
+        if sxi >= cw { sxi = cw - 1 }
+        line[x] = src[syi * stride + sxi]
+    }
+    return 0
+}
+
+// The lowest bytes as fractional numbers, less `by`: they are put into the lowest bits of 2^23.
+func lowest(x: simd.U32x8, by: f32): simd.F32x8 {
+    return x.and(simd.u32x8Of(255)).or(simd.u32x8Of(0x4b000000)).toFloatBits() - simd.f32x8Of(8388608.0 + by)
+}
+// Eight pixels of libjpeg's fixed-point YCbCr to RGB. Its products and sums stay below 2^24, where fractional numbers are exact, and
+// the processor multiplies those faster.
+func colours(y: simd.U32x8, blue: simd.U32x8, red: simd.U32x8): simd.I32x8 {
+    let low = simd.i32x8Of(0)
+    let high = simd.i32x8Of(255)
+    let half = simd.f32x8Of(32768.0)
+    let light = lowest(y, 0.0).toI32()
+    let cb = lowest(blue, 128.0)
+    let cr = lowest(red, 128.0)
+    let r = (light + (cr * simd.f32x8Of(91881.0) + half).toI32().shr(16)).clamp(low, high)
+    let g = (light + (half - cb * simd.f32x8Of(22554.0) - cr * simd.f32x8Of(46802.0)).toI32().shr(16)).clamp(low, high)
+    let b = (light + (cb * simd.f32x8Of(116130.0) + half).toI32().shr(16)).clamp(low, high)
+    return r.or(g.shl(8)).or(b.shl(16)).or(simd.i32x8Of(-16777216))
+}
+// A row of `w` pixels, from where each component's samples begin.
+func pixelRow(one: ViewSlice<u8>, a: u64, two: ViewSlice<u8>, b: u64, three: ViewSlice<u8>, c: u64, out: edit EditSlice<u8>, at: u64, w: u64) {
+    var x: u64 = 0
+    while x < w {
+        let y = four(one, a + x)
+        let blue = four(two, b + x)
+        let red = four(three, c + x)
+        // Of every four pixels the first, the second, the third and the fourth.
+        let p = colours(y, blue, red)
+        let q = colours(y.shr(8), blue.shr(8), red.shr(8))
+        let r = colours(y.shr(16), blue.shr(16), red.shr(16))
+        let s = colours(y.shr(24), blue.shr(24), red.shr(24))
+        if w - x >= 32 {
+            for k in 0..(8 as u64) {
+                bytes.setU64At(edit out, at + x * 4 + k * 16, p.v[k] as u32 as u64 | (q.v[k] as u32 as u64) << 32)
+                bytes.setU64At(edit out, at + x * 4 + k * 16 + 8, r.v[k] as u32 as u64 | (s.v[k] as u32 as u64) << 32)
+            }
+        } else {
+            for k in 0..(w - x) {
+                let which = k & 3
+                let lane = k >> 2
+                let pixel = if which == 0 { p.v[lane] } else if which == 1 { q.v[lane] } else if which == 2 { r.v[lane] } else { s.v[lane] }
+                bytes.setU32At(edit out, at + (x + k) * 4, pixel as u32)
+            }
+        }
+        x += 32
+    }
+}
+
+/// Decodes a JPEG file into RGBA8. maxPixels limits width * height before anything large is allocated.
+pub func jpegDecode(data: view List<u8>, maxPixels: u64): Result<img.Image, img.ImageError> {
+    if data.length < 4 || data[0] != 255 || data[1] != 216 {
+        return err(img.ImageError.InvalidHeader)
+    }
+    var f = Frame { width: 0, height: 0, progressive: false, hmax: 1, vmax: 1, mcusX: 0, mcusY: 0, ids: list[], h: list[], v: list[],
+        tq: list[], blocksW: list[], blocksH: list[], coefs: list[], planes: list[], quantSeen: List<bool>.filled(4, false), quant: list[List<u64>.filled(64, 1), List<u64>.filled(64, 1),
+        List<u64>.filled(64, 1), List<u64>.filled(64, 1)], dc: list[emptyHuff(), emptyHuff(), emptyHuff(), emptyHuff()],
+        ac: list[emptyHuff(), emptyHuff(), emptyHuff(), emptyHuff()], restart: 0, adobeRgb: false }
+    var scans: u64 = 0
+    var pos: u64 = 2
+    var ended = false
+    while !ended {
+        while pos < data.length && data[pos] != 255 {
+            pos += 1
+        }
+        while pos < data.length && data[pos] == 255 {
+            pos += 1
+        }
+        if pos >= data.length {
+            break
+        }
+        let marker = data[pos] as u64
+        pos += 1
+        if marker == 217 {
+            ended = true
+            continue
+        }
+        if (marker >= 208 && marker <= 215) || marker == 1 {
+            continue
+        }
+        if pos + 2 > data.length {
+            return err(img.ImageError.Truncated)
+        }
+        let length = be16(data, pos)
+        if length < 2 || pos + length > data.length {
+            return err(img.ImageError.Truncated)
+        }
+        let s = pos + 2
+        let e = pos + length
+        if marker == 192 || marker == 193 || marker == 194 {
+            f.progressive = marker == 194
+            try readFrame(data, s, e, edit f, maxPixels)
+        } else if (marker >= 195 && marker <= 207) && marker != 196 && marker != 200 && marker != 204 {
+            // Lossless, hierarchical and arithmetic-coded frames.
+            return err(img.ImageError.UnsupportedFormat)
+        } else if marker == 196 {
+            if !readHuffman(data, s, e, edit f) {
+                return err(img.ImageError.CorruptData)
+            }
+        } else if marker == 219 {
+            if e == s || !readQuant(data, s, e, edit f) { return err(img.ImageError.CorruptData) }
+        } else if marker == 221 {
+            if e - s < 2 {
+                return err(img.ImageError.CorruptData)
+            }
+            f.restart = be16(data, s)
+        } else if marker == 238 {
+            // Adobe APP14: transform 0 means the three components are RGB, not YCbCr.
+            if e - s >= 12 && data[s] == 65 && data[s + 1] == 100 && data[s + 2] == 111 && data[s + 3] == 98 && data[s + 4] == 101 {
+                f.adobeRgb = data[s + 11] == 0
+            }
+        } else if marker == 218 {
+            if e - s < 1 {
+                return err(img.ImageError.CorruptData)
+            }
+            // Each scan goes over every block, and a scan of ten bytes says nothing about any.
+            if scans == MAX_SCANS { return err(img.ImageError.CorruptData) }
+            let n = data[s] as u64
+            let header = 1 + 2 * n + 3
+            if e - s != header {
+                return err(img.ImageError.CorruptData)
+            }
+            let next = scan(data, s, e, edit f)
+            match next {
+                some(at) => { pos = at }
+                none => { return err(img.ImageError.CorruptData) }
+            }
+            scans += 1
+            continue
+        }
+        pos = e
+    }
+    if f.ids.length == 0 || scans == 0 { return err(img.ImageError.Truncated) }
+    for table in f.tq { if !f.quantSeen[table] { return err(img.ImageError.CorruptData) } }
+    let w = f.width
+    let h = f.height
+    if f.progressive {
+        var space = List<i32>.filled(64, 0)
+        var turn = List<i32>.filled(64, 0)
+        for c in 0..f.ids.length { plane(edit f, c, edit space, edit turn) }
+    }
+    var pixels = List<u8>.filled(w * h * 4, 255)
+    var out = pixels.editSlice(0, pixels.length)
+    var lines: List<List<u8>> = list[]
+    for c in 0..f.ids.length { lines.add(List<u8>.filled(w + SPARE, 0)) }
+    for row in 0..h {
+        let at = row * w * 4
+        let a = fullRow(view f, 0, row, edit lines[0])
+        if f.ids.length == 1 {
+            for x in 0..w { bytes.setU32At(edit out, at + x * 4, f.planes[0][a + x] as u32 * 0x10101 | 0xff000000) }
+            continue
+        }
+        let b = fullRow(view f, 1, row, edit lines[1])
+        let c = fullRow(view f, 2, row, edit lines[2])
+        let one = if f.isFull(0) { f.planes[0].slice(0, f.planes[0].length) } else { lines[0].slice(0, lines[0].length) }
+        let two = if f.isFull(1) { f.planes[1].slice(0, f.planes[1].length) } else { lines[1].slice(0, lines[1].length) }
+        let three = if f.isFull(2) { f.planes[2].slice(0, f.planes[2].length) } else { lines[2].slice(0, lines[2].length) }
+        if f.adobeRgb {
+            for x in 0..w { bytes.setU32At(edit out, at + x * 4, one[a + x] as u32 | two[b + x] as u32 << 8 | three[c + x] as u32 << 16 | 0xff000000) }
+        } else {
+            pixelRow(one, a, two, b, three, c, edit out, at, w)
+        }
+    }
+    return ok(img.Image { width: w as u32, height: h as u32, pixels: take pixels })
+}

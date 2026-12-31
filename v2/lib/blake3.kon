@@ -1,0 +1,582 @@
+// blake3: BLAKE3, the same bytes as BLAKE3 1.8.9 gives. For telling whether data was changed on purpose, for names made of
+// content, for a message with a key both sides know, and for keys made from another key. Not for passwords: it is fast, and
+// whoever guesses passwords wants that. Nobody outside has reviewed this module.
+//
+//     let sum = blake3.hash(data.slice(0, data.length))
+//
+//     var parts = blake3.newBlake3()
+//     parts.add(first.slice(0, first.length))
+//     parts.add(second.slice(0, second.length))
+//     let same = parts.digest()
+//
+// After BLAKE3 by Jack O'Connor, Jean-Philippe Aumasson, Samuel Neves and Zooko Wilcox-O'Hearn (CC0 or Apache-2.0,
+// THIRD_PARTY_NOTICES.md); v2/absorb/blake3 compares the two.
+
+import "simd.kon" as simd
+
+const START: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+
+// What a block is, said to the compression beside its bytes.
+const FIRST: u32 = 1
+const LAST: u32 = 2
+const PARENT: u32 = 4
+const ROOT: u32 = 8
+const KEYED: u32 = 16
+const CONTEXT: u32 = 32
+const MATERIAL: u32 = 64
+
+const BLOCK: u64 = 64
+const CHUNK: u64 = 1024
+
+// ---- One block ----
+
+type Four = simd.U32x4
+
+// A key or a chaining value.
+struct Value implements Copy {
+    above: Four
+    below: Four
+}
+
+// What is compressed: 64 bytes under a value.
+struct Node implements Copy {
+    under: Value
+    block: [Four; 4]
+    counter: u64
+    length: u32
+    flags: u32
+}
+
+// The sixteen words of the state are four rows; a step works on its four columns at once.
+macro step(a: edit place, b: edit place, c: edit place, d: edit place, words: expr, first: expr, second: expr) {
+    a = a + b + words
+    let one = d.xor(a)
+    d = one.shr(first).or(one.shl(32 - first))
+    c = c + d
+    let two = b.xor(c)
+    b = two.shr(second).or(two.shl(32 - second))
+}
+
+// The columns, then the diagonals, which three turned rows make columns too.
+macro round(a: edit place, b: edit place, c: edit place, d: edit place, m0: view place, m1: view place, m2: view place, m3: view place) {
+    step!(edit a, edit b, edit c, edit d, m0, 16, 12)
+    step!(edit a, edit b, edit c, edit d, m1, 8, 7)
+    a = a.shuffle<3, 0, 1, 2>()
+    d = d.shuffle<2, 3, 0, 1>()
+    c = c.shuffle<1, 2, 3, 0>()
+    step!(edit a, edit b, edit c, edit d, m2, 16, 12)
+    step!(edit a, edit b, edit c, edit d, m3, 8, 7)
+    a = a.shuffle<1, 2, 3, 0>()
+    d = d.shuffle<2, 3, 0, 1>()
+    c = c.shuffle<3, 0, 1, 2>()
+}
+
+// All 64 bytes of the compression; the first half is the chaining value.
+func compress(node: view Node): [Four; 4] {
+    let w = node.block
+    var a = node.under.above
+    var b = node.under.below
+    var c = simd.U32x4 { v: [START[0], START[1], START[2], START[3]] }
+    var d = simd.U32x4 { v: [node.counter as u32, (node.counter >> 32) as u32, node.length, node.flags] }
+    // The words in the order in which the four steps of a round take them.
+    let even = w[2].shuffleWith<0, 2, 4, 6>(w[3])
+    let odd = w[2].shuffleWith<1, 3, 5, 7>(w[3])
+    var m0 = w[0].shuffleWith<0, 2, 4, 6>(w[1])
+    var m1 = w[0].shuffleWith<1, 3, 5, 7>(w[1])
+    var m2 = even.shuffle<3, 0, 1, 2>()
+    var m3 = odd.shuffle<3, 0, 1, 2>()
+    round!(edit a, edit b, edit c, edit d, view m0, view m1, view m2, view m3)
+    for again in 0..(6 as u32) {
+        let r0 = m0.shuffleWith<2, 1, 5, 7>(m1)
+        let r1 = m0.shuffleWith<3, 3, 6, 6>(m2)
+        let s1 = m0.shuffleWith<0, 0, 7, 7>(m3)
+        let s2 = m1.shuffleWith<0, 0, 7, 7>(m2)
+        let r2 = m3.shuffleWith<0, 1, 4, 6>(s2)
+        let r3 = m2.shuffleWith<1, 1, 6, 6>(m3)
+        let s3 = m1.shuffleWith<2, 2, 4, 4>(m2)
+        m0 = r0.shuffle<1, 2, 3, 0>()
+        m1 = r1.shuffleWith<0, 2, 4, 6>(s1)
+        m2 = r2.shuffle<0, 2, 3, 1>()
+        m3 = r3.shuffleWith<0, 2, 4, 6>(s3)
+        round!(edit a, edit b, edit c, edit d, view m0, view m1, view m2, view m3)
+    }
+    return [a.xor(c), b.xor(d), c.xor(node.under.above), d.xor(node.under.below)]
+}
+
+func chained(node: view Node): Value {
+    let all = compress(node)
+    return Value { above: all[0], below: all[1] }
+}
+
+func parent(key: Value, flags: u32, a: Value, b: Value): Node {
+    return Node { under: key, block: [a.above, a.below, b.above, b.below], counter: 0, length: 64, flags: flags | PARENT }
+}
+
+// ---- Four blocks at once, one in each lane ----
+
+// Four columns or diagonals side by side, two words for each: the processor finds work for all four at once. The rows are sixteen separate
+// numbers and no list, which would stay in memory.
+macro mix4(
+    a0: edit place, a1: edit place, a2: edit place, a3: edit place,
+    b0: edit place, b1: edit place, b2: edit place, b3: edit place,
+    c0: edit place, c1: edit place, c2: edit place, c3: edit place,
+    d0: edit place, d1: edit place, d2: edit place, d3: edit place,
+    w0: expr, w1: expr, w2: expr, w3: expr,
+    w4: expr, w5: expr, w6: expr, w7: expr
+) {
+    a0 = a0 + b0 + w0
+    a1 = a1 + b1 + w2
+    a2 = a2 + b2 + w4
+    a3 = a3 + b3 + w6
+    d0 = turnedBy(d0.xor(a0), 16)
+    d1 = turnedBy(d1.xor(a1), 16)
+    d2 = turnedBy(d2.xor(a2), 16)
+    d3 = turnedBy(d3.xor(a3), 16)
+    c0 = c0 + d0
+    c1 = c1 + d1
+    c2 = c2 + d2
+    c3 = c3 + d3
+    b0 = turnedBy(b0.xor(c0), 12)
+    b1 = turnedBy(b1.xor(c1), 12)
+    b2 = turnedBy(b2.xor(c2), 12)
+    b3 = turnedBy(b3.xor(c3), 12)
+    a0 = a0 + b0 + w1
+    a1 = a1 + b1 + w3
+    a2 = a2 + b2 + w5
+    a3 = a3 + b3 + w7
+    d0 = turnedBy(d0.xor(a0), 8)
+    d1 = turnedBy(d1.xor(a1), 8)
+    d2 = turnedBy(d2.xor(a2), 8)
+    d3 = turnedBy(d3.xor(a3), 8)
+    c0 = c0 + d0
+    c1 = c1 + d1
+    c2 = c2 + d2
+    c3 = c3 + d3
+    b0 = turnedBy(b0.xor(c0), 7)
+    b1 = turnedBy(b1.xor(c1), 7)
+    b2 = turnedBy(b2.xor(c2), 7)
+    b3 = turnedBy(b3.xor(c3), 7)
+}
+func turnedBy(x: Four, n: u32): Four { return x.shr(n).or(x.shl(32 - n)) }
+
+// The seven rounds, each with the words in another order: the columns, then the diagonals.
+macro rounds4(
+    a0: edit place, a1: edit place, a2: edit place, a3: edit place,
+    b0: edit place, b1: edit place, b2: edit place, b3: edit place,
+    c0: edit place, c1: edit place, c2: edit place, c3: edit place,
+    d0: edit place, d1: edit place, d2: edit place, d3: edit place,
+    m: view place
+) {
+    mix4!(edit a0, edit a1, edit a2, edit a3, edit b0, edit b1, edit b2, edit b3, edit c0, edit c1, edit c2, edit c3, edit d0, edit d1, edit d2, edit d3,
+        m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7])
+    mix4!(edit a0, edit a1, edit a2, edit a3, edit b1, edit b2, edit b3, edit b0, edit c2, edit c3, edit c0, edit c1, edit d3, edit d0, edit d1, edit d2,
+        m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15])
+    mix4!(edit a0, edit a1, edit a2, edit a3, edit b0, edit b1, edit b2, edit b3, edit c0, edit c1, edit c2, edit c3, edit d0, edit d1, edit d2, edit d3,
+        m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13])
+    mix4!(edit a0, edit a1, edit a2, edit a3, edit b1, edit b2, edit b3, edit b0, edit c2, edit c3, edit c0, edit c1, edit d3, edit d0, edit d1, edit d2,
+        m[1], m[11], m[12], m[5], m[9], m[14], m[15], m[8])
+    mix4!(edit a0, edit a1, edit a2, edit a3, edit b0, edit b1, edit b2, edit b3, edit c0, edit c1, edit c2, edit c3, edit d0, edit d1, edit d2, edit d3,
+        m[3], m[4], m[10], m[12], m[13], m[2], m[7], m[14])
+    mix4!(edit a0, edit a1, edit a2, edit a3, edit b1, edit b2, edit b3, edit b0, edit c2, edit c3, edit c0, edit c1, edit d3, edit d0, edit d1, edit d2,
+        m[6], m[5], m[9], m[0], m[11], m[15], m[8], m[1])
+    mix4!(edit a0, edit a1, edit a2, edit a3, edit b0, edit b1, edit b2, edit b3, edit c0, edit c1, edit c2, edit c3, edit d0, edit d1, edit d2, edit d3,
+        m[10], m[7], m[12], m[9], m[14], m[3], m[13], m[15])
+    mix4!(edit a0, edit a1, edit a2, edit a3, edit b1, edit b2, edit b3, edit b0, edit c2, edit c3, edit c0, edit c1, edit d3, edit d0, edit d1, edit d2,
+        m[4], m[0], m[11], m[2], m[5], m[8], m[1], m[6])
+    mix4!(edit a0, edit a1, edit a2, edit a3, edit b0, edit b1, edit b2, edit b3, edit c0, edit c1, edit c2, edit c3, edit d0, edit d1, edit d2, edit d3,
+        m[12], m[13], m[9], m[11], m[15], m[10], m[14], m[8])
+    mix4!(edit a0, edit a1, edit a2, edit a3, edit b1, edit b2, edit b3, edit b0, edit c2, edit c3, edit c0, edit c1, edit d3, edit d0, edit d1, edit d2,
+        m[7], m[2], m[5], m[3], m[0], m[1], m[6], m[4])
+    mix4!(edit a0, edit a1, edit a2, edit a3, edit b0, edit b1, edit b2, edit b3, edit c0, edit c1, edit c2, edit c3, edit d0, edit d1, edit d2, edit d3,
+        m[9], m[14], m[11], m[5], m[8], m[12], m[15], m[1])
+    mix4!(edit a0, edit a1, edit a2, edit a3, edit b1, edit b2, edit b3, edit b0, edit c2, edit c3, edit c0, edit c1, edit d3, edit d0, edit d1, edit d2,
+        m[13], m[3], m[0], m[10], m[2], m[6], m[4], m[7])
+    mix4!(edit a0, edit a1, edit a2, edit a3, edit b0, edit b1, edit b2, edit b3, edit c0, edit c1, edit c2, edit c3, edit d0, edit d1, edit d2, edit d3,
+        m[11], m[15], m[5], m[0], m[1], m[9], m[8], m[6])
+    mix4!(edit a0, edit a1, edit a2, edit a3, edit b1, edit b2, edit b3, edit b0, edit c2, edit c3, edit c0, edit c1, edit d3, edit d0, edit d1, edit d2,
+        m[14], m[10], m[2], m[12], m[3], m[4], m[7], m[13])
+}
+// The chaining values of four blocks, by word.
+func chained4(k: view [Four; 8], m: view [Four; 16], low: Four, high: Four, length: u32, flags: u32): [Four; 8] {
+    var s0 = k[0]
+    var s1 = k[1]
+    var s2 = k[2]
+    var s3 = k[3]
+    var s4 = k[4]
+    var s5 = k[5]
+    var s6 = k[6]
+    var s7 = k[7]
+    var s8 = simd.u32x4Of(START[0])
+    var s9 = simd.u32x4Of(START[1])
+    var s10 = simd.u32x4Of(START[2])
+    var s11 = simd.u32x4Of(START[3])
+    var s12 = low
+    var s13 = high
+    var s14 = simd.u32x4Of(length)
+    var s15 = simd.u32x4Of(flags)
+    rounds4!(
+        edit s0, edit s1, edit s2, edit s3,
+        edit s4, edit s5, edit s6, edit s7,
+        edit s8, edit s9, edit s10, edit s11,
+        edit s12, edit s13, edit s14, edit s15,
+        view m
+    )
+    return [
+        s0.xor(s8), s1.xor(s9), s2.xor(s10), s3.xor(s11),
+        s4.xor(s12), s5.xor(s13), s6.xor(s14), s7.xor(s15)
+    ]
+}
+
+// All 64 bytes of each, by word; the first half are the chaining values.
+func compress4(k: view [Four; 8], m: view [Four; 16], low: Four, high: Four, length: u32, flags: u32): [Four; 16] {
+    var s0 = k[0]
+    var s1 = k[1]
+    var s2 = k[2]
+    var s3 = k[3]
+    var s4 = k[4]
+    var s5 = k[5]
+    var s6 = k[6]
+    var s7 = k[7]
+    var s8 = simd.u32x4Of(START[0])
+    var s9 = simd.u32x4Of(START[1])
+    var s10 = simd.u32x4Of(START[2])
+    var s11 = simd.u32x4Of(START[3])
+    var s12 = low
+    var s13 = high
+    var s14 = simd.u32x4Of(length)
+    var s15 = simd.u32x4Of(flags)
+    rounds4!(
+        edit s0, edit s1, edit s2, edit s3,
+        edit s4, edit s5, edit s6, edit s7,
+        edit s8, edit s9, edit s10, edit s11,
+        edit s12, edit s13, edit s14, edit s15,
+        view m
+    )
+    return [
+        s0.xor(s8), s1.xor(s9), s2.xor(s10), s3.xor(s11),
+        s4.xor(s12), s5.xor(s13), s6.xor(s14), s7.xor(s15),
+        s8.xor(k[0]), s9.xor(k[1]), s10.xor(k[2]), s11.xor(k[3]),
+        s12.xor(k[4]), s13.xor(k[5]), s14.xor(k[6]), s15.xor(k[7])
+    ]
+}
+
+func each4(value: Value): [Four; 8] {
+    let a = value.above.v
+    let b = value.below.v
+    return [
+        simd.u32x4Of(a[0]), simd.u32x4Of(a[1]), simd.u32x4Of(a[2]), simd.u32x4Of(a[3]),
+        simd.u32x4Of(b[0]), simd.u32x4Of(b[1]), simd.u32x4Of(b[2]), simd.u32x4Of(b[3])
+    ]
+}
+
+// Rows become columns.
+func turned4(a: Four, b: Four, c: Four, d: Four): [Four; 4] {
+    let ab = a.shuffleWith<0, 1, 4, 5>(b)
+    let AB = a.shuffleWith<2, 3, 6, 7>(b)
+    let cd = c.shuffleWith<0, 1, 4, 5>(d)
+    let CD = c.shuffleWith<2, 3, 6, 7>(d)
+    return [ab.shuffleWith<0, 2, 4, 6>(cd), ab.shuffleWith<1, 3, 5, 7>(cd), AB.shuffleWith<0, 2, 4, 6>(CD), AB.shuffleWith<1, 3, 5, 7>(CD)]
+}
+
+func four(data: ViewSlice<u8>, at: u64): Four { return simd.U32x4 { v: simd.u64x2Bytes(data, at).v } }
+
+// The chaining values of the four chunks from `at` on, the first of them number `counter`.
+@wraps
+func chunks4(key: Value, flags: u32, data: ViewSlice<u8>, at: u64, counter: u64): [Four; 8] {
+    let next: [u64; 4] = [counter, counter + 1, counter + 2, counter + 3]
+    let low = simd.U32x4 { v: [next[0] as u32, next[1] as u32, next[2] as u32, next[3] as u32] }
+    let high = simd.U32x4 { v: [(next[0] >> 32) as u32, (next[1] >> 32) as u32, (next[2] >> 32) as u32, (next[3] >> 32) as u32] }
+    var value = each4(key)
+    var m: [Four; 16] = [low; 16]
+    for block in 0..(16 as u64) {
+        for part in 0..(4 as u64) {
+            let from = at + block * BLOCK + part * 16
+            let columns = turned4(four(data, from), four(data, from + CHUNK), four(data, from + CHUNK * 2), four(data, from + CHUNK * 3))
+            m[part * 4] = columns[0]
+            m[part * 4 + 1] = columns[1]
+            m[part * 4 + 2] = columns[2]
+            m[part * 4 + 3] = columns[3]
+        }
+        let place = if block == 0 { FIRST } else if block == 15 { LAST } else { 0 as u32 }
+        value = chained4(value, m, low, high, 64, flags | place)
+    }
+    return value
+}
+
+// The parents of eight neighbours, two by two.
+func parents4(key: Value, flags: u32, a: view [Four; 8], b: view [Four; 8]): [Four; 8] {
+    var m: [Four; 16] = [a[0]; 16]
+    for i in 0..(8 as u64) {
+        m[i] = a[i].shuffleWith<0, 2, 4, 6>(b[i])
+        m[i + 8] = a[i].shuffleWith<1, 3, 5, 7>(b[i])
+    }
+    let none4 = simd.u32x4Of(0)
+    return chained4(each4(key), m, none4, none4, 64, flags | PARENT)
+}
+
+// ---- Data in parts ----
+
+pub func newBlake3(): Blake3 { return begun(start(), 0) }
+
+/// With a key of 32 bytes the result is one that only those who have the key can make or check. No other length is a key.
+/// Compare such results with something that does not stop at the first difference.
+pub func newKeyed(key: ViewSlice<u8>): Option<Blake3> {
+    if key.length != 32 { return none }
+    return some(begun(value(key), KEYED))
+}
+
+/// A key made from another: the data is the old key, and `context` says what the new one is for. It should be a fixed text
+/// of the program that nobody else uses, never something a user typed.
+pub func newDerived(context: view str): Blake3 {
+    var name = begun(start(), CONTEXT)
+    var letters: List<u8> = list[]
+    for i in 0..context.byteLength { letters.add(context.byte(i)) }
+    name.add(letters.slice(0, letters.length))
+    let made = name.digest()
+    return begun(value(made.slice(0, 32)), MATERIAL)
+}
+
+func start(): Value {
+    return Value { above: simd.U32x4 { v: [START[0], START[1], START[2], START[3]] }, below: simd.U32x4 { v: [START[4], START[5], START[6], START[7]] } }
+}
+
+func value(key: ViewSlice<u8>): Value { return Value { above: four(key, 0), below: four(key, 16) } }
+
+func begun(key: Value, flags: u32): Blake3 {
+    let nothing = simd.u32x4Of(0)
+    return Blake3 { key: key, flags: flags, counter: 0, value: key, blocks: 0, block: [nothing; 4], held: 0, whole: list[] }
+}
+
+func ones(value: u64): u64 {
+    var count: u64 = 0
+    var rest = value
+    while rest != 0 {
+        rest &= rest - 1
+        count += 1
+    }
+    return count
+}
+
+/// Data that comes in parts, begun by `newBlake3`, `newKeyed` or `newDerived`.
+pub struct Blake3 {
+    key: Value
+    flags: u32
+    // The chunk that is not whole yet: its number, its chaining value, its blocks so far, and the block that is filled now.
+    counter: u64
+    value: Value
+    blocks: u32
+    block: [Four; 4]
+    held: u64
+    // The whole subtrees before it, the largest first. The last two may still have to be joined: only what comes next says
+    // whether that is the root.
+    whole: List<Value>
+
+    pub func add(edit self, data: ViewSlice<u8>) {
+        var at: u64 = 0
+        let begun = self.blocks as u64 * BLOCK + self.held
+        if begun > 0 {
+            at = if data.length < CHUNK - begun { data.length } else { CHUNK - begun }
+            self.fill(data, 0, at)
+            if at == data.length { return }
+            self.close()
+        }
+        while data.length - at > CHUNK {
+            let left = data.length - at
+            // Each half is a subtree of its own, so only half has to fit to what came before.
+            if left >= CHUNK * 16 && self.counter % 8 == 0 {
+                let a = parents4(self.key, self.flags, chunks4(self.key, self.flags, data, at, self.counter), chunks4(self.key, self.flags, data, at + CHUNK * 4, self.counter + 4))
+                let b = parents4(self.key, self.flags, chunks4(self.key, self.flags, data, at + CHUNK * 8, self.counter + 8), chunks4(self.key, self.flags, data, at + CHUNK * 12, self.counter + 12))
+                self.pushFour(parents4(self.key, self.flags, a, b), 16)
+                at += CHUNK * 16
+            } else if left >= CHUNK * 4 && self.counter % 2 == 0 {
+                self.pushFour(chunks4(self.key, self.flags, data, at, self.counter), 4)
+                at += CHUNK * 4
+            } else {
+                self.fill(data, at, CHUNK)
+                self.close()
+                at += CHUNK
+            }
+        }
+        if at < data.length {
+            self.fill(data, at, data.length - at)
+            self.join(self.counter)
+        }
+    }
+
+    /// The 32 bytes of everything added so far. More may be added after it.
+    pub func digest(view self): List<u8> { return self.read(0, 32) }
+
+    /// As many bytes as wanted, from place `from` of a stream without end. The first 32 are `digest`.
+    @wraps
+    pub func read(view self, from: u64, size: u64): List<u8> {
+        var out = List<u8>.filled(size, 0)
+        var node = self.last()
+        node.flags = node.flags | ROOT
+        node.counter = from / BLOCK
+        var skip = from % BLOCK
+        var at: u64 = 0
+        while at < size {
+            if skip == 0 && size - at >= BLOCK * 4 {
+                blocks4(node, edit out, at)
+                node.counter += 4
+                at += BLOCK * 4
+                continue
+            }
+            let words = compress(node)
+            // A digest, or a whole block.
+            let rows: u64 = if skip > 0 { 0 } else if size - at == 32 { 2 } else if size - at >= BLOCK { 4 } else { 0 }
+            if rows > 0 {
+                var room = out.editSlice(at, at + rows * 16)
+                for i in 0..rows { simd.U64x2 { v: words[i].v }.storeBytes(edit room, i * 16) }
+                node.counter += 1
+                at += rows * 16
+                continue
+            }
+            let count = if size - at < BLOCK - skip { size - at } else { BLOCK - skip }
+            for i in 0..count {
+                let place = skip + i
+                out[at + i] = (words[place / 16].v[place / 4 % 4] >> (place % 4 * 8) as u32) as u8
+            }
+            node.counter += 1
+            at += count
+            skip = 0
+        }
+        return out
+    }
+
+    // `count` bytes that fit in this chunk. A block is compressed when more follows it, since the last one is marked.
+    func fill(edit self, data: ViewSlice<u8>, from: u64, count: u64) {
+        var at = from
+        let end = from + count
+        while at < end {
+            if self.held == BLOCK {
+                self.value = chained(self.now(0))
+                self.blocks += 1
+                self.clear()
+            }
+            // Whole blocks with more behind them go straight from the data.
+            if self.held == 0 && end - at > BLOCK {
+                var value = self.value
+                var first = if self.blocks == 0 { FIRST } else { 0 as u32 }
+                while end - at > BLOCK {
+                    let block = [four(data, at), four(data, at + 16), four(data, at + 32), four(data, at + 48)]
+                    value = chained(Node { under: value, block: block, counter: self.counter, length: 64, flags: self.flags | first })
+                    first = 0
+                    self.blocks += 1
+                    at += BLOCK
+                }
+                self.value = value
+            }
+            let row = self.held / 16
+            if self.held % 16 == 0 && end - at >= 16 {
+                self.block[row] = four(data, at)
+                self.held += 16
+                at += 16
+            } else {
+                self.block[row].v[self.held / 4 % 4] |= data[at] as u32 << (self.held % 4 * 8) as u32
+                self.held += 1
+                at += 1
+            }
+        }
+    }
+
+    func clear(edit self) {
+        self.block = [simd.u32x4Of(0); 4]
+        self.held = 0
+    }
+
+    func now(view self, more: u32): Node {
+        let first = if self.blocks == 0 { FIRST } else { 0 as u32 }
+        return Node { under: self.value, block: self.block, counter: self.counter, length: self.held as u32, flags: self.flags | first | more }
+    }
+
+    // The chunk is whole, and more comes after it.
+    func close(edit self) {
+        self.push(chained(self.now(LAST)), self.counter)
+        self.counter += 1
+        self.value = self.key
+        self.blocks = 0
+        self.clear()
+    }
+
+    // Joins what is whole for certain once `chunks` of them are followed by something: one subtree is left for each 1 in it.
+    func join(edit self, chunks: u64) {
+        let kept = ones(chunks)
+        while self.whole.length > kept {
+            let right = self.whole[self.whole.length - 1]
+            let left = self.whole[self.whole.length - 2]
+            let gone = self.whole.pop()
+            self.whole[self.whole.length - 1] = chained(parent(self.key, self.flags, left, right))
+        }
+    }
+
+    func push(edit self, value: Value, chunks: u64) {
+        self.join(chunks)
+        self.whole.add(value)
+    }
+
+    // Four neighbours that hold `chunks` together. They become two and not one, which might be the root.
+    func pushFour(edit self, values: [Four; 8], chunks: u64) {
+        let two = parents4(self.key, self.flags, values, values)
+        let above = turned4(two[0], two[1], two[2], two[3])
+        let below = turned4(two[4], two[5], two[6], two[7])
+        self.push(Value { above: above[0], below: below[0] }, self.counter)
+        self.push(Value { above: above[1], below: below[1] }, self.counter + chunks / 2)
+        self.counter += chunks
+    }
+
+    // The top of the tree, not yet compressed.
+    func last(view self): Node {
+        var left = self.whole.length
+        if left == 0 { return self.now(LAST) }
+        var node = self.now(LAST)
+        if self.held == 0 {
+            node = parent(self.key, self.flags, self.whole[left - 2], self.whole[left - 1])
+            left -= 2
+        }
+        while left > 0 {
+            left -= 1
+            node = parent(self.key, self.flags, self.whole[left], chained(node))
+        }
+        return node
+    }
+}
+
+// Four blocks of the stream.
+@wraps
+func blocks4(node: view Node, out: edit List<u8>, at: u64) {
+    var m: [Four; 16] = [simd.u32x4Of(0); 16]
+    for i in 0..(16 as u64) { m[i] = simd.u32x4Of(node.block[i / 4].v[i % 4]) }
+    let next: [u64; 4] = [node.counter, node.counter + 1, node.counter + 2, node.counter + 3]
+    let low = simd.U32x4 { v: [next[0] as u32, next[1] as u32, next[2] as u32, next[3] as u32] }
+    let high = simd.U32x4 { v: [(next[0] >> 32) as u32, (next[1] >> 32) as u32, (next[2] >> 32) as u32, (next[3] >> 32) as u32] }
+    let made = compress4(each4(node.under), m, low, high, node.length, node.flags)
+    var room = out.editSlice(at, at + BLOCK * 4)
+    for part in 0..(4 as u64) {
+        let rows = turned4(made[part * 4], made[part * 4 + 1], made[part * 4 + 2], made[part * 4 + 3])
+        for i in 0..(4 as u64) { simd.U64x2 { v: rows[i].v }.storeBytes(edit room, i * BLOCK + part * 16) }
+    }
+}
+
+// ---- All at once ----
+
+/// The 32 bytes of BLAKE3.
+pub func hash(data: ViewSlice<u8>): List<u8> {
+    var all = newBlake3()
+    all.add(data)
+    return all.digest()
+}
+
+/// The same with a key of 32 bytes, `none` when it has another length.
+pub func keyed(key: ViewSlice<u8>, data: ViewSlice<u8>): Option<List<u8>> {
+    var all = newKeyed(key) ?: return none
+    all.add(data)
+    return some(all.digest())
+}
+
+/// A key of `size` bytes for `context`, made from the key `material`.
+pub func derived(context: view str, material: ViewSlice<u8>, size: u64): List<u8> {
+    var all = newDerived(context)
+    all.add(material)
+    return all.read(0, size)
+}

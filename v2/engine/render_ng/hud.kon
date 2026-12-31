@@ -1,0 +1,307 @@
+// KonRender: text and panels over the finished frame. They are drawn after tone mapping, bloom, depth of field and the
+// upscaler, straight into the output at its own size, so a letter's edge falls on the window's pixels and nothing blurs it.
+//
+// Letters come from a TrueType file (v2/lib/font.kon): load() draws every letter it will need at each size asked for into one
+// picture, once. Each frame the game says what to show (renderer.kon: draw_panel, draw_text, draw_number), in pixels from the top
+// left corner; the list is sent with the frame and starts empty again. One instanced draw shows it, in the order it was said.
+// Nothing here allocates per frame while a frame has at most QUADS panels and letters (more are left out).
+import "../../gpu/vk_compute.kon" as vk
+import "../../gpu/shader.kon" as s
+import "../../lib/font.kon" as font
+import "../../lib/sys.kon" as sys
+import "rhi.kon" as rhi
+
+pub const QUADS: u64 = 16384
+// rectangle in pixels (x, y, width, height); where in the letters' picture (u0, v0, u1, v1); colour; edge colour; corner radius,
+// edge width, 1 for a letter, how much darker the lower end is. A line has 2 there: its box, the point it starts from (u0, v0), its colour, how far it goes across and down in the
+// edge colour's place, and half its width at either end. A picture has 3 there.
+pub const QUAD_FLOATS: u64 = 20
+// Each face has a square of the picture this wide; four faces fit.
+const FACE: u64 = 512
+const FACES: u64 = 4
+/// Pictures in colour (pictures(), picture()) lie in one sheet of this size.
+pub const SHEET_WIDE: u64 = 768
+pub const SHEET_HIGH: u64 = 960
+
+pub struct HudPush implements Copy {
+    pub width: f32
+    pub height: f32
+    pub pad0: f32
+    pub pad1: f32
+}
+
+// The letters of one size.
+struct Face {
+    atlas: font.Atlas
+    ascent: f32
+    line: f32
+}
+
+pub struct Overlay {
+    pub quads: List<f32>
+    pub buffer: rhi.Buf
+    pub letters: rhi.Img
+    pub sheet: rhi.Img
+    /// Letters without a shadow, for text on plain panels.
+    pub plain: bool
+    pub push: List<HudPush>
+    faces: List<Face>
+}
+
+pub func empty(): Overlay { return Overlay { quads: list[], buffer: rhi.empty_buf(), letters: rhi.empty_img(), sheet: rhi.empty_img(), plain: false, push: list[], faces: list[] } }
+
+pub func overlay(gpu: view vk.Gpu, width: u32, height: u32): Overlay {
+    var o = Overlay { quads: list[], buffer: rhi.buf(gpu, QUADS * QUAD_FLOATS * 4, 128),
+        letters: rhi.image(gpu, (FACE * 2) as u32, (FACE * 2) as u32, rhi.FORMAT_R8, 4 | 2, 1), sheet: rhi.image(gpu, SHEET_WIDE as u32, SHEET_HIGH as u32, rhi.FORMAT_RGBA8, 4 | 2, 1), plain: false,
+        push: list[], faces: list[] }
+    o.quads.reserve(QUADS * QUAD_FLOATS)
+    o.push.add(HudPush { width: width as f32, height: height as f32, pad0: 0.0, pad1: 0.0 })
+    let blank = List<u8>.filled(FACE * FACE * 4, 0 as u8)
+    let status = rhi.upload(gpu, edit o.letters, view blank)
+    let bare = List<u8>.filled(SHEET_WIDE * SHEET_HIGH * 4, 0 as u8)
+    let also = rhi.upload(gpu, edit o.sheet, view bare)
+    return take o
+}
+
+// An overlay for another screen of the same size, with the letters of `old`; hand_on() gives it what it knows of them. One of the
+// two goes with free_own().
+pub func again(gpu: view vk.Gpu, old: view Overlay): Overlay {
+    var o = Overlay { quads: list[], buffer: rhi.buf(gpu, QUADS * QUAD_FLOATS * 4, 128), letters: rhi.alias(view old.letters), sheet: rhi.alias(view old.sheet), plain: old.plain, push: list[old.push[0]], faces: list[] }
+    o.quads.reserve(QUADS * QUAD_FLOATS)
+    return take o
+}
+pub func hand_on(old: edit Overlay, to: edit Overlay) { while some(face) = old.faces.pop() { to.faces.insert(0, take face) } }
+
+// The letters of the TrueType file at `path`, at up to four `sizes` (pixels to the em): everything from space to ~, the
+// Vietnamese and western European letters, and a few signs. False when the file cannot be read.
+pub func load(gpu: view vk.Gpu, o: edit Overlay, path: view str, sizes: view List<f32>): bool { return load_from(gpu, edit o, path, sizes, "") }
+
+// load_any() for the letters of `words` alone, which leaves room for far larger `sizes`.
+pub func load_words(gpu: view vk.Gpu, o: edit Overlay, wanted: view List<String>, sizes: view List<f32>, words: view str): bool {
+    for i in 0..wanted.length { if load_from(gpu, edit o, wanted[i].sliceBytes(0, wanted[i].byteLength), sizes, words) { return true } }
+    return false
+}
+
+// Draws the letters of `words`, or the usual ones when it is empty.
+func load_from(gpu: view vk.Gpu, o: edit Overlay, path: view str, sizes: view List<f32>, words: view str): bool {
+    return load_faces(gpu, edit o, list[Lettering { path: String(path), sizes: sizes.clone() }], words)
+}
+/// A font and the sizes it is wanted in.
+pub struct Lettering {
+    pub path: String
+    pub sizes: List<f32>
+}
+/// Several fonts, four sizes in all; each size is that of one font, and whoever writes in that size writes in that font. False: one of them cannot be read.
+pub func load_faces(gpu: view vk.Gpu, o: edit Overlay, wanted: List<Lettering>, words: view str): bool {
+    var picture = List<u8>.filled(FACE * FACE * 4, 0 as u8)
+    var faces: List<Face> = list[]
+    for one in view wanted { if !drawn(edit faces, edit picture, view one.path, view one.sizes, words) { return false } }
+    o.faces = take faces
+    return rhi.upload(gpu, edit o.letters, view picture) == 0
+}
+func drawn(faces: edit List<Face>, picture: edit List<u8>, path: view str, sizes: view List<f32>, words: view str): bool {
+    var bytes: List<u8> = list[]
+    if !sys.readFile(path, edit bytes) { return false }
+    let loaded = font.load(take bytes)
+    if loaded.isNone() { return false }
+    let f = (take loaded).unwrap()
+    for size in sizes {
+        let k = faces.length
+        if k >= FACES { break }
+        var atlas = font.atlas(view f, size, FACE, FACE)
+        var at: u64 = 0
+        while at < words.byteLength {
+            let next = font.decode(words, at)
+            let g = font.glyphFor(edit atlas, view f, next.code)
+            at += next.bytes
+        }
+        if words.byteLength == 0 {
+            for code in 32..(127 as u32) { let g = font.glyphFor(edit atlas, view f, code) }
+            for code in 160..(256 as u32) { let g = font.glyphFor(edit atlas, view f, code) }
+            let more: List<u32> = list[258 as u32, 259, 272, 273, 296, 297, 360, 361, 416, 417, 431, 432, 8211, 8212, 8216, 8217, 8220, 8221, 8226, 8230, 8592, 8593, 8594, 8595, 10003]
+            for i in 0..more.length { let g = font.glyphFor(edit atlas, view f, more[i]) }
+            for code in 7840..(7930 as u32) { let g = font.glyphFor(edit atlas, view f, code) }
+        }
+        let left = (k % 2) * FACE
+        let top = (k / 2) * FACE
+        for y in 0..FACE { for x in 0..FACE { picture[(top + y) * FACE * 2 + left + x] = atlas.pixels[y * FACE + x] } }
+        let ascent = font.ascentOf(view atlas, view f)
+        let line = font.lineHeight(view atlas, view f)
+        faces.add(Face { atlas: take atlas, ascent: ascent, line: line })
+    }
+    return true
+}
+
+// The first TrueType file of `wanted` that loads (system fonts differ); false when none does: panels still show, letters do not.
+pub func load_any(gpu: view vk.Gpu, o: edit Overlay, wanted: view List<String>, sizes: view List<f32>): bool {
+    for i in 0..wanted.length { if load(gpu, edit o, wanted[i].sliceBytes(0, wanted[i].byteLength), sizes) { return true } }
+    return false
+}
+
+// Where fonts with Vietnamese letters usually are, the plainest first.
+pub func usual_fonts(): List<String> {
+    return list[String("assets/fonts/ui.ttf"), String("C:/Windows/Fonts/seguisb.ttf"), String("C:/Windows/Fonts/segoeui.ttf"), String("C:/Windows/Fonts/arial.ttf"),
+        String("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"), String("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"), String("/System/Library/Fonts/Supplemental/Arial.ttf")]
+}
+
+pub func has_letters(o: view Overlay): bool { return o.faces.length > 0 }
+
+func add4(o: edit Overlay, v: s.Vec4) {
+    o.quads.add(v.x)
+    o.quads.add(v.y)
+    o.quads.add(v.z)
+    o.quads.add(v.w)
+}
+
+// A rounded rectangle of `color` (its alpha how solid), with an edge `edge` pixels wide in `edge_color`; its lower end darker by
+// `shade`. Colours are linear, as everywhere in the renderer.
+pub func panel(o: edit Overlay, x: f32, y: f32, width: f32, height: f32, color: s.Vec4, radius: f32, edge: f32, edge_color: s.Vec4, shade: f32) {
+    if o.quads.length + QUAD_FLOATS > QUADS * QUAD_FLOATS { return }
+    add4(edit o, s.vec4(x, y, width, height))
+    add4(edit o, s.vec4(0.0, 0.0, 0.0, 0.0))
+    add4(edit o, color)
+    add4(edit o, edge_color)
+    add4(edit o, s.vec4(radius, edge, 0.0, shade))
+}
+
+/// A straight line from a to b with round ends, `wide` pixels at a and `last` at b (0: it ends in a point, as an arrow does).
+pub func line(o: edit Overlay, ax: f32, ay: f32, bx: f32, by: f32, wide: f32, last: f32, color: s.Vec4) {
+    if o.quads.length + QUAD_FLOATS > QUADS * QUAD_FLOATS { return }
+    let room = s.max(wide, last) * 0.5 + 1.5
+    let (x, y) = (s.min(ax, bx) - room, s.min(ay, by) - room)
+    add4(edit o, s.vec4(x, y, s.max(ax, bx) + room - x, s.max(ay, by) + room - y))
+    add4(edit o, s.vec4(ax, ay, 0.0, 0.0))
+    add4(edit o, color)
+    add4(edit o, s.vec4(bx - ax, by - ay, 0.0, 0.0))
+    add4(edit o, s.vec4(wide * 0.5, last * 0.5, 2.0, 0.0))
+}
+
+/// The sheet of pictures: red, green, blue and alpha of each point as on a screen, row by row. False when it is not of the sheet's size.
+pub func pictures(gpu: view vk.Gpu, o: edit Overlay, bytes: view List<u8>): bool { return rhi.upload(gpu, edit o.sheet, bytes) == 0 }
+/// The part of the sheet from (fromX, fromY), `wide` by `high` points, drawn into a rectangle with round corners.
+pub func picture(o: edit Overlay, x: f32, y: f32, width: f32, height: f32, fromX: f32, fromY: f32, wide: f32, high: f32, radius: f32, color: s.Vec4) {
+    if o.quads.length + QUAD_FLOATS > QUADS * QUAD_FLOATS { return }
+    let (u, v) = (1.0 / SHEET_WIDE as f32, 1.0 / SHEET_HIGH as f32)
+    add4(edit o, s.vec4(x, y, width, height))
+    add4(edit o, s.vec4(fromX * u, fromY * v, (fromX + wide) * u, (fromY + high) * v))
+    add4(edit o, color)
+    add4(edit o, s.vec4(0.0, 0.0, 0.0, 0.0))
+    add4(edit o, s.vec4(radius, 0.0, 3.0, 0.0))
+}
+
+// The face whose size is nearest to `size`.
+func face_for(o: view Overlay, size: f32): u64 {
+    var best: u64 = 0
+    var off = 1000000.0 as f32
+    for i in 0..o.faces.length {
+        let d = s.abs(o.faces[i].atlas.size - size)
+        if d < off {
+            off = d
+            best = i
+        }
+    }
+    return best
+}
+
+// One letter with the pen at (pen, baseline); how far the pen moves.
+func letter(o: edit Overlay, face: u64, code: u32, pen: f32, baseline: f32, color: s.Vec4): f32 {
+    var got = font.found(view o.faces[face].atlas, code)
+    if got.isNone() { got = font.found(view o.faces[face].atlas, 63) }
+    if got.isNone() { return 0.0 }
+    let g = got.unwrap()
+    if g.w == 0 { return g.advance }
+    // Two quads: the letter's shadow, one pixel down and right, and the letter.
+    if o.quads.length + QUAD_FLOATS * 2 > QUADS * QUAD_FLOATS { return g.advance }
+    let x = s.floor(pen + g.left + 0.5)
+    let y = s.floor(baseline - g.top + 0.5)
+    let unit: f32 = 1.0 / 1024.0
+    let u = (((face % 2) * FACE + g.x) as f32) * unit
+    let v = (((face / 2) * FACE + g.y) as f32) * unit
+    let place = s.vec4(u, v, u + (g.w as f32) * unit, v + (g.h as f32) * unit)
+    let none4 = s.vec4(0.0, 0.0, 0.0, 0.0)
+    if !o.plain {
+        add4(edit o, s.vec4(x + 1.0, y + 1.0, g.w as f32, g.h as f32))
+        add4(edit o, place)
+        add4(edit o, s.vec4(0.0, 0.0, 0.0, color.w * 0.65))
+        add4(edit o, none4)
+        add4(edit o, s.vec4(0.0, 0.0, 1.0, 0.0))
+    }
+    add4(edit o, s.vec4(x, y, g.w as f32, g.h as f32))
+    add4(edit o, place)
+    add4(edit o, color)
+    add4(edit o, none4)
+    add4(edit o, s.vec4(0.0, 0.0, 1.0, 0.0))
+    return g.advance
+}
+
+// `text` with its line's top left corner at (x, y), in the loaded size nearest to `size`; returns the x where it ends, so that
+// pieces follow each other.
+pub func text(o: edit Overlay, x: f32, y: f32, size: f32, color: s.Vec4, value: view str): f32 {
+    if o.faces.length == 0 { return x }
+    let face = face_for(view o, size)
+    let baseline = y + o.faces[face].ascent
+    var pen = x
+    var at: u64 = 0
+    while at < value.byteLength {
+        let next = font.decode(value, at)
+        pen = pen + letter(edit o, face, next.code, pen, baseline, color)
+        at += next.bytes
+    }
+    return pen
+}
+
+// A whole number, the same way, without making a string.
+pub func number(o: edit Overlay, x: f32, y: f32, size: f32, color: s.Vec4, value: i64): f32 {
+    if o.faces.length == 0 { return x }
+    let face = face_for(view o, size)
+    let baseline = y + o.faces[face].ascent
+    var pen = x
+    var left: u64 = 0
+    if value < 0 {
+        pen = pen + letter(edit o, face, 45, pen, baseline, color)
+        left = ((0 - (value + 1)) as u64) + 1
+    } else { left = value as u64 }
+    var unit: u64 = 1
+    while left / unit >= 10 { unit = unit * 10 }
+    while unit > 0 {
+        pen = pen + letter(edit o, face, 48 + (((left / unit) % 10) as u32), pen, baseline, color)
+        unit = unit / 10
+    }
+    return pen
+}
+
+// How wide `text` is at that size, and how high its line.
+pub func width_of(o: view Overlay, size: f32, value: view str): f32 {
+    if o.faces.length == 0 { return 0.0 }
+    let face = face_for(o, size)
+    var pen = 0.0 as f32
+    var at: u64 = 0
+    while at < value.byteLength {
+        let next = font.decode(value, at)
+        let got = font.found(view o.faces[face].atlas, next.code)
+        if got.isSome() { pen = pen + got.unwrap().advance }
+        at += next.bytes
+    }
+    return pen
+}
+
+pub func line_of(o: view Overlay, size: f32): f32 {
+    if o.faces.length == 0 { return size }
+    return o.faces[face_for(o, size)].line
+}
+
+// Sends what was said; how many quads to draw. The list starts empty again.
+pub func send(o: edit Overlay): u32 {
+    let count = (o.quads.length / QUAD_FLOATS) as u32
+    if count > 0 { rhi.write_f32s(view o.buffer, 0, view o.quads) }
+    o.quads.clear()
+    return count
+}
+
+pub func free(gpu: view vk.Gpu, o: view Overlay) {
+    free_own(gpu, o)
+    rhi.free_img(gpu, view o.letters)
+    rhi.free_img(gpu, view o.sheet)
+}
+// All but the picture of the letters.
+pub func free_own(gpu: view vk.Gpu, o: view Overlay) { rhi.free_buf(gpu, view o.buffer) }

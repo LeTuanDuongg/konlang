@@ -1,0 +1,684 @@
+// Whether the register allocator kept every value apart (KON_RA_CHECK=1; docs/v3/research/KON_OPTIMIZER.md, "The register
+// allocator"). The validator (tv_v2.kon) ends at the graph; this reads what comes after it.
+//
+// It is given the function as it was before the allocator (`keep`), and the graph, places and saved registers after it.
+// It walks every way through the function with, for each register and 8 bytes of the frame, the values of the first
+// graph that are there for certain, and demands that every operand is read from a place that holds the value the first
+// graph says. It shares no code with spill_v2.kon and allot_v2.kon on purpose: what destroys a register, what may write
+// where a load reads and what an instruction reads are all said here once more.
+import "ssa_lanes_v2.kon" as lanes
+import "ssa_v2.kon" as s
+import "../lib/text.kon" as text
+
+// The function before the allocator.
+pub struct Before {
+    ins: List<s.Ins>
+    args: List<u64>
+    items: List<List<u64>>
+    yes: List<u64>
+    no: List<u64>
+    part: List<bool>
+}
+pub struct After {
+    place: List<u64>
+    part: List<bool>
+    used: List<bool>
+    // For a load or address made again, the value it is said to be.
+    value_of: List<u64>
+    // For a block left out of the code, where jumps to it go, plus one.
+    through: List<u64>
+    // Registers the prologue saves, as places.
+    saved: List<u64>
+    // Places of values in the frame are from here to there.
+    low: u64
+    high: u64
+}
+pub func keep(g: view s.Graph, part: view List<bool>): Before {
+    var out = Before { ins: list[], args: list[], items: list[], yes: list[], no: list[], part: list[] }
+    for i in 0..g.ins.length {
+        out.ins.add(g.ins[i])
+        out.part.add(part[i])
+    }
+    for i in 0..g.args.length { out.args.add(g.args[i]) }
+    for b in 0..g.blocks.length {
+        var items: List<u64> = list[]
+        for k in 0..g.blocks[b].items.length { items.add(g.blocks[b].items[k]) }
+        out.items.add(take items)
+        out.yes.add(g.blocks[b].yes)
+        out.no.add(g.blocks[b].no)
+    }
+    return take out
+}
+// `value` is in `place` (a register, or 64 and the offset in the frame), or, at place 40, `value` was made and would be
+// the same if it were made again.
+struct Fact implements Copy {
+    place: u64
+    value: u64
+}
+struct Checker {
+    now: List<Fact>
+    // What is certain when each block begins, and whether anything has led there yet.
+    entry: List<List<Fact>>
+    reached: List<bool>
+    // Values some instruction makes again, and what each reads.
+    again: List<bool>
+    leaves: List<List<u64>>
+    any_again: bool
+    wrong: String
+    block: u64
+}
+func fresh(): u64 { return 40 }
+func placed(op: u64): bool { return s.has_value(op) || op == s.Param }
+func kept_register(r: u64): bool { return r == 3 || r == 5 || r == 6 || r == 7 || r >= 12 && r <= 15 || r >= 22 && r <= 31 }
+func changed_by_calls(r: u64): bool { return r <= 2 || r == 8 || r == 9 || r >= 16 && r <= 19 }
+
+func say(c: edit Checker, what: str, id: u64, place: u64) {
+    if c.wrong.byteLength != 0 { return }
+    c.wrong.append(what)
+    c.wrong.append(": value ")
+    let a = text.fromUint(id)
+    c.wrong.append(a.sliceBytes(0, a.byteLength))
+    c.wrong.append(", place ")
+    let b = text.fromUint(place)
+    c.wrong.append(b.sliceBytes(0, b.byteLength))
+    c.wrong.append(", block ")
+    let d = text.fromUint(c.block)
+    c.wrong.append(d.sliceBytes(0, d.byteLength))
+}
+func holds(c: view Checker, place: u64, value: u64): bool {
+    for i in 0..c.now.length { if c.now[i].place == place && c.now[i].value == value { return true } }
+    return false
+}
+func size_at(o: view Before, value: u64): u64 {
+    // What the caller had in a kept register.
+    if value >= o.ins.length { return 8 }
+    return s.size_of(o.ins[value].ty)
+}
+// `size` bytes are written to `place`: what was there is gone.
+func overwrite(o: view Before, c: edit Checker, place: u64, size: u64) {
+    var n: u64 = 0
+    for i in 0..c.now.length {
+        let f = c.now[i]
+        var gone = f.place == place
+        if place >= 64 && f.place >= 64 {
+            var own: u64 = 8
+            if size_at(o, f.value) == 16 { own = 16 }
+            var written: u64 = 8
+            if size == 16 { written = 16 }
+            gone = f.place < place + written && place < f.place + own
+        }
+        if gone { continue }
+        c.now[n] = f
+        n += 1
+    }
+    while c.now.length > n { let dropped = c.now.pop() }
+}
+// `value` is made anew: what was called so before is not it any more.
+func forget(c: edit Checker, value: u64) {
+    var n: u64 = 0
+    for i in 0..c.now.length {
+        let f = c.now[i]
+        if f.value == value { continue }
+        if f.place == fresh() && c.any_again && c.again[f.value] {
+            var reads_it = false
+            for j in 0..c.leaves[f.value].length { if c.leaves[f.value][j] == value { reads_it = true } }
+            if reads_it { continue }
+        }
+        c.now[n] = f
+        n += 1
+    }
+    while c.now.length > n { let dropped = c.now.pop() }
+}
+// What a number was before it was widened, once or several times: they are all one number.
+func widened_from(o: view Before, id: u64): u64 {
+    var v = id
+    while o.ins[v].op == s.Zext { v = o.ins[v].a }
+    return v
+}
+func made(o: view Before, a: view After, c: edit Checker, id: u64) {
+    forget(edit c, id)
+    let p = a.place[id]
+    // A number widened where it is still is the narrow one in its lowest bytes, and what else was widened from that.
+    let narrow = o.ins[id].a
+    var stay: List<u64> = list[]
+    if o.ins[id].op == s.Zext && p < 32 && holds(view c, p, narrow) {
+        for i in 0..c.now.length {
+            let v = c.now[i].value
+            if c.now[i].place == p && v < o.ins.length && widened_from(o, v) == widened_from(o, narrow) { stay.add(v) }
+        }
+    }
+    if !fine_place(a, p) {
+        say(edit c, "a value without a place", id, p)
+        return
+    }
+    overwrite(o, edit c, p, s.size_of(o.ins[id].ty))
+    c.now.add(Fact { place: p, value: id })
+    for i in 0..stay.length { c.now.add(Fact { place: p, value: stay[i] }) }
+    if c.again[id] { c.now.add(Fact { place: fresh(), value: id }) }
+}
+func fine_place(a: view After, p: u64): bool {
+    if p < 32 { return p != 4 && p != 10 && p != 11 && p != 20 && p != 21 }
+    return p >= 64 && p >= a.low && p < a.high
+}
+// Loads, addresses, and numbers that are a value of their own (`number | 0`), which read nothing.
+func can_come_again(g: view s.Graph, id: u64): bool {
+    let item = g.ins[id]
+    return item.op == s.Load || item.op == s.Offset || (item.op == s.Or || item.op == s.Lanes && item.c == 0) && g.ins[item.a].op == s.Number && g.ins[item.b].op == s.Number
+}
+func third(op: u64): bool { return op == s.Select || op == s.Lanes || op == s.Atomic }
+func operand(item: s.Ins, args: view List<u64>, j: u64): u64 {
+    if j == 0 { return item.a }
+    if j == 1 { return item.b }
+    if j == 2 { return item.c }
+    return args[item.first + j - 3]
+}
+// Whether operand j of an instruction names a value at all.
+func names(item: s.Ins, j: u64): bool {
+    if item.op == s.Over && item.imm >= 16 { return false }
+    if j == 1 { return item.op != s.Call }
+    if j == 2 { return third(item.op) }
+    return true
+}
+// Whether instruction `user` can be written with `v`, a part of it, as operand `j`: an address joins a load, a store or
+// the address counted from it, a comparison what it decides, a load a calculation or comparison that is made in
+// registers of its own, and two shifts the instruction that joins them into a turn. An address takes no operand from memory.
+func takes(o: view Before, user: u64, v: u64, j: u64): bool {
+    let x = o.ins[user]
+    let op = o.ins[v].op
+    // Lanes moved up and down by what makes a turn, joined by an or, an xor or a sum, whose bits never meet: shuffles.
+    if op == s.Lanes {
+        let one = o.ins[x.a]
+        let two = o.ins[x.b]
+        let joins = x.op == s.Lanes && x.imm & 255 == lanes.Packed && (x.imm >> 8 == 235 || x.imm >> 8 == 239 || x.imm >> 8 == 254 || x.imm >> 8 == 212)
+        // Left by n and right by the rest: 16 of 32 bits (6 and 2), or any whole number of 16 bits of 64 (22 and 18).
+        var up = one
+        var down = two
+        if one.imm >> 8 & 15 == 2 {
+            up = two
+            down = one
+        }
+        let n = up.imm >> 16
+        let narrow = up.imm == (lanes.Shift | 6 << 8 | 16 << 16) && down.imm == (lanes.Shift | 2 << 8 | 16 << 16)
+        let wide = n % 16 == 0 && n > 0 && n < 64 && up.imm == (lanes.Shift | 22 << 8 | n << 16) && down.imm == (lanes.Shift | 18 << 8 | (64 - n) << 16)
+        return joins && one.op == s.Lanes && two.op == s.Lanes && o.part[x.a] && o.part[x.b] && one.a == two.a && (narrow || wide)
+    }
+    let address = x.op == s.Offset || x.op == s.Index || x.op == s.Add
+    // `add [m], x`.
+    if op >= s.Add && op <= s.Xor && x.op == s.Store && j == 1 { return goes_back(o, v) }
+    // The low bytes of a number are what a store of so many takes from its register.
+    if op == s.Trunc { return j == 1 && x.op == s.Store && o.ins[v].ty >= 2 && o.ins[v].ty <= 4 }
+    // `x < y ? v + 1 : v` is one `adc`, or `sbb`.
+    if op == s.Add && x.op == s.Select && j == 1 {
+        let by = o.ins[o.ins[v].b]
+        let asked = o.ins[x.a]
+        return by.op == s.Number && (by.imm == 1 || by.imm == s.mask_of(x.ty)) && o.ins[v].a == x.c && o.ins[v].ty == x.ty && (x.ty == 4 || x.ty == 5) && o.part[x.a] && asked.op == s.Compare && (asked.imm == 2 || asked.imm == 3)
+    }
+    // An index i + 4 is i, and 4 times the scale is in the offset; i - 4 too.
+    if (op == s.Add || op == s.Sub) && o.ins[o.ins[v].b].op == s.Number { return j == 1 && x.op == s.Index && o.part[user] && o.ins[v].ty == 5 }
+    if op == s.Offset || op == s.Index || op == s.Add { return j == 0 && (x.op == s.Load || x.op == s.Store || o.part[user] && address) }
+    if op == s.Compare || op == s.Fcompare || op == s.Over { return j == 0 && (x.op == s.Branch || x.op == s.Select) }
+    // The processor takes the count of a shift modulo 64, or 32.
+    if op == s.And && x.op >= s.Shl && x.op <= s.Ashr {
+        return j == 1 && s.size_of(x.ty) >= 4 && o.ins[o.ins[v].b].op == s.Number && o.ins[o.ins[v].b].imm == s.size_of(x.ty) * 8 - 1
+    }
+    if op == s.And { return j == 0 && o.part[user] && x.op == s.Compare && x.imm >= 4 && x.imm <= 7 && o.ins[x.b].op == s.Number && o.ins[x.b].imm == 0 }
+    if op == s.Load && o.part[user] && x.op >= s.Add && x.op <= s.Xor { return j == 0 && goes_back(o, user) }
+    if op == s.Load { return (!o.part[user] || x.op == s.Compare) && x.op != s.Load && x.op != s.Store && x.op != s.Offset && x.op != s.Index && x.op != s.Call }
+    // `bits >> which & 1`, a part itself, is one instruction with its shift: `bt`.
+    if op == s.Lshr && x.op == s.And { return j == 0 && o.part[user] && o.ins[x.b].op == s.Number && o.ins[x.b].imm == 1 && o.ins[v].ty >= 4 }
+    if op == s.Shl || op == s.Lshr { return !o.part[user] && (x.op == s.Or || x.op == s.Add || x.op == s.Xor) && o.part[x.a] && o.part[x.b] && o.ins[x.a].op != o.ins[x.b].op }
+    return false
+}
+func writes(op: u64): bool { return op == s.Store || op == s.Copy || op == s.Atomic || op == s.Call }
+func alike(o: view Before, x: u64, y: u64): bool {
+    let one = o.ins[x]
+    let two = o.ins[y]
+    if x == y { return true }
+    if one.op != two.op || one.imm != two.imm { return false }
+    if one.op == s.Offset { return alike(o, one.a, two.a) }
+    return (one.op == s.Index || one.op == s.Add) && alike(o, one.a, two.a) && alike(o, one.b, two.b)
+}
+// Whether `v` is calculated from what its one user, a store of the same block, writes over: `add [m], x`. That nothing is
+// written before that is what `late` asks of every load that is a part.
+func goes_back(o: view Before, v: u64): bool {
+    let item = o.ins[v]
+    let load_ = o.ins[item.a]
+    if item.op == s.Mul || item.ty != 4 && item.ty != 5 || load_.op != s.Load || !o.part[item.a] || s.is_float(load_.ty) || s.size_of(load_.ty) != s.size_of(item.ty) || o.part[item.b] { return false }
+    var users: u64 = 0
+    for k in 0..o.items[item.block].length {
+        let save = o.ins[o.items[item.block][k]]
+        if save.op != s.Store || save.b != v { continue }
+        users += 1
+        if save.imm != load_.imm || !alike(o, save.a, load_.a) { return false }
+    }
+    return users == 1
+}
+// A load that is a part of item `k` of block `b` is made there: nothing may be written between its own place and that.
+func late(o: view Before, c: edit Checker, b: u64, k: u64, id: u64) {
+    let item = o.ins[id]
+    for j in 0..item.count + 3 {
+        if !names(item, j) { continue }
+        let v = operand(item, view o.args, j)
+        if v == 0 || !placed(o.ins[v].op) || !o.part[v] { continue }
+        if o.ins[v].op == s.Load {
+            let from_ = at_in(o, b, v)
+            if from_ >= k || o.items[b][from_] != v { say(edit c, "a joined load of another block", v, 0) }
+            for q in from_ + 1..k { if writes(o.ins[o.items[b][q]].op) { say(edit c, "a joined load past something written", v, 0) } }
+        }
+        late(o, edit c, b, k, v)
+    }
+}
+// How many numbers are added to the address `id` with its parts: an instruction has room for one.
+func indexes(o: view Before, id: u64): u64 {
+    var at = id
+    var out: u64 = 0
+    while o.part[at] && (o.ins[at].op == s.Offset || o.ins[at].op == s.Index || o.ins[at].op == s.Add) {
+        if o.ins[at].op != s.Offset { out += 1 }
+        at = o.ins[at].a
+    }
+    return out
+}
+// Every operand of `was`, an instruction of the first graph, against those of `is`, what became of it.
+func reads(o: view Before, g: view s.Graph, a: view After, c: edit Checker, was: u64, is: u64) {
+    let x = o.ins[was]
+    let y = g.ins[is]
+    if x.op != y.op || x.ty != y.ty || x.imm != y.imm || x.count != y.count || !third(x.op) && x.c != y.c || x.op == s.Call && x.b != y.b {
+        say(edit c, "an instruction changed", was, 0)
+        return
+    }
+    if (x.op == s.Load || x.op == s.Store) && indexes(o, x.a) > 1 { say(edit c, "an address with two indexes", was, x.a) }
+    for j in 0..x.count + 3 {
+        if !names(x, j) { continue }
+        let v = operand(x, view o.args, j)
+        let w = operand(y, view g.args, j)
+        if v == 0 || !placed(o.ins[v].op) {
+            if v != w { say(edit c, "a constant changed", v, w) }
+            continue
+        }
+        if o.part[v] {
+            if !takes(o, was, v, j) { say(edit c, "a part its user cannot take", v, was) }
+            if !a.part[w] {
+                say(edit c, "a part became a value", v, w)
+                continue
+            }
+            reads(o, g, a, edit c, v, w)
+            continue
+        }
+        if w == 0 || !placed(g.ins[w].op) || a.part[w] {
+            say(edit c, "a value became a constant or a part", v, w)
+            continue
+        }
+        if !holds(view c, a.place[w], v) { say(edit c, "read from a place that does not hold it", v, a.place[w]) }
+    }
+}
+func drop_register(c: edit Checker, r: u64) {
+    var n: u64 = 0
+    for i in 0..c.now.length {
+        if c.now[i].place == r { continue }
+        c.now[n] = c.now[i]
+        n += 1
+    }
+    while c.now.length > n { let dropped = c.now.pop() }
+}
+// What an instruction destroys besides where its result goes.
+func destroy(o: view Before, g: view s.Graph, a: view After, c: edit Checker, item: s.Ins, by: u64) {
+    let calls = item.op == s.Call || item.op == s.Copy && item.imm > 128
+    if calls { for r in 0..(32 as u64) { if changed_by_calls(r) { drop_register(edit c, r) } } }
+    if s.takes_ax_dx(item.op) {
+        drop_register(edit c, 0)
+        drop_register(edit c, 2)
+    }
+    if item.op == s.Atomic && item.imm == 6 { drop_register(edit c, 0) }
+    if (item.op == s.Shl || item.op == s.Lshr || item.op == s.Ashr) && o.ins[item.b].op != s.Number {
+        // What it shifts by is moved to rcx, and stays there.
+        let count = if a.part[by] { g.ins[by].a } else { by }
+        if a.place[count] != 1 { drop_register(edit c, 1) }
+    }
+    if !c.any_again { return }
+    // Loads that would find something else now.
+    let writes = item.op == s.Store || item.op == s.Copy || item.op == s.Atomic || item.op == s.Call && item.ty != 1
+    if !writes { return }
+    var n: u64 = 0
+    for i in 0..c.now.length {
+        let f = c.now[i]
+        if f.place == fresh() && o.ins[f.value].op == s.Load && meets(o, item, o.ins[f.value]) { continue }
+        c.now[n] = f
+        n += 1
+    }
+    while c.now.length > n { let dropped = c.now.pop() }
+}
+// Whether `item` may write the bytes `load_` reads. A list's head and its elements never overlap (!tbaa), nor do two
+// distances from one address that are far enough apart.
+@wraps
+func meets(o: view Before, item: s.Ins, load_: s.Ins): bool {
+    if item.op != s.Store { return true }
+    if item.c != load_.c && item.c != 0 && load_.c != 0 { return false }
+    var a = item.a
+    var b = load_.a
+    var from_ = item.imm
+    var to = load_.imm
+    while o.ins[a].op == s.Offset {
+        from_ += o.ins[a].imm
+        a = o.ins[a].a
+    }
+    while o.ins[b].op == s.Offset {
+        to += o.ins[b].imm
+        b = o.ins[b].a
+    }
+    if a != b { return true }
+    let apart = from_ - to >= s.size_of(load_.ty) && to - from_ >= s.size_of(o.ins[item.b].ty)
+    return !apart
+}
+// The values at place `from_` that have the size of `ty`.
+func held_at(o: view Before, c: view Checker, from_: u64, ty: u64): List<u64> {
+    var out: List<u64> = list[]
+    for i in 0..c.now.length {
+        let f = c.now[i]
+        if f.place == from_ && f.value < o.ins.length && s.size_of(o.ins[f.value].ty) == s.size_of(ty) && s.is_float(o.ins[f.value].ty) == s.is_float(ty) { out.add(f.value) }
+    }
+    return take out
+}
+// On the way from the end of block `b` to `to`: the phis there, all at once.
+func pass(o: view Before, g: view s.Graph, a: view After, c: edit Checker, b: u64, to: u64) {
+    var target: List<u64> = list[]
+    var size: List<u64> = list[]
+    var brought: List<List<u64>> = list[]
+    // The function's own phis here, whose values from before are over once the moves are made, and which of them each
+    // move is for.
+    var fresh_: List<u64> = list[]
+    var phi: List<u64> = list[]
+    for k in 0..g.blocks[to].items.length {
+        let id = g.blocks[to].items[k]
+        let item = g.ins[id]
+        if item.op != s.Phi { break }
+        let own = id < o.ins.length
+        if own { fresh_.add(id) }
+        if !a.used[id] { continue }
+        if g.blocks[b].no != s.none_() { say(edit c, "moves on a way that has no block", id, a.place[id]) }
+        if !fine_place(a, a.place[id]) { say(edit c, "a value without a place", id, a.place[id]) }
+        var found = false
+        for j in 0..item.count / 2 {
+            if g.args[item.first + j * 2] != b { continue }
+            found = true
+            let w = g.args[item.first + j * 2 + 1]
+            var v: u64 = 0
+            if own {
+                let x = o.ins[id]
+                for q in 0..x.count / 2 { if o.args[x.first + q * 2] == b { v = o.args[x.first + q * 2 + 1] } }
+            }
+            target.add(a.place[id])
+            if own { phi.add(id) } else { phi.add(0) }
+            size.add(s.size_of(item.ty))
+            if !placed(g.ins[w].op) {
+                if !own || v != w { say(edit c, "a phi brings another constant", id, w) }
+                if a.through[b] != 0 { say(edit c, "a block with moves was left out", id, w) }
+                brought.add(list[])
+                continue
+            }
+            if a.through[b] != 0 && a.place[w] != a.place[id] { say(edit c, "a block with moves was left out", id, a.place[id]) }
+            let values = held_at(o, view c, a.place[w], item.ty)
+            if own {
+                var right = false
+                for q in 0..values.length { if values[q] == v { right = true } }
+                if !right { say(edit c, "a phi brings another value", v, a.place[w]) }
+            }
+            brought.add(take values)
+        }
+        if !found { say(edit c, "a phi without a value from a block before it", id, b) }
+    }
+    for i in 0..target.length { overwrite(o, edit c, target[i], size[i]) }
+    for i in 0..fresh_.length { forget(edit c, fresh_[i]) }
+    for i in 0..target.length {
+        if phi[i] != 0 { c.now.add(Fact { place: target[i], value: phi[i] }) }
+        for q in 0..brought[i].length {
+            var over = false
+            for m in 0..fresh_.length { if fresh_[m] == brought[i][q] { over = true } }
+            if !over { c.now.add(Fact { place: target[i], value: brought[i][q] }) }
+        }
+    }
+}
+// One block from what is certain at its start.
+// A call that is a jump: only its own results come after it, all of them are what the function returns, in the same order, and
+// no address in the frame, which is gone by then, is in its arguments or went anywhere it could be read from again.
+func ends(o: view Before, g: view s.Graph, a: view After, b: u64, at: u64): bool {
+    let call = o.items[b][at_in(o, b, g.blocks[b].items[at])]
+    let item = o.ins[call]
+    let count = o.items[b].length
+    let back = o.ins[o.items[b][count - 1]]
+    if back.op != s.Return || item.count > 4 && item.count > g.params.length { return false }
+    for k in at_in(o, b, call) + 1..count - 1 {
+        let r = o.ins[o.items[b][k]]
+        if r.op != s.Result || r.a != call { return false }
+    }
+    let gives = g.returns[item.c]
+    if g.hidden {
+        if gives != 0 || back.count != 1 || item.count == 0 || o.args[back.first] != g.params[0] || o.args[item.first] != g.params[0] { return false }
+    } else {
+        if gives != back.count || gives != g.result.length { return false }
+        for k in 0..gives {
+            let r = o.ins[o.args[back.first + k]]
+            if r.op != s.Result || r.a != call || r.imm != k || g.returns[item.c + 1 + k] != g.result[k] { return false }
+        }
+    }
+    for j in 0..item.count { if in_frame_of(o, o.args[item.first + j]) { return false } }
+    // `@tailcall`: that nothing kept such an address is what tailcall_v2.kon found out from who borrows what.
+    if item.b == 3 { return true }
+    for i in 0..g.order.length {
+        let q = g.order[i]
+        for k in 0..o.items[q].length {
+            let user = o.ins[o.items[q][k]]
+            if user.op == s.Load || user.op == s.Offset || user.op == s.Compare || user.op == s.Result || user.op == s.Stop { continue }
+            for j in 0..user.count { if (user.op != s.Phi || j % 2 == 1) && in_frame_of(o, o.args[user.first + j]) { return false } }
+            if user.op == s.Copy { continue }
+            if (user.op == s.Store || user.op == s.Index) && in_frame_of(o, user.b) { return false }
+            if user.op == s.Store || user.op == s.Index { continue }
+            if in_frame_of(o, user.a) || user.op != s.Call && in_frame_of(o, user.b) || third(user.op) && in_frame_of(o, user.c) { return false }
+        }
+    }
+    return true
+}
+func at_in(o: view Before, b: u64, id: u64): u64 {
+    for k in 0..o.items[b].length { if o.items[b][k] == id { return k } }
+    return 0
+}
+func in_frame_of(o: view Before, id: u64): bool {
+    var at = id
+    while o.ins[at].op == s.Offset || o.ins[at].op == s.Index { at = o.ins[at].a }
+    return o.ins[at].op == s.Slot
+}
+func step(o: view Before, g: view s.Graph, a: view After, c: edit Checker, b: u64) {
+    c.block = b
+    var next: u64 = 0
+    for k in 0..g.blocks[b].items.length {
+        let id = g.blocks[b].items[k]
+        let item = g.ins[id]
+        if id < o.ins.length {
+            if next >= o.items[b].length || o.items[b][next] != id {
+                say(edit c, "an instruction is missing or in another place", id, 0)
+                return
+            }
+            next += 1
+            if o.part[id] != a.part[id] { say(edit c, "a part became an instruction", id, 0) }
+            if item.op == s.Phi || item.op == s.Result || o.part[id] { continue }
+            // Not made, as nothing reads it here. What is made again later is what it would have been.
+            if s.has_value(item.op) && !a.used[id] && item.op != s.Atomic {
+                forget(edit c, id)
+                if c.again[id] { c.now.add(Fact { place: fresh(), value: id }) }
+                continue
+            }
+            reads(o, g, a, edit c, id, id)
+            late(o, edit c, b, next - 1, id)
+            destroy(o, g, a, edit c, o.ins[id], item.b)
+            if item.op == s.Call && item.b >= 2 && !ends(o, g, a, b, k) { say(edit c, "a call in place of the return is not the last thing", id, 0) }
+            if item.op == s.Call {
+                for m in k + 1..g.blocks[b].items.length {
+                    let r = g.blocks[b].items[m]
+                    if g.ins[r].op != s.Result || g.ins[r].a != id { break }
+                    if a.used[r] { made(o, a, edit c, r) }
+                }
+            } else if s.has_value(item.op) && a.used[id] { made(o, a, edit c, id) }
+            if item.op == s.Return {
+                for r in 0..(32 as u64) {
+                    if !kept_register(r) { continue }
+                    var saved = false
+                    for q in 0..a.saved.length { if a.saved[q] == r { saved = true } }
+                    if !saved && !holds(view c, r, o.ins.length + r) { say(edit c, "a register of the caller's is not given back", 0, r) }
+                }
+            }
+            continue
+        }
+        if a.part[id] || item.op == s.Phi { continue }
+        if item.op == s.Keep {
+            var to = a.place[id]
+            if item.imm == 3 { to = a.place[item.b] } else if !a.used[id] { continue }
+            if !fine_place(a, to) {
+                say(edit c, "a value without a place", id, to)
+                continue
+            }
+            if a.through[b] != 0 && to != a.place[item.a] { say(edit c, "a block with moves was left out", id, to) }
+            let values = held_at(o, view c, a.place[item.a], item.ty)
+            overwrite(o, edit c, to, s.size_of(item.ty))
+            for q in 0..values.length { c.now.add(Fact { place: to, value: values[q] }) }
+            continue
+        }
+        if !a.used[id] { continue }
+        // Made again: as good as the first time if nothing it depends on has changed.
+        let v = a.value_of[id]
+        if v == 0 || v >= o.ins.length || !can_come_again(g, id) {
+            say(edit c, "an instruction the function does not have", id, 0)
+            continue
+        }
+        if a.through[b] != 0 { say(edit c, "a block with loads was left out", id, 0) }
+        reads(o, g, a, edit c, v, id)
+        if !holds(view c, fresh(), v) { say(edit c, "loaded again after something may have changed it", v, a.place[id]) }
+        if !fine_place(a, a.place[id]) { say(edit c, "a value without a place", id, a.place[id]) }
+        overwrite(o, edit c, a.place[id], s.size_of(item.ty))
+        c.now.add(Fact { place: a.place[id], value: v })
+    }
+    if next != o.items[b].length { say(edit c, "an instruction is missing at the end", 0, next) }
+}
+func leaves_of(o: view Before, id: u64, out: edit List<u64>) {
+    let item = o.ins[id]
+    for j in 0..(2 as u64) {
+        let v = operand(item, view o.args, j)
+        if v == 0 || !placed(o.ins[v].op) { continue }
+        if o.part[v] { leaves_of(o, v, edit out) } else { out.add(v) }
+    }
+}
+func before_(x: Fact, y: Fact): bool { return x.place < y.place || x.place == y.place && x.value < y.value }
+func sort(items: edit List<Fact>) {
+    // By merging runs.
+    var width: u64 = 1
+    while width < items.length {
+        var out: List<Fact> = list[]
+        var at: u64 = 0
+        while at < items.length {
+            var i = at
+            var middle = at + width
+            if middle > items.length { middle = items.length }
+            var j = middle
+            var end = at + 2 * width
+            if end > items.length { end = items.length }
+            while i < middle || j < end {
+                if j == end || i < middle && !before_(items[j], items[i]) {
+                    out.add(items[i])
+                    i += 1
+                } else {
+                    out.add(items[j])
+                    j += 1
+                }
+            }
+            at = end
+        }
+        for i in 0..out.length { items[i] = out[i] }
+        width = width * 2
+    }
+}
+// What is certain now, at the start of `to`; whether that is news there.
+func arrive(c: edit Checker, to: u64): bool {
+    var mine: List<Fact> = list[]
+    for i in 0..c.now.length { mine.add(c.now[i]) }
+    sort(edit mine)
+    if !c.reached[to] {
+        c.reached[to] = true
+        c.entry[to] = take mine
+        return true
+    }
+    var both: List<Fact> = list[]
+    var i: u64 = 0
+    var j: u64 = 0
+    while i < c.entry[to].length && j < mine.length {
+        let x = c.entry[to][i]
+        let y = mine[j]
+        if before_(x, y) { i += 1 }
+        else if before_(y, x) { j += 1 }
+        else {
+            both.add(x)
+            i += 1
+            j += 1
+        }
+    }
+    if both.length == c.entry[to].length { return false }
+    c.entry[to] = take both
+    return true
+}
+func begin(c: edit Checker, b: u64) {
+    c.now.clear()
+    for i in 0..c.entry[b].length { c.now.add(c.entry[b][i]) }
+}
+// Empty, or the first thing that is wrong.
+pub func check(o: view Before, g: view s.Graph, a: view After): String {
+    var c = Checker { now: list[], entry: list[], reached: list[], again: list[], leaves: list[], any_again: false, wrong: String(""), block: 0 }
+    if g.blocks.length != o.items.length { return String("the blocks changed") }
+    for b in 0..g.blocks.length {
+        c.entry.add(list[])
+        c.reached.add(false)
+        if g.blocks[b].yes != o.yes[b] || g.blocks[b].no != o.no[b] { return String("a jump changed") }
+    }
+    for v in 0..o.ins.length {
+        c.again.add(false)
+        c.leaves.add(list[])
+    }
+    for id in o.ins.length..g.ins.length {
+        let v = a.value_of[id]
+        if v == 0 || v >= o.ins.length || !can_come_again(g, id) || a.part[id] || c.again[v] { continue }
+        c.again[v] = true
+        c.any_again = true
+        var found: List<u64> = list[]
+        leaves_of(o, v, edit found)
+        c.leaves[v] = take found
+    }
+    for r in 0..(32 as u64) { if kept_register(r) { c.now.add(Fact { place: r, value: o.ins.length + r }) } }
+    for i in 0..g.params.length { if a.used[g.params[i]] { made(o, a, edit c, g.params[i]) } }
+    let first = arrive(edit c, 0)
+    // Until nothing changes, then once more to look.
+    var changed = true
+    var looking = false
+    while changed || !looking {
+        if !changed { looking = true }
+        changed = false
+        for i in 0..g.order.length {
+            let b = g.order[i]
+            if !c.reached[b] { continue }
+            begin(edit c, b)
+            if !looking { c.wrong = String("") }
+            step(o, g, a, edit c, b)
+            let yes = g.blocks[b].yes
+            let no = g.blocks[b].no
+            if looking {
+                if yes != s.none_() { pass(o, g, a, edit c, b, yes) }
+                if c.wrong.byteLength != 0 { return take c.wrong }
+                continue
+            }
+            if yes == s.none_() { continue }
+            if no != s.none_() && no != yes {
+                // A block with two ways out has no moves at its end, so both begin with the same.
+                if arrive(edit c, no) { changed = true }
+            }
+            pass(o, g, a, edit c, b, yes)
+            if arrive(edit c, yes) { changed = true }
+        }
+        if looking { break }
+    }
+    return String("")
+}

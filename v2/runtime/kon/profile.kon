@@ -1,0 +1,400 @@
+// The I6 frame and allocation profiler on Windows: v2/runtime/profile.c in Kon (roadmap item 15,
+// docs/v3/research/PURE_KON_RUNTIME.md). Made into a library object of kon-runtime.a:
+// kon build profile.kon --kon-opt --shared -o v2-profile.o
+//
+// Linked into every program through the runtime archive, but only `--profile` builds call it: their functions call
+// kon_v2_prof_enter/exit and their Kon allocations go through the counting wrappers. At exit the events are written
+// as Chrome Trace JSON, or with KON_PROFILE_MODE=aggregate one row per function. Event storage comes from the process
+// heap, so the profiler itself never appears in the counts.
+import "win32.kon" as w
+
+extern "C" func kon_v2_alloc(bytes: u64): *u8
+extern "C" func kon_v2_realloc(block: *u8, bytes: u64): *u8
+extern "C" func kon_v2_free(block: *u8)
+extern "C" func getenv(name: str): *u8
+extern "C" func fopen(path: *u8, mode: str): *u8
+extern "C" func fclose(file: *u8): i32
+extern "C" func fputs(text: str, file: *u8): i32
+extern "C" func atexit(callback: Func<unit>): i32
+
+const DEPTH: u64 = 4096
+// This thread, laid out as profile.c's thread-locals: counters 0 (allocs, frees, bytes), the counters at each depth
+// 24, names, lengths, entry times and children's time at each depth, the depth, this thread's table, a word for Windows.
+const STACK: u64 = 24
+const NAMES: u64 = 98328
+const LENGTHS: u64 = 131096
+const ENTERED: u64 = 163864
+const CHILDREN: u64 = 196632
+const AT_DEPTH: u64 = 229400
+const MINE: u64 = 229408
+const SCRATCH: u64 = 229416
+@thread_bytes(229424)
+extern "C" func thread_block(): *u8
+
+// The process: the lock 0, the counter frequency 8, the events 16 (count 24, capacity 32), the origin 40, the path 48,
+// started 56, aggregate 60 (0 not yet asked, 1 no, 2 yes), the tables 64, the rows 72 (count 80, capacity 88).
+@static_bytes(96)
+extern "C" func process_block(): *u8
+
+func mine(): *u8 {
+    unsafe { return thread_block() }
+}
+func shared(): *u8 {
+    unsafe { return process_block() }
+}
+func lock_take() {
+    unsafe { w.AcquireSRWLockExclusive(shared()) }
+}
+func lock_give() {
+    unsafe { w.ReleaseSRWLockExclusive(shared()) }
+}
+
+func now_ns(): u64 {
+    let s = shared()
+    let scratch = w.at8(mine(), SCRATCH)
+    if w.get64(s, 8) == 0 { unsafe { let asked = w.QueryPerformanceFrequency(w.as_u64(w.at8(s, 8))) } }
+    var counter: u64 = 0
+    unsafe {
+        let read = w.QueryPerformanceCounter(w.as_u64(scratch))
+        counter = w.get64(scratch, 0)
+    }
+    return ((counter as f64) * 1000000000.0 / (w.get64(s, 8) as f64)) as u64
+}
+func thread_id(): u64 {
+    unsafe { return w.GetCurrentThreadId() as u64 }
+}
+
+func aggregating(): bool {
+    let s = shared()
+    if w.get32(s, 60) == 0 {
+        var mode = w.null8()
+        unsafe { mode = getenv("KON_PROFILE_MODE") }
+        var answer: u32 = 1
+        if !w.is_null8(mode) && w.length8(mode) == 9 {
+            let wanted = "aggregate"
+            answer = 2
+            for i in 0..wanted.byteLength { if w.get8(mode, i) != wanted.byte(i) { answer = 1 } }
+        }
+        w.put32(s, 60, answer)
+    }
+    return w.get32(s, 60) == 2
+}
+
+// ---------- aggregate rows: name 0, length 8, calls 16, inclusive 24, self 32, allocs 40, bytes 48 ----------
+
+const ROW: u64 = 56
+func row(rows: u64, i: u64): *u8 { return w.pointer8(rows + i * ROW) }
+func slot_of(name: u64, capacity: u64): u64 { return (name >> 4) & (capacity - 1) }
+
+// A table: slots 0, capacity 8, used 16, next 24. Each thread aggregates into its own open-addressed table keyed by
+// the function's name pointer, with no lock; tables are registered once and merged at exit.
+func table_grow(table: *u8): bool {
+    let old = w.get64(table, 8)
+    var capacity: u64 = 1024
+    if old != 0 { capacity = old * 2 }
+    let slots = w.heap(capacity * ROW)
+    if w.is_null8(slots) { return false }
+    let from = w.get64(table, 0)
+    for i in 0..old {
+        let r = row(from, i)
+        if w.get64(r, 0) == 0 { continue }
+        var at = slot_of(w.get64(r, 0), capacity)
+        while w.get64(row(w.address8(slots), at), 0) != 0 { at = (at + 1) & (capacity - 1) }
+        w.copy(row(w.address8(slots), at), r, ROW)
+    }
+    w.unheap(w.pointer8(from))
+    w.put64(table, 0, w.address8(slots))
+    w.put64(table, 8, capacity)
+    return true
+}
+
+func accumulate(name: u64, length: u64, inclusive: u64, self_time: u64, allocs: u64, bytes: u64) {
+    let t = mine()
+    if w.get64(t, MINE) == 0 {
+        let table = w.heap(32)
+        if w.is_null8(table) { return }
+        w.put64(t, MINE, w.address8(table))
+        let s = shared()
+        lock_take()
+        w.put64(table, 24, w.get64(s, 64))
+        w.put64(s, 64, w.address8(table))
+        lock_give()
+    }
+    let table = w.pointer8(w.get64(t, MINE))
+    if (w.get64(table, 16) + 1) * 2 > w.get64(table, 8) && !table_grow(table) { return }
+    let capacity = w.get64(table, 8)
+    let slots = w.get64(table, 0)
+    var at = slot_of(name, capacity)
+    while w.get64(row(slots, at), 0) != 0 && w.get64(row(slots, at), 0) != name { at = (at + 1) & (capacity - 1) }
+    let r = row(slots, at)
+    if w.get64(r, 0) == 0 {
+        w.fill(r, ROW, 0)
+        w.put64(r, 0, name)
+        w.put64(r, 8, length)
+        w.put64(table, 16, w.get64(table, 16) + 1)
+    }
+    w.put64(r, 16, w.get64(r, 16) + 1)
+    w.put64(r, 24, w.get64(r, 24) + inclusive)
+    w.put64(r, 32, w.get64(r, 32) + self_time)
+    w.put64(r, 40, w.get64(r, 40) + allocs)
+    w.put64(r, 48, w.get64(r, 48) + bytes)
+}
+
+// Folds every thread's table into the rows (called at exit, under the lock).
+func merge_tables() {
+    let s = shared()
+    var table = w.get64(s, 64)
+    while table != 0 {
+        let t = w.pointer8(table)
+        let slots = w.get64(t, 0)
+        for i in 0..w.get64(t, 8) {
+            let found = row(slots, i)
+            let name = w.get64(found, 0)
+            if name == 0 { continue }
+            let count = w.get64(s, 80)
+            var k: u64 = 0
+            while k < count && w.get64(row(w.get64(s, 72), k), 0) != name { k += 1 }
+            if k == count {
+                if count == w.get64(s, 88) {
+                    var grown: u64 = 256
+                    if w.get64(s, 88) != 0 { grown = w.get64(s, 88) * 2 }
+                    let moved = w.reheap(w.pointer8(w.get64(s, 72)), grown * ROW)
+                    if w.is_null8(moved) { return }
+                    w.put64(s, 72, w.address8(moved))
+                    w.put64(s, 88, grown)
+                }
+                let fresh = row(w.get64(s, 72), count)
+                w.fill(fresh, ROW, 0)
+                w.put64(fresh, 0, name)
+                w.put64(fresh, 8, w.get64(found, 8))
+                w.put64(s, 80, count + 1)
+            }
+            let r = row(w.get64(s, 72), k)
+            for field in (2 as u64)..7 { w.put64(r, field * 8, w.get64(r, field * 8) + w.get64(found, field * 8)) }
+        }
+        table = w.get64(t, 24)
+    }
+}
+
+// ---------- events: name 0, length 8, time 16, thread 24, allocs 32, frees 40, bytes 48, phase 56 ----------
+
+const EVENT: u64 = 64
+
+func record(name: u64, length: u64, phase: u8, allocs: u64, frees: u64, bytes: u64) {
+    let time = now_ns()
+    let s = shared()
+    lock_take()
+    let count = w.get64(s, 24)
+    if count == w.get64(s, 32) {
+        var grown: u64 = 4096
+        if w.get64(s, 32) != 0 { grown = w.get64(s, 32) * 2 }
+        let moved = w.reheap(w.pointer8(w.get64(s, 16)), grown * EVENT)
+        if w.is_null8(moved) {
+            lock_give()
+            return
+        }
+        w.put64(s, 16, w.address8(moved))
+        w.put64(s, 32, grown)
+    }
+    let e = w.pointer8(w.get64(s, 16) + count * EVENT)
+    w.put64(e, 0, name)
+    w.put64(e, 8, length)
+    w.put64(e, 16, time)
+    w.put64(e, 24, thread_id())
+    w.put64(e, 32, allocs)
+    w.put64(e, 40, frees)
+    w.put64(e, 48, bytes)
+    w.put64(e, 56, phase as u64)
+    w.put64(s, 24, count + 1)
+    lock_give()
+}
+
+// ---------- writing the file ----------
+
+func put(out: *u8, text: str) {
+    unsafe { let n = fputs(text, out) }
+}
+func put_byte(out: *u8, value: u8) {
+    unsafe { let n = w.fputc(value as i32, out) }
+}
+func put_unsigned(out: *u8, value: u64) {
+    if value >= 10 { put_unsigned(out, value / 10) }
+    put_byte(out, (value % 10 + 48) as u8)
+}
+func put_signed(out: *u8, value: u64) {
+    if value >= 9223372036854775808 {
+        put_byte(out, 45)
+        put_unsigned(out, 0 - value)
+    } else { put_unsigned(out, value) }
+}
+func put_name(out: *u8, name: u64, length: u64) {
+    for i in 0..length {
+        let c = w.get8(w.pointer8(name), i)
+        if c == 34 || c == 92 { put_byte(out, 92) }
+        if c < 32 { continue }
+        put_byte(out, c)
+    }
+}
+
+func flush() {
+    let s = shared()
+    if w.get32(s, 56) == 0 { return }
+    var target = w.null8()
+    unsafe { target = getenv("KON_PROFILE_OUT") }
+    if w.is_null8(target) || w.get8(target, 0) == 0 { target = w.pointer8(w.get64(s, 48)) }
+    if w.is_null8(target) { return }
+    var out = w.null8()
+    unsafe { out = fopen(target, "wb") }
+    if w.is_null8(out) { return }
+    lock_take()
+    if aggregating() {
+        merge_tables()
+        put(out, "{{\"functions\":[")
+        let rows = w.get64(s, 72)
+        for i in 0..w.get64(s, 80) {
+            let r = row(rows, i)
+            if i != 0 { put(out, ",") }
+            put(out, "\n{{\"name\":\"")
+            put_name(out, w.get64(r, 0), w.get64(r, 8))
+            put(out, "\",\"calls\":")
+            put_unsigned(out, w.get64(r, 16))
+            put(out, ",\"inclusive_ns\":")
+            put_unsigned(out, w.get64(r, 24))
+            put(out, ",\"self_ns\":")
+            put_unsigned(out, w.get64(r, 32))
+            put(out, ",\"allocs\":")
+            put_signed(out, w.get64(r, 40))
+            put(out, ",\"bytes\":")
+            put_signed(out, w.get64(r, 48))
+            put(out, "}}")
+        }
+        put(out, "\n]}}\n")
+        lock_give()
+        unsafe { let closed = fclose(out) }
+        return
+    }
+    put(out, "{{\"displayTimeUnit\":\"ns\",\"traceEvents\":[")
+    let origin = w.get64(s, 40)
+    for i in 0..w.get64(s, 24) {
+        let e = w.pointer8(w.get64(s, 16) + i * EVENT)
+        let relative = w.get64(e, 16) - origin
+        if i != 0 { put(out, ",") }
+        put(out, "\n{{\"name\":\"")
+        put_name(out, w.get64(e, 0), w.get64(e, 8))
+        put(out, "\",\"ph\":\"")
+        put_byte(out, w.get8(e, 56))
+        put(out, "\",\"pid\":1,\"tid\":")
+        put_unsigned(out, w.get64(e, 24))
+        put(out, ",\"ts\":")
+        put_unsigned(out, relative / 1000)
+        put(out, ".")
+        let fraction = relative % 1000
+        if fraction < 100 { put_byte(out, 48) }
+        if fraction < 10 { put_byte(out, 48) }
+        put_unsigned(out, fraction)
+        if w.get8(e, 56) == 69 {
+            put(out, ",\"args\":{{\"allocs\":")
+            put_signed(out, w.get64(e, 32))
+            put(out, ",\"frees\":")
+            put_signed(out, w.get64(e, 40))
+            put(out, ",\"bytes\":")
+            put_signed(out, w.get64(e, 48))
+            put(out, "}}")
+        }
+        put_byte(out, 125)
+    }
+    put(out, "\n]}}\n")
+    lock_give()
+    unsafe { let closed = fclose(out) }
+}
+
+// Called first by main in a --profile build with the path given to the compiler.
+export func kon_v2_prof_start(target: *u8, length: u64) {
+    let s = shared()
+    if w.get32(s, 56) != 0 { return }
+    w.put32(s, 56, 1)
+    let path = w.heap(length + 1)
+    if !w.is_null8(path) {
+        w.copy(path, target, length)
+        w.put8(path, length, 0)
+        w.put64(s, 48, w.address8(path))
+    }
+    w.put64(s, 40, now_ns())
+    unsafe { let registered = atexit(flush) }
+}
+
+export func kon_v2_prof_enter(name: *u8, length: u64) {
+    let t = mine()
+    let depth = w.get64(t, AT_DEPTH)
+    if depth < DEPTH {
+        w.copy(w.at8(t, STACK + depth * 24), t, 24)
+        w.put64(t, NAMES + depth * 8, w.address8(name))
+        w.put64(t, LENGTHS + depth * 8, length)
+        w.put64(t, ENTERED + depth * 8, now_ns())
+        w.put64(t, CHILDREN + depth * 8, 0)
+    }
+    w.put64(t, AT_DEPTH, depth + 1)
+    if !aggregating() { record(w.address8(name), length, 66, 0, 0, 0) }
+}
+
+export func kon_v2_prof_exit() {
+    let t = mine()
+    if w.get64(t, AT_DEPTH) == 0 { return }
+    let depth = w.get64(t, AT_DEPTH) - 1
+    w.put64(t, AT_DEPTH, depth)
+    var allocs: u64 = 0
+    var frees: u64 = 0
+    var bytes: u64 = 0
+    var name = w.address8(w.pointer8(0))
+    var length: u64 = 1
+    if depth < DEPTH {
+        let at = STACK + depth * 24
+        allocs = w.get64(t, 0) - w.get64(t, at)
+        frees = w.get64(t, 8) - w.get64(t, at + 8)
+        bytes = w.get64(t, 16) - w.get64(t, at + 16)
+        name = w.get64(t, NAMES + depth * 8)
+        length = w.get64(t, LENGTHS + depth * 8)
+    }
+    if aggregating() {
+        if depth >= DEPTH { return }
+        let inclusive = now_ns() - w.get64(t, ENTERED + depth * 8)
+        let children = w.get64(t, CHILDREN + depth * 8)
+        var self_time: u64 = 0
+        if inclusive > children { self_time = inclusive - children }
+        if depth > 0 { w.put64(t, CHILDREN + (depth - 1) * 8, w.get64(t, CHILDREN + (depth - 1) * 8) + inclusive) }
+        accumulate(name, length, inclusive, self_time, allocs, bytes)
+        return
+    }
+    if name == 0 { name = question_mark() }
+    record(name, length, 69, allocs, frees, bytes)
+}
+
+// "?", the name of a frame deeper than the profiler keeps.
+@static_bytes(16)
+extern "C" func question_block(): *u8
+func question_mark(): u64 {
+    var q = w.null8()
+    unsafe { q = question_block() }
+    w.put8(q, 0, 63)
+    return w.address8(q)
+}
+
+export func kon_v2_prof_alloc(bytes: u64): *u8 {
+    let t = mine()
+    w.put64(t, 0, w.get64(t, 0) + 1)
+    w.put64(t, 16, w.get64(t, 16) + bytes)
+    unsafe { return kon_v2_alloc(bytes) }
+}
+
+export func kon_v2_prof_realloc(block: *u8, bytes: u64): *u8 {
+    let t = mine()
+    w.put64(t, 0, w.get64(t, 0) + 1)
+    w.put64(t, 16, w.get64(t, 16) + bytes)
+    unsafe { return kon_v2_realloc(block, bytes) }
+}
+
+export func kon_v2_prof_free(block: *u8) {
+    let t = mine()
+    if !w.is_null8(block) { w.put64(t, 8, w.get64(t, 8) + 1) }
+    unsafe { kon_v2_free(block) }
+}

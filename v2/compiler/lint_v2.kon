@@ -1,0 +1,732 @@
+// `kon lint [--fix] FILE...` reports, one line each:
+// - names that are declared and never used: an import alias, a private function, or a let/var nothing names again;
+// - `f(view x)` where the parameter is declared `view T`, which means `f(x)`; only the checker knows the parameter,
+//   so a file that does not pass `kon check` gets no such line;
+// - `return take x`, which means `return x`;
+// - `if x.isSome() { ... x.unwrap() ... }` (or `isOk`), which `if some(v) = x` says in one step.
+// - a generic function that stops compiling as soon as it is used with a type that is copied, such as `i64`; `kon check`
+//   looks at a generic body once, for a type that owns something, and says it only when a program uses it so.
+// - a calculation that stops the program every time: `a + 100` for a `u8` that is 200, a division by 0 (always_stops_v2.kon).
+// With `--profile verify` it also reports the shapes that a proof cannot follow (lint_verify_v2.kon, spec 26.55).
+// --fix makes the changes that mean the same (not the last rule, unless the block starts with `let v = x.unwrap()`),
+// and keeps only those after which `kon check` still passes.
+import "cli_host_v2.kon" as host
+import "lexer.kon" as lexer
+import "tokens.kon" as tok
+import "syntax.kon" as syn
+import "parser.kon" as parser
+import "lint_verify_v2.kon" as shapes
+import "always_stops_v2.kon" as always_stops
+import "source_ir_v2.kon" as frontend
+import "source_passes_v2.kon" as source_passes
+import "source_graph_v2.kon" as graph
+import "source_hash_v2.kon" as hash
+import "semantic_index_v2.kon" as semantic
+import "diag_format_v2.kon" as diagfmt
+import "../ir/model_v2.kon" as ir
+import "../ownership/own_v2.kon" as own
+import "../ownership/own_ir_v2.kon" as own_ir
+
+extern "C" func kon_bootstrap_host(): i32
+
+struct Finding {
+    start: u64
+    end: u64
+    line: u64
+    rule: u64
+    name: String
+    // What --fix does: `fixable` findings replace [cut, stop) with `text`.
+    fixable: bool
+    cut: u64
+    stop: u64
+    text: List<u8>
+}
+
+func plain(start: u64, end: u64, line: u64, rule: u64, name: String): Finding {
+    return Finding { start: start, end: end, line: line, rule: rule, name: take name, fixable: false, cut: 0, stop: 0, text: list[] }
+}
+
+struct Word implements Copy {
+    start: u64
+    end: u64
+}
+
+func wordByte(b: u8): bool {
+    return b == 95 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 128
+}
+
+func same(source: view List<u8>, a: Word, b: Word): bool {
+    if a.end - a.start != b.end - b.start { return false }
+    for i in 0..a.end - a.start { if source[a.start + i] != source[b.start + i] { return false } }
+    return true
+}
+
+func copy(source: view List<u8>, start: u64, end: u64): String {
+    var out = String("")
+    let part = String.fromBytes(bytes(source, start, end))
+    if part.isSome() { out = (take part).unwrap() }
+    return take out
+}
+
+func bytes(source: view List<u8>, start: u64, end: u64): List<u8> {
+    var out: List<u8> = list[]
+    for i in start..end { out.add(source[i]) }
+    return take out
+}
+
+// Every identifier, and every word inside a string, where an interpolation may name something.
+func words(source: view List<u8>, out: view tok.Output): List<Word> {
+    var found: List<Word> = list[]
+    for i in 0..out.tokens.length {
+        let t = out.tokens[i]
+        if t.kind == tok.Kind.Ident {
+            found.add(Word { start: t.start, end: t.end })
+        } else if t.kind == tok.Kind.String && (i == 0 || out.tokens[i - 1].kind != tok.Kind.Import) {
+            var at = t.start
+            while at < t.end {
+                if wordByte(source[at]) {
+                    var stop = at
+                    while stop < t.end && wordByte(source[stop]) { stop += 1 }
+                    found.add(Word { start: at, end: stop })
+                    at = stop
+                } else {
+                    at += 1
+                }
+            }
+        }
+    }
+    return take found
+}
+
+// How often the name at `name` occurs within [low, high).
+func uses(source: view List<u8>, all: view List<Word>, name: Word, low: u64, high: u64): u64 {
+    var count: u64 = 0
+    for i in 0..all.length {
+        let w = all[i]
+        if w.start >= low && w.start < high && same(source, w, name) { count += 1 }
+    }
+    return count
+}
+
+func lineOf(source: view List<u8>, at: u64): u64 {
+    var line: u64 = 1
+    for i in 0..at { if source[i] == 10 { line += 1 } }
+    return line
+}
+
+func lineStart(source: view List<u8>, at: u64): u64 {
+    var start = at
+    while start > 0 && source[start - 1] != 10 { start -= 1 }
+    return start
+}
+
+func lineAfter(source: view List<u8>, at: u64): u64 {
+    var end = at
+    while end < source.length && source[end] != 10 { end += 1 }
+    if end < source.length { end += 1 }
+    return end
+}
+
+func isWord(source: view List<u8>, t: tok.Token, value: view str): bool {
+    if t.end - t.start != value.byteLength { return false }
+    for i in 0..value.byteLength { if source[t.start + i] != value.byte(i) { return false } }
+    return true
+}
+
+// The end of the top-level declaration that holds token `from`: the closing brace that returns to depth 0.
+func declarationEnd(out: view tok.Output, from: u64): u64 {
+    var depth: i64 = 0
+    var opened = false
+    var i = from
+    while i < out.tokens.length {
+        let k = out.tokens[i].kind
+        if k == tok.Kind.LBrace {
+            depth += 1
+            opened = true
+        } else if k == tok.Kind.RBrace {
+            depth -= 1
+            if opened && depth <= 0 { return out.tokens[i].end }
+        }
+        i += 1
+    }
+    return 18446744073709551615
+}
+
+// A name that a call gave its value may stand for what the call does, so a line with a call is not reported. The compiler refuses
+// a `Result` there (K2-USE-002).
+func calls(out: view tok.Output, from: u64): bool {
+    var i = from
+    while i < out.tokens.length {
+        if out.tokens[i].kind == tok.Kind.LParen { return true }
+        i += 1
+        // A chain goes on where the next line begins with a dot.
+        if i >= out.tokens.length || out.tokens[i].kind != tok.Kind.Newline { continue }
+        while i < out.tokens.length && out.tokens[i].kind == tok.Kind.Newline { i += 1 }
+        if i >= out.tokens.length || out.tokens[i].kind != tok.Kind.Dot { return false }
+    }
+    return false
+}
+
+// Whether the import at token `at` is what an `actor` of the file runs on, which needs it without saying its name.
+func forActor(source: view List<u8>, out: view tok.Output, at: u64): bool {
+    let path = out.tokens[at + 1]
+    var asked = false
+    for file in ["actor.kon", "supervisor.kon"] {
+        if path.end - path.start < file.byteLength + 2 { continue }
+        let from = path.end - 1 - file.byteLength
+        var same = true
+        for i in 0..file.byteLength { if source[from + i] != file.byte(i) { same = false } }
+        if same { asked = true }
+    }
+    if !asked { return false }
+    for i in 0..out.tokens.length {
+        if i + 2 >= out.tokens.length || out.tokens[i + 1].kind != tok.Kind.Ident || out.tokens[i + 2].kind != tok.Kind.LBrace { continue }
+        if isWord(source, out.tokens[i], "actor") { return true }
+    }
+    return false
+}
+
+func inspect(source: view List<u8>): List<Finding> {
+    var findings: List<Finding> = list[]
+    let out = lexer.lex(source)
+    if out.errors.length != 0 { return take findings }
+    let all = words(source, view out)
+    let count = out.tokens.length
+    var depth: i64 = 0
+    var declared: u64 = 0
+    var limit: u64 = 0
+    for i in 0..count {
+        let t = out.tokens[i]
+        if t.kind == tok.Kind.LBrace { depth += 1 }
+        if t.kind == tok.Kind.RBrace { depth -= 1 }
+        if depth == 0 && (t.kind == tok.Kind.Func || t.kind == tok.Kind.Struct) { limit = declarationEnd(view out, i) }
+        var named = i + 3
+        if t.kind == tok.Kind.Import && i + 1 < count && out.tokens[i + 1].kind == tok.Kind.Ident {
+            // `import level.act`: the last word is the name.
+            named = i + 1
+            while named + 2 < count && (out.tokens[named + 1].kind == tok.Kind.Dot || out.tokens[named + 1].kind == tok.Kind.As) { named += 2 }
+        }
+        if t.kind == tok.Kind.Import && named < count && (named != i + 3 || out.tokens[i + 2].kind == tok.Kind.As || out.tokens[i + 2].kind == tok.Kind.Dot) {
+            let alias = out.tokens[named]
+            let name = Word { start: alias.start, end: alias.end }
+            if uses(source, view all, name, 0, 18446744073709551615) == 1 && !forActor(source, view out, i) {
+                var unused = plain(t.start, alias.end, lineOf(source, t.start), 0, copy(source, name.start, name.end))
+                unused.fixable = true
+                unused.cut = lineStart(source, t.start)
+                unused.stop = lineAfter(source, t.start)
+                findings.add(take unused)
+            }
+        }
+        if t.kind == tok.Kind.Func && depth == 0 && i + 1 < count && out.tokens[i + 1].kind == tok.Kind.Ident {
+            // `pub`, `export`, `extern` and attributes keep a function reachable from outside this file.
+            var open = false
+            var back = i
+            while back > 0 && out.tokens[back - 1].kind == tok.Kind.Newline { back -= 1 }
+            var line = i
+            while line > 0 && out.tokens[line - 1].kind != tok.Kind.Newline { line -= 1 }
+            for j in line..i {
+                let k = out.tokens[j].kind
+                if k == tok.Kind.Pub || k == tok.Kind.Export || k == tok.Kind.Extern { open = true }
+            }
+            var above = back
+            while above > 0 && out.tokens[above - 1].kind != tok.Kind.Newline { above -= 1 }
+            if above < count && source[out.tokens[above].start] == 64 { open = true }
+            if source[out.tokens[line].start] == 64 { open = true }
+            let t2 = out.tokens[i + 1]
+            let name = Word { start: t2.start, end: t2.end }
+            if !open && !isWord(source, t2, "main") && !isWord(source, t2, "step") &&
+                uses(source, view all, name, 0, 18446744073709551615) == 1 {
+                findings.add(plain(t.start, t2.end, lineOf(source, t.start), 1, copy(source, name.start, name.end)))
+            }
+        }
+        if depth > 0 && (t.kind == tok.Kind.Let || t.kind == tok.Kind.Var) && i + 1 < count && declared < limit &&
+            out.tokens[i + 1].kind == tok.Kind.Ident {
+            let t2 = out.tokens[i + 1]
+            let name = Word { start: t2.start, end: t2.end }
+            // `let P { x } = p`, `let some(x) = v`, `let m.P { x } = p`: the word is a type or a variant, not a new name.
+            var after = tok.Kind.Eof
+            if i + 2 < count { after = out.tokens[i + 2].kind }
+            let new = after != tok.Kind.LBrace && after != tok.Kind.LParen && after != tok.Kind.Dot
+            if new && source[t2.start] != 95 && !calls(view out, i) && uses(source, view all, name, t.start, limit) == 1 {
+                findings.add(plain(t.start, t2.end, lineOf(source, t.start), 2, copy(source, name.start, name.end)))
+            }
+        }
+    }
+    return take findings
+}
+
+func node(tree: view syn.Output, id: u64): syn.Node { return tree.nodes[id - 1] }
+
+// The spaces after a word are removed with it.
+func pastSpaces(source: view List<u8>, at: u64): u64 {
+    var next = at
+    while next < source.length && (source[next] == 32 || source[next] == 9) { next += 1 }
+    return next
+}
+
+func removal(source: view List<u8>, start: u64, word_end: u64, rule: u64, operand: syn.Node): Finding {
+    var found = plain(start, operand.end, lineOf(source, start), rule, copy(source, operand.start, operand.end))
+    found.fixable = true
+    found.cut = start
+    found.stop = pastSpaces(source, word_end)
+    return take found
+}
+
+// `x`, `x.y` or `self.x.y`: reading it again reads the same place.
+func steady(tree: view syn.Output, id: u64): bool {
+    var at = id
+    while at != 0 {
+        let value = node(tree, at)
+        if value.kind == syn.Kind.Name { return true }
+        if value.kind != syn.Kind.Member { return false }
+        at = value.a
+    }
+    return false
+}
+
+func sameText(source: view List<u8>, a: syn.Node, b: syn.Node): bool {
+    return same(source, Word { start: a.start, end: a.end }, Word { start: b.start, end: b.end })
+}
+
+// The object of `object.method()`, or 0.
+func called(source: view List<u8>, tree: view syn.Output, id: u64, method: view str): u64 {
+    if id == 0 { return 0 }
+    let call = node(tree, id)
+    if call.kind != syn.Kind.Call || call.count != 0 { return 0 }
+    let callee = node(tree, call.a)
+    if callee.kind != syn.Kind.Member || !isWord(source, tree.tokens[callee.b - 1], method) { return 0 }
+    return callee.a
+}
+
+struct Opened implements Copy {
+    subject: u64
+    taken: bool
+}
+
+// `place.unwrap()` or `(take place).unwrap()`: the place, or 0.
+func unwrapped(source: view List<u8>, tree: view syn.Output, id: u64): Opened {
+    var subject = called(source, tree, id, "unwrap")
+    var taken = false
+    while subject != 0 {
+        let value = node(tree, subject)
+        if value.kind != syn.Kind.Group && value.kind != syn.Kind.Capability { break }
+        if value.op == tok.Kind.Take && value.kind == syn.Kind.Capability { taken = true }
+        subject = value.a
+    }
+    return Opened { subject: subject, taken: taken }
+}
+
+func add(out: edit List<u8>, text: view str) {
+    out.addAll(text)
+}
+
+// `if x.isSome() {` with an `x.unwrap()` in its block. When the block begins with `let v = x.unwrap()`, that line and
+// the condition become `if some(v) = x {`.
+func opened(source: view List<u8>, tree: view syn.Output, id: u64, findings: edit List<Finding>) {
+    let test = node(tree, id)
+    var word: str = "some"
+    var subject = called(source, tree, test.a, "isSome")
+    if subject == 0 {
+        subject = called(source, tree, test.a, "isOk")
+        word = "ok"
+    }
+    if subject == 0 || !steady(tree, subject) { return }
+    let place = node(tree, subject)
+    let block = node(tree, test.b)
+    var within = false
+    for i in 0..tree.nodes.length {
+        let value = tree.nodes[i]
+        if value.kind == syn.Kind.Call && value.start >= block.start && value.end <= block.end {
+            let inner = unwrapped(source, tree, i + 1)
+            if inner.subject != 0 && sameText(source, node(tree, inner.subject), place) { within = true }
+        }
+    }
+    if !within { return }
+    let written = copy(source, place.start, place.end)
+    var found = plain(test.start, place.end, lineOf(source, test.start), 5, "{word}(value) = {written}")
+    if block.head != 0 {
+        let first = node(tree, tree.edges[block.head - 1].value)
+        if first.kind == syn.Kind.Binding && first.op == tok.Kind.Let && first.b == 0 && first.c != 0 {
+            let inner = unwrapped(source, tree, first.c)
+            if inner.subject != 0 && sameText(source, node(tree, inner.subject), place) &&
+                lineOf(source, block.start) + 1 == lineOf(source, first.start) {
+                let name = tree.tokens[first.a - 1]
+                add(edit found.text, word)
+                found.text.add(40)
+                for i in name.start..name.end { found.text.add(source[i]) }
+                add(edit found.text, ") = ")
+                if inner.taken { add(edit found.text, "take ") }
+                for i in place.start..place.end { found.text.add(source[i]) }
+                add(edit found.text, " ")
+                // The rest of the line with the brace stays; the line of the `let` goes.
+                for i in block.start..lineStart(source, first.start) { found.text.add(source[i]) }
+                found.fixable = true
+                found.cut = node(tree, test.a).start
+                found.stop = lineAfter(source, first.start)
+            }
+        }
+    }
+    findings.add(take found)
+}
+
+// Inside a function or a type with type parameters, `return x` of a type `T` needs its `take`. So does it in a method of an
+// interface, which is generic over the types that have it (spec 26.108).
+func generic(tree: view syn.Output, site: syn.Node): bool {
+    for i in 0..tree.nodes.length {
+        let outer = tree.nodes[i]
+        if (outer.kind != syn.Kind.Function && outer.kind != syn.Kind.MethodSignature && outer.kind != syn.Kind.Struct && outer.kind != syn.Kind.Enum) ||
+            outer.start > site.start || outer.end < site.end { continue }
+        if outer.kind == syn.Kind.MethodSignature { return true }
+        for j in 0..tree.nodes.length {
+            let inner = tree.nodes[j]
+            if inner.kind == syn.Kind.TypeParameter && inner.start >= outer.start && inner.end <= outer.end { return true }
+        }
+    }
+    return false
+}
+
+// Whether a closure around `site` holds `name`: what it holds is given away with a `take` that is written.
+func captured(source: view List<u8>, tree: view syn.Output, site: syn.Node, name: syn.Node): bool {
+    for i in 0..tree.nodes.length {
+        let outer = tree.nodes[i]
+        if outer.kind != syn.Kind.Closure || outer.start > site.start || outer.end < site.end { continue }
+        for j in 0..tree.nodes.length {
+            let held = tree.nodes[j]
+            if held.kind != syn.Kind.Capture || held.start < outer.start || held.end > outer.end { continue }
+            let word = tree.tokens[held.a - 1]
+            var same = word.end - word.start == name.end - name.start
+            for k in 0..name.end - name.start { if same && source[word.start + k] != source[name.start + k] { same = false } }
+            if same { return true }
+        }
+    }
+    return false
+}
+
+func written(source: view List<u8>, findings: edit List<Finding>) {
+    let tree = parser.parse_program(source.slice(0, source.length))
+    if tree.errors.length != 0 || tree.lexical_errors.length != 0 { return }
+    for i in 0..tree.nodes.length {
+        let value = tree.nodes[i]
+        if value.kind == syn.Kind.Return && value.a != 0 {
+            let result = node(view tree, value.a)
+            if result.kind == syn.Kind.Capability && result.op == tok.Kind.Take {
+                let operand = node(view tree, result.a)
+                if operand.kind == syn.Kind.Name && !generic(view tree, value) && !captured(source, view tree, value, operand) { findings.add(removal(source, result.start, result.start + 4, 4, operand)) }
+            }
+        }
+        if value.kind == syn.Kind.If && value.b != 0 { opened(source, view tree, i + 1, edit findings) }
+    }
+}
+
+func profile(): frontend.Profile {
+    var triple: str = "x86_64-unknown-linux-gnu"
+    unsafe { if kon_bootstrap_host() == 1 { triple = "x86_64-w64-windows-gnu" } }
+    var name: List<u8> = list[]
+    add(edit name, triple)
+    return frontend.Profile { triple: triple, pointer_bits: 64, little_endian: true, layout_hash: hash.digest(name.slice(0, name.length)),
+        spec_hash: ir.Fingerprint { a: 5, b: 6, c: 7, d: 8 }, rules: false, overflow: false }
+}
+
+// Whether this file uses something that the module it imports as `alias` declares.
+func reached(units: view graph.Graph, index: view semantic.Index, source: view List<u8>, alias: view String): bool {
+    for i in 0..units.links.length {
+        let link = units.links[i]
+        let start = units.units[link.source - 1].start
+        if link.source != 1 || !(copy(source, link.start - start, link.end - start) == alias) { continue }
+        for j in 0..index.occurrences.length {
+            let met = index.occurrences[j]
+            if met.span.source == 1 && met.symbol != 0 && index.symbols[met.symbol - 1].definition.source == link.target { return true }
+        }
+    }
+    return false
+}
+
+// `reached` for a file that does not check: whether a word after a dot in it is a function or a unit of the module.
+func mayReach(units: view graph.Graph, source: view List<u8>, alias: view String): bool {
+    for i in 0..units.links.length {
+        let link = units.links[i]
+        let start = units.units[link.source - 1].start
+        if link.source != 1 || !(copy(source, link.start - start, link.end - start) == alias) { continue }
+        let module = units.units[link.target - 1]
+        for name in module.start + 6..module.end {
+            // The word starts after `func ` or after `@unit("`.
+            let quoted = units.bytes[name - 1] == 34 && units.bytes[name - 2] == 40 && units.bytes[name - 3] == 116
+            let named = units.bytes[name - 1] == 32 && units.bytes[name - 2] == 99 && units.bytes[name - 3] == 110
+            if !(quoted || named) || !wordByte(units.bytes[name]) { continue }
+            for at in 1..source.length {
+                if source[at - 1] != 46 || source[at] != units.bytes[name] { continue }
+                var n: u64 = 0
+                while name + n < module.end && at + n < source.length && wordByte(source[at + n]) && units.bytes[name + n] == source[at + n] { n += 1 }
+                if (at + n == source.length || !wordByte(source[at + n])) && (name + n == module.end || !wordByte(units.bytes[name + n])) { return true }
+            }
+        }
+    }
+    return false
+}
+
+// Drops the unused imports that the file does use, by a unit or a free function called as a method, which no word names
+// (spec 26.89, 26.90).
+func keepUnused(findings: edit List<Finding>, used: view List<bool>) {
+    var at = findings.length
+    while at > 0 {
+        at -= 1
+        if used[at] { let dropped = findings.remove(at) }
+    }
+}
+
+// The needless `view`s of the file, from the checker. An argument it met more than once, as in a generic function, has
+// to be needless every time.
+func views(path: view str, source: view List<u8>, findings: edit List<Finding>) {
+    let loaded = graph.from_file_large(path)
+    if loaded.isErr() { return }
+    var units = (take loaded).unwrap()
+    let root = String.fromBytes(bytes(view units.units[0].path, 0, units.units[0].path.length))
+    if root.isNone() { return }
+    let whole = (take root).unwrap()
+    let produced = source_passes.analyze_large(whole.sliceBytes(0, whole.byteLength), profile(), view units)
+    var used: List<bool> = list[]
+    if produced.isErr() {
+        for i in 0..findings.length { used.add(findings[i].rule == 0 && mayReach(view units, source, view findings[i].name)) }
+        keepUnused(findings, view used)
+        return
+    }
+    let analysis = (take produced).unwrap()
+    for i in 0..findings.length { used.add(findings[i].rule == 0 && reached(view units, view analysis.index, source, view findings[i].name)) }
+    keepUnused(findings, view used)
+    for one in always_stops.find(analysis.module, analysis.attributes, 1) {
+        let place = analysis.module.spans[one.span - 1]
+        if place.end > source.length { continue }
+        let shown = "`{copy(source, place.start, place.end)}` stops the program every time: {one.words}"
+        findings.add(plain(place.start, place.end, lineOf(source, place.start), 8, take shown))
+    }
+    // 0: not met; 1: needless; 2: needed.
+    var state: List<u8> = list[]
+    for i in 0..source.length { state.add(0) }
+    for i in 0..analysis.index.views.length {
+        let met = analysis.index.views[i]
+        if met.span.source != 1 || met.span.end > source.length || met.span.end - met.span.start != 4 { continue }
+        if !met.needless { state[met.span.start] = 2 }
+        if met.needless && state[met.span.start] == 0 { state[met.span.start] = 1 }
+    }
+    let tree = parser.parse_program(source.slice(0, source.length))
+    for i in 0..tree.nodes.length {
+        let value = tree.nodes[i]
+        if value.kind == syn.Kind.Capability && value.op == tok.Kind.View && state[value.start] == 1 {
+            findings.add(removal(source, value.start, value.start + 4, 3, node(view tree, value.a)))
+            state[value.start] = 2
+        }
+    }
+    for i in 0..tree.nodes.length {
+        if tree.nodes[i].kind != syn.Kind.TypeParameter { continue }
+        units.every_copy = true
+        copied(whole.sliceBytes(0, whole.byteLength), view units, source, edit findings)
+        break
+    }
+}
+
+// What the generic bodies of the file do wrong when their types are copied: a loop then gives a name to a copy, not to a
+// borrow. Each says it of the first place, as the checks do.
+func copied(path: view str, units: view graph.Graph, source: view List<u8>, findings: edit List<Finding>) {
+    let looked = source_passes.templates_large(path, profile(), units)
+    if looked.isErr() {
+        let failure = (take looked).unwrapError()
+        // A place behind this file is one in a file it imports, which says it when it is looked at itself.
+        if failure.start >= source.length { return }
+        var words = String.fromBytes(take failure.detail) ?: String("")
+        if words.byteLength == 0 { words = String("its types do not fit here") }
+        copy_fault(source, edit findings, failure.start, take words)
+        return
+    }
+    let analysis = (take looked).unwrap()
+    let checked = own.check_large(view analysis.module)
+    if checked.status != own.Status.Rejected { return }
+    for one in own.diagnostics(view checked) {
+        let place = analysis.module.spans[one.span - 1]
+        if place.source != 1 || one.code != own_ir.Code.Copied003 && one.code != own_ir.Code.Copied004 { continue }
+        copy_fault(source, edit findings, place.start, String(diagfmt.ofACopy()))
+    }
+}
+func copy_fault(source: view List<u8>, findings: edit List<Finding>, start: u64, words: String) {
+    findings.add(plain(start, start, lineOf(source, start), 7, take words))
+}
+
+func report(path: view str, item: view Finding) {
+    let name = view item.name
+    let line = item.line
+    if item.rule == 0 { print("{path}:{line}: unused-import: `{name}` is imported and never used") }
+    if item.rule == 1 { print("{path}:{line}: unused-function: `{name}` is private and never used") }
+    if item.rule == 2 { print("{path}:{line}: unused-binding: `{name}` is never read") }
+    if item.rule == 3 { print("{path}:{line}: needless-view: write `{name}`; the parameter already borrows it") }
+    if item.rule == 4 { print("{path}:{line}: needless-take: write `return {name}`; it already moves") }
+    if item.rule == 5 { print("{path}:{line}: test-then-unwrap: `if {name}` tests and opens in one step") }
+    if item.rule == 6 { print("{path}:{line}: {name}") }
+    if item.rule == 8 { print("{path}:{line}: always-stops: {name}") }
+    if item.rule == 7 { print("{path}:{line}: not-for-copies: with a type that is copied, such as `i64`, this generic code does not compile: {name}") }
+}
+
+// The source with the chosen changes made.
+func changed(source: view List<u8>, findings: view List<Finding>, order: view List<u64>, chosen: view List<bool>): List<u8> {
+    var out: List<u8> = list[]
+    var at: u64 = 0
+    for i in 0..order.length {
+        let which = order[i]
+        if !chosen[which] || findings[which].cut < at { continue }
+        for j in at..findings[which].cut { out.add(source[j]) }
+        for j in 0..findings[which].text.length { out.add(findings[which].text[j]) }
+        at = findings[which].stop
+    }
+    for j in at..source.length { out.add(source[j]) }
+    return take out
+}
+
+func checks(path: view str): bool {
+    let own = host.executable()
+    if own.isErr() { return false }
+    let program = (take own).unwrap()
+    var arguments: List<String> = list[]
+    arguments.add(String("check"))
+    arguments.add(String(path.sliceBytes(0, path.byteLength)))
+    let ran = host.run_process(program.sliceBytes(0, program.byteLength), take arguments)
+    if ran.isErr() { return false }
+    let status = (take ran).unwrap()
+    return status.code == 0
+}
+
+// The fixable findings of a rule, or of every rule (9), in the order they stand in the file.
+func inOrder(source: view List<u8>, findings: view List<Finding>, rule: u64): List<u64> {
+    var starting: List<u64> = list[]
+    for i in 0..source.length { starting.add(0) }
+    for i in 0..findings.length { if findings[i].fixable && (rule == 9 || findings[i].rule == rule) { starting[findings[i].cut] = i + 1 } }
+    var order: List<u64> = list[]
+    for i in 0..starting.length { if starting[i] != 0 { order.add(starting[i] - 1) } }
+    return order
+}
+
+// Makes the changes part[low..high] beside those already chosen, and keeps them when the file still passes. When it
+// does not, each half is tried alone, so one change that cannot be made does not cost the others.
+func settle(path: view str, source: view List<u8>, findings: view List<Finding>, order: view List<u64>, part: view List<u64>,
+    chosen: edit List<bool>, low: u64, high: u64): bool {
+    if low >= high { return true }
+    for i in low..high { chosen[part[i]] = true }
+    let text = changed(source, findings, order, view chosen)
+    if host.write_bytes_view(path, view text).isErr() { return false }
+    if checks(path) { return true }
+    for i in low..high { chosen[part[i]] = false }
+    if high - low == 1 { return true }
+    let middle = (low + high) / 2
+    return settle(path, source, findings, order, part, edit chosen, low, middle) &&
+        settle(path, source, findings, order, part, edit chosen, middle, high)
+}
+
+func one(path: view str, fix: bool, verify: bool): i32 {
+    let loaded = host.read_bytes_view(path)
+    if loaded.isErr() {
+        print("kon lint: cannot read {path}")
+        return 2
+    }
+    let source = (take loaded).unwrap()
+    var findings = inspect(source)
+    written(source, edit findings)
+    views(path, source, edit findings)
+    if verify {
+        let found = shapes.look(source)
+        // In the order of the file.
+        var at: u64 = 0
+        while at <= source.length {
+            var next = source.length + 1
+            for i in 0..found.length {
+                if found[i].start == at { findings.add(plain(at, found[i].end, lineOf(source, at), 6, found[i].words.clone())) }
+                if found[i].start > at && found[i].start < next { next = found[i].start }
+            }
+            at = next
+        }
+    }
+    let order = inOrder(source, findings, 9)
+    var chosen: List<bool> = list[]
+    for i in 0..findings.length { chosen.add(false) }
+    if fix && order.length > 0 {
+        if !checks(path) {
+            print("kon lint: {path} does not pass kon check; not changed")
+        } else {
+            // A rule at a time: the joins of rule 5 fail most often, and are few.
+            var settled = true
+            for rule in (0 as u64)..6 {
+                let part = inOrder(source, findings, rule)
+                if !settle(path, source, findings, order, part, edit chosen, 0, part.length) { settled = false }
+            }
+            // The last try may have been one that failed.
+            let text = changed(source, findings, order, chosen)
+            if host.write_bytes_view(path, view text).isErr() || !settled {
+                print("kon lint: cannot write {path}")
+                return 2
+            }
+        }
+    }
+    var left: i32 = 0
+    var views: u64 = 0
+    var takes: u64 = 0
+    for i in 0..findings.length {
+        if !chosen[i] {
+            report(path, findings[i])
+            left += 1
+            continue
+        }
+        let name = view findings[i].name
+        let line = findings[i].line
+        if findings[i].rule == 0 { print("{path}:{line}: removed the import `{name}`") }
+        if findings[i].rule == 3 { views += 1 }
+        if findings[i].rule == 4 { takes += 1 }
+        if findings[i].rule == 5 { print("{path}:{line}: now `if {name}`") }
+    }
+    if views > 0 { print("{path}: removed {views} needless `view`") }
+    if takes > 0 { print("{path}: removed {takes} needless `take` after `return`") }
+    if left > 0 { return 1 }
+    return 0
+}
+
+func argumentAt(index: u64): Option<String> {
+    let value = host.argument(index)
+    if value.isErr() { return none }
+    return (take value).unwrap()
+}
+
+pub func run(): i32 {
+    var fix = false
+    var verify = false
+    var files: List<String> = list[]
+    var index: u64 = 2
+    while true {
+        match argumentAt(index) {
+            some(word) => {
+                if word == String("--fix") {
+                    fix = true
+                } else if word == String("--profile") {
+                    index += 1
+                    let named = argumentAt(index)
+                    if named.isNone() || (take named).unwrap() != String("verify") {
+                        print("kon lint: --profile takes `verify`; nothing was changed")
+                        return 2
+                    }
+                    verify = true
+                } else if word.byteLength > 0 && word.byte(0) == 45 {
+                    print("kon lint: unknown flag {word}; nothing was changed")
+                    return 2
+                } else {
+                    files.add(take word)
+                }
+            }
+            none => { break }
+        }
+        index += 1
+    }
+    if files.length == 0 {
+        print("usage: kon lint [--fix] [--profile verify] FILE...")
+        return 2
+    }
+    var worst: i32 = 0
+    for i in 0..files.length {
+        let status = one(files[i].sliceBytes(0, files[i].byteLength), fix, verify)
+        if status > worst { worst = status }
+    }
+    return worst
+}

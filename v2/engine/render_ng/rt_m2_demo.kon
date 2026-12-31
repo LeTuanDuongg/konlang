@@ -1,0 +1,308 @@
+// KonRender-AAA M2 check: hybrid deferred + hardware ray-query lighting on the RT device, 1280 x 720.
+//   - the same scene (rt_scene: Cornell box, glass, mirror, gold, a moving emissive block, two area lights) timed
+//     with the raster path (cascaded shadows, SSAO, SSR, voxel GI) and with FLAG_RT (ray-traced soft shadows, area
+//     lights, GGX reflections, glass refraction, two-bounce diffuse GI): GPU frame mean/p99 and per-pass times;
+//   - the toggle changes the frame, and switching back gives the raster frame again;
+//   - CPU reference: rt_direct_comp, rt_gi_comp and rt_reflect_comp run on the CPU (shader.kon's ray queries over
+//     the scene's world triangles at the frame's transforms) for sampled pixels over the GPU's own G-buffer, with the
+//     same random numbers, against the GPU's results;
+//   - images: target/render_ng/aaa_m2_raster.png, aaa_m2_rt.png.
+// Frames: 120 timed per path, or the number in target/render_ng/aaa_m2_frames.txt. Prints RT_SKIPPED without
+// hardware ray queries.
+// link: v2/gpu/vulkan-1.def
+// link: v2/lib/sys.c
+import "../../gpu/vk_raytrace.kon" as rt
+import "../../gpu/shader.kon" as s
+import "../../lib/sys.kon" as sys
+import "rhi.kon" as rhi
+import "graph.kon" as g
+import "renderer.kon" as rn
+import "check.kon" as ck
+import "rt_hybrid.kon" as hy
+import "rt_shared.kon" as rs
+import "rt/rt_direct_comp.kon" as direct
+import "rt/rt_gi_comp.kon" as gi
+import "rt/rt_reflect_comp.kon" as reflect
+
+func frames_from_file(): u64 {
+    var bytes: List<u8> = list[]
+    if !sys.readFile("target/render_ng/aaa_m2_frames.txt", edit bytes) { return 120 }
+    var n: u64 = 0
+    for i in 0..bytes.length {
+        let b = bytes[i]
+        if b >= 48 && b <= 57 {
+            let digit: u64 = (b as u64) - 48
+            n = n * 10 + digit
+        }
+    }
+    if n == 0 { return 120 }
+    return n
+}
+
+// Times `count` frames from `start` (seconds): GPU frame and the ray-query passes' sums go into the lists.
+func timed(dev: view rt.RtDevice, r: edit rn.Renderer, h: edit hy.Hybrid, start: f32, count: u64, readback: view rhi.Buf, gpu_ms: edit List<f64>,
+    cpu_ms: edit List<f64>, pass_ms: edit List<f64>): i32 {
+    var failed: i32 = 0
+    var clock: List<i64> = list[0, 0]
+    let passes = r.graph.passes.length as u32
+    for k in 0..(passes as u64) { pass_ms[k] = 0.0 }
+    for i in 0..count {
+        if failed != 0 { break }
+        let started = rhi.now_ns_in(edit clock)
+        failed = hy.frame(view dev, edit r, edit h, start + (i as f32) / (60.0 as f32), view readback, false)
+        let ended = rhi.now_ns_in(edit clock)
+        cpu_ms.add(((ended - started) as f64) / 1000000.0)
+        gpu_ms.add(rhi.elapsed_ms(view r.graph.timer, 0, passes))
+        for k in 0..(passes as u64) { pass_ms[k] = pass_ms[k] + g.pass_ms(view r.graph, (k + 1) as u32) }
+    }
+    return failed
+}
+
+// Renders `count` frames at time t (the scene still) and reads the last back.
+func hold(dev: view rt.RtDevice, r: edit rn.Renderer, h: edit hy.Hybrid, t: f32, count: u64, readback: view rhi.Buf): i32 {
+    var failed: i32 = 0
+    for i in 0..count { if failed == 0 { failed = hy.frame(view dev, edit r, edit h, t, view readback, i + 1 == count) } }
+    return failed
+}
+
+func half_at(bytes: view List<u8>, index: u64): f64 {
+    let hv = ((bytes[index * 2] as u32) | ((bytes[index * 2 + 1] as u32) << 8)) as u16
+    return s.half_value(hv) as f64
+}
+
+// How many of `pixels` sampled pixels agree (RGB within 3 % relative, floor 0.05) between the GPU image `gpu_b`
+// (RGBA16F bytes) and the CPU halves `cpu`; the worst relative error goes to worst[0].
+func agree(gpu_b: view List<u8>, cpu: view List<u16>, chosen: view List<u64>, worst: edit List<f64>): u64 {
+    var close: u64 = 0
+    for k in 0..chosen.length {
+        let pixel = chosen[k]
+        var within = true
+        for c in 0..(3 as u64) {
+            let at = pixel * 4 + c
+            let gv = half_at(view gpu_b, at)
+            let cv = s.half_value(cpu[at]) as f64
+            var d = gv - cv
+            if d < 0.0 { d = 0.0 - d }
+            var scale = cv
+            if scale < 0.0 { scale = 0.0 - scale }
+            if scale < 0.05 { scale = 0.05 }
+            let rel = d / scale
+            if rel > worst[0] { worst[0] = rel }
+            if rel > 0.03 { within = false }
+        }
+        if within { close += 1 }
+    }
+    return close
+}
+
+func mean_abs_diff(a: view List<u8>, b: view List<u8>): f64 {
+    var total: u64 = 0
+    for i in 0..a.length {
+        var d = (a[i] as i64) - (b[i] as i64)
+        if d < 0 { d = 0 - d }
+        total += d as u64
+    }
+    return (total as f64) / (a.length as f64)
+}
+
+func main(): i32 {
+    let opened = rt.open_rt()
+    if opened.isErr() {
+        print("RT_SKIPPED no device")
+        return 0
+    }
+    let dev = (take opened).unwrap()
+    print("VK_DEVICE {dev.gpu.name}")
+    if !dev.has_rt {
+        print("RT_SKIPPED no hardware ray query on this device")
+        rt.close_rt(take dev)
+        return 0
+    }
+    let width: u32 = 1280
+    let height: u32 = 720
+    var r = rn.renderer_rt(view dev.gpu, width, height, 43, false)
+    if r.failure != 0 {
+        let f = r.failure
+        print("FAIL renderer setup {f}")
+        return 3
+    }
+    var h = hy.hybrid(view dev, edit r)
+    if h.failure != 0 {
+        let f = h.failure
+        print("FAIL hybrid setup {f}")
+        return 3
+    }
+    let items = r.scene.items.length
+    let tris = h.triangles
+    print("hybrid: {items} items, {tris} triangles, {items} BLAS + a TLAS rebuilt per frame; graph {r.graph.passes.length} passes")
+    let pixel_bytes: u64 = (width as u64) * (height as u64) * 4
+    let readback = rhi.buf(view dev.gpu, pixel_bytes, 2)
+    let count = frames_from_file()
+    var failed: i32 = 0
+    var pass_ms: List<f64> = list[]
+    for k in 0..r.graph.passes.length { pass_ms.add(0.0) }
+    var raster_gpu: List<f64> = list[]
+    var raster_cpu: List<f64> = list[]
+    var rt_gpu: List<f64> = list[]
+    var rt_cpu: List<f64> = list[]
+    raster_gpu.reserve(count)
+    raster_cpu.reserve(count)
+    rt_gpu.reserve(count)
+    rt_cpu.reserve(count)
+    // The raster path.
+    r.flags = rn.FLAG_ALL
+    for i in 0..(30 as u64) { if failed == 0 { failed = hy.frame(view dev, edit r, edit h, (i as f32) / (60.0 as f32), view readback, false) } }
+    if failed == 0 { failed = timed(view dev, edit r, edit h, 0.5 as f32, count, view readback, edit raster_gpu, edit raster_cpu, edit pass_ms) }
+    let n = count as f64
+    let raster_light = pass_ms[(r.p_light - 1) as u64] / n
+    let raster_shadow = pass_ms[(r.p_shadow - 1) as u64] / n
+    let raster_ssr = pass_ms[(r.p_ssr - 1) as u64] / n
+    let raster_gi = (pass_ms[(r.p_gi_voxel - 1) as u64] + pass_ms[(r.p_gi_mip - 1) as u64]) / n
+    let raster_ao = (pass_ms[(r.p_ssao - 1) as u64] + pass_ms[(r.p_blur_h - 1) as u64] + pass_ms[(r.p_blur_v - 1) as u64]) / n
+    // The ray-query path.
+    r.flags = rn.FLAG_ALL | rn.FLAG_RT
+    for i in 0..(30 as u64) { if failed == 0 { failed = hy.frame(view dev, edit r, edit h, (i as f32) / (60.0 as f32), view readback, false) } }
+    if failed == 0 { failed = timed(view dev, edit r, edit h, 0.5 as f32, count, view readback, edit rt_gpu, edit rt_cpu, edit pass_ms) }
+    if failed != 0 {
+        print("FAIL frame {failed}")
+        return 4
+    }
+    let rt_direct = pass_ms[(r.p_rt_direct - 1) as u64] / n
+    let rt_gi = pass_ms[(r.p_rt_gi - 1) as u64] / n
+    let rt_reflect = pass_ms[(r.p_rt_reflect - 1) as u64] / n
+    let rt_composite = pass_ms[(r.p_rt_composite - 1) as u64] / n
+    ck.sort(edit raster_gpu)
+    ck.sort(edit raster_cpu)
+    ck.sort(edit rt_gpu)
+    ck.sort(edit rt_cpu)
+    let rgm = ck.mean(view raster_gpu)
+    let rgp = ck.p99(view raster_gpu)
+    let rcm = ck.mean(view raster_cpu)
+    let tgm = ck.mean(view rt_gpu)
+    let tgp = ck.p99(view rt_gpu)
+    let tcm = ck.mean(view rt_cpu)
+    let tcp = ck.p99(view rt_cpu)
+    print("raster path, {count} frames: GPU mean {rgm} ms p99 {rgp} ms, CPU frame mean {rcm} ms; shadow {raster_shadow}, ssao+blur {raster_ao}, voxel gi {raster_gi}, light {raster_light}, ssr {raster_ssr} ms")
+    print("ray-query path, {count} frames: GPU mean {tgm} ms p99 {tgp} ms, CPU frame mean {tcm} ms p99 {tcp} ms (incl. TLAS rebuild)")
+    print("  rt direct (sun cone + 2 area lights) {rt_direct} ms, rt gi (2 bounces + NEE) {rt_gi} ms, rt reflect/refract {rt_reflect} ms, composite {rt_composite} ms")
+    let rt_fps = 1000.0 / tcm
+
+    // Toggle: the same converged moment both ways.
+    let t = 3.0 as f32
+    r.sun_time = 2.0 as f32
+    r.flags = rn.FLAG_ALL
+    failed = hold(view dev, edit r, edit h, t, 48, view readback)
+    let raster_img = rhi.read(view readback, 0, pixel_bytes)
+    let saved_raster = ck.save_png("target/render_ng/aaa_m2_raster.png", view raster_img, width, height)
+    r.flags = rn.FLAG_ALL | rn.FLAG_RT
+    failed = failed + hold(view dev, edit r, edit h, t, 48, view readback)
+    let rt_img = rhi.read(view readback, 0, pixel_bytes)
+    let saved_rt = ck.save_png("target/render_ng/aaa_m2_rt.png", view rt_img, width, height)
+    r.flags = rn.FLAG_ALL
+    failed = failed + hold(view dev, edit r, edit h, t, 48, view readback)
+    let back_img = rhi.read(view readback, 0, pixel_bytes)
+    let toggle_diff = mean_abs_diff(view raster_img, view rt_img)
+    let back_diff = mean_abs_diff(view raster_img, view back_img)
+    print("toggle: raster vs ray-query frame differ by {toggle_diff} (mean |byte|); raster again after the ray-query path {back_diff}")
+
+    // CPU reference: one more ray-query frame, its inputs and outputs read back.
+    r.flags = rn.FLAG_ALL | rn.FLAG_RT
+    failed = failed + hold(view dev, edit r, edit h, t, 1, view readback)
+    let back = rhi.LAYOUT_SHADER_READ
+    let albedo_b = rhi.download(view dev.gpu, edit r.graph.images[g.physical(view r.graph, r.r_albedo) - 1], 0, back)
+    let normal_b = rhi.download(view dev.gpu, edit r.graph.images[g.physical(view r.graph, r.r_normal) - 1], 0, back)
+    let emissive_b = rhi.download(view dev.gpu, edit r.graph.images[g.physical(view r.graph, r.r_emissive) - 1], 0, back)
+    let depth_b = rhi.download(view dev.gpu, edit r.graph.images[g.physical(view r.graph, r.r_depth) - 1], 0, back)
+    let ids_b = rhi.download(view dev.gpu, edit r.graph.images[g.physical(view r.graph, r.r_ids) - 1], 0, back)
+    let diffuse_b = rhi.download(view dev.gpu, edit r.graph.images[g.physical(view r.graph, r.r_rt_diffuse) - 1], 0, back)
+    let specular_b = rhi.download(view dev.gpu, edit r.graph.images[g.physical(view r.graph, r.r_rt_specular) - 1], 0, back)
+    let indirect_b = rhi.download(view dev.gpu, edit r.graph.images[g.physical(view r.graph, r.r_rt_indirect) - 1], 0, back)
+    let reflect_b = rhi.download(view dev.gpu, edit r.graph.images[g.physical(view r.graph, r.r_rt_reflect) - 1], 0, back)
+    let albedo_f = ck.f32s_of_rgba8(view albedo_b)
+    let normal_f = ck.f32s_of_halves(view normal_b)
+    let emissive_f = ck.f32s_of_halves(view emissive_b)
+    let depth_f = ck.f32s_of(view depth_b)
+    let ids_f = ck.f32s_of(view ids_b)
+    let albedo_t = s.texturef(view albedo_f, width, height, 1)
+    let normal_t = s.texturef(view normal_f, width, height, 1)
+    let emissive_t = s.texturef(view emissive_f, width, height, 1)
+    let depth_t = s.depth_texture(view depth_f, width, height)
+    let ids_t = s.depth_texture(view ids_f, width, height)
+    var world: List<f32> = list[]
+    hy.world_triangles(view r, edit world)
+    let tlas = s.accel_struct(view world)
+    let total = (width as u64) * (height as u64) * 4
+    var cpu_diffuse: List<u16> = list[]
+    var cpu_specular: List<u16> = list[]
+    var cpu_indirect: List<u16> = list[]
+    var cpu_reflect: List<u16> = list[]
+    for i in 0..total {
+        cpu_diffuse.add(0)
+        cpu_specular.add(0)
+        cpu_indirect.add(0)
+        cpu_reflect.add(0)
+    }
+    let dif_img = s.image_rgba16f(view cpu_diffuse, width, height)
+    let spec_img = s.image_rgba16f(view cpu_specular, width, height)
+    let ind_img = s.image_rgba16f(view cpu_indirect, width, height)
+    let ref_img = s.image_rgba16f(view cpu_reflect, width, height)
+    let cam = r.camera[0]
+    let pc = r.rt_cell[0]
+    let lights = r.scene.lights.slice(0, r.scene.lights.length)
+    let records = h.records.slice(0, h.records.length)
+    let indices = r.scene.mesh.indices.slice(0, r.scene.mesh.indices.length)
+    let vertices = r.scene.mesh.vertices.slice(0, r.scene.mesh.vertices.length)
+    // Sampled pixels on a stride, plus every 97th pixel of the glass sphere's and the mirror's screen area.
+    var chosen: List<u64> = list[]
+    var glass_pixels: u64 = 0
+    var i: u64 = 0
+    let all = (width as u64) * (height as u64)
+    while chosen.length < 384 {
+        let pixel = (i * 7919 + 13) % all
+        i += 1
+        if depth_f[pixel] < (1.0 as f32) { chosen.add(pixel) }
+    }
+    var px: u64 = 0
+    while px < all {
+        let item = rs.item_of(ids_f[px])
+        if (item == 6 || item == 7) && ids_f[px] > (0.5 as f32) && chosen.length < 512 {
+            chosen.add(px)
+            if item == 6 { glass_pixels += 1 }
+        }
+        px += 97
+    }
+    let materials = r.materials.slice(0, r.materials.length)
+    var caustics: List<u32> = list[0 as u32, 0, 0]
+    let no_map = s.TextureF { texels: 0, width: 0, height: 0, levels: 0 }
+    for k in 0..chosen.length {
+        let pixel = chosen[k]
+        let id = s.UVec3 { x: (pixel % (width as u64)) as u32, y: (pixel / (width as u64)) as u32, z: 0 }
+        direct.main(id, tlas, cam, albedo_t, normal_t, emissive_t, depth_t, lights, dif_img, spec_img, caustics.editSlice(0, 3), materials, pc)
+        gi.main(id, tlas, cam, albedo_t, normal_t, emissive_t, depth_t, lights, records, indices, vertices, ids_t, ind_img, no_map, r.env.cell[0], materials, pc)
+        reflect.main(id, tlas, cam, albedo_t, normal_t, emissive_t, depth_t, lights, records, indices, vertices, ids_t, ref_img, no_map, r.env.cell[0], materials, vertices, vertices, pc)
+    }
+    var worst: List<f64> = list[0.0]
+    let n_chosen = chosen.length
+    let ok_diffuse = agree(view diffuse_b, view cpu_diffuse, view chosen, edit worst)
+    let ok_specular = agree(view specular_b, view cpu_specular, view chosen, edit worst)
+    let w1 = worst[0]
+    worst[0] = 0.0
+    let ok_indirect = agree(view indirect_b, view cpu_indirect, view chosen, edit worst)
+    let w2 = worst[0]
+    worst[0] = 0.0
+    let ok_reflect = agree(view reflect_b, view cpu_reflect, view chosen, edit worst)
+    let w3 = worst[0]
+    print("CPU reference ({n_chosen} pixels, {glass_pixels} on glass, the same Kon shaders over {world.length / 12} world triangles): direct diffuse {ok_diffuse}, direct specular {ok_specular} (worst {w1}); indirect {ok_indirect} (worst {w2}); reflection/refraction {ok_reflect} (worst {w3}) within 3%")
+    print("frame rate (ray-query path, CPU frame incl. submit and wait): {rt_fps} FPS")
+    rhi.free_buf(view dev.gpu, view readback)
+    hy.free_hybrid(view dev, view h)
+    rn.free_renderer(view dev.gpu, view r)
+    rt.close_rt(take dev)
+    let need = (n_chosen * 97) / 100
+    if failed != 0 || toggle_diff < 2.0 || back_diff > 2.0 || ok_diffuse < need || ok_specular < need || ok_indirect < need || ok_reflect < need {
+        print("AAA M2 CHECK: FAIL")
+        return 1
+    }
+    print("AAA M2 CHECK: PASS")
+    return 0
+}

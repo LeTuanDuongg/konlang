@@ -1,0 +1,636 @@
+// Experimental, like crypto.kon: nobody outside has reviewed it.
+//
+// Certificates (X.509, RFC 5280): read from DER or PEM, asked whether they lead to one that is trusted and stand for a host, and made for a machine of one's own.
+//
+//     let roots = x509.certificates(view pemOfTheRoots)
+//     x509.trusted(view chain, view roots, view host, sys.unixMillis() / 1000)
+//
+// Signatures: RSA of 2048 bits and more, ECDSA on P-256 and P-384, Ed25519; with SHA-256, SHA-384 or SHA-512. A certificate that asks for something not known here is refused, as the standard says.
+// Whether one was called back (revoked) is not asked.
+import "bigint.kon" as big
+import "codec.kon" as codec
+import "crypto.kon" as crypto
+import "date.kon" as date
+import "ed25519.kon" as ed25519
+import "p256.kon" as p256
+import "p384.kon" as p384
+import "sha512.kon" as sha512
+import "text.kon" as text
+
+pub enum Problem derive(Copy, Show) {
+    /// Not a certificate as the standard writes it, or one that asks for what is not known here.
+    Broken
+    /// It stands for other names, or not for a server.
+    Name
+    /// It is not yet or no more in force.
+    Time
+    /// It leads to none that is trusted.
+    Unknown
+}
+
+pub enum Kind derive(Copy, Show) {
+    P256
+    P384
+    Ed25519
+    Rsa
+}
+
+/// A public key: a point as it is written, or modulus and exponent.
+pub struct Key {
+    pub kind: Kind
+    pub point: List<u8>
+    pub exponent: List<u8>
+}
+
+pub struct Certificate {
+    pub der: List<u8>
+    /// The part that is signed.
+    signed: List<u8>
+    pub issuer: List<u8>
+    pub subject: List<u8>
+    /// In force from and to, in seconds since 1970.
+    pub from: i64
+    pub to: i64
+    pub key: Key
+    /// The hosts it stands for, in small letters, and addresses of 4 or 16 bytes.
+    pub names: List<String>
+    pub addresses: List<List<u8>>
+    /// It may sign others, with at most `below` more between it and the last; -1 for any.
+    authority: bool
+    signs: bool
+    below: i64
+    server: bool
+    signer: Kind
+    bits: u64
+    signature: List<u8>
+}
+
+// ---------- DER ----------
+
+/// One element: its tag, where it begins, and where what is in it lies.
+struct Part derive(Copy) {
+    tag: u8
+    start: u64
+    from: u64
+    to: u64
+}
+
+/// The element at `at`, which must end by `end`. Only the shortest way to write a length is taken.
+func part(data: view List<u8>, at: u64, end: u64): Option<Part> {
+    if at + 2 > end { return none }
+    let tag = data[at]
+    if tag & 31 == 31 { return none }
+    let first = data[at + 1] as u64
+    if first < 128 { return if at + 2 + first > end { none } else { some(Part { tag: tag, start: at, from: at + 2, to: at + 2 + first }) } }
+    let count = first - 128
+    if count == 0 || count > 3 || at + 2 + count > end || data[at + 2] == 0 { return none }
+    var size: u64 = 0
+    for i in 0..count { size = size * 256 + data[at + 2 + i] as u64 }
+    if size < 128 || at + 2 + count + size > end { return none }
+    return some(Part { tag: tag, start: at, from: at + 2 + count, to: at + 2 + count + size })
+}
+
+/// The element at `at` when it has this tag.
+func expected(data: view List<u8>, at: u64, end: u64, tag: u8): Option<Part> {
+    let found = part(data, at, end) ?: return none
+    return if found.tag == tag { some(found) } else { none }
+}
+
+func cut(data: view List<u8>, from: u64, to: u64): List<u8> {
+    var out: List<u8> = list[]
+    out.addAll(data.slice(from, to))
+    return take out
+}
+
+/// Whether the element holds just these bytes, written in hex.
+func holds(data: view List<u8>, p: Part, hex: view str): bool {
+    if (p.to - p.from) * 2 != hex.byteLength { return false }
+    let digits = "0123456789abcdef"
+    for i in p.from..p.to {
+        let at = (i - p.from) * 2
+        if digits.byte((data[i] >> 4) as u64) != hex.byte(at) || digits.byte((data[i] & 15) as u64) != hex.byte(at + 1) { return false }
+    }
+    return true
+}
+
+func timeOf(data: view List<u8>, p: Part): Option<i64> {
+    // Two digits of a year (UTCTime, 1950 to 2049) or four, and always to the second, in UTC.
+    let years: u64 = if p.tag == 0x17 { 2 } else if p.tag == 0x18 { 4 } else { return none }
+    if p.to - p.from != years + 11 || data[p.to - 1] != 90 { return none }
+    var n: List<i64> = list[]
+    var at = p.from
+    while at < p.to - 1 {
+        for i in at..at + 2 { if !(48 <= data[i] <= 57) { return none } }
+        n.add((data[at] - 48) as i64 * 10 + (data[at + 1] - 48) as i64)
+        at += 2
+    }
+    var year = if years == 4 { n.remove(0) * 100 } else { 0 }
+    let short = n.remove(0)
+    year = if years == 4 { year + short } else if short >= 50 { 1900 + short } else { 2000 + short }
+    if date.exactDate(year, n[0], n[1]).isNone() || n[2] > 23 || n[3] > 59 || n[4] > 59 { return none }
+    return some(date.dateTime(year, n[0], n[1], n[2], n[3], n[4]).seconds())
+}
+
+/// The bytes of a BIT STRING that ends at a whole byte.
+func bitsOf(data: view List<u8>, p: Part): Option<List<u8>> {
+    if p.tag != 3 || p.from == p.to || data[p.from] != 0 { return none }
+    return some(cut(data, p.from + 1, p.to))
+}
+
+/// A whole number above nought, without the byte in front that says so.
+func positive(data: view List<u8>, p: Part): Option<List<u8>> {
+    if p.tag != 2 || p.from == p.to || data[p.from] >= 128 { return none }
+    if p.to - p.from > 1 && data[p.from] == 0 { return if data[p.from + 1] < 128 { none } else { some(cut(data, p.from + 1, p.to)) } }
+    return some(cut(data, p.from, p.to))
+}
+
+/// Who signs with this algorithm and the bits of the hash.
+func algorithm(data: view List<u8>, p: Part): Option<(Kind, u64)> {
+    let name = expected(data, p.from, p.to, 6) ?: return none
+    if holds(data, name, "2a8648ce3d040302") { return some((Kind.P256, 256)) }
+    if holds(data, name, "2a8648ce3d040303") { return some((Kind.P256, 384)) }
+    if holds(data, name, "2a8648ce3d040304") { return some((Kind.P256, 512)) }
+    if holds(data, name, "2a864886f70d01010b") { return some((Kind.Rsa, 256)) }
+    if holds(data, name, "2a864886f70d01010c") { return some((Kind.Rsa, 384)) }
+    if holds(data, name, "2a864886f70d01010d") { return some((Kind.Rsa, 512)) }
+    if holds(data, name, "2b6570") { return some((Kind.Ed25519, 512)) }
+    return none
+}
+
+func keyOf(data: view List<u8>, p: Part): Option<Key> {
+    let how = expected(data, p.from, p.to, 0x30) ?: return none
+    let bits = bitsOf(data, part(data, how.to, p.to) ?: return none) ?: return none
+    let name = expected(data, how.from, how.to, 6) ?: return none
+    if holds(data, name, "2a8648ce3d0201") {
+        let curve = expected(data, name.to, how.to, 6) ?: return none
+        if holds(data, curve, "2a8648ce3d030107") && bits.length == 65 { return some(Key { kind: Kind.P256, point: take bits, exponent: list[] }) }
+        if holds(data, curve, "2b81040022") && bits.length == 97 { return some(Key { kind: Kind.P384, point: take bits, exponent: list[] }) }
+        return none
+    }
+    if holds(data, name, "2b6570") && bits.length == 32 { return some(Key { kind: Kind.Ed25519, point: take bits, exponent: list[] }) }
+    if holds(data, name, "2a864886f70d010101") {
+        let both = expected(view bits, 0, bits.length, 0x30) ?: return none
+        let n = part(view bits, both.from, both.to) ?: return none
+        let e = part(view bits, n.to, both.to) ?: return none
+        let modulus = positive(view bits, n) ?: return none
+        let exponent = positive(view bits, e) ?: return none
+        if modulus.length < 256 || modulus.length > 1024 || exponent.length > 4 || exponent[exponent.length - 1] & 1 == 0 || (exponent.length == 1 && exponent[0] < 3) { return none }
+        return some(Key { kind: Kind.Rsa, point: take modulus, exponent: take exponent })
+    }
+    return none
+}
+
+func lowered(data: view List<u8>, from: u64, to: u64): Option<String> {
+    var out: List<u8> = list[]
+    for i in from..to {
+        let b = data[i]
+        if b <= 32 || b >= 127 { return none }
+        out.add(if 65 <= b <= 90 { b + 32 } else { b })
+    }
+    return text.fromBytes(view out)
+}
+
+/// Reads one extension into the certificate. False for one that must be known and is not, or is written wrong.
+func extension(data: view List<u8>, p: Part, c: edit Certificate): bool {
+    let name = expected(data, p.from, p.to, 6) ?: return false
+    var at = name.to
+    var must = false
+    let flag = expected(data, at, p.to, 1)
+    if flag.isSome() {
+        let f = flag.unwrap()
+        if f.to - f.from != 1 || data[f.from] != 255 { return false }
+        must = true
+        at = f.to
+    }
+    let value = expected(data, at, p.to, 4) ?: return false
+    if holds(data, name, "551d11") {
+        let all = expected(data, value.from, value.to, 0x30) ?: return false
+        var i = all.from
+        while i < all.to {
+            let one = part(data, i, all.to) ?: return false
+            if one.tag == 0x82 { c.names.add(lowered(data, one.from, one.to) ?: return false) }
+            if one.tag == 0x87 { c.addresses.add(cut(data, one.from, one.to)) }
+            i = one.to
+        }
+        return true
+    }
+    if holds(data, name, "551d13") {
+        let all = expected(data, value.from, value.to, 0x30) ?: return false
+        if all.from == all.to { return true }
+        let is = expected(data, all.from, all.to, 1) ?: return false
+        c.authority = is.to - is.from == 1 && data[is.from] == 255
+        if is.to < all.to {
+            let below = expected(data, is.to, all.to, 2) ?: return false
+            if below.to - below.from != 1 || data[below.from] >= 128 { return false }
+            c.below = data[below.from] as i64
+        }
+        return true
+    }
+    if holds(data, name, "551d0f") {
+        // What the key is for: bit 5 is to sign certificates.
+        let bits = expected(data, value.from, value.to, 3) ?: return false
+        if bits.to - bits.from < 2 { return false }
+        c.signs = data[bits.from + 1] & 4 != 0
+        return true
+    }
+    if holds(data, name, "551d25") {
+        let all = expected(data, value.from, value.to, 0x30) ?: return false
+        c.server = false
+        var i = all.from
+        while i < all.to {
+            let one = expected(data, i, all.to, 6) ?: return false
+            if holds(data, one, "2b06010505070301") || holds(data, one, "551d2500") { c.server = true }
+            i = one.to
+        }
+        return true
+    }
+    return !must
+}
+
+/// Reads one certificate.
+pub func certificate(der: view List<u8>): Option<Certificate> {
+    let whole = expected(der, 0, der.length, 0x30) ?: return none
+    if whole.to != der.length { return none }
+    let body = expected(der, whole.from, whole.to, 0x30) ?: return none
+    let how = expected(der, body.to, whole.to, 0x30) ?: return none
+    let (signer, bits) = algorithm(der, how) ?: return none
+    let last = part(der, how.to, whole.to) ?: return none
+    let signature = bitsOf(der, last) ?: return none
+    if last.to != whole.to { return none }
+
+    // Version 3, the number, the algorithm once more, who signs, how long, whom it names, the key.
+    let version = expected(der, body.from, body.to, 0xa0) ?: return none
+    if version.to - version.from != 3 || der[version.from] != 2 || der[version.from + 1] != 1 || der[version.from + 2] != 2 { return none }
+    let number = expected(der, version.to, body.to, 2) ?: return none
+    let again = expected(der, number.to, body.to, 0x30) ?: return none
+    if again.to - again.from != how.to - how.from { return none }
+    for i in 0..how.to - how.from { if der[again.from + i] != der[how.from + i] { return none } }
+    let issuer = expected(der, again.to, body.to, 0x30) ?: return none
+    let time = expected(der, issuer.to, body.to, 0x30) ?: return none
+    let first = part(der, time.from, time.to) ?: return none
+    let second = part(der, first.to, time.to) ?: return none
+    let subject = expected(der, time.to, body.to, 0x30) ?: return none
+    let key = expected(der, subject.to, body.to, 0x30) ?: return none
+    var c = Certificate { der: der.clone(), signed: cut(der, body.start, body.to), issuer: cut(der, issuer.start, issuer.to), subject: cut(der, subject.start, subject.to), from: timeOf(der, first) ?: return none,
+        to: timeOf(der, second) ?: return none, key: keyOf(der, key) ?: return none, names: list[], addresses: list[], authority: false, signs: true, below: -1, server: true, signer: signer, bits: bits,
+        signature: take signature }
+    var at = key.to
+    while at < body.to {
+        let more = part(der, at, body.to) ?: return none
+        if more.tag == 0xa3 {
+            let all = expected(der, more.from, more.to, 0x30) ?: return none
+            var i = all.from
+            var seen: List<List<u8>> = list[]
+            while i < all.to {
+                let one = expected(der, i, all.to, 0x30) ?: return none
+                let name = expected(der, one.from, one.to, 6) ?: return none
+                let mine = cut(der, name.from, name.to)
+                for other in seen { if same(view other, view mine) { return none } }
+                seen.add(take mine)
+                if !extension(der, one, edit c) { return none }
+                i = one.to
+            }
+        } else if more.tag != 0x81 && more.tag != 0x82 { return none }
+        at = more.to
+    }
+    return some(take c)
+}
+
+func same(a: view List<u8>, b: view List<u8>): bool {
+    if a.length != b.length { return false }
+    for i in 0..a.length { if a[i] != b[i] { return false } }
+    return true
+}
+
+// ---------- signatures ----------
+
+func hashed(bits: u64, data: view List<u8>): List<u8> { return if bits == 256 { crypto.sha256(data) } else if bits == 384 { sha512.digest384(data) } else { sha512.digest(data) } }
+
+/// r and s as DER writes them, side by side in `size` bytes each.
+func flat(der: view List<u8>, size: u64): Option<List<u8>> {
+    let both = expected(der, 0, der.length, 0x30) ?: return none
+    let r = part(der, both.from, both.to) ?: return none
+    let s = part(der, r.to, both.to) ?: return none
+    if both.to != der.length || s.to != both.to { return none }
+    var out: List<u8> = list[]
+    for one in list[positive(der, r) ?: return none, positive(der, s) ?: return none] {
+        if one.length > size { return none }
+        for i in one.length..size { out.add(0) }
+        out.addAll(one.slice(0, one.length))
+    }
+    return some(take out)
+}
+
+/// The number that a signature of RSA stands for, as long as the modulus.
+func opened(key: view Key, signature: view List<u8>): Option<List<u8>> {
+    if signature.length != key.point.length { return none }
+    let n = big.fromBytes(key.point.slice(0, key.point.length))
+    let s = big.fromBytes(signature.slice(0, signature.length))
+    if s.compare(view n) >= 0 { return none }
+    let e = big.fromBytes(key.exponent.slice(0, key.exponent.length))
+    let power: big.BigInt = s.powerMod(view e, view n).unwrap()
+    let m = power.bytes()
+    var out = List<u8>.filled(signature.length - m.length, 0)
+    out.addAll(m.slice(0, m.length))
+    return some(take out)
+}
+
+/// RSA as certificates have it (PKCS 1, version 1.5): what must stand there is written anew and held against it.
+func rsaPlain(key: view Key, bits: u64, hash: view List<u8>, signature: view List<u8>): bool {
+    let found = opened(key, signature) ?: return false
+    var tail: List<u8> = list[0x30, (hash.length + 17) as u8, 0x30, 13, 6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, if bits == 256 { 1 } else if bits == 384 { 2 } else { 3 }, 5, 0, 4, hash.length as u8]
+    tail.addAll(hash.slice(0, hash.length))
+    var wanted: List<u8> = list[0, 1]
+    while wanted.length + 1 + tail.length < found.length { wanted.add(255) }
+    wanted.add(0)
+    wanted.addAll(tail.slice(0, tail.length))
+    return same(view wanted, view found)
+}
+
+/// RSA as TLS 1.3 has it (PSS, RFC 8017), with as many bytes of salt as of the hash.
+func rsaPss(key: view Key, bits: u64, hash: view List<u8>, signature: view List<u8>): bool {
+    var m = opened(key, signature) ?: return false
+    let h = hash.length
+    let size = m.length
+    // The modulus has all its bits, so the message has one less than its bytes hold.
+    if key.point[0] < 128 || size < h * 2 + 2 || m[size - 1] != 0xbc || m[0] >= 128 { return false }
+    let seed = cut(view m, size - h - 1, size - 1)
+    let room = size - h - 1
+    var counter: u32 = 0
+    var mask: List<u8> = list[]
+    while mask.length < room {
+        var input = seed.clone()
+        for shift in list[24 as u32, 16, 8, 0] { input.add(((counter >> shift) & 255) as u8) }
+        let more = hashed(bits, view input)
+        mask.addAll(more.slice(0, more.length))
+        counter += 1
+    }
+    for i in 0..room { m[i] = m[i] ^ mask[i] }
+    m[0] = m[0] & 127
+    for i in 0..room - h - 1 { if m[i] != 0 { return false } }
+    if m[room - h - 1] != 1 { return false }
+    var last = List<u8>.filled(8, 0)
+    last.addAll(hash.slice(0, h))
+    last.addAll(m.slice(room - h, room))
+    return same(hashed(bits, view last), view seed)
+}
+
+/// Whether the holder of the key signed these words, with a hash of 256, 384 or 512 bits; `pss` is the newer way of RSA. Ed25519 has its own hash.
+pub func signedBy(key: view Key, bits: u64, pss: bool, words: view List<u8>, signature: view List<u8>): bool {
+    match key.kind {
+        Kind.Ed25519 => { return ed25519.check(view key.point, words, signature) }
+        Kind.P256 => {
+            let both = flat(signature, 32) ?: return false
+            return p256.check(view key.point, hashed(bits, words), view both)
+        }
+        Kind.P384 => {
+            let both = flat(signature, 48) ?: return false
+            return p384.check(view key.point, hashed(bits, words), view both)
+        }
+        Kind.Rsa => {
+            let hash = hashed(bits, words)
+            return if pss { rsaPss(key, bits, view hash, signature) } else { rsaPlain(key, bits, view hash, signature) }
+        }
+    }
+}
+
+/// Whether `by` signed `c`.
+func signs(by: view Certificate, c: view Certificate): bool {
+    if !same(view by.subject, view c.issuer) { return false }
+    let curve = c.signer == Kind.P256 && (by.key.kind == Kind.P256 || by.key.kind == Kind.P384)
+    if !curve && c.signer != by.key.kind { return false }
+    return signedBy(view by.key, c.bits, false, view c.signed, view c.signature)
+}
+
+// ---------- trust ----------
+
+/// The four bytes of an address like 127.0.0.1.
+func addressOf(host: view String): Option<List<u8>> {
+    var out: List<u8> = list[]
+    var n: u64 = 0
+    var digits: u64 = 0
+    for i in 0..host.byteLength + 1 {
+        if i == host.byteLength || host.byte(i) == 46 {
+            if digits == 0 || digits > 3 || n > 255 { return none }
+            out.add(n as u8)
+            n = 0
+            digits = 0
+        } else {
+            let b = host.byte(i)
+            if !(48 <= b <= 57) { return none }
+            n = n * 10 + (b - 48) as u64
+            digits += 1
+        }
+    }
+    return if out.length == 4 { some(take out) } else { none }
+}
+
+/// Whether a certificate stands for this host: an address, a name, or a name whose first part alone is any (`*.example.com`).
+pub func standsFor(c: view Certificate, host: view String): bool {
+    match addressOf(host) {
+        some(address) => {
+            for one in c.addresses { if same(view one, view address) { return true } }
+            return false
+        }
+        none => { }
+    }
+    let bytes = text.toBytes(host)
+    let name = lowered(view bytes, 0, bytes.length) ?: return false
+    for one in c.names {
+        if one == name { return true }
+        if one.byteLength < 3 || one.byte(0) != 42 || one.byte(1) != 46 { continue }
+        var dot: u64 = 0
+        while dot < name.byteLength && name.byte(dot) != 46 { dot += 1 }
+        // At least two parts behind the star.
+        var parts: u64 = 0
+        for i in 1..one.byteLength { if one.byte(i) == 46 { parts += 1 } }
+        if dot > 0 && dot < name.byteLength && parts >= 2 && name.sliceBytes(dot, name.byteLength) == one.sliceBytes(1, one.byteLength) { return true }
+    }
+    return false
+}
+
+/// Whether the first certificate of `chain` stands for `host` at the time `now` (seconds since 1970) and leads to one of `roots`, through the others of the chain in any order.
+pub func trusted(chain: view List<Certificate>, roots: view List<Certificate>, host: view String, now: i64): Result<unit, Problem> {
+    if chain.length == 0 || chain.length > 10 { return err(Problem.Broken) }
+    if !standsFor(view chain[0], host) || !chain[0].server { return err(Problem.Name) }
+    if now < chain[0].from || now > chain[0].to { return err(Problem.Time) }
+    for root in roots { if same(view root.der, view chain[0].der) { return ok(()) } }
+    var used = List<bool>.filled(chain.length, false)
+    used[0] = true
+    var at: u64 = 0
+    var between: i64 = 0
+    var late = false
+    while true {
+        for root in roots {
+            if !root.authority || !root.signs || (root.below >= 0 && root.below < between) || !signs(view root, view chain[at]) { continue }
+            if root.from <= now <= root.to { return ok(()) }
+            late = true
+        }
+        var next = chain.length
+        for i in 1..chain.length {
+            let one = view chain[i]
+            if used[i] || !one.authority || !one.signs || (one.below >= 0 && one.below < between) || !signs(one, view chain[at]) { continue }
+            if now < one.from || now > one.to {
+                late = true
+                continue
+            }
+            next = i
+            break
+        }
+        if next == chain.length { return err(if late { Problem.Time } else { Problem.Unknown }) }
+        used[next] = true
+        at = next
+        between += 1
+    }
+    return err(Problem.Unknown)
+}
+
+// ---------- PEM, and certificates of one's own ----------
+
+/// The pieces of a PEM text under this title, as "CERTIFICATE". What cannot be read is left out.
+pub func pieces(pem: view String, title: view str): List<List<u8>> {
+    var out: List<List<u8>> = list[]
+    let open = "-----BEGIN {title}-----"
+    let shut = "-----END {title}-----"
+    var rest = pem.clone()
+    while some(from) = text.find(view rest, view open) {
+        rest = String(rest.sliceBytes(from + open.byteLength, rest.byteLength))
+        let to = text.find(view rest, view shut) ?: break
+        var letters: List<u8> = list[]
+        for i in 0..to { if rest.byte(i) > 32 { letters.add(rest.byte(i)) } }
+        let plain = text.fromBytes(view letters) ?: String("")
+        match codec.base64Decode(plain.sliceBytes(0, plain.byteLength)) {
+            ok(bytes) => { out.add(bytes.clone()) }
+            err(why) => { }
+        }
+        rest = String(rest.sliceBytes(to, rest.byteLength))
+    }
+    return take out
+}
+
+/// The certificates of a PEM text; one that cannot be read is left out, so a file of roots with some of an unknown kind is of use.
+pub func certificates(pem: view String): List<Certificate> {
+    var out: List<Certificate> = list[]
+    for der in pieces(pem, "CERTIFICATE") { match certificate(view der) { some(c) => { out.add(take c) } none => { } } }
+    return take out
+}
+
+pub func pem(der: view List<u8>, title: view str): String {
+    let letters = codec.base64Encode(der)
+    var out = "-----BEGIN {title}-----\n"
+    var at: u64 = 0
+    while at < letters.byteLength {
+        let end = if at + 64 < letters.byteLength { at + 64 } else { letters.byteLength }
+        out.append(letters.sliceBytes(at, end))
+        out.append("\n")
+        at = end
+    }
+    out.append("-----END {title}-----\n")
+    return take out
+}
+
+/// The 32 bytes of a private key of P-256 or Ed25519, from what `openssl` writes ("PRIVATE KEY" or "EC PRIVATE KEY").
+pub func secretOf(pem: view String): Option<(Kind, List<u8>)> {
+    for der in pieces(pem, "EC PRIVATE KEY") { return some((Kind.P256, inner(view der, 0) ?: return none)) }
+    for der in pieces(pem, "PRIVATE KEY") {
+        let whole = expected(view der, 0, der.length, 0x30) ?: return none
+        let version = expected(view der, whole.from, whole.to, 2) ?: return none
+        let how = expected(view der, version.to, whole.to, 0x30) ?: return none
+        let name = expected(view der, how.from, how.to, 6) ?: return none
+        let value = expected(view der, how.to, whole.to, 4) ?: return none
+        if holds(view der, name, "2b6570") {
+            let bytes = expected(view der, value.from, value.to, 4) ?: return none
+            return if bytes.to - bytes.from == 32 { some((Kind.Ed25519, cut(view der, bytes.from, bytes.to))) } else { none }
+        }
+        let curve = expected(view der, name.to, how.to, 6) ?: return none
+        if !holds(view der, name, "2a8648ce3d0201") || !holds(view der, curve, "2a8648ce3d030107") { return none }
+        return some((Kind.P256, inner(view der, value.from) ?: return none))
+    }
+    return none
+}
+func inner(der: view List<u8>, at: u64): Option<List<u8>> {
+    let whole = expected(der, at, der.length, 0x30) ?: return none
+    let version = expected(der, whole.from, whole.to, 2) ?: return none
+    let bytes = expected(der, version.to, whole.to, 4) ?: return none
+    return if bytes.to - bytes.from == 32 { some(cut(der, bytes.from, bytes.to)) } else { none }
+}
+
+/// An element of this tag around what the pieces hold.
+func wrapped(tag: u8, inside: List<List<u8>>): List<u8> {
+    var size: u64 = 0
+    for one in inside { size += one.length }
+    var out: List<u8> = list[tag]
+    if size < 128 { out.add(size as u8) }
+    else if size < 256 {
+        out.add(0x81)
+        out.add(size as u8)
+    } else {
+        out.add(0x82)
+        out.add((size / 256) as u8)
+        out.add((size % 256) as u8)
+    }
+    for one in inside { out.addAll(one.slice(0, one.length)) }
+    return take out
+}
+func raw(hex: view str): List<u8> { return codec.hexDecode(hex).unwrap() }
+
+func timeText(seconds: i64): List<u8> {
+    let t = date.fromSeconds(seconds)
+    var out: List<u8> = list[]
+    let year = t.date.year
+    for n in list[year / 100, year % 100, t.date.month as i64, t.date.day as i64, t.hour as i64, t.minute as i64, t.second as i64] {
+        out.add((48 + n / 10) as u8)
+        out.add((48 + n % 10) as u8)
+    }
+    out.add(90)
+    // Through 2049 the year has two digits.
+    if year < 2050 { return wrapped(0x17, list[cut(view out, 2, out.length)]) }
+    return wrapped(0x18, list[take out])
+}
+
+/// r and s of 32 bytes each, as DER writes them.
+pub func derOf(signature: view List<u8>): List<u8> {
+    var both: List<List<u8>> = list[]
+    for half in 0..(2 as u64) {
+        var from = half * 32
+        while from < half * 32 + 31 && signature[from] == 0 { from += 1 }
+        var number: List<u8> = list[]
+        if signature[from] >= 128 { number.add(0) }
+        number.addAll(signature.slice(from, half * 32 + 32))
+        both.add(wrapped(2, list[take number]))
+    }
+    return wrapped(0x30, take both)
+}
+
+/// A certificate that a machine signs for itself with its own P-256 key, for these names and addresses: others trust it only when they were given it. `number` tells it from others with the same key.
+pub func ownCertificate(secret: view List<u8>, names: view List<String>, from: i64, to: i64, number: u32): Result<List<u8>, crypto.CryptoError> {
+    let public = try p256.publicKey(secret)
+    var hosts: List<List<u8>> = list[]
+    for name in names {
+        match addressOf(view name) {
+            some(address) => { hosts.add(wrapped(0x87, list[address.clone()])) }
+            none => { hosts.add(wrapped(0x82, list[text.toBytes(view name)])) }
+        }
+    }
+    let ecdsa = wrapped(0x30, list[raw("06082a8648ce3d040302")])
+    // The name: Kon.
+    let who = wrapped(0x30, list[wrapped(0x31, list[wrapped(0x30, list[raw("0603550403"), wrapped(12, list[text.toBytes("Kon")])])])])
+    var counted: List<u8> = list[1]
+    for shift in list[24 as u32, 16, 8, 0] { counted.add(((number >> shift) & 255) as u8) }
+    var bits: List<u8> = list[0]
+    bits.addAll(public.slice(0, 65))
+    let key = wrapped(0x30, list[raw("301306072a8648ce3d020106082a8648ce3d030107"), wrapped(3, list[take bits])])
+    let extensions = wrapped(0xa3, list[wrapped(0x30, list[
+        wrapped(0x30, list[raw("0603551d11"), wrapped(4, list[wrapped(0x30, take hosts)])]),
+        // May sign others, but only the last; signs both words and certificates; stands for a server.
+        raw("30120603551d130101ff040830060101ff020100"),
+        raw("300e0603551d0f0101ff040403020284"),
+        raw("30130603551d25040c300a06082b06010505070301")
+    ])])
+    let body = wrapped(0x30, list[raw("a003020102"), wrapped(2, list[take counted]), ecdsa.clone(), who.clone(), wrapped(0x30, list[timeText(from), timeText(to)]), who.clone(), take key, take extensions])
+    let signature = try p256.sign(secret, crypto.sha256(view body))
+    bits = list[0]
+    let der = derOf(view signature)
+    bits.addAll(der.slice(0, der.length))
+    return ok(wrapped(0x30, list[body.clone(), ecdsa.clone(), wrapped(3, list[take bits])]))
+}

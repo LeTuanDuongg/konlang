@@ -1,0 +1,283 @@
+import "../ir/model_v2.kon" as ir
+import "../ir/envelope_v2.kon" as envelope
+import "../ownership/own_v2.kon" as own
+import "../ownership/scoped_effects_v2.kon" as scoped
+
+pub enum OperationKind implements Copy {
+    Initialize
+    Read
+    Move
+    Drop
+}
+
+pub struct Operation implements Copy {
+    kind: OperationKind
+    slot: u64
+}
+
+pub enum Exit implements Copy {
+    Jump
+    Branch
+    Suspend
+    Complete
+}
+
+// Slot and state IDs are one-based. Inputs and saved slots list initialization order.
+pub struct State implements Copy {
+    inputs: ir.Range
+    operations: ir.Range
+    saved: ir.Range
+    cancellation: ir.Range
+    exit: Exit
+    next: u64
+    alternate: u64
+}
+
+pub struct Plan {
+    types: List<u64>
+    slots: List<u64>
+    operations: List<Operation>
+    states: List<State>
+    unpolledCancellation: ir.Range
+    crossesThreads: bool
+}
+
+pub enum Problem implements Copy {
+    Module
+    Certificate
+    Type
+    Shape
+    Ownership
+    Resume
+    Retention
+    Borrow
+    Send
+    Cleanup
+    Unreachable
+}
+
+pub struct Failure implements Copy {
+    problem: Problem
+    state: u64
+    item: u64
+}
+
+enum Storage implements Copy {
+    Unknown
+    Allowed
+    Borrow
+    Send
+}
+
+func failure(problem: Problem, state: u64, item: u64): Failure {
+    return Failure { problem: problem, state: state, item: item }
+}
+
+func validId(id: u64, length: u64): bool { return id != 0 && id <= length }
+
+// Traverse concrete fields and payloads so a wrapper cannot hide a raw address or loan.
+func storable(module: view ir.Module, root: u64): bool {
+    var visited = List<bool>.filled(module.types.length, false)
+    var pending: List<u64> = list[root]
+    while pending.length != 0 {
+        let id = pending.pop().unwrap()
+        if !validId(id, module.types.length) { return false }
+        if visited[id - 1] { continue }
+        visited[id - 1] = true
+        let ty = module.types[id - 1]
+        let kind = ty.kind
+        if kind == ir.TypeKind.Unit || kind == ir.TypeKind.Bool || kind == ir.TypeKind.Integer ||
+            kind == ir.TypeKind.Float || kind == ir.TypeKind.StaticText || kind == ir.TypeKind.String ||
+            kind == ir.TypeKind.Function { continue }
+        if kind == ir.TypeKind.Array || kind == ir.TypeKind.List ||
+            kind == ir.TypeKind.Box || kind == ir.TypeKind.Shared {
+            pending.add(ty.element)
+        } else if kind == ir.TypeKind.Struct || kind == ir.TypeKind.Closure {
+            for i in 0..ty.fields.count { pending.add(module.fields[ty.fields.start + i].ty) }
+        } else if kind == ir.TypeKind.Enum {
+            for i in 0..ty.variants.count {
+                let fields = module.variants[ty.variants.start + i].fields
+                for j in 0..fields.count { pending.add(module.fields[fields.start + j].ty) }
+            }
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+func sameSlots(plan: view Plan, range: ir.Range, live: view List<u64>): bool {
+    if !envelope.valid_range(range, plan.slots.length) || range.count != live.length { return false }
+    for i in 0..live.length {
+        if plan.slots[range.start + i] != live[i] { return false }
+    }
+    return true
+}
+
+func stored(module: view ir.Module, plan: view Plan, live: view List<u64>,
+            cache: edit List<Storage>, state: u64): Result<unit, Failure> {
+    for i in 0..live.length {
+        let slot = live[i]
+        let ty = plan.types[slot - 1]
+        var storage = cache[ty - 1]
+        if storage == Storage.Unknown {
+            storage = Storage.Allowed
+            if !storable(module, ty) {
+                storage = Storage.Borrow
+            } else if plan.crossesThreads && !scoped.can_send(module, ty, 0) {
+                storage = Storage.Send
+            }
+            cache[ty - 1] = storage
+        }
+        if storage == Storage.Borrow { return err(failure(Problem.Borrow, state, slot)) }
+        if storage == Storage.Send { return err(failure(Problem.Send, state, slot)) }
+    }
+    return ok(())
+}
+
+func cleanup(module: view ir.Module, plan: view Plan, range: ir.Range,
+             live: view List<u64>, state: u64): Result<unit, Failure> {
+    if !envelope.valid_range(range, plan.slots.length) { return err(failure(Problem.Shape, state, 0)) }
+    var expected: u64 = 0
+    var i = live.length
+    while i != 0 {
+        i -= 1
+        let slot = live[i]
+        let ty = module.types[plan.types[slot - 1] - 1]
+        if ty.drop == ir.DropState.Trivial { continue }
+        if expected == range.count || plan.slots[range.start + expected] != slot {
+            return err(failure(Problem.Cleanup, state, slot))
+        }
+        expected += 1
+    }
+    if expected != range.count { return err(failure(Problem.Cleanup, state, 0)) }
+    return ok(())
+}
+
+func workEdge(plan: view Plan, id: u64, live: view List<u64>,
+              seen: edit List<bool>, work: edit List<u64>): bool {
+    if !validId(id, plan.states.length) || !sameSlots(plan, plan.states[id - 1].inputs, live) {
+        return false
+    }
+    if !seen[id - 1] {
+        seen[id - 1] = true
+        work.add(id)
+    }
+    return true
+}
+
+pub func verify(module: view ir.Module, plan: view Plan): Result<unit, Failure> {
+    if envelope.validate(module).isErr() || module.stage != ir.Stage.Concrete {
+        return err(failure(Problem.Module, 0, 0))
+    }
+    if plan.states.length == 0 { return err(failure(Problem.Shape, 0, 0)) }
+    for i in 0..plan.types.length {
+        let ty = plan.types[i]
+        if !validId(ty, module.types.length) || module.types[ty - 1].drop == ir.DropState.Unknown {
+            return err(failure(Problem.Type, 0, i + 1))
+        }
+    }
+    var seen = List<bool>.filled(plan.states.length, false)
+    var cache = List<Storage>.filled(module.types.length, Storage.Unknown)
+    seen[0] = true
+    var work: List<u64> = list[1]
+    while work.length != 0 {
+        let id = work.pop().unwrap()
+        let state = plan.states[id - 1]
+        if !envelope.valid_range(state.inputs, plan.slots.length) ||
+            !envelope.valid_range(state.operations, plan.operations.length) {
+            return err(failure(Problem.Shape, id, 0))
+        }
+        var live: List<u64> = list[]
+        var initialized = List<bool>.filled(plan.types.length, false)
+        for i in 0..state.inputs.count {
+            let slot = plan.slots[state.inputs.start + i]
+            if !validId(slot, initialized.length) || initialized[slot - 1] {
+                return err(failure(Problem.Ownership, id, slot))
+            }
+            initialized[slot - 1] = true
+            live.add(slot)
+        }
+        if id == 1 {
+            try stored(module, plan, live, edit cache, id)
+            try cleanup(module, plan, plan.unpolledCancellation, live, id)
+        }
+        for i in 0..state.operations.count {
+            let op = plan.operations[state.operations.start + i]
+            let slot = op.slot
+            if !validId(slot, initialized.length) ||
+                initialized[slot - 1] == (op.kind == OperationKind.Initialize) {
+                return err(failure(Problem.Ownership, id, slot))
+            }
+            if op.kind == OperationKind.Initialize {
+                initialized[slot - 1] = true
+                live.add(slot)
+            } else if op.kind != OperationKind.Read {
+                initialized[slot - 1] = false
+                var at: u64 = 0
+                while live[at] != slot { at += 1 }
+                let removed = live.remove(at)
+            }
+        }
+        if state.exit != Exit.Suspend && (state.saved.count != 0 || state.cancellation.count != 0) ||
+            state.exit != Exit.Branch && state.alternate != 0 {
+            return err(failure(Problem.Shape, id, 0))
+        }
+        if state.exit == Exit.Complete {
+            if state.next != 0 || live.length != 0 { return err(failure(Problem.Cleanup, id, 0)) }
+            continue
+        }
+        if state.exit == Exit.Suspend {
+            if !sameSlots(plan, state.saved, live) { return err(failure(Problem.Retention, id, 0)) }
+            try stored(module, plan, live, edit cache, id)
+            try cleanup(module, plan, state.cancellation, live, id)
+        }
+        if !workEdge(plan, state.next, live, edit seen, edit work) ||
+            state.exit == Exit.Branch && !workEdge(plan, state.alternate, live, edit seen, edit work) {
+            return err(failure(Problem.Resume, id, 0))
+        }
+    }
+    for i in 0..seen.length {
+        if !seen[i] { return err(failure(Problem.Unreachable, i + 1, 0)) }
+    }
+    return ok(())
+}
+
+// Bind the frame slot types and the unpolled captures to the ownership certificate.
+// Lowering must still bind the candidate operations and resume edges to source events.
+pub func verifyCertified(module: view ir.Module, checked: view own.Outcome, functionId: u64,
+                         plan: view Plan, locals: view List<u64>): Result<unit, Failure> {
+    if !own.certified_for(checked, module) || !validId(functionId, checked.functions.length) ||
+        checked.functions[functionId - 1].function != functionId {
+        return err(failure(Problem.Certificate, 0, functionId))
+    }
+    if locals.length != plan.types.length || plan.states.length == 0 {
+        return err(failure(Problem.Shape, 0, 0))
+    }
+    let execution = view checked.functions[functionId - 1].execution
+    var slotForLocal = List<u64>.filled(execution.locals.length, 0)
+    for i in 0..locals.length {
+        let local = locals[i]
+        if !validId(local, execution.locals.length) || slotForLocal[local - 1] != 0 ||
+            execution.locals[local - 1].ty != plan.types[i] {
+            return err(failure(Problem.Type, 0, i + 1))
+        }
+        slotForLocal[local - 1] = i + 1
+    }
+    var captured: List<u64> = list[]
+    for i in 0..execution.locals.length {
+        let local = execution.locals[i].source
+        if local == 0 { continue }
+        if !validId(local, module.locals.length) {
+            return err(failure(Problem.Certificate, 1, local))
+        }
+        if module.locals[local - 1].role == ir.LocalRole.Parameter {
+            if slotForLocal[i] == 0 { return err(failure(Problem.Certificate, 1, local)) }
+            captured.add(slotForLocal[i])
+        }
+    }
+    if !sameSlots(plan, plan.states[0].inputs, captured) {
+        return err(failure(Problem.Certificate, 1, 0))
+    }
+    return verify(module, plan)
+}

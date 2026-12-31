@@ -1,0 +1,209 @@
+// KonRender fidelity, phase 4: the fog, one source for the march shaders (shaders/fog_march_comp.kon with the shadow
+// cascades, rt/rt_fog_march_comp.kon with ray queries), the path tracer and their CPU reference.
+//
+// Air of density `density` at height `base` and below, halving every 1 / falloff above it, scatters the sun (visible or
+// not at each step, with a Henyey-Greenstein phase), the local lights (unshadowed) and the sky's mean light. A march
+// returns the light scattered towards the eye and what is left of the light behind it.
+import "../../gpu/shader.kon" as s
+import "pbr.kon" as p
+import "lamp_shared.kon" as ls
+import "env_shared.kon" as es
+
+// The fog passes. width x height is the half-resolution image they work at, full_width x full_height the G-buffer's.
+// flags: 1 the history is valid. blend: the least weight of the new frame.
+pub struct FogPush implements Copy {
+    pub width: u32
+    pub height: u32
+    pub full_width: u32
+    pub full_height: u32
+    pub steps: u32
+    pub flags: u32
+    pub frame: u32
+    pub light_count: u32
+    pub density: f32
+    pub falloff: f32
+    pub base: f32
+    pub g: f32
+    pub max_dist: f32
+    pub blend: f32
+    pub ambient: f32
+    pub lights: f32
+    // The part of the extinguished light that is scattered, per channel; w how far from the eye the fog begins.
+    pub albedo: s.Vec4
+    // The fog fills this box and nothing outside it (a room's air). low.w: over how much distance it then reaches its full
+    // density (0: at once), so what is close keeps its blacks; high.w: how much less of the sky's light air in shadow gets.
+    pub low: s.Vec4
+    pub high: s.Vec4
+}
+
+// Scattered light so far and the transmittance.
+pub struct Fog implements Copy {
+    pub light: s.Vec3
+    pub through: f32
+}
+
+func zero3(): s.Vec3 { return s.vec3(0.0 as f32, 0.0 as f32, 0.0 as f32) }
+
+pub func clear(): Fog { return Fog { light: zero3(), through: 1.0 as f32 } }
+
+pub func density_at(pc: FogPush, y: f32): f32 { return pc.density * s.exp2((0.0 as f32) - s.max(y - pc.base, 0.0 as f32) * pc.falloff) }
+
+// How much of the fog there is at distance `d` from the eye: none up close, all of it further on.
+pub func near(pc: FogPush, d: f32): f32 {
+    let k = s.clamp((d - pc.albedo.w) / s.max(pc.low.w, 0.0001 as f32), 0.0 as f32, 1.0 as f32)
+    return k * k * ((3.0 as f32) - (2.0 as f32) * k)
+}
+
+// The density at height y and distance d from the eye.
+pub func density_seen(pc: FogPush, y: f32, d: f32): f32 { return density_at(pc, y) * near(pc, d) }
+
+// The part t0..t1 of the ray (origin, dir) that runs through the fog before `far`; t1 < t0 for none.
+pub func span(pc: FogPush, origin: s.Vec3, dir: s.Vec3, far: f32): s.Vec2 {
+    let x = slab(origin.x, dir.x, pc.low.x, pc.high.x, s.vec2(0.0 as f32, far))
+    let y = slab(origin.y, dir.y, pc.low.y, pc.high.y, x)
+    let z = slab(origin.z, dir.z, pc.low.z, pc.high.z, y)
+    return s.vec2(z.x, s.min(z.y, z.x + pc.max_dist))
+}
+
+func slab(o: f32, d: f32, low: f32, high: f32, t: s.Vec2): s.Vec2 {
+    var along = d
+    if s.abs(along) < (0.000001 as f32) { along = 0.000001 as f32 }
+    let a = (low - o) / along
+    let b = (high - o) / along
+    return s.vec2(s.max(t.x, s.min(a, b)), s.min(t.y, s.max(a, b)))
+}
+
+pub func exp_neg(x: f32): f32 { return s.exp2((0.0 as f32) - x * (1.442695 as f32)) }
+
+// Henyey-Greenstein: the share of light turned by an angle of cosine `c` (1: straight on).
+pub func phase(c: f32, g: f32): f32 {
+    let one = 1.0 as f32
+    let k = one + g * g - (2.0 as f32) * g * c
+    return (0.0795774715 as f32) * (one - g * g) / (k * s.sqrt(s.max(k, 0.0001 as f32)))
+}
+
+// The light arriving at a point of the air and scattered towards the eye (the ray runs along `dir`), per unit of density:
+// the sun when `sun_visible` is 1, the local lights, and the sky's.
+pub func source(pc: FogPush, cam: p.Camera, env: es.Env, lights: ViewSlice<f32>, pos: s.Vec3, dir: s.Vec3, sun_visible: f32): s.Vec3 {
+    let one = 1.0 as f32
+    let zero = 0.0 as f32
+    var light = s.scale3(s.xyz(cam.sun_color), cam.sun_dir.w * sun_visible * phase(s.dot3(dir, s.xyz(cam.sun_dir)), pc.g))
+    light = s.add3(light, s.scale3(es.irradiance(env, cam, s.vec3(zero, one, zero)), pc.ambient * (one - pc.high.w * (one - sun_visible))))
+    var i: u32 = 0
+    while i < pc.light_count {
+        light = s.add3(light, air_lamp(pc, ls.at(lights, i), pos))
+        i += 1
+    }
+    return s.mul3(light, s.xyz(pc.albedo))
+}
+/// What one lamp gives to a point of the air.
+pub func air_lamp(pc: FogPush, lamp: p.Light, pos: s.Vec3): s.Vec3 {
+    let to = s.sub3(s.xyz(lamp.pos), pos)
+    let reach = lamp.pos.w
+    let d2 = s.dot3(to, to)
+    if d2 >= reach * reach { return s.vec3(0.0, 0.0, 0.0) }
+    let q = d2 / (reach * reach)
+    let window = 1.0 - q * q
+    var strong = 1.0 as f32
+    if p.kind_of(lamp) > 1.5 {
+        // A panel gives by its size, and only before its face.
+        let face = p.panel_of(lamp)
+        strong = face.area * s.max(-s.dot3(to, face.facing), 0.0) / s.sqrt(s.max(d2, 0.0001))
+    }
+    return s.scale3(s.xyz(lamp.color), strong * pc.lights * 0.0795774715 * window * window / (d2 + 0.3))
+}
+
+// One step of length dt through air of density `density` lit by `light`: the light it adds is integrated over the step as
+// it thins out.
+pub func advance(f: Fog, light: s.Vec3, density: f32, dt: f32): Fog {
+    let t = exp_neg(density * dt)
+    return Fog { light: s.add3(f.light, s.scale3(light, f.through * ((1.0 as f32) - t))), through: f.through * t }
+}
+
+// The point the camera ray of half-resolution pixel (x, y) ends at, from the G-buffer's depth there.
+pub func end_point(pc: FogPush, cam: p.Camera, depth: s.DepthTexture, x: u32, y: u32): s.Vec3 {
+    let u = ((x as f32) + (0.5 as f32)) / (pc.width as f32)
+    let v = ((y as f32) + (0.5 as f32)) / (pc.height as f32)
+    return p.world_at(cam, u, v, s.sampleDepth(depth, s.vec2(u, v)))
+}
+
+// The march's offset within a step for pixel (x, y): interleaved gradient noise, moving every frame.
+pub func offset(pc: FogPush, x: u32, y: u32): f32 {
+    let shift = ((pc.frame % 64) as f32) * (5.588238 as f32)
+    return p.ign((x as f32) + shift, (y as f32) + shift)
+}
+
+// The optical depth along a ray from height y0 rising `up` per unit, over `length`, that starts at distance `from`.
+pub func optical_depth(pc: FogPush, y0: f32, up: f32, length: f32, from: f32): f32 {
+    var sum = 0.0 as f32
+    var i: u32 = 0
+    while i < 8 {
+        let t = ((i as f32) + (0.5 as f32)) * length * (0.125 as f32)
+        sum = sum + density_seen(pc, y0 + up * t, from + t)
+        i += 1
+    }
+    return sum * length * (0.125 as f32)
+}
+
+// The integral of the height falloff from the base up to y (below the base: y - base).
+func column(pc: FogPush, y: f32): f32 {
+    let over = y - pc.base
+    let k = pc.falloff * (0.69314718 as f32)
+    if over <= (0.0 as f32) || k < (0.00001 as f32) { return over }
+    return ((1.0 as f32) - s.exp2((0.0 as f32) - over * pc.falloff)) / k
+}
+
+// optical_depth in closed form, the distance fade taken at the ray's middle: for rays that leave a surface.
+pub func depth_between(pc: FogPush, y0: f32, up: f32, length: f32, from: f32): f32 {
+    let there = near(pc, from + length * (0.5 as f32))
+    let rise = up * length
+    if s.abs(rise) < (0.01 as f32) { return density_at(pc, y0 + rise * (0.5 as f32)) * length * there }
+    return pc.density * (column(pc, y0 + rise) - column(pc, y0)) / up * there
+}
+
+// Beams of the sun over the picture: from this pixel towards the sun's place on it, how much of the way is open sky close to the sun. What stands before the sky cuts
+// them into streaks; the open sky about the sun is itself left as it is. `density` how strong, `g` how close to the sun the sky sends them.
+pub func beams(pc: FogPush, cam: p.Camera, depth: s.DepthTexture, x: u32, y: u32): s.Vec3 {
+    let sun = s.transform(cam.view_proj_nj, s.vec4(cam.sun_dir.x, cam.sun_dir.y, cam.sun_dir.z, 0.0))
+    if sun.w <= 0.02 || pc.density <= 0.0 { return zero3() }
+    let sx = sun.x / sun.w * 0.5 + 0.5
+    let sy = sun.y / sun.w * 0.5 + 0.5
+    let u = ((x as f32) + 0.5) / (pc.width as f32)
+    let v = ((y as f32) + 0.5) / (pc.height as f32)
+    let wide = (pc.width as f32) / (pc.height as f32)
+    // Only the part of the way that lies in the picture, and not farther than half a picture.
+    let long = s.sqrt((sx - u) * (sx - u) * wide * wide + (sy - v) * (sy - v))
+    let part = s.min(1.0, 0.75 / s.max(long, 0.0001))
+    let many = pc.steps as f32
+    let start = offset(pc, x, y)
+    var open: f32 = 0.0
+    var all: f32 = 0.0
+    var i: u32 = 0
+    while i < pc.steps {
+        let k = ((i as f32) + start) / many
+        let ax = u + (sx - u) * part * k
+        let ay = v + (sy - v) * part * k
+        if ax > 0.0 && ax < 1.0 && ay > 0.0 && ay < 1.0 {
+            let dx = (ax - sx) * wide
+            let dy = ay - sy
+            let near_ = s.exp2(0.0 - (dx * dx + dy * dy) * pc.g) * (1.0 - 0.7 * k)
+            all = all + near_
+            if s.sampleDepth(depth, s.vec2(ax, ay)) >= 0.99999 { open = open + near_ }
+        }
+        i += 1
+    }
+    if all <= 0.0 { return zero3() }
+    // As much as is open, where it is not all open: a sky without anything before it has no beams.
+    let shut = 1.0 - open / all
+    let here = if s.sampleDepth(depth, s.vec2(u, v)) >= 0.99999 { 0.35 as f32 } else { 1.0 as f32 }
+    let much = pc.density * here * (open / many) * (0.25 + 1.5 * shut * s.min(open / all * 2.0, 1.0)) / (1.0 + 2.0 * long)
+    return s.scale3(s.xyz(cam.sun_color), much * cam.sun_dir.w * 0.318)
+}
+
+// No fog, for passes that leave it out.
+pub func no_fog(): FogPush {
+    let zero = 0.0 as f32
+    let zero4 = s.vec4(zero, zero, zero, zero)
+    return FogPush { width: 0, height: 0, full_width: 0, full_height: 0, steps: 0, flags: 0, frame: 0, light_count: 0, density: zero, falloff: zero, base: zero, g: zero,
+        max_dist: zero, blend: zero, ambient: zero, lights: zero, albedo: zero4, low: zero4, high: zero4 }
+}

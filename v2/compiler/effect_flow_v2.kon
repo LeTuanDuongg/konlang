@@ -1,0 +1,711 @@
+// Which function each call can reach, and how effects flow along those calls (X3.1 and X3.2,
+// docs/v3/language/THREAD_TAGS.md). contracts_v2.kon supplies the effects of each declaration by itself and reads the
+// solved masks.
+//
+// A function that calls one of its own parameters is charged at each place it is called, with the effects of the
+// function handed to it there (X3.2). `fixed` is what a function does whatever it is handed; `poly` are the parameters
+// it calls, itself or through a function it hands them to; `full` is `fixed` with the worst that could be handed over.
+//
+// What a call reaches when nothing names the function is decided by `closed`:
+//   open    the call has the bit `loose`, which every contract that asks for a proof refuses (`@noalloc`, `@pure`, ...);
+//   closed  the program is complete, so the call may reach every function whose value the program takes with a type that
+//           fits, and a `dyn` call every method of that name. With no such function the call has `loose` too.
+import "../ir/model_v2.kon" as ir
+import "../ownership/own_effects_v2.kon" as effects
+import "../ownership/scoped_effects_v2.kon" as scoped
+import "capabilities_v2.kon" as capabilities
+
+// What is known about a callable: the declaration it is, or the parameter of the enclosing function that holds it
+// (1-based), or only its type. All zero for an operand that is not a function.
+pub struct Callable implements Copy {
+    known: u64
+    slot: u64
+    ty: u64
+}
+
+// One call. A call of a named declaration has `callee`, and `actuals` describes each of its operands in the order of the
+// callee's parameters. A call of a value has callee 0 and its callable alone.
+pub struct Edge implements Copy {
+    node: u64
+    callee: u64
+    actuals: ir.Range
+}
+
+struct Taken implements Copy {
+    declaration: u64
+    // Leading parameters no caller sees: a closure's captures.
+    hidden: u64
+}
+
+pub struct Graph {
+    bodies: List<u64>
+    nodes: List<List<u64>>
+    edges: List<List<Edge>>
+    actuals: List<Callable>
+    taken: List<Taken>
+    // For each declaration, the methods with a body that a `dyn` call of it stands for.
+    stands: List<List<u64>>
+    // Function types some call may reach without a name, and for each the taken functions that fit.
+    loose_types: List<u64>
+    loose_reach: List<List<u64>>
+}
+
+pub struct Solved {
+    full: List<u64>
+    fixed: List<u64>
+    poly: List<u64>
+    loose: List<u64>
+}
+
+pub struct Step implements Copy {
+    span: u64
+    callee: u64
+}
+
+struct Origins {
+    // The one value a local is bound to, or 0.
+    value: List<u64>
+    // Bound more than once, assigned, or lent `edit`: what it holds is not known.
+    unsure: List<bool>
+}
+
+func not(mask: u64): u64 { return 18446744073709551615 - mask }
+
+func slot_bit(slot: u64): u64 {
+    var bit: u64 = 1
+    for i in 1..slot { bit = bit * 2 }
+    return bit
+}
+
+func origins(m: view ir.Module): Origins {
+    var value: List<u64> = list[]
+    var unsure: List<bool> = list[]
+    for i in 0..m.locals.length {
+        value.add(0)
+        unsure.add(false)
+    }
+    for i in 0..m.nodes.length {
+        let n = m.nodes[i]
+        if n.kind == ir.NodeKind.Bind && n.a != 0 && n.a <= value.length {
+            if value[n.a - 1] != 0 { unsure.set(n.a - 1, true) }
+            value.set(n.a - 1, n.b)
+        }
+        if n.kind == ir.NodeKind.Assign || (n.kind == ir.NodeKind.LoanIntent && n.op == ir.Operator.Edit) {
+            if n.a == 0 || n.a > m.places.length { continue }
+            let root = m.places[n.a - 1].root
+            if root != 0 && root <= unsure.length { unsure.set(root - 1, true) }
+        }
+    }
+    for i in 0..m.captures.length {
+        let c = m.captures[i]
+        if c.mode != ir.CaptureMode.Edit || c.place == 0 || c.place > m.places.length { continue }
+        let root = m.places[c.place - 1].root
+        if root != 0 && root <= unsure.length { unsure.set(root - 1, true) }
+    }
+    return Origins { value: take value, unsure: take unsure }
+}
+
+// The type a value has once `view` and `edit` are taken off.
+func stripped(m: view ir.Module, ty: u64): u64 {
+    var id = ty
+    for i in 0..(4 as u64) {
+        if id == 0 || id > m.types.length { return 0 }
+        let kind = m.types[id - 1].kind
+        if kind != ir.TypeKind.View && kind != ir.TypeKind.Edit { return id }
+        id = m.types[id - 1].element
+    }
+    return 0
+}
+
+func callable_type(m: view ir.Module, ty: u64): u64 {
+    let id = stripped(view m, ty)
+    if id == 0 { return 0 }
+    let kind = m.types[id - 1].kind
+    if kind == ir.TypeKind.Function || kind == ir.TypeKind.Closure { return id }
+    return 0
+}
+
+// The parameter of `function` that `local` is, counted from 1, when nothing in the body can change it.
+func parameter_slot(m: view ir.Module, known: view Origins, function: u64, local: u64): u64 {
+    let binding = m.locals[local - 1]
+    if binding.role != ir.LocalRole.Parameter || binding.mutable || binding.function != function || known.unsure[local - 1] { return 0 }
+    let owner = m.functions[function - 1]
+    if local <= owner.locals.start || owner.declaration == 0 { return 0 }
+    let slot = local - owner.locals.start
+    let signature = m.declarations[owner.declaration - 1].signature
+    if signature == 0 || slot > m.signatures[signature - 1].parameters.count || slot > 64 { return 0 }
+    let formal = m.parameters[m.signatures[signature - 1].parameters.start + slot - 1]
+    if formal.name != binding.name || formal.ty != binding.ty { return 0 }
+    return slot
+}
+
+// What is known of the value of `node`; nothing when it is not a function.
+func resolve(m: view ir.Module, known: view Origins, function: u64, raw: bool, node: u64, depth: u64): Callable {
+    let nothing = Callable { known: 0, slot: 0, ty: 0 }
+    if node == 0 || node > m.nodes.length { return nothing }
+    let n = m.nodes[node - 1]
+    if n.kind == ir.NodeKind.FunctionValue { return Callable { known: n.a, slot: 0, ty: n.ty } }
+    let ty = callable_type(view m, n.ty)
+    if ty == 0 { return nothing }
+    if m.types[ty - 1].kind == ir.TypeKind.Closure {
+        // Each closure has a type of its own.
+        return Callable { known: scoped.closure_target(view m, ty), slot: 0, ty: ty }
+    }
+    let unknown = Callable { known: 0, slot: 0, ty: ty }
+    if n.kind != ir.NodeKind.Read && n.kind != ir.NodeKind.LoanIntent && n.kind != ir.NodeKind.TransferIntent { return unknown }
+    if n.a == 0 || n.a > m.places.length || depth == 0 || raw { return unknown }
+    let place = m.places[n.a - 1]
+    if place.projections.count != 0 || place.root == 0 { return unknown }
+    let slot = parameter_slot(view m, view known, function, place.root)
+    if slot != 0 { return Callable { known: 0, slot: slot, ty: ty } }
+    let binding = m.locals[place.root - 1]
+    if binding.role != ir.LocalRole.Local || binding.mutable || binding.function != function ||
+        known.unsure[place.root - 1] || known.value[place.root - 1] == 0 { return unknown }
+    return resolve(view m, view known, function, raw, known.value[place.root - 1], depth - 1)
+}
+
+func add_actuals(m: view ir.Module, known: view Origins, function: u64, raw: bool, call: ir.Node, hidden: u64, out: edit List<Callable>): ir.Range {
+    let start = out.length
+    for i in 0..hidden { out.add(Callable { known: 0, slot: 0, ty: 0 }) }
+    if call.call_target == ir.CallTargetKind.Declaration && call.c != 0 { out.add(resolve(view m, view known, function, raw, call.c, 8)) }
+    for i in 0..call.operands.count {
+        out.add(resolve(view m, view known, function, raw, m.node_inputs[call.operands.start + i], 8))
+    }
+    return ir.Range { start: start, count: out.length - start }
+}
+
+func parameter_count(m: view ir.Module, declaration: u64): u64 {
+    let signature = m.declarations[declaration - 1].signature
+    if signature == 0 || signature > m.signatures.length { return 0 }
+    return m.signatures[signature - 1].parameters.count
+}
+
+// Whether two types can be the same type. Only a sure difference says no.
+func may_match(m: view ir.Module, a: u64, b: u64): bool {
+    if a == b { return true }
+    if a == 0 || b == 0 || a > m.types.length || b > m.types.length { return true }
+    let x = m.types[a - 1]
+    let y = m.types[b - 1]
+    if x.kind == ir.TypeKind.TypeParameter || y.kind == ir.TypeKind.TypeParameter { return true }
+    if x.kind != y.kind { return false }
+    if x.kind == ir.TypeKind.Integer { return x.bits == y.bits && x.signed == y.signed }
+    if x.kind == ir.TypeKind.Float { return x.bits == y.bits }
+    return true
+}
+
+func fits(m: view ir.Module, ty: u64, entry: Taken): bool {
+    let wanted = m.types[ty - 1].call_signature
+    let declaration = m.declarations[entry.declaration - 1]
+    if wanted == 0 || declaration.signature == 0 { return true }
+    let a = m.signatures[wanted - 1]
+    let b = m.signatures[declaration.signature - 1]
+    if a.parameters.count + entry.hidden != b.parameters.count || !may_match(view m, a.result, b.result) { return false }
+    for i in 0..a.parameters.count {
+        if !may_match(view m, m.parameters[a.parameters.start + i].ty, m.parameters[b.parameters.start + entry.hidden + i].ty) { return false }
+    }
+    return true
+}
+
+func same_name(m: view ir.Module, a: u64, b: u64): bool {
+    let x = m.declarations[a - 1].symbol
+    let y = m.declarations[b - 1].symbol
+    if x == 0 || y == 0 || x > m.symbols.length || y > m.symbols.length { return false }
+    let p = m.names[m.symbols[x - 1].name - 1]
+    let q = m.names[m.symbols[y - 1].name - 1]
+    if p.count != q.count { return false }
+    for i in 0..p.count { if m.bytes[p.start + i] != m.bytes[q.start + i] { return false } }
+    return true
+}
+
+pub func build(m: view ir.Module): Graph {
+    let bodies = effects.bodies(view m)
+    let known = origins(view m)
+    var owner: List<u64> = list[]
+    for d in 0..m.declarations.length { owner.add(0) }
+    for f in 0..m.functions.length {
+        let declaration = m.functions[f].declaration
+        if declaration != 0 && owner[declaration - 1] == 0 { owner.set(declaration - 1, f + 1) }
+    }
+    var nodes: List<List<u64>> = list[]
+    var edges: List<List<Edge>> = list[]
+    var actuals: List<Callable> = list[]
+    for d in 0..m.declarations.length {
+        var own: List<u64> = list[]
+        if bodies[d] != 0 { own = effects.subtree(view m, bodies[d]) }
+        // Raw memory can reach a parameter or a local behind the checker's back, so nothing there is sure.
+        var raw = false
+        for i in 0..own.length {
+            let kind = m.nodes[own[i] - 1].kind
+            if kind == ir.NodeKind.Unsafe || kind == ir.NodeKind.RawStore { raw = true }
+        }
+        var outgoing: List<Edge> = list[]
+        for i in 0..own.length {
+            let n = m.nodes[own[i] - 1]
+            if n.kind != ir.NodeKind.Call { continue }
+            if n.call_target == ir.CallTargetKind.Declaration {
+                if n.a == 0 { continue }
+                let range = add_actuals(view m, view known, owner[d], raw, n, 0, edit actuals)
+                outgoing.add(Edge { node: own[i], callee: n.a, actuals: range })
+                if bodies[n.a - 1] != 0 { continue }
+                // The runtime or foreign code gets the function and may call it. Starting a task does not wait for it.
+                if scoped.spawn_task(view m, n.a) { continue }
+                for k in 0..range.count {
+                    if actuals[range.start + k].ty == 0 { continue }
+                    outgoing.add(Edge { node: own[i], callee: 0, actuals: ir.Range { start: range.start + k, count: 1 } })
+                }
+                continue
+            }
+            var target = Callable { known: 0, slot: 0, ty: 0 }
+            if n.call_target == ir.CallTargetKind.Place && n.a != 0 {
+                let ty = callable_type(view m, m.places[n.a - 1].ty)
+                if ty != 0 {
+                    target.ty = ty
+                    if m.types[ty - 1].kind == ir.TypeKind.Closure { target.known = scoped.closure_target(view m, ty) }
+                }
+            } else if n.call_target == ir.CallTargetKind.Value {
+                target = resolve(view m, view known, owner[d], raw, n.a, 8)
+            }
+            if target.known != 0 {
+                // A named function after all: its own operands may be functions too.
+                var hidden: u64 = 0
+                let wanted = parameter_count(view m, target.known)
+                if wanted > n.operands.count { hidden = wanted - n.operands.count }
+                let range = add_actuals(view m, view known, owner[d], raw, n, hidden, edit actuals)
+                outgoing.add(Edge { node: own[i], callee: target.known, actuals: range })
+                continue
+            }
+            actuals.add(target)
+            outgoing.add(Edge { node: own[i], callee: 0, actuals: ir.Range { start: actuals.length - 1, count: 1 } })
+        }
+        nodes.add(take own)
+        edges.add(take outgoing)
+    }
+    var taken: List<Taken> = list[]
+    var seen: List<bool> = list[]
+    for d in 0..m.declarations.length { seen.add(false) }
+    for i in 0..m.nodes.length {
+        let n = m.nodes[i]
+        var entry = Taken { declaration: 0, hidden: 0 }
+        if n.kind == ir.NodeKind.FunctionValue { entry.declaration = n.a }
+        if n.kind == ir.NodeKind.Closure && n.a > 0 && n.a <= m.functions.length {
+            entry.declaration = m.functions[n.a - 1].declaration
+            entry.hidden = 1
+        }
+        if entry.declaration == 0 || entry.declaration > seen.length || seen[entry.declaration - 1] { continue }
+        seen.set(entry.declaration - 1, true)
+        taken.add(entry)
+    }
+    var stands: List<List<u64>> = list[]
+    for d in 0..m.declarations.length {
+        var found: List<u64> = list[]
+        if m.declarations[d].kind == ir.DeclKind.Method && bodies[d] == 0 {
+            for e in 0..m.declarations.length {
+                if m.declarations[e].kind == ir.DeclKind.Method && bodies[e] != 0 && same_name(view m, d + 1, e + 1) { found.add(e + 1) }
+            }
+        }
+        stands.add(take found)
+    }
+    var loose_types: List<u64> = list[]
+    var loose_reach: List<List<u64>> = list[]
+    for i in 0..actuals.length {
+        let c = actuals[i]
+        if c.ty == 0 || c.known != 0 { continue }
+        var listed = false
+        for k in 0..loose_types.length { if loose_types[k] == c.ty { listed = true } }
+        if listed { continue }
+        var reach: List<u64> = list[]
+        for t in 0..taken.length { if fits(view m, c.ty, taken[t]) { reach.add(taken[t].declaration) } }
+        loose_types.add(c.ty)
+        loose_reach.add(take reach)
+    }
+    return Graph { bodies: take bodies, nodes: take nodes, edges: take edges, actuals: take actuals, taken: take taken,
+        stands: take stands, loose_types: take loose_types, loose_reach: take loose_reach }
+}
+
+// The effects of calling a function known only by its type. A callable whose type is not known is loose.
+func loose_mask(g: view Graph, group: view List<u64>, ty: u64, loose: u64): u64 {
+    for k in 0..g.loose_types.length { if g.loose_types[k] == ty { return group[k] } }
+    return loose
+}
+
+// Everything each declaration can reach. `base` is what it does by itself, `mask[d]` the effects taken off what it
+// reaches (`@assume_noalloc`), and `loose` the bit of a call that nothing resolves.
+pub func solve(m: view ir.Module, g: view Graph, base: view List<u64>, mask: view List<u64>, loose: u64, closed: bool): Solved {
+    var full: List<u64> = list[]
+    var fixed: List<u64> = list[]
+    var poly: List<u64> = list[]
+    for d in 0..base.length {
+        full.add(base[d] & not(mask[d]))
+        fixed.add(base[d] & not(mask[d]))
+        poly.add(0)
+    }
+    var group: List<u64> = list[]
+    for k in 0..g.loose_types.length {
+        var first = loose
+        if closed && g.loose_reach[k].length != 0 { first = 0 }
+        group.add(first)
+    }
+    var changed = true
+    while changed {
+        changed = false
+        if closed {
+            for k in 0..group.length {
+                var value = group[k]
+                for i in 0..g.loose_reach[k].length { value = value | full[g.loose_reach[k][i] - 1] }
+                if value != group[k] {
+                    group.set(k, value)
+                    changed = true
+                }
+            }
+        }
+        for d in 0..base.length {
+            var value = fixed[d]
+            var slots = poly[d]
+            if g.bodies[d] == 0 {
+                if closed {
+                    for i in 0..g.stands[d].length { value = value | full[g.stands[d][i] - 1] }
+                }
+            } else {
+                for i in 0..g.edges[d].length {
+                    let edge = g.edges[d][i]
+                    if edge.callee == 0 {
+                        let target = g.actuals[edge.actuals.start]
+                        if target.known != 0 { value = value | full[target.known - 1] }
+                        else if target.slot != 0 { slots = slots | slot_bit(target.slot) }
+                        else { value = value | loose_mask(view g, view group, target.ty, loose) }
+                        continue
+                    }
+                    value = value | fixed[edge.callee - 1]
+                    let called = poly[edge.callee - 1]
+                    if called == 0 { continue }
+                    var bit: u64 = 1
+                    for s in 0..edge.actuals.count {
+                        if s >= 64 { break }
+                        if (called & bit) != 0 {
+                            let given = g.actuals[edge.actuals.start + s]
+                            if given.known != 0 { value = value | full[given.known - 1] }
+                            else if given.slot != 0 { slots = slots | slot_bit(given.slot) }
+                            else { value = value | loose_mask(view g, view group, given.ty, loose) }
+                        }
+                        if s < 63 { bit = bit * 2 }
+                    }
+                }
+            }
+            value = value & not(mask[d])
+            var worst = value
+            if slots != 0 {
+                let signature = m.signatures[m.declarations[d].signature - 1]
+                var bit: u64 = 1
+                for s in 0..signature.parameters.count {
+                    if s >= 64 { break }
+                    if (slots & bit) != 0 {
+                        worst = worst | loose_mask(view g, view group, callable_type(view m, m.parameters[signature.parameters.start + s].ty), loose)
+                    }
+                    if s < 63 { bit = bit * 2 }
+                }
+                worst = worst & not(mask[d])
+            }
+            if value != fixed[d] || slots != poly[d] || worst != full[d] {
+                fixed.set(d, value)
+                poly.set(d, slots)
+                full.set(d, worst)
+                changed = true
+            }
+        }
+    }
+    return Solved { full: take full, fixed: take fixed, poly: take poly, loose: take group }
+}
+
+// The functions one call can start, by name or by a type the program is known to fill. A call of a parameter counts as
+// one of every function that fits, whoever handed it over, so each step of a chain of calls is one of these.
+func reached(g: view Graph, edge: Edge): List<u64> {
+    var out: List<u64> = list[]
+    if edge.callee != 0 {
+        out.add(edge.callee)
+        for i in 0..g.stands[edge.callee - 1].length { out.add(g.stands[edge.callee - 1][i]) }
+        return take out
+    }
+    let target = g.actuals[edge.actuals.start]
+    if target.known != 0 {
+        out.add(target.known)
+        return take out
+    }
+    for k in 0..g.loose_types.length {
+        if g.loose_types[k] != target.ty { continue }
+        for i in 0..g.loose_reach[k].length { out.add(g.loose_reach[k][i]) }
+    }
+    return take out
+}
+
+// Everything the declarations of `roots` can reach, themselves included, and more rather than less: a function that is
+// handed over counts as called. `loose` is set when a call among them goes to a function no name tells, `dynamic` when one
+// goes to a method that stands for others.
+pub struct Under {
+    reached: List<bool>
+    loose: bool
+    dynamic: bool
+}
+pub func under(g: view Graph, roots: view List<u64>): Under {
+    var out = Under { reached: list[], loose: false, dynamic: false }
+    for d in 0..g.bodies.length { out.reached.add(false) }
+    var waiting: List<u64> = list[]
+    for i in 0..roots.length {
+        if roots[i] == 0 || roots[i] > out.reached.length || out.reached[roots[i] - 1] { continue }
+        out.reached.set(roots[i] - 1, true)
+        waiting.add(roots[i])
+    }
+    while waiting.length > 0 {
+        let d = (waiting.pop()).unwrap()
+        if g.bodies[d - 1] == 0 && g.stands[d - 1].length > 0 { out.dynamic = true }
+        for i in 0..g.edges[d - 1].length {
+            let edge = g.edges[d - 1][i]
+            if edge.callee == 0 && g.actuals[edge.actuals.start].known == 0 { out.loose = true }
+            if edge.callee != 0 && g.bodies[edge.callee - 1] == 0 && g.stands[edge.callee - 1].length > 0 { out.dynamic = true }
+            var next = reached(g, edge)
+            for k in 0..edge.actuals.count {
+                let given = g.actuals[edge.actuals.start + k]
+                if given.known != 0 { next.add(given.known) }
+            }
+            for k in 0..next.length {
+                if out.reached[next[k] - 1] { continue }
+                out.reached.set(next[k] - 1, true)
+                waiting.add(next[k])
+            }
+        }
+    }
+    return take out
+}
+
+// The calls, as node numbers, that can lead back to the function they are in; `measured` tells for each node whether a
+// `@decreases` answers for it, which only a call straight to its own function can be. Kosaraju's two passes, without recursion.
+pub func returning_calls(g: view Graph, measured: view List<bool>): List<u64> {
+    let count = g.bodies.length
+    var after: List<List<u64>> = list[]
+    var before: List<List<u64>> = list[]
+    for d in 0..count {
+        after.add(list[])
+        before.add(list[])
+    }
+    for d in 0..count {
+        for i in 0..g.edges[d].length {
+            let edge = g.edges[d][i]
+            if edge.callee == d + 1 && measured[edge.node - 1] { continue }
+            let next = reached(view g, edge)
+            for k in 0..next.length {
+                after[d].add(next[k])
+                before[next[k] - 1].add(d + 1)
+            }
+        }
+    }
+    var seen: List<bool> = list[]
+    var part: List<u64> = list[]
+    var step: List<u64> = list[]
+    for d in 0..count {
+        seen.add(false)
+        part.add(0)
+        step.add(0)
+    }
+    var order: List<u64> = list[]
+    for d in 0..count {
+        if seen[d] { continue }
+        seen.set(d, true)
+        var stack: List<u64> = list[d + 1]
+        while stack.length > 0 {
+            let at = stack[stack.length - 1]
+            if step[at - 1] == after[at - 1].length {
+                order.add(at)
+                stack.pop()
+                continue
+            }
+            let next = after[at - 1][step[at - 1]]
+            step.set(at - 1, step[at - 1] + 1)
+            if seen[next - 1] { continue }
+            seen.set(next - 1, true)
+            stack.add(next)
+        }
+    }
+    var i = order.length
+    while i > 0 {
+        i = i - 1
+        let root = order[i]
+        if part[root - 1] != 0 { continue }
+        part.set(root - 1, root)
+        var stack: List<u64> = list[root]
+        while stack.length > 0 {
+            let at = stack[stack.length - 1]
+            stack.pop()
+            for k in 0..before[at - 1].length {
+                let next = before[at - 1][k]
+                if part[next - 1] != 0 { continue }
+                part.set(next - 1, root)
+                stack.add(next)
+            }
+        }
+    }
+    var out: List<u64> = list[]
+    for d in 0..count {
+        for i in 0..g.edges[d].length {
+            let edge = g.edges[d][i]
+            if edge.callee == d + 1 && measured[edge.node - 1] { continue }
+            let next = reached(view g, edge)
+            for k in 0..next.length {
+                if part[next[k] - 1] != part[d] { continue }
+                out.add(edge.node)
+                break
+            }
+        }
+    }
+    return take out
+}
+
+struct Visit implements Copy {
+    declaration: u64
+    // Whether the worst a parameter could be counts here, or the caller has answered for it.
+    whole: bool
+    from: u64
+    span: u64
+    // The function that was handed `declaration`, when that is how it was reached.
+    via: u64
+}
+
+pub struct Path {
+    steps: List<Step>
+    span: u64
+}
+
+func visit(queue: edit List<Visit>, seen: edit List<u64>, next: Visit) {
+    var bit: u64 = 1
+    if next.whole { bit = 2 }
+    let was = seen[next.declaration - 1]
+    if (was & bit) != 0 { return }
+    seen.set(next.declaration - 1, was | bit)
+    queue.add(next)
+}
+
+func finish(queue: view List<Visit>, last: u64, span: u64): Path {
+    var back: List<u64> = list[]
+    var at = last
+    while at != 0 {
+        back.add(at)
+        at = queue[at - 1].from
+    }
+    var steps: List<Step> = list[]
+    var i = back.length
+    while i > 0 {
+        i = i - 1
+        let v = queue[back[i] - 1]
+        if v.from == 0 { continue }
+        if v.via != 0 { steps.add(Step { span: v.span, callee: v.via }) }
+        steps.add(Step { span: v.span, callee: v.declaration })
+    }
+    var place = span
+    if place == 0 && steps.length != 0 { place = steps[steps.length - 1].span }
+    return Path { steps: take steps, span: place }
+}
+
+func comes_first(nodes: view List<u64>, a: u64, b: u64): bool {
+    for i in 0..nodes.length {
+        if nodes[i] == a { return true }
+        if nodes[i] == b { return false }
+    }
+    return true
+}
+
+// A shortest call chain from `origin` to an operation with `effect`. `local[n]` is what node n does by itself.
+pub func path(m: view ir.Module, g: view Graph, solved: view Solved, local: view List<u64>, origin: u64, effect: u64, loose: u64, closed: bool): Path {
+    var seen: List<u64> = list[]
+    for d in 0..m.declarations.length { seen.add(0) }
+    var queue: List<Visit> = list[]
+    visit(edit queue, edit seen, Visit { declaration: origin, whole: true, from: 0, span: 0, via: 0 })
+    var at: u64 = 0
+    while at < queue.length {
+        let v = queue[at]
+        at = at + 1
+        let d = v.declaration - 1
+        if g.bodies[d] == 0 {
+            var stood = false
+            if closed {
+                for i in 0..g.stands[d].length {
+                    let method = g.stands[d][i]
+                    if (solved.full[method - 1] & effect) == 0 { continue }
+                    stood = true
+                    visit(edit queue, edit seen, Visit { declaration: method, whole: true, from: at, span: v.span, via: 0 })
+                }
+            }
+            if !stood { return finish(view queue, at, 0) }
+            continue
+        }
+        // In the order of the body, the first operation or call of a function without a body that has the effect ends the
+        // search; calls of functions with a body wait for their turn.
+        var ends: u64 = 0
+        var last: u64 = 0
+        for i in 0..g.nodes[d].length {
+            if (local[g.nodes[d][i] - 1] & effect) != 0 {
+                ends = g.nodes[d][i]
+                break
+            }
+        }
+        for i in 0..g.edges[d].length {
+            let edge = g.edges[d][i]
+            if edge.callee == 0 || g.bodies[edge.callee - 1] != 0 || (solved.fixed[edge.callee - 1] & effect) == 0 { continue }
+            if closed && g.stands[edge.callee - 1].length != 0 { continue }
+            last = i + 1
+            break
+        }
+        if ends != 0 && (last == 0 || comes_first(view g.nodes[d], ends, g.edges[d][last - 1].node)) {
+            return finish(view queue, at, m.nodes[ends - 1].span)
+        }
+        if last != 0 {
+            let edge = g.edges[d][last - 1]
+            queue.add(Visit { declaration: edge.callee, whole: false, from: at, span: m.nodes[edge.node - 1].span, via: 0 })
+            return finish(view queue, queue.length, 0)
+        }
+        for i in 0..g.edges[d].length {
+            let edge = g.edges[d][i]
+            let span = m.nodes[edge.node - 1].span
+            if edge.callee == 0 {
+                let target = g.actuals[edge.actuals.start]
+                if target.known != 0 {
+                    if (solved.full[target.known - 1] & effect) != 0 {
+                        visit(edit queue, edit seen, Visit { declaration: target.known, whole: true, from: at, span: span, via: 0 })
+                    }
+                    continue
+                }
+                if target.slot != 0 && !v.whole { continue }
+                if (loose_mask(view g, view solved.loose, target.ty, loose) & effect) == 0 { continue }
+                var named = false
+                for k in 0..g.loose_types.length {
+                    if !closed || g.loose_types[k] != target.ty { continue }
+                    for t in 0..g.loose_reach[k].length {
+                        let reached = g.loose_reach[k][t]
+                        if (solved.full[reached - 1] & effect) == 0 { continue }
+                        named = true
+                        visit(edit queue, edit seen, Visit { declaration: reached, whole: true, from: at, span: span, via: 0 })
+                    }
+                }
+                if !named { return finish(view queue, at, span) }
+                continue
+            }
+            let called = solved.poly[edge.callee - 1]
+            var bit: u64 = 1
+            for s in 0..edge.actuals.count {
+                if s >= 64 { break }
+                if (called & bit) != 0 {
+                    let given = g.actuals[edge.actuals.start + s]
+                    if given.known != 0 {
+                        if (solved.full[given.known - 1] & effect) != 0 {
+                            visit(edit queue, edit seen, Visit { declaration: given.known, whole: true, from: at, span: span, via: edge.callee })
+                        }
+                    } else if (given.slot == 0 || v.whole) && (loose_mask(view g, view solved.loose, given.ty, loose) & effect) != 0 {
+                        visit(edit queue, edit seen, Visit { declaration: edge.callee, whole: true, from: at, span: span, via: 0 })
+                    }
+                }
+                if s < 63 { bit = bit * 2 }
+            }
+            if (solved.fixed[edge.callee - 1] & effect) != 0 {
+                visit(edit queue, edit seen, Visit { declaration: edge.callee, whole: false, from: at, span: span, via: 0 })
+            }
+        }
+    }
+    return Path { steps: list[], span: 0 }
+}

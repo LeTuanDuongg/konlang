@@ -1,0 +1,1530 @@
+// Unit builds: the incremental cache of a `--large-program` build (docs/v3/roadmap/INCREMENTAL_CACHE.md).
+//
+// A unit is one source module. After a build, the manifest beside the output records, for every unit, the
+// SHA-256 of its source, of its tree and of its interface, and the key of its object; and for every Kon function the
+// facts other functions read about it: its ownership origin mask and projections, its effect flags, its
+// LLVM attribute summary, its `declare` line and the functions it calls.
+//
+// The next build lowers only the bodies of units whose syntax tree changed (tree_key_v2.kon: comments, layout and
+// the names of locals are not part of it). The other units keep their
+// declarations; their functions' facts come from the manifest and their objects from the object cache. A
+// unit's interface is its tree with the bodies of plain functions left out (not generic, const, async or exported
+// functions, whose bodies other units read or hold copies of): when it differs, the build lowers every unit. When a
+// lowered function's facts differ from the manifest's, the units that call it are lowered too, until
+// nothing changes (early cutoff: a body edit that keeps its facts rebuilds one unit).
+import "../ir/model_v2.kon" as ir
+import "../ownership/own_v2.kon" as own
+import "../ownership/own_lower_v2.kon" as lw
+import "../ownership/own_effects_v2.kon" as ef
+import "../ownership/scoped_effects_v2.kon" as scoped
+import "source_graph_v2.kon" as graph
+import "stable_names_v2.kon" as stable
+import "own_split_v2.kon" as split_own
+import "llvm_attrs_v2.kon" as attrs
+import "attributes_v2.kon" as decl_attrs
+import "parser.kon" as parser
+import "syntax.kon" as syn
+import "tokens.kon" as tok
+import "large_objects_v2.kon" as large
+import "tree_key_v2.kon" as tree_key
+import "cli_host_v2.kon" as host
+
+
+// A field by what it is, not by its number: its owner's stable type value, its ordinal and name hash.
+pub struct FieldRef implements Copy {
+    owner: u64
+    ordinal: u64
+    name: u64
+}
+
+pub func no_field(): FieldRef { return FieldRef { owner: 0, ordinal: 0, name: 0 } }
+
+// One projection of a function's result onto a parameter (own_lower_v2 Projected).
+pub struct Proj implements Copy {
+    a: FieldRef
+    b: FieldRef
+    c: FieldRef
+    d: FieldRef
+    parameter: u64
+    field: FieldRef
+}
+
+pub struct Fn {
+    // The declaration's stable value (stable_names_v2).
+    key: u64
+    // Its unit, from 1.
+    unit: u64
+    mask: u64
+    // Effect flags (own_effects_v2) and LLVM attribute summary bits (llvm_attrs_v2), after inference.
+    flags: u64
+    attrs: u64
+    // What the body alone gives: its direct effect flags and its summary bits without its effects (the seeds).
+    direct: u64
+    body: u64
+    // The function's own LLVM attributes (memory effect and parameter attributes), hashed: its declare line.
+    shape: u64
+    projections: List<Proj>
+    // The line a chunk that calls it but does not define it declares it with.
+    declare: String
+    // Stable values of the declarations its body calls.
+    callees: List<u64>
+    // Whether its own body does what code on another thread may not (scoped_effects_v2.kon), and the functions that what
+    // it hands to other threads calls, by stable value.
+    unfit: bool
+    hands: List<u64>
+}
+
+pub struct Unit {
+    path: String
+    source: List<u8>
+    // The keys of its tree and its interface, and its part of the line table (tree_key_v2.kon).
+    tree: List<u8>
+    outline: List<u8>
+    block: List<u8>
+    // The object key of the unit's chunk (64 hex digits), or empty.
+    chunk: String
+    // What loading found in it (source_graph_v2 Unit.imports and needs), so an unchanged file is not parsed to load.
+    imports: List<u64>
+    needs: u64
+}
+
+pub struct Manifest {
+    settings: String
+    // The key of the program chunk's object.
+    program: String
+    // The key of the line table's object, or empty.
+    lines: String
+    units: List<Unit>
+    functions: List<Fn>
+}
+
+pub func empty(): Manifest { return Manifest { settings: String(""), program: String(""), lines: String(""), units: list[], functions: list[] } }
+
+// ---------- SHA-256 ----------
+
+pub func sha(bytes: view List<u8>): List<u8> { return large.sha(view bytes) }
+
+pub func hex(out: edit String, bytes: view List<u8>) { large.hex(edit out, view bytes) }
+
+pub func same_bytes(a: view List<u8>, b: view List<u8>): bool {
+    if a.length != b.length { return false }
+    for i in 0..a.length { if a[i] != b[i] { return false } }
+    return true
+}
+
+func plain(tree: view syn.Output, node: syn.Node): bool { return tree_key.plain(tree, node) }
+
+func add_body(tree: view syn.Output, node: syn.Node, starts: edit List<u64>, ends: edit List<u64>) {
+    let body = tree.nodes[node.c - 1]
+    starts.add(body.start)
+    ends.add(body.end)
+}
+
+// ---------- the manifest file ----------
+
+pub func put(out: edit List<u8>, value: u64) {
+    var rest = value
+    for i in 0..(8 as u64) {
+        out.add((rest & 255) as u8)
+        rest = rest >> 8
+    }
+}
+
+pub func put_bytes(out: edit List<u8>, value: view List<u8>) {
+    put(edit out, value.length)
+    for i in 0..value.length { out.add(value[i]) }
+}
+
+pub func put_string(out: edit List<u8>, value: view String) {
+    let text = value.sliceBytes(0, value.byteLength)
+    put(edit out, text.byteLength)
+    for i in 0..text.byteLength { out.add(text.byte(i)) }
+}
+
+func put_field(out: edit List<u8>, value: FieldRef) {
+    put(edit out, value.owner)
+    put(edit out, value.ordinal)
+    put(edit out, value.name)
+}
+
+pub func encode(m: view Manifest): List<u8> {
+    var out: List<u8> = list[75, 85, 78, 54]
+    put_string(edit out, view m.settings)
+    put_string(edit out, view m.program)
+    put_string(edit out, view m.lines)
+    put(edit out, m.units.length)
+    for i in 0..m.units.length {
+        put_string(edit out, view m.units[i].path)
+        put_bytes(edit out, view m.units[i].source)
+        put_bytes(edit out, view m.units[i].tree)
+        put_bytes(edit out, view m.units[i].outline)
+        put_bytes(edit out, view m.units[i].block)
+        put_string(edit out, view m.units[i].chunk)
+        put(edit out, m.units[i].imports.length)
+        for j in 0..m.units[i].imports.length { put(edit out, m.units[i].imports[j]) }
+        put(edit out, m.units[i].needs)
+    }
+    put(edit out, m.functions.length)
+    for i in 0..m.functions.length {
+        let f = view m.functions[i]
+        put(edit out, f.key)
+        put(edit out, f.unit)
+        put(edit out, f.mask)
+        put(edit out, f.flags)
+        put(edit out, f.attrs)
+        put(edit out, f.direct)
+        put(edit out, f.body)
+        put(edit out, f.shape)
+        put(edit out, f.projections.length)
+        for j in 0..f.projections.length {
+            let p = f.projections[j]
+            put_field(edit out, p.a)
+            put_field(edit out, p.b)
+            put_field(edit out, p.c)
+            put_field(edit out, p.d)
+            put(edit out, p.parameter)
+            put_field(edit out, p.field)
+        }
+        put_string(edit out, view f.declare)
+        put(edit out, f.callees.length)
+        for j in 0..f.callees.length { put(edit out, f.callees[j]) }
+        put(edit out, if f.unfit { 1 } else { 0 })
+        put(edit out, f.hands.length)
+        for j in 0..f.hands.length { put(edit out, f.hands[j]) }
+    }
+    return take out
+}
+
+pub struct Reader {
+    at: u64
+    sound: bool
+}
+
+pub func get(r: edit Reader, bytes: view List<u8>): u64 {
+    if !r.sound || bytes.length - r.at < 8 || r.at > bytes.length {
+        r.sound = false
+        return 0
+    }
+    var value: u64 = 0
+    var shift: u64 = 0
+    for i in 0..(8 as u64) {
+        value = value | ((bytes[r.at + i] as u64) << shift)
+        shift = shift + 8
+    }
+    r.at = r.at + 8
+    return value
+}
+
+pub func get_bytes(r: edit Reader, bytes: view List<u8>): List<u8> {
+    let length = get(edit r, bytes)
+    var out: List<u8> = list[]
+    if !r.sound || length > bytes.length - r.at {
+        r.sound = false
+        return take out
+    }
+    for i in 0..length { out.add(bytes[r.at + i]) }
+    r.at = r.at + length
+    return take out
+}
+
+pub func get_string(r: edit Reader, bytes: view List<u8>): String {
+    let raw = get_bytes(edit r, bytes)
+    let text = String.fromBytes(take raw)
+    if text.isNone() {
+        r.sound = false
+        return String("")
+    }
+    return (take text).unwrap()
+}
+
+func get_field(r: edit Reader, bytes: view List<u8>): FieldRef {
+    let owner = get(edit r, bytes)
+    let ordinal = get(edit r, bytes)
+    let name = get(edit r, bytes)
+    return FieldRef { owner: owner, ordinal: ordinal, name: name }
+}
+
+// The manifest in `bytes`, or nothing when it is damaged in any way (the build then starts from nothing).
+pub func decode(bytes: view List<u8>): Option<Manifest> {
+    if bytes.length < 4 || bytes[0] != 75 || bytes[1] != 85 || bytes[2] != 78 || bytes[3] != 54 { return none }
+    var r = Reader { at: 4, sound: true }
+    var m = empty()
+    m.settings = get_string(edit r, bytes)
+    m.program = get_string(edit r, bytes)
+    m.lines = get_string(edit r, bytes)
+    let unit_count = get(edit r, bytes)
+    if !r.sound || unit_count > bytes.length { return none }
+    for i in 0..unit_count {
+        let path = get_string(edit r, bytes)
+        let source = get_bytes(edit r, bytes)
+        let tree = get_bytes(edit r, bytes)
+        let outline = get_bytes(edit r, bytes)
+        let block = get_bytes(edit r, bytes)
+        let chunk = get_string(edit r, bytes)
+        let import_count = get(edit r, bytes)
+        if !r.sound || import_count > bytes.length { return none }
+        var imports: List<u64> = list[]
+        for j in 0..import_count { imports.add(get(edit r, bytes)) }
+        let needs = get(edit r, bytes)
+        if !r.sound { return none }
+        m.units.add(Unit { path: take path, source: take source, tree: take tree, outline: take outline, block: take block, chunk: take chunk, imports: take imports, needs: needs })
+    }
+    let function_count = get(edit r, bytes)
+    if !r.sound || function_count > bytes.length { return none }
+    for i in 0..function_count {
+        let key = get(edit r, bytes)
+        let unit = get(edit r, bytes)
+        let mask = get(edit r, bytes)
+        let flags = get(edit r, bytes)
+        let attrs = get(edit r, bytes)
+        let direct = get(edit r, bytes)
+        let body = get(edit r, bytes)
+        let shape = get(edit r, bytes)
+        let count = get(edit r, bytes)
+        if !r.sound || count > bytes.length { return none }
+        var projections: List<Proj> = list[]
+        for j in 0..count {
+            let a = get_field(edit r, bytes)
+            let b = get_field(edit r, bytes)
+            let c = get_field(edit r, bytes)
+            let d = get_field(edit r, bytes)
+            let parameter = get(edit r, bytes)
+            let field = get_field(edit r, bytes)
+            projections.add(Proj { a: a, b: b, c: c, d: d, parameter: parameter, field: field })
+        }
+        let declare = get_string(edit r, bytes)
+        let callee_count = get(edit r, bytes)
+        if !r.sound || callee_count > bytes.length { return none }
+        var callees: List<u64> = list[]
+        for j in 0..callee_count { callees.add(get(edit r, bytes)) }
+        let unfit = get(edit r, bytes) != 0
+        let handed = get(edit r, bytes)
+        if !r.sound || handed > bytes.length { return none }
+        var hands: List<u64> = list[]
+        for j in 0..handed { hands.add(get(edit r, bytes)) }
+        if !r.sound || unit == 0 || unit > m.units.length { return none }
+        m.functions.add(Fn { key: key, unit: unit, mask: mask, flags: flags, attrs: attrs, direct: direct, body: body, shape: shape, projections: take projections, declare: take declare, callees: take callees, unfit: unfit, hands: take hands })
+    }
+    if !r.sound || r.at != bytes.length { return none }
+    return some(take m)
+}
+
+// ---------- one build ----------
+
+// A u64 table: 0 is never a key.
+pub struct Table {
+    keys: List<u64>
+    values: List<u64>
+}
+
+pub func table(capacity: u64): Table {
+    var size: u64 = 16
+    while size < capacity * 2 + 2 { size = size * 2 }
+    var t = Table { keys: list[], values: list[] }
+    for i in 0..size {
+        t.keys.add(0)
+        t.values.add(0)
+    }
+    return take t
+}
+
+@wraps
+func spread(key: u64): u64 {
+    let x = key * 11400714819323198485
+    return x ^ (x >> 29)
+}
+
+pub func put_entry(t: edit Table, key: u64, value: u64) {
+    if key == 0 { return }
+    let mask = t.keys.length - 1
+    var at = spread(key) & mask
+    while t.keys[at] != 0 && t.keys[at] != key { at = (at + 1) & mask }
+    t.keys.set(at, key)
+    t.values.set(at, value)
+}
+
+pub func get_entry(t: view Table, key: u64): u64 {
+    if key == 0 || t.keys.length == 0 { return 0 }
+    let mask = t.keys.length - 1
+    var at = spread(key) & mask
+    while t.keys[at] != 0 {
+        if t.keys[at] == key { return t.values[at] }
+        at = (at + 1) & mask
+    }
+    return 0
+}
+
+pub struct Build {
+    // The previous build's manifest; `usable` when its settings and units match this build's.
+    previous: Manifest
+    usable: bool
+    // By unit, in graph order: lower its bodies in this build.
+    lower: List<bool>
+    // By unit: the SHA-256 of its source, the keys of its tree and its interface, and its part of the line table now.
+    sources: List<List<u8>>
+    trees: List<List<u8>>
+    interfaces: List<List<u8>>
+    blocks: List<List<u8>>
+    // By unit: where its tokens are, when this build has read that.
+    places: List<tree_key.Places>
+    // The chunks hold lines and columns (debug information, failure history), so layout is part of a unit.
+    lined: bool
+    // Every unit is lowered.
+    all: bool
+    // By previous function (index into previous.functions + 1), from its stable value.
+    index: Table
+    // Editor checks: a lowered unit of which only the changed functions are lowered, or 0.
+    partial: u64
+}
+
+pub func fingerprint_bytes(f: ir.Fingerprint): List<u8> {
+    var out: List<u8> = list[]
+    put(edit out, f.a)
+    put(edit out, f.b)
+    put(edit out, f.c)
+    put(edit out, f.d)
+    return take out
+}
+
+pub func path_text(path: view List<u8>): String {
+    var bytes: List<u8> = list[]
+    for i in 0..path.length { bytes.add(path[i]) }
+    let text = String.fromBytes(take bytes)
+    if text.isNone() { return String("") }
+    return (take text).unwrap()
+}
+
+func same_string(a: view String, b: view String): bool {
+    if a.byteLength != b.byteLength { return false }
+    for i in 0..a.byteLength { if a.byte(i) != b.byte(i) { return false } }
+    return true
+}
+
+// What this build lowers: every unit when there is no usable manifest or an interface changed, otherwise the units
+// whose source changed or whose object is gone.
+pub func empty_build(): Build {
+    return Build { previous: empty(), usable: false, lower: list[], sources: list[], trees: list[], interfaces: list[], blocks: list[], places: list[], lined: false, all: true, index: table(0), partial: 0 }
+}
+
+pub func same_text(a: view String, b: view String): bool { return same_string(a, b) }
+
+// Reads a unit's keys and places. False when it does not parse.
+func read_unit(b: edit Build, g: view graph.Graph, i: u64): bool {
+    let read = tree_key.keys(g.bytes.slice(g.units[i].start, g.units[i].end), b.lined)
+    if read.isNone() { return false }
+    var found = (take read).unwrap()
+    b.trees.set(i, copy_bytes(view found.tree))
+    b.interfaces.set(i, copy_bytes(view found.outline))
+    b.blocks.set(i, copy_bytes(view found.places.block))
+    b.places.set(i, take found.places)
+    return true
+}
+
+// Where a unit's tokens are, read from its source when the plan did not need them.
+pub func need_places(b: edit Build, g: view graph.Graph, i: u64) {
+    if i < b.places.length && b.places[i].block.length == 0 { let read = read_unit(edit b, g, i) }
+}
+
+// `lined`: the chunks hold lines and columns, so only an equal source is an unchanged unit.
+pub func plan(g: view graph.Graph, known: bool, previous: Manifest, settings: view String, objects_present: view List<bool>, lined: bool): Build {
+    var b = Build { previous: empty(), usable: false, lower: list[], sources: list[], trees: list[], interfaces: list[], blocks: list[], places: list[], lined: false, all: true, index: table(0), partial: 0 }
+    let count = g.units.length
+    for i in 0..count {
+        b.sources.add(fingerprint_bytes(g.units[i].hash))
+        b.trees.add(list[])
+        b.interfaces.add(list[])
+        b.blocks.add(list[])
+        b.places.add(tree_key.no_places())
+        b.lower.add(true)
+    }
+    b.lined = lined
+    if known {
+        b.previous = take previous
+        b.usable = same_string(view b.previous.settings, view settings) && b.previous.units.length == count
+        if b.usable {
+            for i in 0..count {
+                let path = path_text(view g.units[i].path)
+                if !same_string(view path, view b.previous.units[i].path) { b.usable = false }
+            }
+        }
+    }
+    if b.usable {
+        b.all = false
+        for i in 0..count {
+            var same = same_bytes(view b.sources[i], view b.previous.units[i].source)
+            if same {
+                b.trees.set(i, copy_bytes(view b.previous.units[i].tree))
+                b.interfaces.set(i, copy_bytes(view b.previous.units[i].outline))
+                b.blocks.set(i, copy_bytes(view b.previous.units[i].block))
+            } else if read_unit(edit b, g, i) {
+                if !same_bytes(view b.interfaces[i], view b.previous.units[i].outline) { b.all = true }
+                same = !lined && same_bytes(view b.trees[i], view b.previous.units[i].tree)
+            } else { b.all = true }
+            let has_object = b.previous.units[i].chunk.byteLength == 0 || (i < objects_present.length && objects_present[i])
+            b.lower.set(i, !same || !has_object)
+        }
+        b.index = table(b.previous.functions.length)
+        for i in 0..b.previous.functions.length { put_entry(edit b.index, b.previous.functions[i].key, i + 1) }
+    }
+    if b.all { lower_all(edit b, g) }
+    return take b
+}
+
+func copy_bytes(value: view List<u8>): List<u8> {
+    var out: List<u8> = list[]
+    out.addAll(value.slice(0, value.length))
+    return take out
+}
+
+pub func lowered_count(b: view Build): u64 {
+    var n: u64 = 0
+    for i in 0..b.lower.length { if b.lower[i] { n += 1 } }
+    return n
+}
+
+// The unit (from 1) a declaration belongs to, or 0.
+pub func unit_of(m: view ir.Module, declaration: u64): u64 {
+    if declaration == 0 || declaration > m.declarations.length { return 0 }
+    let d = m.declarations[declaration - 1]
+    if d.symbol == 0 || d.symbol > m.symbols.length { return 0 }
+    return m.symbols[d.symbol - 1].source
+}
+
+// A Kon function a unit owns: a plain or method declaration, not generic and not foreign.
+pub func kon_function(m: view ir.Module, declaration: u64): bool {
+    let d = m.declarations[declaration - 1]
+    if d.kind != ir.DeclKind.Function && d.kind != ir.DeclKind.Method { return false }
+    if d.generics.count != 0 || d.imported || d.exported { return false }
+    return true
+}
+// By declaration: whether it is a method as an interface states it (for `dyn I`, for a bound, or to compare with an
+// implementation). It has no body in any build, and what a call through it does is fixed, as for an extern.
+func prototypes(m: view ir.Module): List<bool> {
+    var out: List<bool> = list[]
+    var interfaces: List<ir.Span> = list[]
+    for i in 0..m.declarations.length {
+        let d = m.declarations[i]
+        if d.kind == ir.DeclKind.Interface && d.span != 0 { interfaces.add(m.spans[d.span - 1]) }
+    }
+    for i in 0..m.declarations.length {
+        let d = m.declarations[i]
+        var inside = false
+        if d.kind == ir.DeclKind.Method && d.span != 0 && interfaces.length > 0 {
+            let place = m.spans[d.span - 1]
+            for j in 0..interfaces.length { if interfaces[j].source == place.source && interfaces[j].start <= place.start && place.end <= interfaces[j].end { inside = true } }
+        }
+        out.add(inside)
+    }
+    return take out
+}
+
+@wraps
+func name_hash(m: view ir.Module, name: u64): u64 {
+    if name == 0 || name > m.names.length { return 1 }
+    let range = m.names[name - 1]
+    var h: u64 = 14695981039346656037
+    for i in 0..range.count {
+        h = h ^ (m.bytes[range.start + i] as u64)
+        h = h * 1099511628211
+    }
+    return h | 1
+}
+
+func field_key(owner: u64, ordinal: u64, name: u64): u64 {
+    var h = spread(owner + 1)
+    h = spread(h ^ (ordinal + 7))
+    h = spread(h ^ name)
+    return h | 1
+}
+
+// Fields by what they are: owner type's stable value, ordinal and name.
+pub struct Fields {
+    by_key: Table
+}
+
+pub func fields(m: view ir.Module, names: view stable.Names): Fields {
+    var f = Fields { by_key: table(m.fields.length) }
+    for i in 0..m.fields.length {
+        let field = m.fields[i]
+        if field.owner == 0 || field.owner > names.type_values.length { continue }
+        let key = field_key(names.type_values[field.owner - 1], field.ordinal, name_hash(m, field.name))
+        put_entry(edit f.by_key, key, i + 1)
+    }
+    return take f
+}
+
+pub func field_ref(m: view ir.Module, names: view stable.Names, field: u64): FieldRef {
+    if field == 0 || field > m.fields.length { return no_field() }
+    let value = m.fields[field - 1]
+    if value.owner == 0 || value.owner > names.type_values.length { return FieldRef { owner: 0, ordinal: 1, name: 0 } }
+    return FieldRef { owner: names.type_values[value.owner - 1], ordinal: value.ordinal, name: name_hash(m, value.name) }
+}
+
+// The field `r` names in this module, 0 for none, or a value past every field when it names one this module lacks.
+func field_of(fields: view Fields, m: view ir.Module, r: FieldRef): u64 {
+    if r.owner == 0 && r.ordinal == 0 && r.name == 0 { return 0 }
+    let found = get_entry(view fields.by_key, field_key(r.owner, r.ordinal, r.name))
+    if found == 0 { return m.fields.length + 1 }
+    return found
+}
+
+func add_field_projection(m: edit ir.Module, field: u64) {
+    let ty = m.fields[field - 1].ty
+    m.projections.add(ir.Projection { kind: ir.ProjectionKind.Field, field: field, index_node: 0, constant: 0, ty: ty, span: 0 })
+}
+
+func path_range(m: edit ir.Module, fields: view Fields, p: Proj): Option<ir.Range> {
+    let start = m.projections.length
+    let parts: [FieldRef; 4] = [p.a, p.b, p.c, p.d]
+    for i in 0..(4 as u64) {
+        let id = field_of(view fields, view m, parts[i])
+        if id > m.fields.length { return none }
+        if id == 0 { break }
+        add_field_projection(edit m, id)
+    }
+    return some(ir.Range { start: start, count: m.projections.length - start })
+}
+
+// Gives every function of a skipped unit its facts from the manifest: an imported summary with its effects and
+// origins, and `$attrs` with its attribute summary. False when a function has no usable entry; the build then
+// lowers every unit.
+pub func inject(m: edit ir.Module, attributes: edit List<decl_attrs.Attribute>, names: view stable.Names, b: view Build): bool {
+    if b.all { return true }
+    var present: List<bool> = list[]
+    for i in 0..m.declarations.length { present.add(false) }
+    for i in 0..m.functions.length {
+        let d = m.functions[i].declaration
+        if d != 0 && d <= present.length { present.set(d - 1, true) }
+    }
+    let fields = fields(view m, names)
+    let stated = prototypes(view m)
+    // Declarations by stable value, for the callees of the seeds.
+    var by_key = table(m.declarations.length)
+    for i in 0..m.declarations.length { put_entry(edit by_key, names.decl_values[i], i + 1) }
+    // One `$attrs` attribute holds every seed (llvm_attrs_v2 seeds_from): attribute lists are scanned per declaration.
+    var seed_pairs: List<u64> = list[]
+    let identity = m.spec_hash
+    if identity.a == 0 && identity.b == 0 && identity.c == 0 && identity.d == 0 { return false }
+    for d in 1..(m.declarations.length + 1) {
+        if present[d - 1] || !kon_function(view m, d) { continue }
+        let unit = unit_of(view m, d)
+        if unit == 0 || unit > b.lower.length || b.lower[unit - 1] && unit != b.partial { continue }
+        let at = get_entry(view b.index, names.decl_values[d - 1])
+        if at == 0 && stated[d - 1] { continue }
+        if at == 0 { return false }
+        let f = view b.previous.functions[at - 1]
+        if f.unit != unit { return false }
+        let effect_start = m.effects.length
+        if (f.flags & ef.mutation()) != 0 { m.effects.add(ir.Effect { kind: ir.EffectKind.Edit, parameter_index: 0, projection: ir.empty_range(), span: 0 }) }
+        if (f.flags & ef.io()) != 0 { m.effects.add(ir.Effect { kind: ir.EffectKind.Io, parameter_index: 0, projection: ir.empty_range(), span: 0 }) }
+        if (f.flags & ef.allocate()) != 0 { m.effects.add(ir.Effect { kind: ir.EffectKind.Allocate, parameter_index: 0, projection: ir.empty_range(), span: 0 }) }
+        if (f.flags & ef.unknown()) != 0 { m.effects.add(ir.Effect { kind: ir.EffectKind.UnknownCall, parameter_index: 0, projection: ir.empty_range(), span: 0 }) }
+        let effects = ir.Range { start: effect_start, count: m.effects.length - effect_start }
+        let summary_start = m.origin_summaries.length
+        var mask = lw.known_bit()
+        for j in 0..f.projections.length {
+            let p = f.projections[j]
+            let output = path_range(edit m, view fields, p)
+            if output.isNone() { return false }
+            let root_start = m.origin_roots.length
+            var projection = ir.empty_range()
+            let field = field_of(view fields, view m, p.field)
+            if field > m.fields.length { return false }
+            if field != 0 {
+                projection = ir.Range { start: m.projections.length, count: 1 }
+                add_field_projection(edit m, field)
+            }
+            if p.parameter >= 63 { return false }
+            mask = mask | (1 << p.parameter)
+            m.origin_roots.add(ir.OriginRoot { kind: ir.OriginRootKind.Parameter, parameter_index: p.parameter, projection: projection })
+            m.origin_summaries.add(ir.OriginSummary { declaration: d, output: (take output).unwrap(), roots: ir.Range { start: root_start, count: 1 },
+                capability: ir.Capability.View, knowledge: ir.Knowledge.Known })
+        }
+        // The summary has to give inference exactly the mask the full build reached.
+        if mask != f.mask { return false }
+        let origins = ir.Range { start: summary_start, count: m.origin_summaries.length - summary_start }
+        m.imported_summaries.add(ir.ImportedSummary { declaration: d, knowledge: ir.Knowledge.Known, effects: effects, origins: origins,
+            module_hash: identity, interface_hash: identity, target_hash: identity })
+        seed_pairs.add(d)
+        seed_pairs.add(f.body)
+        seed_pairs.add(f.direct)
+        let count_at = seed_pairs.length
+        seed_pairs.add(0)
+        for j in 0..f.callees.length {
+            let callee = get_entry(view by_key, f.callees[j])
+            if callee != 0 { seed_pairs.add(callee) }
+        }
+        seed_pairs.set(count_at, seed_pairs.length - count_at - 1)
+    }
+    if seed_pairs.length > 0 {
+        let no_texts: List<List<u8>> = list[]
+        attributes.add(decl_attrs.Attribute { declaration: 0, name: list[36, 97, 116, 116, 114, 115], integers: take seed_pairs, texts: take no_texts, start: 0, end: 0, site: 0 })
+    }
+    return true
+}
+
+func mix(h: u64, x: u64): u64 { return spread(h ^ (x + 40503)) }
+
+func shape_of(a: view attrs.ModuleAttrs, declaration: u64): u64 {
+    if declaration > a.decl_to_func.length || a.decl_to_func[declaration - 1] == 0 { return 1 }
+    let f = view a.funcs[a.decl_to_func[declaration - 1] - 1]
+    var h: u64 = 3
+    if f.memory == attrs.MemoryEffect.None { h = mix(h, 1) }
+    else if f.memory == attrs.MemoryEffect.Read { h = mix(h, 2) }
+    else { h = mix(h, 3) }
+    for i in 0..f.params.length {
+        let p = f.params[i]
+        var bits: u64 = 0
+        if p.noundef { bits = bits | 1 }
+        if p.nonnull { bits = bits | 2 }
+        if p.noalias { bits = bits | 4 }
+        if p.readonly { bits = bits | 8 }
+        h = mix(h, bits)
+        h = mix(h, p.deref_bytes)
+    }
+    return h | 1
+}
+
+// By declaration: a function that belongs to no unit, so every unit that uses it holds a copy: an instance of a generic
+// function, or a closure in one. The unit that declares the generic function cannot hold them: what its object holds
+// would then depend on who calls it.
+pub func copied(m: view ir.Module, instances: view List<u64>): List<bool> {
+    var out = List<bool>.filled(m.declarations.length, false)
+    // The places of the instances' generic functions, by source, as pairs of bytes; one place may come many times.
+    var ranges: List<List<u64>> = list[]
+    for i in 0..m.sources.length { ranges.add(list[]) }
+    for i in 0..instances.length {
+        let d = instances[i]
+        if d == 0 || d > out.length { continue }
+        out.set(d - 1, true)
+        let span = m.declarations[d - 1].span
+        if span == 0 || span > m.spans.length { continue }
+        let place = m.spans[span - 1]
+        if place.source == 0 || place.source > ranges.length { continue }
+        let held = view ranges[place.source - 1]
+        var known = false
+        for j in 0..held.length / 2 { if held[j * 2] == place.start && held[j * 2 + 1] == place.end { known = true } }
+        if !known {
+            ranges[place.source - 1].add(place.start)
+            ranges[place.source - 1].add(place.end)
+        }
+    }
+    for f in 0..m.functions.length {
+        let d = m.functions[f].declaration
+        if d == 0 || out[d - 1] { continue }
+        let span = m.declarations[d - 1].span
+        if span == 0 || span > m.spans.length { continue }
+        let place = m.spans[span - 1]
+        if place.source == 0 || place.source > ranges.length { continue }
+        let held = view ranges[place.source - 1]
+        for j in 0..held.length / 2 { if held[j * 2] <= place.start && place.end <= held[j * 2 + 1] { out.set(d - 1, true) } }
+    }
+    return take out
+}
+
+// The facts of every function this build lowered, with its unit's; declare lines come from the chunks later.
+pub func facts(m: view ir.Module, names: view stable.Names, summaries: view split_own.Summaries, module_attrs: view attrs.ModuleAttrs, copies: view List<bool>, b: view Build): List<Fn> {
+    var out: List<Fn> = list[]
+    let bodies = attrs.body_bits(m, view module_attrs.types)
+    var by_declaration: List<u64> = list[]
+    for i in 0..m.declarations.length { by_declaration.add(0) }
+    // Projections of each declaration in order, after the imported ones.
+    var lists: List<List<Proj>> = list[]
+    for i in summaries.first..summaries.projections.length {
+        let p = summaries.projections[i]
+        if p.declaration == 0 || p.declaration > m.declarations.length { continue }
+        if by_declaration[p.declaration - 1] == 0 {
+            lists.add(list[])
+            by_declaration.set(p.declaration - 1, lists.length)
+        }
+        let at = by_declaration[p.declaration - 1] - 1
+        lists[at].add(Proj { a: field_ref(m, names, p.output.a), b: field_ref(m, names, p.output.b), c: field_ref(m, names, p.output.c),
+            d: field_ref(m, names, p.output.d), parameter: p.parameter, field: field_ref(m, names, p.field) })
+    }
+    // Function of each declaration, and the closures.
+    var function_of: List<u64> = list[]
+    var closure: List<bool> = list[]
+    for i in 0..m.declarations.length {
+        function_of.add(0)
+        closure.add(false)
+    }
+    for f in 0..m.functions.length {
+        let d = m.functions[f].declaration
+        if d != 0 && d <= function_of.length && function_of[d - 1] == 0 { function_of.set(d - 1, f + 1) }
+    }
+    for i in 0..m.nodes.length {
+        if m.nodes[i].kind != ir.NodeKind.Closure { continue }
+        let at = m.nodes[i].a
+        if at != 0 && at <= m.functions.length {
+            let d = m.functions[at - 1].declaration
+            if d != 0 && d <= closure.length { closure.set(d - 1, true) }
+        }
+    }
+    let stated = prototypes(m)
+    let alone = scoped.alone(m, view summaries.flags)
+    var walked: List<u64> = list[]
+    for i in 0..m.declarations.length { walked.add(0) }
+    var walk_stamp: u64 = 0
+    // Declarations met by the walk of each function, marked with its number.
+    var met: List<u64> = list[]
+    for i in 0..m.declarations.length { met.add(0) }
+    for f in 0..m.functions.length {
+        let function = m.functions[f]
+        let d = function.declaration
+        if d == 0 || !kon_function(m, d) || function.specialization != 0 || closure[d - 1] || copies[d - 1] { continue }
+        let unit = unit_of(m, d)
+        if unit == 0 || unit > b.lower.length || !b.lower[unit - 1] { continue }
+        var projections: List<Proj> = list[]
+        if by_declaration[d - 1] != 0 {
+            let from = view lists[by_declaration[d - 1] - 1]
+            for j in 0..from.length { projections.add(from[j]) }
+        }
+        // The seed: what a build that does not lower this unit needs to infer this function's effects and summary as
+        // this one does. Calls to other top-level functions stay calls; closures and generic instances, which such a
+        // build does not have, are taken in with their own calls; builtins and externs, whose facts are fixed, by
+        // their facts.
+        var callees: List<u64> = list[]
+        var direct = ef.direct(m, function.body)
+        var body_bits: u64 = 0
+        if d <= bodies.length { body_bits = bodies[d - 1] }
+        var pending: List<u64> = list[]
+        let stamp = f + 1
+        met.set(d - 1, stamp)
+        let first = ef.callees(m, function.body)
+        for j in 0..first.length { pending.add(first[j]) }
+        while pending.length > 0 {
+            let c = (pending.pop()).unwrap()
+            if c == 0 || c > m.declarations.length || met[c - 1] == stamp { continue }
+            met.set(c - 1, stamp)
+            let inner = function_of[c - 1]
+            let inline = inner != 0 && (closure[c - 1] || copies[c - 1] || !kon_function(m, c))
+            if kon_function(m, c) && !inline && (inner != 0 || !stated[c - 1]) {
+                callees.add(names.decl_values[c - 1])
+            } else if inner != 0 {
+                direct = direct | ef.direct(m, m.functions[inner - 1].body)
+                if c <= bodies.length { body_bits = body_bits | bodies[c - 1] }
+                let more = ef.callees(m, m.functions[inner - 1].body)
+                for k in 0..more.length { pending.add(more[k]) }
+            } else {
+                if c <= summaries.flags.length { direct = direct | summaries.flags[c - 1] }
+                // A call through a `dyn` table is already in the caller's own bits (llvm_attrs_v2 direct_summary).
+                if c <= module_attrs.summaries.length && !attrs.dyn_prototype(m, c) { body_bits = body_bits | attrs.summary_bits(module_attrs.summaries[c - 1]) }
+            }
+        }
+        // Closures and instances are taken in here as well.
+        var own_unfit = alone.unfit[d - 1] || alone.indirect[d - 1]
+        var hands: List<u64> = list[]
+        walk_stamp += 1
+        var roots: List<u64> = list[]
+        pending.add(d)
+        while pending.length > 0 {
+            let c = (pending.pop()).unwrap()
+            if walked[c - 1] == walk_stamp { continue }
+            walked.set(c - 1, walk_stamp)
+            let inner = c == d || closure[c - 1] || copies[c - 1]
+            if !inner { continue }
+            for root in alone.hands[c - 1] { roots.add(root) }
+            for made in alone.makes[c - 1] { pending.add(made) }
+            for called in alone.calls[c - 1] { pending.add(called) }
+        }
+        walk_stamp += 1
+        for called in alone.calls[d - 1] { pending.add(called) }
+        while pending.length > 0 {
+            let c = (pending.pop()).unwrap()
+            if walked[c - 1] == walk_stamp { continue }
+            walked.set(c - 1, walk_stamp)
+            if !closure[c - 1] && !copies[c - 1] { continue }
+            if alone.unfit[c - 1] || alone.indirect[c - 1] { own_unfit = true }
+            for called in alone.calls[c - 1] { pending.add(called) }
+        }
+        walk_stamp += 1
+        for root in roots { if root != 0 { pending.add(root) } }
+        while pending.length > 0 {
+            let c = (pending.pop()).unwrap()
+            if walked[c - 1] == walk_stamp { continue }
+            walked.set(c - 1, walk_stamp)
+            if !closure[c - 1] && !copies[c - 1] {
+                hands.add(names.decl_values[c - 1])
+                continue
+            }
+            for called in alone.calls[c - 1] { pending.add(called) }
+        }
+        var mask: u64 = 0
+        if d <= summaries.masks.length { mask = summaries.masks[d - 1] }
+        var flags: u64 = 0
+        if d <= summaries.flags.length { flags = summaries.flags[d - 1] }
+        var bits: u64 = 0
+        if d <= module_attrs.summaries.length { bits = attrs.summary_bits(module_attrs.summaries[d - 1]) }
+        out.add(Fn { key: names.decl_values[d - 1], unit: unit, mask: mask, flags: flags, attrs: bits, direct: direct, body: body_bits, shape: shape_of(module_attrs, d),
+            projections: take projections, declare: String(""), callees: take callees, unfit: own_unfit, hands: take hands })
+    }
+    return take out
+}
+
+// Whether what every function hands to other threads may run there, those of skipped units included: an edit in one
+// unit can make a function unfit that a worker in another calls.
+pub func workers_hold(m: view ir.Module, names: view stable.Names, summaries: view split_own.Summaries, b: view Build): bool {
+    // A check that stopped early has no flags.
+    if b.all || summaries.flags.length < m.declarations.length { return true }
+    let alone = scoped.alone(m, view summaries.flags)
+    var by_key = table(m.declarations.length)
+    for i in 0..m.declarations.length { put_entry(edit by_key, names.decl_values[i], i + 1) }
+    var present = List<bool>.filled(m.declarations.length, false)
+    for i in 0..m.functions.length { present.set(m.functions[i].declaration - 1, true) }
+    var unfit: List<bool> = list[]
+    var callers: List<List<u64>> = list[]
+    var handed: List<u64> = list[]
+    for d in 0..m.declarations.length { callers.add(list[]) }
+    for d in 0..m.declarations.length {
+        if present[d] {
+            unfit.add(alone.unfit[d])
+            for called in alone.calls[d] { callers[called - 1].add(d + 1) }
+            for root in alone.hands[d] {
+                if root == 0 { return false }
+                handed.add(root)
+            }
+            continue
+        }
+        let kind = m.declarations[d].kind
+        var at: u64 = 0
+        if kind == ir.DeclKind.Function || kind == ir.DeclKind.Method { at = get_entry(view b.index, names.decl_values[d]) }
+        if at == 0 {
+            // A builtin or a foreign function counts in its caller.
+            unfit.add(true)
+            continue
+        }
+        let f = view b.previous.functions[at - 1]
+        unfit.add(f.unfit)
+        for key in f.callees {
+            let called = get_entry(view by_key, key)
+            if called == 0 { return false }
+            callers[called - 1].add(d + 1)
+        }
+        for key in f.hands {
+            let root = get_entry(view by_key, key)
+            if root == 0 { return false }
+            handed.add(root)
+        }
+    }
+    var waiting: List<u64> = list[]
+    for d in 0..unfit.length { if unfit[d] { waiting.add(d + 1) } }
+    while waiting.length > 0 {
+        let d = (waiting.pop()).unwrap()
+        for caller in callers[d - 1] {
+            if unfit[caller - 1] { continue }
+            unfit.set(caller - 1, true)
+            waiting.add(caller)
+        }
+    }
+    for root in handed { if unfit[root - 1] { return false } }
+    return true
+}
+
+func copy_words(from: view List<u64>): List<u64> {
+    var out: List<u64> = list[]
+    out.addAll(from.slice(0, from.length))
+    return take out
+}
+
+func same_field(a: FieldRef, b: FieldRef): bool { return a.owner == b.owner && a.ordinal == b.ordinal && a.name == b.name }
+
+func same_facts(a: view Fn, b: view Fn): bool {
+    if a.mask != b.mask || a.flags != b.flags || a.attrs != b.attrs || a.shape != b.shape { return false }
+    if a.projections.length != b.projections.length { return false }
+    for i in 0..a.projections.length {
+        let x = a.projections[i]
+        let y = b.projections[i]
+        if x.parameter != y.parameter || !same_field(x.a, y.a) || !same_field(x.b, y.b) || !same_field(x.c, y.c) ||
+            !same_field(x.d, y.d) || !same_field(x.field, y.field) { return false }
+    }
+    return true
+}
+
+// Lowers also the units whose functions call a function whose facts changed. True when it added a unit.
+pub func expand(b: edit Build, now: view List<Fn>): bool {
+    if b.all { return false }
+    var changed = table(now.length)
+    var any = false
+    for i in 0..now.length {
+        let at = get_entry(view b.index, now[i].key)
+        if at == 0 { continue }
+        if !same_facts(view now[i], view b.previous.functions[at - 1]) {
+            put_entry(edit changed, now[i].key, 1)
+            any = true
+        }
+    }
+    if !any { return false }
+    var added = false
+    var whole = false
+    for i in 0..b.previous.functions.length {
+        let f = view b.previous.functions[i]
+        if f.unit == 0 || f.unit > b.lower.length || b.lower[f.unit - 1] && f.unit != b.partial { continue }
+        for j in 0..f.callees.length {
+            if get_entry(view changed, f.callees[j]) != 0 {
+                if f.unit == b.partial { whole = true } else { b.lower.set(f.unit - 1, true) }
+                added = true
+                break
+            }
+        }
+    }
+    // A function of the unit itself may read the changed facts: lower all of it.
+    if whole { b.partial = 0 }
+    return added
+}
+
+// The manifest after this build: this build's units and functions where it lowered them, the previous ones elsewhere.
+pub func next(b: view Build, g: view graph.Graph, settings: view String, now: List<Fn>, declare_keys: view List<u64>, declares: view List<String>,
+    chunk_keys: view List<String>, program: view String, lines: view String): Manifest {
+    var out = Manifest { settings: String(settings.sliceBytes(0, settings.byteLength)), program: String(program.sliceBytes(0, program.byteLength)), lines: String(lines.sliceBytes(0, lines.byteLength)), units: list[], functions: list[] }
+    for i in 0..g.units.length {
+        var chunk = String("")
+        if i < chunk_keys.length { chunk = String(chunk_keys[i].sliceBytes(0, chunk_keys[i].byteLength)) }
+        var imports: List<u64> = list[]
+        for j in 0..g.units[i].imports.length { imports.add(g.units[i].imports[j]) }
+        out.units.add(Unit { path: path_text(view g.units[i].path), source: copy_bytes(view b.sources[i]), tree: copy_bytes(view b.trees[i]),
+            outline: copy_bytes(view b.interfaces[i]), block: copy_bytes(view b.blocks[i]), chunk: take chunk,
+            imports: take imports, needs: g.units[i].needs })
+    }
+    // All declare lines of a function (its entry and a `.sret` entry), in text order.
+    var joined: List<String> = list[]
+    var lines = table(declare_keys.length)
+    for i in 0..declare_keys.length {
+        var at = get_entry(view lines, declare_keys[i])
+        if at == 0 {
+            joined.add(String(""))
+            at = joined.length
+            put_entry(edit lines, declare_keys[i], at)
+        }
+        joined[at - 1].append(declares[i].sliceBytes(0, declares[i].byteLength))
+    }
+    // From the end: the order of the functions in a manifest does not matter, and remove(0) would move every other one.
+    var fresh = take now
+    var made = table(fresh.length)
+    for i in 0..fresh.length { put_entry(edit made, fresh[i].key, 1) }
+    while fresh.length > 0 {
+        var f = (fresh.pop()).unwrap()
+        let at = get_entry(view lines, f.key)
+        if at != 0 { f.declare = String(joined[at - 1].sliceBytes(0, joined[at - 1].byteLength)) }
+        out.functions.add(take f)
+    }
+    if !b.all {
+        for i in 0..b.previous.functions.length {
+            let f = view b.previous.functions[i]
+            if f.unit == 0 || f.unit > b.lower.length || b.lower[f.unit - 1] && (f.unit != b.partial || get_entry(view made, f.key) != 0) { continue }
+            var projections: List<Proj> = list[]
+            for j in 0..f.projections.length { projections.add(f.projections[j]) }
+            var callees: List<u64> = list[]
+            for j in 0..f.callees.length { callees.add(f.callees[j]) }
+            out.functions.add(Fn { key: f.key, unit: f.unit, mask: f.mask, flags: f.flags, attrs: f.attrs, direct: f.direct, body: f.body, shape: f.shape,
+                projections: take projections, declare: String(f.declare.sliceBytes(0, f.declare.byteLength)), callees: take callees, unfit: f.unfit, hands: copy_words(view f.hands) })
+        }
+    }
+    return take out
+}
+
+// The declare lines of the functions of skipped units, by stable value, for their callers' chunks.
+pub func extern_lines(b: view Build, keys: edit List<u64>, lines: edit List<String>) {
+    if b.all { return }
+    for i in 0..b.previous.functions.length {
+        let f = view b.previous.functions[i]
+        if f.unit == 0 || f.unit > b.lower.length || b.lower[f.unit - 1] || f.declare.byteLength == 0 { continue }
+        let text = f.declare.sliceBytes(0, f.declare.byteLength)
+        var start: u64 = 0
+        while start < text.byteLength {
+            var end = start
+            while end < text.byteLength && text.byte(end) != 10 { end += 1 }
+            var at = start
+            while at < end && text.byte(at) != 64 { at += 1 }
+            var name_end = at + 1
+            while name_end < end && text.byte(name_end) != 40 { name_end += 1 }
+            if at < end && name_end > at + 1 {
+                keys.add(large.name_key(text, at + 1, name_end))
+                var line = String(text.sliceBytes(start, end))
+                line.append("\n")
+                lines.add(take line)
+            }
+            start = end + 1
+        }
+    }
+}
+
+// The seeds of a unit build (`$attrs`) among its attributes.
+pub func seeds(attributes: view List<decl_attrs.Attribute>): attrs.Seeds {
+    let count: u64 = attributes.length
+    for i in 0..count {
+        if attributes[i].declaration == 0 && decl_attrs.named(view attributes[i].name, "$attrs") { return attrs.seeds_from(view attributes[i].integers) }
+    }
+    let nothing: List<u64> = list[]
+    return attrs.seeds_from(view nothing)
+}
+
+// After a round: lowers also the units of skipped functions whose effect flags or summary, inferred again through the
+// seeds, differ from the manifest's (a change reached them through a call). True when it added a unit.
+pub func expand_seeded(b: edit Build, m: view ir.Module, names: view stable.Names, summaries: view split_own.Summaries, module_attrs: view attrs.ModuleAttrs): bool {
+    if b.all { return false }
+    var added = false
+    for d in 1..(m.declarations.length + 1) {
+        if !kon_function(m, d) { continue }
+        let unit = unit_of(m, d)
+        if unit == 0 || unit > b.lower.length || b.lower[unit - 1] && unit != b.partial { continue }
+        let at = get_entry(view b.index, names.decl_values[d - 1])
+        if at == 0 { continue }
+        let f = view b.previous.functions[at - 1]
+        var flags: u64 = 0
+        if d <= summaries.flags.length { flags = summaries.flags[d - 1] }
+        var bits: u64 = f.attrs
+        if d <= module_attrs.summaries.length { bits = attrs.summary_bits(module_attrs.summaries[d - 1]) }
+        if flags != f.flags || bits != f.attrs {
+            b.lower.set(unit - 1, true)
+            if unit == b.partial { b.partial = 0 }
+            added = true
+        }
+    }
+    return added
+}
+
+// Lowers every unit (an interface changed, or a function of a skipped unit has no usable entry).
+pub func lower_all(b: edit Build, g: view graph.Graph) {
+    b.all = true
+    for i in 0..b.lower.length {
+        b.lower.set(i, true)
+        if b.interfaces[i].length == 0 {
+            let read = read_unit(edit b, g, i)
+        }
+    }
+}
+
+// By unit of the manifest: whether the object it names is in the folder.
+pub func objects_present(m: view Manifest, folder: view String): List<bool> {
+    var out: List<bool> = list[]
+    let place = folder.sliceBytes(0, folder.byteLength)
+    for i in 0..m.units.length {
+        var found = false
+        if m.units[i].chunk.byteLength > 0 {
+            let object = large.unit_object(place, i + 1, view m.units[i].chunk, ".o")
+            found = !host.metadata_view(object.sliceBytes(0, object.byteLength)).isErr()
+        }
+        out.add(found)
+    }
+    return take out
+}
+
+func read_word(bytes: view List<u8>, at: u64): u64 {
+    var value: u64 = 0
+    var shift: u64 = 0
+    for i in 0..(8 as u64) {
+        if at + i < bytes.length { value = value | ((bytes[at + i] as u64) << shift) }
+        shift = shift + 8
+    }
+    return value
+}
+
+// What the previous build loaded, for the graph to reuse (source_graph_v2 Known); empty when its settings differ.
+pub func known_units(m: view Manifest, settings: view String): List<graph.Known> {
+    var out: List<graph.Known> = list[]
+    // Behind the settings stand the fingerprints of embedded files, which say nothing about a text (check_memory_v2.kon).
+    let kept = m.settings.sliceBytes(0, m.settings.byteLength)
+    let mark = ";files="
+    var end = kept.byteLength
+    for at in 0..kept.byteLength {
+        if at + mark.byteLength > kept.byteLength || end != kept.byteLength { break }
+        var same = true
+        for j in 0..mark.byteLength { if kept.byte(at + j) != mark.byte(j) { same = false } }
+        if same { end = at }
+    }
+    let head = String(kept.sliceBytes(0, end))
+    if !same_string(view head, view settings) { return take out }
+    for i in 0..m.units.length {
+        let u = view m.units[i]
+        if u.source.length != 32 { continue }
+        var path: List<u8> = list[]
+        let text = u.path.sliceBytes(0, u.path.byteLength)
+        for j in 0..text.byteLength { path.add(text.byte(j)) }
+        var imports: List<u64> = list[]
+        for j in 0..u.imports.length { imports.add(u.imports[j]) }
+        let hash = ir.Fingerprint { a: read_word(view u.source, 0), b: read_word(view u.source, 8), c: read_word(view u.source, 16), d: read_word(view u.source, 24) }
+        out.add(graph.Known { path: take path, hash: hash, imports: take imports, needs: u.needs })
+    }
+    return take out
+}
+
+// ---------- editor sessions (lsp_session_v2) ----------
+
+// What a unit's text says, in the parts an edit can change apart from each other. `rest` is the SHA-256 of the tokens
+// outside its plain functions and the bodies of its plain methods: types, constants, imports, generic and const
+// functions, so comments and spacing count for nothing there. `templates` says whether the unit has generic or const
+// bodies, which are checked as written.
+pub struct Outline {
+    rest: List<u8>
+    templates: bool
+    // Its plain functions and methods in order.
+    bodies: List<Body>
+}
+pub struct Body implements Copy {
+    // The whole function, its attributes first.
+    start: u64
+    end: u64
+    // Where it starts without them, where its body starts, and a hash of the body.
+    plain: u64
+    inner: u64
+    hash: u64
+    // A function's name and its tokens before the body, as hashes; 0 for a method, whose header is part of `rest`.
+    name: u64
+    head: u64
+    public: bool
+}
+@wraps
+func body_hash(source: ViewSlice<u8>, start: u64, end: u64): u64 {
+    var h: u64 = 14695981039346656037
+    for i in start..end { h = (h ^ (source[i] as u64)) * 1099511628211 }
+    return spread(h ^ (end - start))
+}
+// As body_hash of the tokens in a range, spacing and line ends left out.
+@wraps
+func tokens_hash(source: ViewSlice<u8>, tree: view syn.Output, first: u64, end: u64): u64 {
+    var h: u64 = 14695981039346656037
+    var at = first
+    while at <= tree.tokens.length && tree.tokens[at - 1].start < end {
+        let token = tree.tokens[at - 1]
+        at += 1
+        if token.kind == tok.Kind.Newline { continue }
+        for i in token.start..token.end { h = (h ^ (source[i] as u64)) * 1099511628211 }
+        h = (h ^ 31) * 1099511628211
+    }
+    return spread(h)
+}
+func note_body(source: ViewSlice<u8>, tree: view syn.Output, node: syn.Node, bodies: edit List<Body>) {
+    let body = tree.nodes[node.c - 1]
+    bodies.add(Body { start: node.start, end: node.end, plain: node.start, inner: body.start, hash: body_hash(source, body.start, body.end), name: 0, head: 0, public: false })
+}
+
+pub func outline(source: ViewSlice<u8>): Option<Outline> {
+    let tree = parser.parse_program_large(source)
+    if tree.root == 0 { return none }
+    var starts: List<u64> = list[]
+    var ends: List<u64> = list[]
+    // A function leaves no marker in `rest`: adding or removing one changes nothing for code that does not name it.
+    var marks: List<bool> = list[]
+    var bodies: List<Body> = list[]
+    var templates = false
+    // The attributes just before an item are part of it.
+    var attributes: u64 = 0
+    let root = tree.nodes[tree.root - 1]
+    var next = root.head
+    while next != 0 {
+        let edge = tree.edges[next - 1]
+        next = edge.next
+        let item = tree.nodes[edge.value - 1]
+        if item.kind == syn.Kind.Attribute {
+            if attributes == 0 { attributes = edge.value }
+            continue
+        }
+        var first = item
+        if attributes != 0 { first = tree.nodes[attributes - 1] }
+        attributes = 0
+        if item.kind == syn.Kind.Function {
+            if plain(view tree, item) {
+                let body = tree.nodes[item.c - 1]
+                let name = tree.tokens[item.a - 1]
+                starts.add(first.start)
+                ends.add(item.end)
+                marks.add(false)
+                bodies.add(Body { start: first.start, end: item.end, plain: item.start, inner: body.start, hash: body_hash(source, body.start, body.end), name: body_hash(source, name.start, name.end),
+                    head: tokens_hash(source, view tree, token_at(view tree, first.start), body.start), public: (item.flags & 1) != 0 })
+            } else { templates = true }
+        }
+        if tree_key.gives(view tree, item) { templates = true }
+        if item.kind == syn.Kind.Struct || item.kind == syn.Kind.Enum {
+            if item.d != 0 && tree.nodes[item.d - 1].count != 0 {
+                templates = true
+                continue
+            }
+            var inner = item.head
+            while inner != 0 {
+                let part = tree.edges[inner - 1]
+                inner = part.next
+                let member = tree.nodes[part.value - 1]
+                if plain(view tree, member) {
+                    add_body(view tree, member, edit starts, edit ends)
+                    note_body(source, view tree, member, edit bodies)
+                    marks.add(true)
+                } else if member.kind == syn.Kind.Function { templates = true }
+            }
+        }
+    }
+    return some(Outline { rest: token_digest(source, view tree, view starts, view ends, view marks), templates: templates, bodies: take bodies })
+}
+// The first token at or after an offset, from 1 (tokens are in order).
+func token_at(tree: view syn.Output, offset: u64): u64 {
+    var low: u64 = 0
+    var high = tree.tokens.length
+    while low < high {
+        let middle = (low + high) / 2
+        if tree.tokens[middle].start < offset { low = middle + 1 } else { high = middle }
+    }
+    return low + 1
+}
+// The SHA-256 of the tokens outside the ranges, which are in order. A range leaves a marker; line ends in a row are one.
+func token_digest(source: ViewSlice<u8>, tree: view syn.Output, starts: view List<u64>, ends: view List<u64>, marks: view List<bool>): List<u8> {
+    var kept: List<u8> = list[]
+    var range: u64 = 0
+    var line = true
+    for i in 0..tree.tokens.length {
+        let token = tree.tokens[i]
+        while range < starts.length && token.start >= ends[range] {
+            if marks[range] { kept.add(0) }
+            range += 1
+        }
+        if range < starts.length && token.start >= starts[range] { continue }
+        if token.kind == tok.Kind.Newline {
+            if !line { kept.add(10) }
+            line = true
+            continue
+        }
+        line = false
+        for j in token.start..token.end { kept.add(source[j]) }
+        kept.add(31)
+    }
+    while range < starts.length {
+        if marks[range] { kept.add(0) }
+        range += 1
+    }
+    return sha(view kept)
+}
+// How an edit changed a unit: nothing, only bodies, the plain functions it has (their names then say who may notice), or
+// anything else of what its importers see.
+pub enum Edit implements Copy { None
+    Bodies
+    Names
+    Visible }
+
+pub func edit_kind(before: view Outline, after: view Outline): Edit {
+    if !same_bytes(view before.rest, view after.rest) { return Edit.Visible }
+    if changed_names(before, after, false).length > 0 { return Edit.Names }
+    return Edit.Bodies
+}
+// The names of the plain functions that were added, removed or declared differently. Signatures are written out in
+// full, so only code that mentions one of them can mean something else now. `public`: only those another module can name.
+pub func changed_names(before: view Outline, after: view Outline, public: bool): List<u64> {
+    var count = table(before.bodies.length + after.bodies.length)
+    for i in 0..before.bodies.length { if before.bodies[i].name != 0 { add_entry(edit count, pair_key(before.bodies[i]), 1) } }
+    for i in 0..after.bodies.length { if after.bodies[i].name != 0 { add_entry(edit count, pair_key(after.bodies[i]), 18446744073709551615) } }
+    var out: List<u64> = list[]
+    for i in 0..before.bodies.length { note_name(view count, before.bodies[i], public, edit out) }
+    for i in 0..after.bodies.length { note_name(view count, after.bodies[i], public, edit out) }
+    return take out
+}
+func note_name(count: view Table, body: Body, public: bool, out: edit List<u64>) {
+    if body.name == 0 || get_entry(count, pair_key(body)) == 0 || public && !body.public { return }
+    for i in 0..out.length { if out[i] == body.name { return } }
+    out.add(body.name)
+}
+func pair_key(body: Body): u64 { return mix(body.name, body.head) | 1 }
+@wraps
+func add_entry(t: edit Table, key: u64, value: u64) {
+    let held = get_entry(view t, key)
+    put_entry(edit t, key, held + value)
+}
+func word_byte(b: u8): bool { return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 }
+func name_table(names: view List<u64>): Table {
+    var out = table(names.length)
+    for i in 0..names.length { put_entry(edit out, names[i], 1) }
+    return take out
+}
+// Where a range of text mentions one of the names next, from `start`; its end when it does not. Comments and strings
+// count too, which only lowers more than needed.
+@wraps
+func mention(text: ViewSlice<u8>, start: u64, end: u64, names: view Table): u64 {
+    var at = start
+    while at < end {
+        if !word_byte(text[at]) { at += 1
+            continue }
+        let first = at
+        var h: u64 = 14695981039346656037
+        while at < end && word_byte(text[at]) {
+            h = (h ^ (text[at] as u64)) * 1099511628211
+            at += 1
+        }
+        if get_entry(names, spread(h ^ (at - first))) != 0 { return first }
+    }
+    return end
+}
+// Whether a unit mentions a name outside the bodies of its plain functions: in a generic body, a constant or a default,
+// which other modules take in, so a change of that name reaches them too. The functions of the names themselves do not
+// count: whoever names them is found already.
+func mentions_outside(text: ViewSlice<u8>, outline: view Outline, names: view Table): bool {
+    var at: u64 = 0
+    for i in 0..outline.bodies.length {
+        let body = outline.bodies[i]
+        let own = body.name != 0 && get_entry(names, body.name) != 0
+        if mention(text, at, body.start, names) < body.start { return true }
+        if !own && mention(text, body.start, body.inner, names) < body.inner { return true }
+        at = body.end
+    }
+    return mention(text, at, text.length, names) < text.length
+}
+
+// What the edits of a session reach: `all` of a unit and everything that can see it through imports, or only its own
+// functions (`named`).
+pub struct Reach {
+    all: List<bool>
+    named: List<bool>
+    // The changed names of every unit.
+    names: List<u64>
+}
+pub func reach(g: view graph.Graph, edits: view List<Edit>, before: view List<Outline>, after: view List<Outline>): Reach {
+    var out = Reach { all: list[], named: list[], names: list[] }
+    for i in 0..g.units.length {
+        out.all.add(edits[i] == Edit.Visible)
+        out.named.add(false)
+    }
+    for i in 0..g.units.length {
+        if edits[i] != Edit.Names { continue }
+        let changed = changed_names(view before[i], view after[i], false)
+        for j in 0..changed.length { out.names.add(changed[j]) }
+        let own = name_table(view changed)
+        if mentions_outside(g.bytes.slice(g.units[i].start, g.units[i].end), view after[i], view own) { out.all.set(i, true) }
+        let public = changed_names(view before[i], view after[i], true)
+        if public.length == 0 { continue }
+        // Every unit may use the collections without importing them.
+        if i + 1 == g.collections { out.all.set(i, true)
+            continue }
+        let seen = name_table(view public)
+        for k in 0..g.links.length {
+            let link = g.links[k]
+            if link.target != i + 1 || link.source == 0 || out.all[link.source - 1] { continue }
+            let text = g.bytes.slice(g.units[link.source - 1].start, g.units[link.source - 1].end)
+            if mention(text, 0, text.length, view seen) == text.length { continue }
+            out.named.set(link.source - 1, true)
+            let importer = outline(text)
+            if importer.isNone() { out.all.set(link.source - 1, true)
+                continue }
+            let written = (take importer).unwrap()
+            if mentions_outside(text, view written, view seen) { out.all.set(link.source - 1, true) }
+        }
+    }
+    return take out
+}
+// Whether generic bodies have to be checked as written again: what they can name changed, or one of them did.
+pub func templates_reached(r: view Reach): bool {
+    for i in 0..r.all.length { if r.all[i] { return true } }
+    return false
+}
+// The functions of an edited unit that are still the accepted ones and mention nothing that changed, as start and end.
+pub func kept_bodies(text: ViewSlice<u8>, before: view Outline, after: view Outline, names: view List<u64>): List<u64> {
+    var out: List<u64> = list[]
+    var place = table(before.bodies.length)
+    var methods: List<u64> = list[]
+    for i in 0..before.bodies.length {
+        if before.bodies[i].name == 0 { methods.add(i + 1) } else { put_entry(edit place, pair_key(before.bodies[i]), i + 1) }
+    }
+    let changed = name_table(names)
+    var method: u64 = 0
+    for i in 0..after.bodies.length {
+        let body = after.bodies[i]
+        var was: u64 = 0
+        if body.name == 0 {
+            // `rest` is the same, so the methods are the same ones in the same order.
+            if method < methods.length { was = methods[method] }
+            method += 1
+        } else { was = get_entry(view place, pair_key(body)) }
+        if was == 0 || before.bodies[was - 1].hash != body.hash { continue }
+        if names.length > 0 && mention(text, body.inner, body.end, view changed) < body.end { continue }
+        out.add(body.plain)
+        out.add(body.end)
+    }
+    return take out
+}
+
+// What an editor check lowers: the units whose source is not the one the manifest's facts are from, what the edits
+// reach, and `focus`, whose names the editor asks about. Every unit without usable facts.
+pub func plan_editor(g: view graph.Graph, known: bool, previous: Manifest, reached_by: view Reach, focus: u64): Build {
+    var b = Build { previous: empty(), usable: false, lower: list[], sources: list[], trees: list[], interfaces: list[], blocks: list[], places: list[], lined: false, all: true, index: table(0), partial: 0 }
+    let count = g.units.length
+    for i in 0..count {
+        b.sources.add(fingerprint_bytes(g.units[i].hash))
+        b.trees.add(list[])
+        b.interfaces.add(list[])
+        b.blocks.add(list[])
+        b.places.add(tree_key.no_places())
+        b.lower.add(true)
+    }
+    if !known { return take b }
+    b.previous = take previous
+    b.usable = b.previous.units.length == count
+    if !b.usable { return take b }
+    b.all = false
+    var reached: List<bool> = list[]
+    var queue: List<u64> = list[]
+    for i in 0..count {
+        b.lower.set(i, i + 1 == focus || reached_by.named[i] || !same_bytes(view b.sources[i], view b.previous.units[i].source))
+        let visible = reached_by.all[i]
+        reached.add(visible)
+        if visible { queue.add(i + 1) }
+    }
+    while queue.length > 0 {
+        let unit = (queue.pop()).unwrap()
+        b.lower.set(unit - 1, true)
+        // Every unit may use the collections without importing them.
+        if unit == g.collections { lower_all(edit b, g)
+            break }
+        for k in 0..g.links.length {
+            let link = g.links[k]
+            if link.target != unit || link.source == 0 || reached[link.source - 1] { continue }
+            reached.set(link.source - 1, true)
+            queue.add(link.source)
+        }
+    }
+    b.index = table(b.previous.functions.length)
+    for i in 0..b.previous.functions.length { put_entry(edit b.index, b.previous.functions[i].key, i + 1) }
+    return take b
+}
+
+// The manifest given back, when the check did not end in facts to keep.
+pub func give_back(b: Build): Manifest {
+    var taken = take b
+    return take taken.previous
+}
+
+// The manifest with its units in the order of `g`: a module that was added has no entry yet, one that is gone none any
+// more. Functions are known by their stable names, which do not depend on the order.
+pub func realign(m: Manifest, g: view graph.Graph): Manifest {
+    var old = take m
+    var same = old.units.length == g.units.length
+    var place: List<u64> = list[]
+    for i in 0..old.units.length { place.add(0) }
+    var from: List<u64> = list[]
+    for i in 0..g.units.length {
+        let path = path_text(view g.units[i].path)
+        var found: u64 = 0
+        if i < old.units.length && same_string(view path, view old.units[i].path) { found = i + 1 }
+        else { for j in 0..old.units.length { if same_string(view path, view old.units[j].path) { found = j + 1 } } }
+        if found != i + 1 { same = false }
+        if found != 0 { place.set(found - 1, i + 1) }
+        from.add(found)
+    }
+    if same { return take old }
+    var units: List<Unit> = list[]
+    for i in 0..g.units.length {
+        var source: List<u8> = list[]
+        var outline: List<u8> = list[]
+        var imports: List<u64> = list[]
+        var needs: u64 = 0
+        if from[i] != 0 {
+            let u = view old.units[from[i] - 1]
+            source = copy_bytes(view u.source)
+            outline = copy_bytes(view u.outline)
+            for j in 0..u.imports.length { imports.add(u.imports[j]) }
+            needs = u.needs
+        }
+        units.add(Unit { path: path_text(view g.units[i].path), source: take source, tree: list[], outline: take outline, block: list[], chunk: String(""), imports: take imports, needs: needs })
+    }
+    var functions: List<Fn> = list[]
+    while old.functions.length > 0 {
+        var f = (old.functions.pop()).unwrap()
+        if f.unit == 0 || f.unit > place.length || place[f.unit - 1] == 0 { continue }
+        f.unit = place[f.unit - 1]
+        functions.add(take f)
+    }
+    return Manifest { settings: String(old.settings.sliceBytes(0, old.settings.byteLength)), program: String(""), lines: String(""), units: take units, functions: take functions }
+}

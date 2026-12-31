@@ -1,0 +1,507 @@
+// KonRender: a pool whose surface answers to what moves in it. The shape of the surface is water_shared.kon's; this module adds the
+// pool to a scene, steps the waves things leave (tank.kon: each wave at its own pace, on the CPU, sixty times a second), stirs
+// it where a scene's items go through it, and hands the result to the GPU. With ray queries the pool mirrors and shows everything; the raster passes mirror it
+// with a second view (planar reflection) and look through it into the finished picture.
+//
+//     let pool = wa.dig(edit scene, -5.0, 1.0, 3.0, 6.0, -0.12, 1.1)     // low x, low z, high x, high z, surface y, depth
+//     ...the renderer...
+//     let wrong = wa.attach(view gpu, edit r, view pool)
+//     wa.disturb(edit pool, x, z, 0.35, -0.04)                           // each frame: what moves through it
+//     wa.step(edit pool, edit r, time, dt)
+//
+// dig() adds the surface and the basin under it; the floor around it is the caller's. Nothing allocates per frame.
+import "../../gpu/vk_compute.kon" as vk
+import "../../gpu/shader.kon" as s
+import "rhi.kon" as rhi
+import "graph.kon" as g
+import "mesh.kon" as mh
+import "renderer.kon" as rn
+import "spray.kon" as sy
+import "water_shared.kon" as wt
+import "ocean.kon" as ocean
+import "tank.kon" as tank
+import "pbr.kon" as p
+
+pub struct Pool {
+    // Its surface among the scene's items.
+    pub item: u64
+    pub low_x: f32
+    pub low_z: f32
+    pub high_x: f32
+    pub high_z: f32
+    pub level: f32
+    pub depth: f32
+    // How strong the breeze's ripples and the caustics are.
+    pub ripples: f32
+    pub caustics: f32
+    // What a unit of water takes of red, green and blue, and the colour of a deep body of it.
+    pub takes: s.Vec3
+    pub tint: s.Vec3
+    // Its waves, their heights now and before the last step, one half each (`now_at` is where the half of now starts), the seconds
+    // not yet stepped, and whether anything still moves.
+    waves: tank.Tank
+    heights: List<f32>
+    now_at: u64
+    owed: f64
+    spectrum: List<s.Vec2>
+    // The air in the water, cell by cell, and room to move it.
+    air: List<f32>
+    moved_air: List<f32>
+    // Drops on their way down: seconds left, where, how hard.
+    falling: List<s.Vec4>
+    pub stirred: bool
+    /// Items that wade() leaves alone, as the game itself stirs the water for them (float_on).
+    pub apart: List<u64>
+    // The scene's items as wade() found them last: where each was, the middle of its box, and how much of it was under water.
+    was: List<s.Mat4>
+    middles: List<s.Vec3>
+    wet: List<f32>
+}
+
+// (water_shared.GRID.)
+const SIDE: u64 = 128
+// Triangles of the surface along each side.
+const SHEET: u64 = 64
+const STEP: f64 = 0.016666666666666666
+// A game that falls behind lets the water fall behind too.
+const MOST_STEPS: u32 = 3
+
+pub func pool(item: u64, low_x: f32, low_z: f32, high_x: f32, high_z: f32, level: f32, depth: f32): Pool {
+    return Pool { item: item, low_x: low_x, low_z: low_z, high_x: high_x, high_z: high_z, level: level, depth: depth, ripples: 1.0, caustics: 1.0,
+        takes: s.vec3(0.62, 0.16, 0.10), tint: s.vec3(0.010, 0.085, 0.105), waves: tank.tank(high_x - low_x, high_z - low_z, depth), heights: List<f32>.filled(SIDE * SIDE * 2, 0.0 as f32), now_at: 0,
+        owed: 0.0, spectrum: list[],
+        air: List<f32>.filled(SIDE * SIDE, 0.0 as f32), moved_air: List<f32>.filled(SIDE * SIDE, 0.0 as f32), falling: list[], stirred: false,
+        apart: list[], was: list[], middles: list[], wet: list[] }
+}
+
+/// Another such pool, at rest.
+pub func like(p: view Pool): Pool {
+    var q = pool(p.item, p.low_x, p.low_z, p.high_x, p.high_z, p.level, p.depth)
+    q.ripples = p.ripples
+    q.caustics = p.caustics
+    q.takes = p.takes
+    q.tint = p.tint
+    q.apart = p.apart.clone()
+    return take q
+}
+
+// The surface item alone, over a basin the caller built.
+pub func surface(sc: edit rn.Scene, low_x: f32, low_z: f32, high_x: f32, high_z: f32, level: f32, depth: f32): Pool {
+    let first = sc.mesh.indices.length as u32
+    let base = mh.vertex_count(view sc.mesh)
+    for j in (0 as u64)..(SHEET + 1) {
+        for i in (0 as u64)..(SHEET + 1) {
+            let x = s.mix(low_x, high_x, (i as f32) / (SHEET as f32))
+            let z = s.mix(low_z, high_z, (j as f32) / (SHEET as f32))
+            let v: List<f32> = list[x, level, z, 0.0, 1.0, 0.0]
+            for k in 0..v.length { sc.mesh.vertices.add(v[k]) }
+        }
+    }
+    let row = (SHEET + 1) as u32
+    for j in 0..(SHEET as u64) {
+        for i in 0..(SHEET as u64) {
+            let a = base + (j as u32) * row + (i as u32)
+            let corners: List<u32> = list[a, a + row, a + 1, a + 1, a + row, a + row + 1]
+            for k in 0..corners.length { sc.mesh.indices.add(corners[k]) }
+        }
+    }
+    // Glass to every pass that does not know better; its own colour is in the water under it.
+    rn.add_item(edit sc, first, rn.glass(s.vec3(1.0, 1.0, 1.0), 0.045, 0.0))
+    let item = sc.items.length - 1
+    sc.items[item].water = true
+    return pool(item, low_x, low_z, high_x, high_z, level, depth)
+}
+
+// The surface and a basin of `stone` under it, its walls up to y 0.
+pub func dig(sc: edit rn.Scene, low_x: f32, low_z: f32, high_x: f32, high_z: f32, level: f32, depth: f32, stone: p.Draw, texture: u32, size: f32): Pool {
+    let bottom = level - depth
+    let wall = 0.3 as f32
+    slab(edit sc, s.vec3(low_x - wall, bottom - 0.3, low_z - wall), s.vec3(high_x + wall, bottom, high_z + wall), stone, texture, size)
+    slab(edit sc, s.vec3(low_x - wall, bottom, low_z - wall), s.vec3(low_x, 0.0, high_z + wall), stone, texture, size)
+    slab(edit sc, s.vec3(high_x, bottom, low_z - wall), s.vec3(high_x + wall, 0.0, high_z + wall), stone, texture, size)
+    slab(edit sc, s.vec3(low_x, bottom, low_z - wall), s.vec3(high_x, 0.0, low_z), stone, texture, size)
+    slab(edit sc, s.vec3(low_x, bottom, high_z), s.vec3(high_x, 0.0, high_z + wall), stone, texture, size)
+    return surface(edit sc, low_x, low_z, high_x, high_z, level, depth)
+}
+
+func slab(sc: edit rn.Scene, lo: s.Vec3, hi: s.Vec3, stone: p.Draw, texture: u32, size: f32) {
+    let first = sc.mesh.indices.length as u32
+    mh.box(edit sc.mesh, lo, hi)
+    rn.add_item(edit sc, first, stone)
+    if texture > 0 {
+        let last = sc.items.length - 1
+        sc.items[last].texture = texture
+        sc.items[last].tiling = 1.0 / size
+    }
+}
+
+// Gives renderer `r` the pool: its buffer, and the G-buffer pass that draws its waves. Before the first frame, after the hybrid
+// renderer (when there is one). 0, or the step that failed.
+pub func attach(gpu: view vk.Gpu, r: edit rn.Renderer, pool: view Pool): u32 {
+    if !r.rt && r.pro_h == 0 { return 2 }
+    let floats = wt.HEADER + wt.GRID * wt.GRID * (wt.CELL_FLOATS + 1)
+    r.water.clear()
+    for i in 0..(floats as u64) { r.water.add(0.0) }
+    rhi.free_buf(gpu, view r.water_buf)
+    r.water_buf = rhi.buf(gpu, (floats as u64) * 4, 32)
+    if r.water_buf.mapped == 0 { return 3 }
+    header(pool, edit r, 0.0)
+    rhi.write_f32s(view r.water_buf, 0, view r.water)
+    let vert = rn.shader_file("gbuffer_water_vert")
+    var fragment = "gbuffer_water_frag"
+    var colors: u32 = 5
+    if !r.rt {
+        fragment = "ocean_frag"
+        colors = 4
+    }
+    let frag = rn.shader_file(fragment)
+    if vert.length == 0 || frag.length == 0 { return 2 }
+    let slots: List<rhi.Slot> = list[rhi.storage_slot(0, view r.water_buf)]
+    let set = rhi.set(gpu, view slots, rhi.STAGE_GRAPHICS)
+    var raster = rhi.raster(colors, true)
+    raster.floats = list[3 as u32, 3]
+    raster.push_bytes = sizeOf<p.Draw>() as u32
+    let gi = (r.p_gbuffer - 1) as u64
+    let layouts: List<u64> = list[r.steps[gi].set.layout, set.layout]
+    let pipe = rhi.graphics_pipe(gpu, view vert, view frag, view raster, g.render_pass_of(view r.graph, r.p_gbuffer), view layouts)
+    let made = pipe.pipeline != 0
+    r.water_step = rn.Step { pipe: take pipe, set: take set, alt: rhi.empty_set(), rich: rhi.empty_pipe() }
+    if !made { return 2 }
+    rn.rebind_water(edit r, gpu)
+    return 0
+}
+
+func header(pool: view Pool, r: edit rn.Renderer, time: f32) {
+    r.water[0] = 1.0
+    r.water[1] = time
+    r.water[2] = pool.low_x
+    r.water[3] = pool.low_z
+    r.water[4] = pool.high_x
+    r.water[5] = pool.high_z
+    r.water[6] = pool.level
+    r.water[7] = pool.ripples
+    r.water[8] = pool.caustics
+    r.water[9] = pool.takes.x
+    r.water[10] = pool.takes.y
+    r.water[11] = pool.takes.z
+    r.water[12] = pool.tint.x
+    r.water[13] = pool.tint.y
+    r.water[14] = pool.tint.z
+    r.water[15] = 0.0 as f32
+    if (r.flags & rn.FLAG_OCEAN) != 0 { r.water[15] = pool.depth }
+}
+
+// Is (x, z) over the pool?
+pub func over(pool: view Pool, x: f32, z: f32): bool {
+    let in_x = x > pool.low_x && x < pool.high_x
+    let in_z = z > pool.low_z && z < pool.high_z
+    return in_x && in_z
+}
+
+// Pushes the surface by `push` (down when negative) around (x, z), over about `radius`.
+pub func disturb(pool: edit Pool, x: f32, z: f32, radius: f32, push: f32) {
+    let dx = (pool.high_x - pool.low_x) / (SIDE as f32)
+    let dz = (pool.high_z - pool.low_z) / (SIDE as f32)
+    let cx = (x - pool.low_x) / dx - 0.5
+    let cz = (z - pool.low_z) / dz - 0.5
+    let rx = radius * 2.0 / dx
+    let rz = radius * 2.0 / dz
+    let last = (SIDE as f32) - 1.0
+    if cx + rx < 0.0 || cz + rz < 0.0 || cx - rx > last || cz - rz > last { return }
+    let x0 = s.max(cx - rx, 0.0) as u64
+    let x1 = (s.min(cx + rx, last) as u64) + 1
+    let z0 = s.max(cz - rz, 0.0) as u64
+    let z1 = (s.min(cz + rz, last) as u64) + 1
+    for j in z0..z1 {
+        for i in x0..x1 {
+            let a = ((i as f32) - cx) * dx / radius
+            let b = ((j as f32) - cz) * dz / radius
+            let d2 = a * a + b * b
+            // Its own volume pushed aside: a dent with a rim, so that no water is made or lost.
+            let k = (1.0 - d2) * s.exp2((0.0 - d2) * 1.442695)
+            pool.waves.push[j * SIDE + i] += push * k
+        }
+    }
+    pool.waves.pushed = true
+    pool.stirred = true
+}
+
+// Moves the waves on by `dt` seconds (0: nothing moves) and sends them to the GPU. `time`: the ripples' clock.
+pub func step(pool: edit Pool, r: edit rn.Renderer, time: f32, dt: f64) {
+    if r.water.length == 0 { return }
+    let was_ocean = r.water[15] > 0.0
+    header(view pool, edit r, time)
+    let waves = r.water[15] > 0.0
+    var moved = waves || was_ocean
+    if pool.stirred {
+        pool.owed += dt
+        var steps: u32 = 0
+        while pool.owed >= STEP && steps < MOST_STEPS {
+            pool.owed -= STEP
+            steps += 1
+        }
+        if pool.owed > STEP { pool.owed = 0.0 }
+        if steps > 0 {
+            pool.now_at = SIDE * SIDE - pool.now_at
+            tank.run(edit pool.waves, steps, edit pool.heights, pool.now_at)
+            for k in 0..steps { stir(edit pool, 60.0 / steps as f32) }
+            moved = true
+        }
+    }
+    if moved {
+        cells(view pool, edit r)
+        if waves {
+            ocean.spectrum(edit pool.spectrum, time, pool.high_x - pool.low_x, pool.high_z - pool.low_z, pool.depth)
+            let ix = (SIDE as f32)*0.5/(pool.high_x-pool.low_x)
+            let iz = (SIDE as f32)*0.5/(pool.high_z-pool.low_z)
+            for z in 0..SIDE {
+                for x in 0..SIDE {
+                    let b = (wt.HEADER as u64)+(z*SIDE+x)*4
+                    r.water[b] += ocean.height(view pool.spectrum,x,z)
+                    r.water[b+1] += ix*(ocean.height(view pool.spectrum,(x+1)%SIDE,z)-ocean.height(view pool.spectrum,(x+SIDE-1)%SIDE,z))
+                    r.water[b+2] += iz*(ocean.height(view pool.spectrum,x,(z+1)%SIDE)-ocean.height(view pool.spectrum,x,(z+SIDE-1)%SIDE))
+                }
+            }
+        }
+        rhi.write_f32s(view r.water_buf, 0, view r.water)
+        // (Waves too low to see are let go, and the pool costs nothing again.)
+        var most: f32 = 0.0
+        let all: u64 = SIDE * SIDE
+        for i in 0..all { most = s.max(most, s.max(s.abs(pool.heights[pool.now_at + i]), pool.air[i] * 0.01)) }
+        if most < 0.00004 && pool.falling.length == 0 && !pool.waves.pushed {
+            pool.stirred = false
+            tank.still(edit pool.waves)
+            for i in 0..pool.heights.length { pool.heights[i] = 0.0 }
+            for i in 0..pool.air.length { pool.air[i] = 0.0 }
+        }
+        return
+    }
+    var address: u64 = 0
+    unsafe { address = r.water.data() as u64 }
+    rhi.write_raw(view r.water_buf, 0, address, (wt.HEADER as u64) * 4)
+}
+
+/// Every item of the scene that moves through the surface stirs it: it pushes the water aside as it goes under and lets it back as it comes out, it drives a wave
+/// before itself and leaves a hollow behind, and what falls in makes a splash. Before step(), when the items stand where they will be drawn.
+pub func wade(pool: edit Pool, r: edit rn.Renderer, dt: f32) {
+    if r.water.length == 0 || dt <= 0.0 { return }
+    let count = r.scene.items.length
+    let fresh = pool.was.length != count
+    if fresh {
+        pool.was = List<s.Mat4>.filled(count, s.identity())
+        pool.middles = List<s.Vec3>.filled(count, s.vec3(0.0, 0.0, 0.0))
+        pool.wet = List<f32>.filled(count, 0.0 as f32)
+    }
+    let widest = s.min(pool.high_x - pool.low_x, pool.high_z - pool.low_z) * 0.5
+    for i in 0..count {
+        let m = r.scene.items[i].draw.model
+        if !fresh && rn.same(m, pool.was[i]) { continue }
+        pool.was[i] = m
+        if r.scene.items[i].water || r.scene.items[i].unseen || i as u64 in pool.apart { continue }
+        let q = rn.open_box(view r, i)
+        let c = s.scale3(s.add3(q.lo, q.hi), 0.5)
+        let before = pool.middles[i]
+        let had = pool.wet[i]
+        pool.middles[i] = c
+        let high = q.hi.y - q.lo.y
+        let radius = s.min(q.hi.x - q.lo.x, q.hi.z - q.lo.z) * 0.5
+        let near = c.x > pool.low_x - radius && c.x < pool.high_x + radius && c.z > pool.low_z - radius && c.z < pool.high_z + radius
+        let under = if near && high > 0.0 && radius < widest && q.hi.y > pool.level - pool.depth { s.clamp((pool.level - q.lo.y) / high, 0.0, 1.0) } else { 0.0 }
+        pool.wet[i] = under
+        // (What jumped from one place to another did not go through the water between.)
+        let way = s.sub3(c, before)
+        if fresh || under == 0.0 && had == 0.0 || radius < 0.01 || s.dot3(way, way) > 400.0 * dt * dt { continue }
+        let falls = -way.y / dt
+        if had == 0.0 && falls > 1.2 { splash(edit pool, edit r, c.x, c.z, s.min(radius, 0.8), falls) }
+        if s.abs(under - had) > 0.00002 { disturb(edit pool, c.x, c.z, radius, (had - under) * s.min(high, radius * 2.0) * 0.15) }
+        // What sticks out of the water, or goes close under it, ploughs it.
+        let far = s.sqrt(way.x * way.x + way.z * way.z)
+        let shallow = s.clamp(1.0 - (pool.level - q.hi.y) / (radius + 0.05), 0.0, 1.0)
+        if far < 0.00001 || shallow <= 0.0 || under == 0.0 { continue }
+        let (dx, dz) = (way.x / far * radius * 0.8, way.z / far * radius * 0.8)
+        let wave = s.min(far, radius) * s.min(under * high, radius) / radius * 0.16 * shallow
+        disturb(edit pool, c.x + dx, c.z + dz, radius * 0.7, wave)
+        disturb(edit pool, c.x - dx, c.z - dz, radius * 0.7, -wave)
+        let speed = far / dt
+        if speed > 0.8 { whip(edit pool, c.x - dx, c.z - dz, radius, s.min((speed - 0.8) * dt * 0.8, 0.2)) }
+    }
+}
+
+// Beats `amount` (0 to 1) of air into the water around (x, z).
+pub func whip(pool: edit Pool, x: f32, z: f32, radius: f32, amount: f32) {
+    let dx = (pool.high_x - pool.low_x) / (SIDE as f32)
+    let dz = (pool.high_z - pool.low_z) / (SIDE as f32)
+    let last = (SIDE as f32) - 1.0
+    let (cx, cz) = ((x - pool.low_x) / dx - 0.5, (z - pool.low_z) / dz - 0.5)
+    let (x0, x1) = (s.clamp(cx - radius / dx, 0.0, last) as u64, s.clamp(cx + radius / dx, 0.0, last) as u64)
+    let (z0, z1) = (s.clamp(cz - radius / dz, 0.0, last) as u64, s.clamp(cz + radius / dz, 0.0, last) as u64)
+    for j in z0..z1 + 1 { for i in x0..x1 + 1 {
+        let (a, b) = ((i as f32 - cx) * dx / radius, (j as f32 - cz) * dz / radius)
+        let d2 = a * a + b * b
+        if d2 < 1.0 { pool.air[j * SIDE + i] = s.min(pool.air[j * SIDE + i] + amount * (1.0 - d2), 1.0) }
+    } }
+    pool.stirred = true
+}
+
+// Something hits the water at `speed` units a second: a crown of drops round it, `radius` wide, a jet where the hole closes, foam, waves, and
+// a ring where each of the larger drops comes down again.
+pub func splash(pool: edit Pool, r: edit rn.Renderer, x: f32, z: f32, radius: f32, speed: f32) {
+    if !over(view pool, x, z) || speed <= 0.0 { return }
+    let hard = s.min(speed / 5.0, 1.6)
+    disturb(edit pool, x, z, radius, 0.0 - s.min(radius, 0.35) * 0.30 * hard)
+    whip(edit pool, x, z, radius * 1.6, s.min(0.55 * hard, 0.8))
+    let seed = (r.frame % 65536) as u32
+    r.spray.takes = pool.takes
+    sy.splash(edit r.spray, s.vec3(x, pool.level, z), radius, speed)
+    for k in 0..(26 as u32) {
+        let a = p.hash01(seed + k, 5) * 6.2831853
+        let up = speed * (0.25 + 0.4 * p.hash01(seed + k, 6))
+        let out = speed * (0.12 + 0.3 * p.hash01(seed + k, 7))
+        let left = up * 2.0 / 9.81
+        if pool.falling.length < 256 { pool.falling.add(s.vec4(left, x + s.cos(a) * (radius + out * left), z + s.sin(a) * (radius + out * left), 0.35 + 0.65 * p.hash01(seed + k, 8))) }
+    }
+}
+
+// One step of the air in the water: it rises out, spreads a little, drifts off the crests, and is beaten in where the surface breaks. Drops
+// that come down leave their rings.
+func stir(pool: edit Pool, rate: f32) {
+    var k: u64 = 0
+    while k < pool.falling.length {
+        pool.falling[k].x -= STEP as f32
+        let d = pool.falling[k]
+        if d.x > 0.0 {
+            k += 1
+            continue
+        }
+        disturb(edit pool, d.y, d.z, 0.05 + 0.03 * d.w, -0.012 * d.w)
+        let last = pool.falling.pop()
+        if k < pool.falling.length { pool.falling[k] = last ?: d }
+    }
+    let now = pool.now_at
+    let before = SIDE * SIDE - now
+    let gx = (SIDE as f32) / (pool.high_x - pool.low_x)
+    let gz = (SIDE as f32) / (pool.high_z - pool.low_z)
+    let last = SIDE - 1
+    for j in 0..(SIDE as u64) {
+        let row = j * SIDE
+        let up = if j > 0 { row - SIDE } else { row }
+        let down = if j < last { row + SIDE } else { row }
+        for i in 0..(SIDE as u64) {
+            let left = if i > 0 { i - 1 } else { i }
+            let right = if i < last { i + 1 } else { i }
+            let at = now + row + i
+            // Down the slope, as the water under a wave goes.
+            let sx = (pool.heights[now + row + right] - pool.heights[now + row + left]) * gx * 0.5
+            let sz = (pool.heights[now + down + i] - pool.heights[now + up + i]) * gz * 0.5
+            let fx = s.clamp(i as f32 + s.clamp(sx, -1.0, 1.0) * 0.35, 0.0, last as f32)
+            let fz = s.clamp(j as f32 + s.clamp(sz, -1.0, 1.0) * 0.35, 0.0, last as f32)
+            let (i0, j0) = (s.min(s.floor(fx), last as f32 - 1.0) as u64, s.min(s.floor(fz), last as f32 - 1.0) as u64)
+            let (tx, tz) = (fx - i0 as f32, fz - j0 as f32)
+            let near = s.mix(pool.air[j0 * SIDE + i0], pool.air[j0 * SIDE + i0 + 1], tx)
+            let far = s.mix(pool.air[(j0 + 1) * SIDE + i0], pool.air[(j0 + 1) * SIDE + i0 + 1], tx)
+            let round = (pool.air[row + left] + pool.air[row + right] + pool.air[up + i] + pool.air[down + i]) * 0.25
+            let steep = s.sqrt(sx * sx + sz * sz)
+            let fast = s.abs(pool.heights[at] - pool.heights[before + row + i]) * rate
+            let beaten = s.max(steep - 0.55, 0.0) * 0.10 + s.max(fast - 0.9, 0.0) * 0.05
+            pool.moved_air[row + i] = s.min(s.mix(s.mix(near, far, tz), round, 0.03) * 0.988 + beaten, 1.0)
+        }
+    }
+    for i in 0..pool.air.length { pool.air[i] = pool.moved_air[i] }
+}
+
+// A ball that floats: how much heavier or lighter than water it is (`density`, water 1), and what it does to the water round it.
+pub struct Ball implements Copy {
+    pub at: s.Vec3
+    pub speed: s.Vec3
+    pub radius: f32
+    pub density: f32
+    // How much of it was under a step ago, 0 to 1.
+    pub under: f32
+}
+
+pub func ball(at: s.Vec3, radius: f32, density: f32): Ball { return Ball { at: at, speed: s.vec3(0.0, 0.0, 0.0), radius: radius, density: density, under: 0.0 } }
+
+// The part of a ball under water that stands `deep` over its lowest point.
+pub func sunk(radius: f32, deep: f32): f32 {
+    let h = s.clamp(deep / radius, 0.0, 2.0)
+    return h * h * (3.0 - h) * 0.25
+}
+
+func round_about(pool: view Pool, r: view rn.Renderer, at: s.Vec3, far: f32): f32 {
+    var sum: f32 = 0.0
+    for k in 0..(6 as u32) { sum += height_at(pool, r, at.x + far * s.cos(k as f32 * 1.0471976), at.z + far * s.sin(k as f32 * 1.0471976)) }
+    return sum / 6.0
+}
+
+// Moves `b` on by `dt`: it falls, is borne by the water it pushes away, rides the waves, and stirs them. Before step().
+pub func float_on(pool: edit Pool, r: edit rn.Renderer, b: edit Ball, dt: f32) {
+    var left = s.min(dt, 0.1)
+    while left > 0.0 {
+        let t = s.min(left, STEP as f32)
+        left -= t
+        let there = over(view pool, b.at.x, b.at.z)
+        // (Round it, past the dent it makes itself.)
+        let level = if there { round_about(view pool, view r, b.at, b.radius * 1.5) } else { -1.0e9 }
+        let under = sunk(b.radius, level - b.at.y + b.radius)
+        if there && b.under == 0.0 && under > 0.0 && b.speed.y < -1.2 { splash(edit pool, edit r, b.at.x, b.at.z, b.radius, 0.0 - b.speed.y) }
+        var push = s.vec3(0.0, -9.81, 0.0)
+        if under > 0.0 {
+            let e = b.radius * 0.5
+            let ax = (height_at(view pool, view r, b.at.x - e, b.at.z) - height_at(view pool, view r, b.at.x + e, b.at.z)) / b.radius
+            let az = (height_at(view pool, view r, b.at.x, b.at.z - e) - height_at(view pool, view r, b.at.x, b.at.z + e)) / b.radius
+            let lift = 9.81 * under / b.density
+            push = s.vec3(lift * ax, lift - 9.81, lift * az)
+        }
+        // (The water about it moves with it: as heavy as half of what it pushes away.)
+        let heavy = 1.0 + 0.5 * under / b.density
+        b.speed = s.add3(b.speed, s.scale3(push, t / heavy))
+        let drag = s.exp2(0.0 - under * t * (3.2 + 1.6 * s.length3(b.speed)))
+        b.speed = s.vec3(b.speed.x * drag, b.speed.y * drag, b.speed.z * drag)
+        b.at = s.add3(b.at, s.scale3(b.speed, t))
+        if there && s.abs(under - b.under) > 0.00002 { disturb(edit pool, b.at.x, b.at.z, b.radius, (b.under - under) * b.radius * 0.30) }
+        let along = s.sqrt(b.speed.x * b.speed.x + b.speed.z * b.speed.z)
+        if there && under > 0.0 && along > 0.5 { whip(edit pool, b.at.x, b.at.z, b.radius * 1.15, s.min((along - 0.5) * t, 0.2)) }
+        b.under = under
+    }
+}
+
+// Heights to the shared cells: height, slopes, Laplacian.
+func cells(pool: view Pool, r: edit rn.Renderer) {
+    let dx = (pool.high_x - pool.low_x) / (SIDE as f32)
+    let dz = (pool.high_z - pool.low_z) / (SIDE as f32)
+    let one: f32 = 1.0
+    let ix = one / dx
+    let iz = one / dz
+    let start = wt.HEADER as u64
+    let now = pool.now_at
+    for j in 0..(SIDE as u64) {
+        let row = j * SIDE
+        var up = row
+        if j > 0 { up = row - SIDE }
+        var down = row
+        if j + 1 < SIDE { down = row + SIDE }
+        for i in 0..(SIDE as u64) {
+            let h = pool.heights[now + row + i]
+            var left = i
+            if i > 0 { left = i - 1 }
+            var right = i
+            if i + 1 < SIDE { right = i + 1 }
+            let a = pool.heights[now + row + left]
+            let b = pool.heights[now + row + right]
+            let c = pool.heights[now + up + i]
+            let d = pool.heights[now + down + i]
+            let k = start + (row + i) * 4
+            r.water[k] = h
+            r.water[k + 1] = (b - a) * ix * 0.5
+            r.water[k + 2] = (d - c) * iz * 0.5
+            r.water[k + 3] = (a + b - 2.0 * h) * ix * ix + (c + d - 2.0 * h) * iz * iz
+            r.water[start + SIDE * SIDE * 4 + row + i] = pool.air[row + i]
+        }
+    }
+}
+
+// The surface's height over (x, z): what floats there.
+pub func height_at(pool: view Pool, r: view rn.Renderer, x: f32, z: f32): f32 {
+    if r.water.length == 0 { return pool.level }
+    return pool.level + wt.wave(r.water.slice(0, r.water.length), x, z).height
+}

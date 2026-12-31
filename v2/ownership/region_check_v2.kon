@@ -1,0 +1,608 @@
+// Scoped regions (spec 26.39): no value of a region outlives the region.
+//
+// Each `region r: T { ... }` of a function (a Bind of the library's `open<T>()`) gets a brand, one bit. A value carries
+// the brands of what it is made from; a local carries the brands of everything stored into it. Every local also has a
+// home: the brands of the regions that enclose every storage it can write into (its own declaration, narrowed by the
+// `edit` borrows and closures with `edit` captures it holds). Both are computed per function to a fixpoint, ignoring
+// order, then:
+//   stores   a value may go only where its brands are a subset of the target's home: Bind, Assign, every call
+//            (all its arguments may be stored into any of its `edit` arguments) and every closure (its captures into
+//            its `edit` captures)
+//   returns  a returned value carries no brand
+//   threads  no branded value reaches a thread, channel or lock builtin (the types are not Send either, see
+//            scoped_effects_v2.can_send)
+//   moves    the region variable is never moved or assigned
+// Parameters, and what comes from them, carry no brand: the caller is checked at the call instead, so ordinary
+// functions need no annotation. Values whose type cannot hold a handle (numbers, text, ...) carry no brand.
+import "../compiler/own_library_v2.kon" as own_library
+import "../ir/model_v2.kon" as ir
+import "own_effects_v2.kon" as effects
+
+pub const Stored: u64 = 1
+pub const Returned: u64 = 2
+pub const Thread: u64 = 3
+pub const Moved: u64 = 4
+pub const TooMany: u64 = 5
+
+pub struct Finding implements Copy {
+    reason: u64
+    site: u64
+}
+
+pub func reason_text(reason: u64): str {
+    if reason == Stored { return "a value of a region is stored where it would outlive the region" }
+    if reason == Returned { return "a value of a region is returned, so it would outlive the region" }
+    if reason == Thread { return "a value of a region cannot reach another thread" }
+    if reason == Moved { return "a region variable cannot be moved or assigned" }
+    return "a function may open at most 64 regions"
+}
+
+func all(): u64 { return 18446744073709551615 }
+
+// Whether `given` has a brand outside `home`.
+func escapes(given: u64, home: u64): bool { return (given & (all() ^ home)) != 0 }
+
+// ---- The library's types ---------------------------------------------------------------------------------------
+
+// The source of the region library in this module, or 0: the library's own file, not any file of that name
+// (own_library_v2.kon).
+pub func region_source(m: view ir.Module): u64 {
+    for i in 1..m.sources.length + 1 { if own_library.is_source(view m, i, "std/region.kon") { return i } }
+    return 0
+}
+
+// A struct declared in `std/region.kon` (`Region<T>`, `Handle<T>`).
+pub func library_type(m: view ir.Module, ty: u64, source: u64): bool {
+    if source == 0 || ty == 0 || ty > m.types.length { return false }
+    let info = m.types[ty - 1]
+    if info.kind != ir.TypeKind.Struct || info.symbol == 0 || info.symbol > m.symbols.length { return false }
+    return m.symbols[info.symbol - 1].source == source
+}
+// The same where the source is not known yet: only a type of a file of that name asks for the library.
+pub func region_type(m: view ir.Module, ty: u64): bool {
+    if ty == 0 || ty > m.types.length { return false }
+    let info = m.types[ty - 1]
+    if info.kind != ir.TypeKind.Struct || info.symbol == 0 || info.symbol > m.symbols.length { return false }
+    return own_library.is_source(view m, m.symbols[info.symbol - 1].source, "std/region.kon")
+}
+
+func symbol_is(m: view ir.Module, symbol: u64, word: str): bool {
+    if symbol == 0 || symbol > m.symbols.length { return false }
+    let name_id = m.symbols[symbol - 1].name
+    if name_id == 0 || name_id > m.names.length { return false }
+    let name = m.names[name_id - 1]
+    if name.count != word.byteLength || name.start > m.bytes.length || name.count > m.bytes.length - name.start { return false }
+    for i in 0..name.count { if m.bytes[name.start + i] != word.byte(i) { return false } }
+    return true
+}
+
+// A builtin that runs code on another thread or hands a value to one: scoped joins and tasks, parallelFor, channels,
+// locks.
+func thread_builtin(m: view ir.Module, declaration: u64): bool {
+    if declaration == 0 || declaration > m.declarations.length { return false }
+    let decl = m.declarations[declaration - 1]
+    if decl.kind != ir.DeclKind.Builtin || decl.symbol == 0 || decl.symbol > m.symbols.length { return false }
+    let name_id = m.symbols[decl.symbol - 1].name
+    if name_id == 0 || name_id > m.names.length { return false }
+    let name = m.names[name_id - 1]
+    let prefixes: List<str> = list["$scope", "$parallel", "$run_scope", "$spawn", "$join_task", "$lock"]
+    for p in 0..prefixes.length {
+        let prefix = prefixes[p]
+        if name.count < prefix.byteLength || name.start > m.bytes.length || name.count > m.bytes.length - name.start { continue }
+        var same = true
+        for i in 0..prefix.byteLength { if m.bytes[name.start + i] != prefix.byte(i) { same = false } }
+        if same { return true }
+    }
+    return false
+}
+
+// ---- Which types matter ----------------------------------------------------------------------------------------
+
+// Per type: 2 no, 3 yes (fill_kinds).
+struct Kinds {
+    holds: List<u8>
+    writes: List<u8>
+}
+
+// Whether a value of `ty` may hold a handle or a region (or something this check cannot see into).
+func may_hold(m: view ir.Module, k: edit Kinds, ty: u64, source: u64): bool {
+    if ty == 0 || ty > m.types.length || ty > k.holds.length { return true }
+    return k.holds[ty - 1] == 3
+}
+
+// Whether a value of `ty` may let its holder write into other storage: an `edit` borrow, a closure (its `edit`
+// captures), or something holding one.
+func may_write(m: view ir.Module, k: edit Kinds, ty: u64): bool {
+    if ty == 0 || ty > m.types.length || ty > k.writes.length { return true }
+    return k.writes[ty - 1] == 3
+}
+
+// Containers whose element and arguments decide both properties.
+func holding_container(kind: ir.TypeKind): bool {
+    return kind == ir.TypeKind.List || kind == ir.TypeKind.Box || kind == ir.TypeKind.Array || kind == ir.TypeKind.Shared ||
+        kind == ir.TypeKind.AllocList || kind == ir.TypeKind.View || kind == ir.TypeKind.Edit || kind == ir.TypeKind.ViewSlice ||
+        kind == ir.TypeKind.EditSlice || kind == ir.TypeKind.Map || kind == ir.TypeKind.Set
+}
+func writing_container(kind: ir.TypeKind): bool {
+    return kind == ir.TypeKind.List || kind == ir.TypeKind.Box || kind == ir.TypeKind.Array || kind == ir.TypeKind.Shared ||
+        kind == ir.TypeKind.AllocList || kind == ir.TypeKind.View || kind == ir.TypeKind.ViewSlice || kind == ir.TypeKind.Map ||
+        kind == ir.TypeKind.Set
+}
+
+// Whether some part of `ty` (a field, a variant's field, an argument, or a container's element) is marked 3 in `table`.
+func part_has(m: view ir.Module, table: view List<u8>, ty: u64, container: bool): bool {
+    let info = m.types[ty - 1]
+    var parts: List<u64> = list[]
+    if container { parts.add(info.element) }
+    else {
+        for i in 0..info.fields.count { parts.add(m.fields[info.fields.start + i].ty) }
+        for i in 0..info.variants.count {
+            let fields = m.variants[info.variants.start + i].fields
+            for j in 0..fields.count { parts.add(m.fields[fields.start + j].ty) }
+        }
+    }
+    for i in 0..info.arguments.count { parts.add(m.type_inputs[info.arguments.start + i]) }
+    for i in 0..parts.length {
+        let part = parts[i]
+        if part == 0 || part > table.length || table[part - 1] == 3 { return true }
+    }
+    return false
+}
+
+// Both properties for every type of the module, as the least fixpoint: a type has one when a part has it, also
+// through a type that contains itself. Third attack, 2026-12-21 (finding S): the walk this replaces answered "no" for
+// a type still being walked and kept that answer for the types on the way, so with `struct Node { h: Option<Handle<T>>,
+// next: Option<Box<Node>> }`, walked from `Box<Node>`, `Option<Box<Node>>` was taken to hold no handle and carried no
+// brand out of its region. Per type: 0 open, 2 no, 3 yes.
+func fill_kinds(m: view ir.Module, k: edit Kinds, source: u64) {
+    for i in 0..m.types.length {
+        let ty = i + 1
+        let kind = m.types[i].kind
+        var holds: u8 = 3
+        if library_type(view m, ty, source) { holds = 3 }
+        else if kind == ir.TypeKind.Unit || kind == ir.TypeKind.Bool || kind == ir.TypeKind.Integer || kind == ir.TypeKind.Float ||
+            kind == ir.TypeKind.StaticText || kind == ir.TypeKind.String { holds = 2 }
+        else if kind == ir.TypeKind.Struct || kind == ir.TypeKind.Enum || holding_container(kind) { holds = 0 }
+        k.holds.set(i, holds)
+        var writes: u8 = 2
+        if kind == ir.TypeKind.Edit || kind == ir.TypeKind.EditSlice || kind == ir.TypeKind.Closure || kind == ir.TypeKind.Function ||
+            kind == ir.TypeKind.Dyn || kind == ir.TypeKind.TypeParameter || kind == ir.TypeKind.Foreign ||
+            kind == ir.TypeKind.RawPointer || kind == ir.TypeKind.Invalid { writes = 3 }
+        else if kind == ir.TypeKind.Struct || kind == ir.TypeKind.Enum || writing_container(kind) { writes = 0 }
+        k.writes.set(i, writes)
+    }
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..m.types.length {
+            let kind = m.types[i].kind
+            if k.holds[i] == 0 && part_has(view m, view k.holds, i + 1, holding_container(kind)) {
+                k.holds.set(i, 3)
+                changed = true
+            }
+            if k.writes[i] == 0 && part_has(view m, view k.writes, i + 1, writing_container(kind)) {
+                k.writes.set(i, 3)
+                changed = true
+            }
+        }
+    }
+    for i in 0..m.types.length {
+        if k.holds[i] == 0 { k.holds.set(i, 2) }
+        if k.writes[i] == 0 { k.writes.set(i, 2) }
+    }
+}
+
+// ---- One function ----------------------------------------------------------------------------------------------
+
+struct Work {
+    source: u64
+    // Per local of the module (index local - 1); only the function's own locals are used.
+    brands: List<u64>
+    homes: List<u64>
+    regions: List<u64>
+    changed: bool
+    // Whether the function's result type may hold a region value (for `?`).
+    result_holds: bool
+}
+
+func root_of(m: view ir.Module, place: u64): u64 {
+    if place == 0 || place > m.places.length { return 0 }
+    return m.places[place - 1].root
+}
+
+func place_node(kind: ir.NodeKind): bool {
+    return kind == ir.NodeKind.Read || kind == ir.NodeKind.LoanIntent || kind == ir.NodeKind.TransferIntent
+}
+
+func local_brands(w: view Work, local: u64): u64 {
+    if local == 0 || local > w.brands.length { return 0 }
+    return w.brands[local - 1]
+}
+
+func local_home(w: view Work, local: u64): u64 {
+    if local == 0 || local > w.homes.length { return 0 }
+    return w.homes[local - 1]
+}
+
+// The arguments of a call: its operands, its receiver, and the closure it calls.
+func call_inputs(m: view ir.Module, n: ir.Node): List<u64> {
+    var out: List<u64> = list[]
+    for i in 0..n.operands.count { out.add(m.node_inputs[n.operands.start + i]) }
+    if n.call_target == ir.CallTargetKind.Value && n.a != 0 { out.add(n.a) }
+    if n.call_target != ir.CallTargetKind.Value && n.call_target != ir.CallTargetKind.Place && n.c != 0 { out.add(n.c) }
+    return take out
+}
+
+func brands_of(m: view ir.Module, k: edit Kinds, w: view Work, id: u64, depth: u64): u64 {
+    if id == 0 || id > m.nodes.length { return 0 }
+    if depth > 2000 { return all() }
+    let n = m.nodes[id - 1]
+    if !may_hold(view m, edit k, n.ty, w.source) { return 0 }
+    let kind = n.kind
+    if kind == ir.NodeKind.Literal || kind == ir.NodeKind.FunctionValue { return 0 }
+    if place_node(kind) { return local_brands(view w, root_of(view m, n.a)) }
+    var out: u64 = 0
+    if kind == ir.NodeKind.Closure {
+        for i in 0..n.captures.count { out = out | local_brands(view w, root_of(view m, m.captures[n.captures.start + i].place)) }
+        return out
+    }
+    if kind == ir.NodeKind.Call {
+        if n.call_target == ir.CallTargetKind.Place { out = local_brands(view w, root_of(view m, n.a)) }
+        let inputs = call_inputs(view m, n)
+        for i in 0..inputs.length { out = out | brands_of(view m, edit k, view w, inputs[i], depth + 1) }
+        return out
+    }
+    let next = effects.children(view m, id)
+    for i in 0..next.length { out = out | brands_of(view m, edit k, view w, next[i], depth + 1) }
+    return out
+}
+
+// The brands of the regions enclosing every storage the value can write into; all() when it can write nowhere.
+func reach_of(m: view ir.Module, k: edit Kinds, w: view Work, id: u64, depth: u64): u64 {
+    if id == 0 || id > m.nodes.length { return all() }
+    if depth > 2000 { return 0 }
+    let n = m.nodes[id - 1]
+    let kind = n.kind
+    if kind == ir.NodeKind.LoanIntent && n.op == ir.Operator.Edit { return local_home(view w, root_of(view m, n.a)) }
+    if !may_write(view m, edit k, n.ty) { return all() }
+    if kind == ir.NodeKind.Literal || kind == ir.NodeKind.FunctionValue { return all() }
+    if place_node(kind) { return local_home(view w, root_of(view m, n.a)) }
+    var out: u64 = all()
+    if kind == ir.NodeKind.Closure {
+        for i in 0..n.captures.count {
+            let caught = m.captures[n.captures.start + i]
+            let place_ty = m.places[caught.place - 1].ty
+            if caught.mode == ir.CaptureMode.Edit || may_write(view m, edit k, place_ty) {
+                out = out & local_home(view w, root_of(view m, caught.place))
+            }
+        }
+        return out
+    }
+    if kind == ir.NodeKind.Call {
+        if n.call_target == ir.CallTargetKind.Place { out = local_home(view w, root_of(view m, n.a)) }
+        let inputs = call_inputs(view m, n)
+        for i in 0..inputs.length { out = out & reach_of(view m, edit k, view w, inputs[i], depth + 1) }
+        return out
+    }
+    let next = effects.children(view m, id)
+    for i in 0..next.length { out = out & reach_of(view m, edit k, view w, next[i], depth + 1) }
+    return out
+}
+
+// Where a call may store its arguments: every `edit` argument (an `edit` parameter or receiver, or an `edit` borrow
+// passed any way), and what a called closure may write through.
+func call_home(m: view ir.Module, k: edit Kinds, w: view Work, n: ir.Node): u64 {
+    var home: u64 = all()
+    if n.call_target == ir.CallTargetKind.Place { home = local_home(view w, root_of(view m, n.a)) }
+    let inputs = call_inputs(view m, n)
+    for i in 0..inputs.length { home = home & reach_of(view m, edit k, view w, inputs[i], 0) }
+    if n.call_target == ir.CallTargetKind.Declaration && n.a != 0 && n.a <= m.declarations.length {
+        let decl = m.declarations[n.a - 1]
+        if decl.signature != 0 {
+            let signature = m.signatures[decl.signature - 1]
+            if signature.receiver == ir.Receiver.Edit && n.c != 0 {
+                let receiver = m.nodes[n.c - 1]
+                if place_node(receiver.kind) { home = home & local_home(view w, root_of(view m, receiver.a)) }
+            }
+            for i in 0..n.operands.count {
+                if i >= signature.parameters.count { break }
+                if m.parameters[signature.parameters.start + i].capability != ir.Capability.Edit { continue }
+                let argument = m.nodes[m.node_inputs[n.operands.start + i] - 1]
+                if place_node(argument.kind) { home = home & local_home(view w, root_of(view m, argument.a)) }
+            }
+        }
+    }
+    return home
+}
+
+// The edit targets of a call, as locals: they may receive any argument.
+func call_targets(m: view ir.Module, n: ir.Node): List<u64> {
+    var out: List<u64> = list[]
+    let inputs = call_inputs(view m, n)
+    for i in 0..inputs.length {
+        let input = m.nodes[inputs[i] - 1]
+        if input.kind == ir.NodeKind.LoanIntent && input.op == ir.Operator.Edit { out.add(root_of(view m, input.a)) }
+    }
+    if n.call_target == ir.CallTargetKind.Declaration && n.a != 0 && n.a <= m.declarations.length {
+        let decl = m.declarations[n.a - 1]
+        if decl.signature != 0 {
+            let signature = m.signatures[decl.signature - 1]
+            if signature.receiver == ir.Receiver.Edit && n.c != 0 {
+                let receiver = m.nodes[n.c - 1]
+                if place_node(receiver.kind) { out.add(root_of(view m, receiver.a)) }
+            }
+            for i in 0..n.operands.count {
+                if i >= signature.parameters.count { break }
+                if m.parameters[signature.parameters.start + i].capability != ir.Capability.Edit { continue }
+                let argument = m.nodes[m.node_inputs[n.operands.start + i] - 1]
+                if place_node(argument.kind) { out.add(root_of(view m, argument.a)) }
+            }
+        }
+    }
+    return take out
+}
+
+func add_brands(m: view ir.Module, k: edit Kinds, w: edit Work, local: u64, brands: u64) {
+    if local == 0 || local > w.brands.length || brands == 0 { return }
+    if !may_hold(view m, edit k, m.locals[local - 1].ty, w.source) { return }
+    let old = w.brands[local - 1]
+    if (old | brands) != old {
+        w.brands.set(local - 1, old | brands)
+        w.changed = true
+    }
+}
+
+func narrow_home(m: view ir.Module, k: edit Kinds, w: edit Work, local: u64, reach: u64) {
+    if local == 0 || local > w.homes.length { return }
+    if !may_write(view m, edit k, m.locals[local - 1].ty) { return }
+    let old = w.homes[local - 1]
+    if (old & reach) != old {
+        w.homes.set(local - 1, old & reach)
+        w.changed = true
+    }
+}
+
+// The locals a pattern binds.
+func pattern_locals(m: view ir.Module, pattern: u64, out: edit List<u64>, depth: u64) {
+    if pattern == 0 || pattern > m.patterns.length || depth > 256 { return }
+    let p = m.patterns[pattern - 1]
+    if p.kind == ir.PatternKind.Binding && p.a != 0 { out.add(p.a) }
+    for i in 0..p.items.count { pattern_locals(view m, m.pattern_inputs[p.items.start + i], edit out, depth + 1) }
+    for i in 0..p.fields.count { pattern_locals(view m, m.pattern_fields[p.fields.start + i].pattern, edit out, depth + 1) }
+}
+
+// The home of what a scrutinee or an iterable names: a binding into it writes there.
+func source_home(m: view ir.Module, k: edit Kinds, w: view Work, id: u64): u64 {
+    if id == 0 || id > m.nodes.length { return all() }
+    let n = m.nodes[id - 1]
+    if place_node(n.kind) { return local_home(view w, root_of(view m, n.a)) }
+    return reach_of(view m, edit k, view w, id, 0)
+}
+
+func flow(m: view ir.Module, k: edit Kinds, w: edit Work, nodes: view List<u64>) {
+    for i in 0..nodes.length {
+        let id = nodes[i]
+        let n = m.nodes[id - 1]
+        let kind = n.kind
+        if kind == ir.NodeKind.Bind {
+            let given = brands_of(view m, edit k, view w, n.b, 0)
+            let reach = reach_of(view m, edit k, view w, n.b, 0)
+            add_brands(view m, edit k, edit w, n.a, given)
+            narrow_home(view m, edit k, edit w, n.a, reach)
+        } else if kind == ir.NodeKind.Assign {
+            let root = root_of(view m, n.a)
+            let given = brands_of(view m, edit k, view w, n.b, 0)
+            let reach = reach_of(view m, edit k, view w, n.b, 0)
+            add_brands(view m, edit k, edit w, root, given)
+            narrow_home(view m, edit k, edit w, root, reach)
+        } else if kind == ir.NodeKind.Call {
+            let inputs = call_inputs(view m, n)
+            var given: u64 = 0
+            var reach: u64 = all()
+            for j in 0..inputs.length {
+                given = given | brands_of(view m, edit k, view w, inputs[j], 0)
+                reach = reach & reach_of(view m, edit k, view w, inputs[j], 0)
+            }
+            let targets = call_targets(view m, n)
+            for j in 0..targets.length {
+                add_brands(view m, edit k, edit w, targets[j], given)
+                narrow_home(view m, edit k, edit w, targets[j], reach)
+            }
+        } else if kind == ir.NodeKind.Closure {
+            let given = brands_of(view m, edit k, view w, id, 0)
+            let reach = reach_of(view m, edit k, view w, id, 0)
+            for j in 0..n.captures.count {
+                let caught = m.captures[n.captures.start + j]
+                if caught.mode != ir.CaptureMode.Edit { continue }
+                let root = root_of(view m, caught.place)
+                add_brands(view m, edit k, edit w, root, given)
+                narrow_home(view m, edit k, edit w, root, reach)
+            }
+        } else if kind == ir.NodeKind.Match {
+            let given = brands_of(view m, edit k, view w, n.a, 0)
+            let home = source_home(view m, edit k, view w, n.a)
+            var bound: List<u64> = list[]
+            for j in 0..n.arms.count { pattern_locals(view m, m.arms[n.arms.start + j].pattern, edit bound, 0) }
+            for j in 0..bound.length {
+                add_brands(view m, edit k, edit w, bound[j], given)
+                narrow_home(view m, edit k, edit w, bound[j], home)
+            }
+        } else if kind == ir.NodeKind.For {
+            let given = brands_of(view m, edit k, view w, n.b, 0)
+            let home = source_home(view m, edit k, view w, n.b)
+            add_brands(view m, edit k, edit w, n.a, given)
+            narrow_home(view m, edit k, edit w, n.a, home)
+        }
+    }
+}
+
+func region_local(w: view Work, local: u64): bool {
+    for i in 0..w.regions.length { if w.regions[i] == local { return true } }
+    return false
+}
+
+func whole_place(m: view ir.Module, place: u64): bool {
+    return place != 0 && place <= m.places.length && m.places[place - 1].projections.count == 0
+}
+
+func found(reason: u64, site: u64): Finding { return Finding { reason: reason, site: site } }
+
+func judge(m: view ir.Module, k: edit Kinds, w: view Work, nodes: view List<u64>): Finding {
+    for i in 0..nodes.length {
+        let id = nodes[i]
+        let n = m.nodes[id - 1]
+        let kind = n.kind
+        if kind == ir.NodeKind.TransferIntent && region_local(view w, root_of(view m, n.a)) && whole_place(view m, n.a) {
+            return found(Moved, n.span)
+        }
+        if kind == ir.NodeKind.Bind {
+            let given = brands_of(view m, edit k, view w, n.b, 0)
+            if !may_hold(view m, edit k, m.locals[n.a - 1].ty, w.source) { continue }
+            if escapes(given, local_home(view w, n.a)) { return found(Stored, n.span) }
+        } else if kind == ir.NodeKind.Assign {
+            let root = root_of(view m, n.a)
+            if region_local(view w, root) && whole_place(view m, n.a) { return found(Moved, n.span) }
+            let given = brands_of(view m, edit k, view w, n.b, 0)
+            if escapes(given, local_home(view w, root)) { return found(Stored, n.span) }
+        } else if kind == ir.NodeKind.Call {
+            let inputs = call_inputs(view m, n)
+            var given: u64 = 0
+            if n.call_target == ir.CallTargetKind.Place { given = local_brands(view w, root_of(view m, n.a)) }
+            for j in 0..inputs.length { given = given | brands_of(view m, edit k, view w, inputs[j], 0) }
+            if given != 0 && n.call_target == ir.CallTargetKind.Declaration && thread_builtin(view m, n.a) {
+                return found(Thread, n.span)
+            }
+            if escapes(given, call_home(view m, edit k, view w, n)) { return found(Stored, n.span) }
+        } else if kind == ir.NodeKind.Closure {
+            let given = brands_of(view m, edit k, view w, id, 0)
+            var home: u64 = all()
+            for j in 0..n.captures.count {
+                let caught = m.captures[n.captures.start + j]
+                if caught.mode == ir.CaptureMode.Edit { home = home & local_home(view w, root_of(view m, caught.place)) }
+            }
+            if escapes(given, home) { return found(Stored, n.span) }
+        } else if kind == ir.NodeKind.Return {
+            if brands_of(view m, edit k, view w, n.a, 0) != 0 { return found(Returned, n.span) }
+        } else if kind == ir.NodeKind.Try {
+            // `?` returns the failure early: it may not carry a brand when the function's result can hold one.
+            if w.result_holds && brands_of(view m, edit k, view w, n.a, 0) != 0 { return found(Returned, n.span) }
+        }
+    }
+    return found(0, 0)
+}
+
+// The region scopes enclosing `scope` (itself included), as brands.
+func enclosing(m: view ir.Module, scopes: view List<u64>, scope: u64): u64 {
+    var out: u64 = 0
+    var at = scope
+    var steps: u64 = 0
+    while at != 0 && at <= m.scopes.length && steps < 100000 {
+        for i in 0..scopes.length { if scopes[i] == at { out = out | (1 << i) } }
+        at = m.scopes[at - 1].parent
+        steps += 1
+    }
+    return out
+}
+
+// The Bind that opens a region: its value is a call of `open` from std/region.kon.
+func opens_region(m: view ir.Module, n: ir.Node, source: u64): bool {
+    if n.kind != ir.NodeKind.Bind || n.b == 0 { return false }
+    let value = m.nodes[n.b - 1]
+    if value.kind != ir.NodeKind.Call || value.call_target != ir.CallTargetKind.Declaration || value.a == 0 ||
+        value.a > m.declarations.length { return false }
+    let decl = m.declarations[value.a - 1]
+    if decl.symbol == 0 || decl.symbol > m.symbols.length || m.symbols[decl.symbol - 1].source != source { return false }
+    return symbol_is(view m, decl.symbol, "open") && library_type(view m, value.ty, source)
+}
+
+func check_function(m: view ir.Module, k: edit Kinds, w: edit Work, function: ir.Function): Finding {
+    let nodes = effects.subtree(view m, function.body)
+    var regions: List<u64> = list[]
+    var scopes: List<u64> = list[]
+    var site: u64 = 0
+    for i in 0..nodes.length {
+        let n = m.nodes[nodes[i] - 1]
+        if opens_region(view m, n, w.source) {
+            regions.add(n.a)
+            scopes.add(m.locals[n.a - 1].scope)
+            if site == 0 { site = n.span }
+        }
+    }
+    if regions.length == 0 { return found(0, 0) }
+    if regions.length > 64 { return found(TooMany, site) }
+    let first = function.locals.start
+    for i in 0..function.locals.count {
+        let local = m.locals[first + i]
+        w.brands.set(first + i, 0)
+        if local.role == ir.LocalRole.Parameter { w.homes.set(first + i, 0) }
+        else { w.homes.set(first + i, enclosing(view m, view scopes, local.scope)) }
+    }
+    for i in 0..regions.length {
+        let local = regions[i]
+        w.brands.set(local - 1, 1 << i)
+    }
+    w.regions = take regions
+    w.changed = true
+    w.result_holds = true
+    let declaration = function.declaration
+    if declaration != 0 && declaration <= m.declarations.length && m.declarations[declaration - 1].signature != 0 {
+        let result = m.signatures[m.declarations[declaration - 1].signature - 1].result
+        w.result_holds = may_hold(view m, edit k, result, w.source)
+    }
+    var rounds: u64 = 0
+    while w.changed && rounds < 10000 {
+        w.changed = false
+        flow(view m, edit k, edit w, view nodes)
+        rounds += 1
+    }
+    return judge(view m, edit k, view w, view nodes)
+}
+
+// The first value of a region in the module that would outlive it, or a finding with reason 0.
+pub func check_module(m: view ir.Module): Finding {
+    let source = region_source(view m)
+    if source == 0 { return found(0, 0) }
+    var k = Kinds { holds: list[], writes: list[] }
+    for i in 0..m.types.length {
+        k.holds.add(0)
+        k.writes.add(0)
+    }
+    fill_kinds(view m, edit k, source)
+    var w = Work { source: source, brands: list[], homes: list[], regions: list[], changed: false, result_holds: true }
+    for i in 0..m.locals.length {
+        w.brands.add(0)
+        w.homes.add(0)
+    }
+    for i in 0..m.functions.length {
+        let function = m.functions[i]
+        if function.body == 0 { continue }
+        let result = check_function(view m, edit k, edit w, function)
+        if result.reason != 0 { return result }
+    }
+    return found(0, 0)
+}
+
+// Whether a value of `ty` holds a region or a handle somewhere in its fields, elements or variants (a lock's payload
+// may not: spec 26.39).
+pub func holds_library_type(m: view ir.Module, ty: u64): bool {
+    var seen: List<bool> = list[]
+    for i in 0..m.types.length { seen.add(false) }
+    var pending: List<u64> = list[ty]
+    var next: u64 = 0
+    while next < pending.length {
+        let id = pending[next]
+        next += 1
+        if id == 0 || id > seen.length || seen[id - 1] { continue }
+        seen.set(id - 1, true)
+        if region_type(view m, id) { return true }
+        let info = m.types[id - 1]
+        if info.element != 0 { pending.add(info.element) }
+        for i in 0..info.arguments.count { pending.add(m.type_inputs[info.arguments.start + i]) }
+        for i in 0..info.fields.count { pending.add(m.fields[info.fields.start + i].ty) }
+        for i in 0..info.variants.count {
+            let fields = m.variants[info.variants.start + i].fields
+            for j in 0..fields.count { pending.add(m.fields[fields.start + j].ty) }
+        }
+    }
+    return false
+}

@@ -1,0 +1,444 @@
+// The parts of the KonEngine live host that need no window: watching folders for saved files, the build script,
+// what of a compiler's message to show, and frame-time figures. live_host.kon uses them; live_core_test.kon tests
+// them under ASan and allocation accounting.
+import "../lib/sys.kon" as sys
+
+extern "C" func GetFileAttributesExA(name: *u8, level: i32, info: *u32): i32
+extern "C" func FindFirstChangeNotificationA(folder: *u8, below: i32, what: u32): u64
+extern "C" func FindNextChangeNotification(bell: u64): i32
+extern "C" func WaitForSingleObject(handle: u64, millis: u32): u32
+
+pub func bytes(text: view str): List<u8> {
+    var out: List<u8> = list[]
+    for i in 0..text.byteLength { out.add(text.byte(i)) }
+    return out
+}
+
+pub func endsWith(name: view List<u8>, tail: view str): bool {
+    if name.length < tail.byteLength { return false }
+    let at = name.length - tail.byteLength
+    for i in 0..tail.byteLength { if name[at + i] != tail.byte(i) { return false } }
+    return true
+}
+
+/// Whether `needle` occurs in `hay` from `start` to `end`.
+pub func containsIn(hay: view List<u8>, start: u64, end: u64, needle: view str): bool {
+    if needle.byteLength == 0 { return true }
+    if end > hay.length || end < start + needle.byteLength { return false }
+    var i = start
+    while i + needle.byteLength <= end {
+        var same = true
+        for k in 0..needle.byteLength {
+            if hay[i + k] != needle.byte(k) {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+        i += 1
+    }
+    return false
+}
+
+pub func contains(hay: view List<u8>, needle: view str): bool { return containsIn(hay, 0, hay.length, needle) }
+
+/// Size and last change of a file, folded into one number (0 when it cannot be read). Cheap: no bytes are read.
+@wraps
+pub func stampOf(path: view List<u8>): u64 {
+    var name: List<u8> = list[]
+    for i in 0..path.length { name.add(path[i]) }
+    name.add(0)
+    // WIN32_FILE_ATTRIBUTE_DATA: attributes, three times of two words, size high and low.
+    var info: List<u32> = List<u32>.filled(9, 0)
+    var got: i32 = 0
+    unsafe { got = GetFileAttributesExA(name.data(), 0, info.data()) }
+    if got == 0 { return 0 }
+    var h: u64 = 1469598103934665603
+    for i in 5..(9 as u64) { h = (h ^ (info[i] as u64)) * 1099511628211 }
+    return h
+}
+
+/// One file that a followed program is built from.
+struct Source {
+    path: List<u8>
+    /// Its last change when its imports were read; 0 for a file that is not there.
+    stamp: u64
+    /// Where the files it imports stand in Watch.sources.
+    imports: List<u64>
+}
+
+/// What a host watches: folders, with the endings of the names it cares about there, and the files of one program.
+pub struct Watch {
+    folders: List<List<u8>>
+    tails: List<String>
+    /// The followed program's own file first; see `follow`. What it no longer imports stays here and is not looked at.
+    sources: List<Source>
+    /// Files looked at in the last look.
+    pub files: u64
+}
+
+pub func watch(): Watch { return Watch { folders: list[], tails: list[], sources: list[], files: 0 } }
+
+pub func addFolder(w: edit Watch, folder: view List<u8>) {
+    var copy: List<u8> = list[]
+    for i in 0..folder.length { copy.add(folder[i]) }
+    w.folders.add(take copy)
+}
+
+pub func addTail(w: edit Watch, tail: str) { w.tails.add(String(tail)) }
+
+/// Watches the program that starts in `file` as well: that file, all it imports, what those import, and so on. Data files
+/// count, and files that are not there yet. A look finds a new import by itself. One program for each Watch.
+pub func follow(w: edit Watch, file: view List<u8>) { let at = sourceAt(edit w, file) }
+
+func sameBytes(a: view List<u8>, b: view List<u8>): bool {
+    if a.length != b.length { return false }
+    for i in 0..a.length { if a[i] != b[i] { return false } }
+    return true
+}
+
+/// Where `path` stands among the sources; it is added when it is new.
+func sourceAt(w: edit Watch, path: view List<u8>): u64 {
+    for i in 0..w.sources.length { if sameBytes(view w.sources[i].path, path) { return i } }
+    var copy: List<u8> = list[]
+    for i in 0..path.length { copy.add(path[i]) }
+    w.sources.add(Source { path: take copy, stamp: 0, imports: list[] })
+    return w.sources.length - 1
+}
+
+/// The paths a source imports, as they are written: `import "PATH" as NAME`, a line each. Those of std/ are the
+/// compiler's own and left out.
+pub func importsIn(source: view List<u8>): List<List<u8>> {
+    let word = "import \""
+    var out: List<List<u8>> = list[]
+    var at: u64 = 0
+    while at < source.length {
+        while at < source.length && (source[at] == 32 || source[at] == 9) { at += 1 }
+        var end = at
+        while end < source.length && source[end] != 10 { end += 1 }
+        if end >= at + word.byteLength && containsIn(source, at, at + word.byteLength, word) {
+            var path: List<u8> = list[]
+            var i = at + word.byteLength
+            while i < end && source[i] != 34 {
+                path.add(source[i])
+                i += 1
+            }
+            if i < end && !containsIn(view path, 0, if path.length < 4 { path.length } else { 4 as u64 }, "std/") { out.add(take path) }
+        }
+        at = end + 1
+    }
+    return out
+}
+
+/// `path` as the file `from` means it, with no "." and as few ".." as can be, so that one file has one name.
+pub func besideFile(from: view List<u8>, path: view List<u8>): List<u8> {
+    var whole: List<u8> = list[]
+    var folder = from.length
+    while folder > 0 && from[folder - 1] != 47 && from[folder - 1] != 92 { folder -= 1 }
+    for i in 0..folder { whole.add(if from[i] == 92 { 47 } else { from[i] }) }
+    for i in 0..path.length { whole.add(if path[i] == 92 { 47 } else { path[i] }) }
+    var out: List<u8> = list[]
+    // Where each part of `out` that a ".." can take back begins.
+    var parts: List<u64> = list[]
+    var at: u64 = 0
+    while at < whole.length {
+        var end = at
+        while end < whole.length && whole[end] != 47 { end += 1 }
+        let here = end - at == 1 && whole[at] == 46
+        let up = end - at == 2 && whole[at] == 46 && whole[at + 1] == 46
+        if up && parts.length > 0 {
+            let start = parts[parts.length - 1]
+            let gone = parts.pop()
+            while out.length > start { let byte = out.pop() }
+        } else if !here {
+            if !up { parts.add(out.length) }
+            for i in at..end { out.add(whole[i]) }
+            if end < whole.length { out.add(47) }
+        }
+        at = end + 1
+    }
+    return out
+}
+
+/// Reads again what source `at` imports; `stamp` is its last change, seen before the reading.
+func readImports(w: edit Watch, at: u64, stamp: u64) {
+    var found: List<u64> = list[]
+    if stamp != 0 && endsWith(view w.sources[at].path, ".kon") {
+        var data: List<u8> = list[]
+        // Being saved at this moment: what is known stays, and the next look tries again.
+        if !sys.readFileAt(view w.sources[at].path, edit data) { return }
+        let names = importsIn(view data)
+        for i in 0..names.length {
+            let path = besideFile(view w.sources[at].path, view names[i])
+            found.add(sourceAt(edit w, view path))
+        }
+    }
+    w.sources[at].imports = take found
+    w.sources[at].stamp = stamp
+}
+
+/// One number for every watched file's name, size and last change: it changes when any of them is saved, added,
+/// removed or renamed, and when the followed program imports another file.
+@wraps
+pub func look(w: edit Watch): u64 {
+    var h: u64 = 1469598103934665603
+    var files: u64 = 0
+    for f in 0..w.folders.length {
+        let count = sys.listDirectoryAt(view w.folders[f])
+        if count <= 0 { continue }
+        var names: List<List<u8>> = list[]
+        for i in 0..(count as u64) {
+            var name: List<u8> = list[]
+            if !sys.entryName(i as i32, edit name) || sys.entryIsDirectory(i as i32) { continue }
+            var wanted = false
+            for t in 0..w.tails.length {
+                let tail = w.tails[t]
+                if endsWith(view name, tail.sliceBytes(0, tail.byteLength)) { wanted = true }
+            }
+            if wanted { names.add(take name) }
+        }
+        for n in 0..names.length {
+            var path: List<u8> = list[]
+            for i in 0..w.folders[f].length { path.add(w.folders[f][i]) }
+            path.add(47)
+            for i in 0..names[n].length { path.add(names[n][i]) }
+            for i in 0..path.length { h = (h ^ (path[i] as u64)) * 1099511628211 }
+            h = (h ^ stampOf(view path)) * 1099511628211
+            files += 1
+        }
+    }
+    var todo: List<u64> = list[]
+    var known: List<bool> = list[]
+    if w.sources.length > 0 {
+        todo.add(0)
+        known.add(true)
+    }
+    var at: u64 = 0
+    while at < todo.length {
+        let source = todo[at]
+        let stamp = stampOf(view w.sources[source].path)
+        if stamp != w.sources[source].stamp { readImports(edit w, source, stamp) }
+        for i in 0..w.sources[source].path.length { h = (h ^ (w.sources[source].path[i] as u64)) * 1099511628211 }
+        h = (h ^ stamp) * 1099511628211
+        for i in 0..w.sources[source].imports.length {
+            let next = w.sources[source].imports[i]
+            while known.length <= next { known.add(false) }
+            if !known[next] {
+                known[next] = true
+                todo.add(next)
+            }
+        }
+        files += 1
+        at += 1
+    }
+    w.files = files
+    return h
+}
+
+/// Windows rings when any file of v2/ is written, added, renamed or removed. Asking costs nothing, while a look at all the files a game
+/// is made from takes many milliseconds, and seconds when the machine is at work.
+pub struct Bell { handle: u64 }
+
+pub func bell(): Bell {
+    let folder = bytes("v2\0")
+    var got: u64 = 0
+    // Names, sizes and times of the last writing.
+    unsafe { got = FindFirstChangeNotificationA(folder.data(), 1, 1 | 8 | 16) }
+    return Bell { handle: if got == 0xffffffffffffffff { 0 } else { got } }
+}
+/// Whether a look is worth it: something changed since the last time this was asked, or nobody can say.
+pub func rang(b: view Bell, w: view Watch): bool {
+    if b.handle == 0 { return true }
+    var heard = false
+    unsafe {
+        if WaitForSingleObject(b.handle, 0) == 0 {
+            heard = true
+            // From here on the next change counts, also one during the look that follows.
+            if FindNextChangeNotification(b.handle) == 0 { return true }
+        }
+    }
+    return heard || outside(w)
+}
+/// Whether it watches a file that does not lie in v2/.
+func outside(w: view Watch): bool {
+    for one in w.sources { if one.path.length < 3 || one.path[0] != 118 || one.path[1] != 50 || (one.path[2] != 47 && one.path[2] != 92) { return true } }
+    return false
+}
+
+/// The last part of a path, for a game's name: "v2/games/forest" gives "forest".
+pub func lastPart(path: view List<u8>): List<u8> {
+    var end = path.length
+    while end > 0 && (path[end - 1] == 47 || path[end - 1] == 92) { end -= 1 }
+    var start = end
+    while start > 0 && path[start - 1] != 47 && path[start - 1] != 92 { start -= 1 }
+    var out: List<u8> = list[]
+    for i in start..end { out.add(path[i]) }
+    return out
+}
+
+/// A path with backslashes, as cmd.exe wants it.
+pub func backslashed(path: view List<u8>): List<u8> {
+    var out: List<u8> = list[]
+    for i in 0..path.length {
+        if path[i] == 47 { out.add(92) } else { out.add(path[i]) }
+    }
+    return out
+}
+
+func addText(out: edit List<u8>, text: view str) { for i in 0..text.byteLength { out.add(text.byte(i)) } }
+func addBytes(out: edit List<u8>, more: view List<u8>) { for i in 0..more.length { out.add(more[i]) } }
+
+/// A game with a window of its own: the host opens none.
+pub func hasOwnWindow(folder: view List<u8>): bool {
+    var path: List<u8> = list[]
+    addBytes(edit path, folder)
+    addText(edit path, "/kon.rtx")
+    return sys.existsAt(view path)
+}
+
+/// The build as a script that runs on its own: `out`/game.dll from `folder`/game.kon, by the compiler's own code
+/// generator (--fast-dev), with the compiler the last self-host made; its text kept in `out`/build.log, its exit code the
+/// compiler's. No C and no clang: the tweak table is the compiler's own (runtime/tweak.o), the rest are DLLs. A game that
+/// draws with the engine's device links device.def.
+pub func buildScript(folder: view List<u8>, out: view List<u8>): List<u8> {
+    let game = backslashed(folder)
+    let place = backslashed(out)
+    let ownWindow = hasOwnWindow(folder)
+    var text: List<u8> = list[]
+    addText(edit text, "@echo off\r\n")
+    // For a compiler made before 0f02cbbe, which asks the llvm-dlltool beside this clang to read a .def.
+    addText(edit text, "if not defined KON_CC if exist target\\a6-tools\\llvm-mingw-20261020-ucrt-x86_64\\bin\\clang.exe set KON_CC=target\\a6-tools\\llvm-mingw-20261020-ucrt-x86_64\\bin\\clang.exe\r\n")
+    addText(edit text, "set KON=target\\v2-selfhost\\kon-stage3.exe\r\n")
+    addText(edit text, "if defined KON_LIVE_COMPILER set KON=%KON_LIVE_COMPILER%\r\n")
+    // Beside the compiler; KON_LIVE_COMPILER may be a script that stands somewhere else.
+    addText(edit text, "for %%K in (\"%KON%\") do set PARTS=%%~dpKruntime\r\n")
+    addText(edit text, "if not exist \"%PARTS%\\tweak.o\" set PARTS=target\\v2-selfhost\\runtime\r\n")
+    // GAME/live.profile says which functions to optimize (spec 26.61); it is looked for on every build.
+    addText(edit text, "set MODE=--fast-dev\r\n")
+    addText(edit text, "if exist ")
+    addBytes(edit text, view game)
+    addText(edit text, "\\live.profile set MODE=--live-profile ")
+    addBytes(edit text, view game)
+    addText(edit text, "\\live.profile\r\n")
+    addText(edit text, "%KON% build ")
+    addBytes(edit text, view game)
+    addText(edit text, "\\game.kon --hot-reload %MODE% -o ")
+    addBytes(edit text, view place)
+    addText(edit text, "\\game.dll --link \"%PARTS%\\tweak.o\" v2\\engine\\live_channel.def")
+    if ownWindow { addText(edit text, " v2\\gpu\\vulkan-1.def -lgdi32") } else { addText(edit text, " v2\\engine\\device.def -lopengl32") }
+    addText(edit text, " -lwinmm -luser32 > ")
+    addBytes(edit text, view place)
+    addText(edit text, "\\build.log 2>&1\r\n")
+    addText(edit text, "exit /b %ERRORLEVEL%\r\n")
+    return text
+}
+
+/// What of a compiler's output to show in a banner: the lines that name an error or a place in a .kon file, at most
+/// `most`; the first lines when none does.
+pub func excerpt(log: view List<u8>, most: u64): List<u8> {
+    var out: List<u8> = list[]
+    var kept: u64 = 0
+    var start: u64 = 0
+    while start < log.length && kept < most {
+        var end = start
+        while end < log.length && log[end] != 10 { end += 1 }
+        let telling = containsIn(log, start, end, "error") || containsIn(log, start, end, "K2-") ||
+            containsIn(log, start, end, ".kon:") || containsIn(log, start, end, "expected")
+        if telling {
+            for i in start..end { if log[i] != 13 { out.add(log[i]) } }
+            out.add(10)
+            kept += 1
+        }
+        start = end + 1
+    }
+    if kept > 0 { return out }
+    start = 0
+    while start < log.length && kept < most {
+        var end = start
+        while end < log.length && log[end] != 10 { end += 1 }
+        var blank = true
+        for i in start..end { if log[i] != 32 && log[i] != 13 && log[i] != 9 { blank = false } }
+        if !blank {
+            for i in start..end { if log[i] != 13 { out.add(log[i]) } }
+            out.add(10)
+            kept += 1
+        }
+        start = end + 1
+    }
+    return out
+}
+
+/// A compiler message made shorter for a banner: without the `\\?\` long-path mark and with paths inside `root`
+/// (the repository, where the host runs) written from there.
+pub func tidy(log: view List<u8>, root: view List<u8>): List<u8> {
+    var out: List<u8> = list[]
+    var i: u64 = 0
+    while i < log.length {
+        if i + 4 <= log.length && log[i] == 92 && log[i + 1] == 92 && log[i + 2] == 63 && log[i + 3] == 92 {
+            i += 4
+            continue
+        }
+        if root.length > 0 && i + root.length < log.length {
+            var same = true
+            for k in 0..root.length {
+                let a = log[i + k]
+                let b = root[k]
+                // Either slash, and letters in either case (drive letters differ).
+                let x = lowered(a)
+                let y = lowered(b)
+                if x != y && !((a == 47 || a == 92) && (b == 47 || b == 92)) {
+                    same = false
+                    break
+                }
+            }
+            let next = log[i + root.length]
+            if same && (next == 47 || next == 92) {
+                i += root.length + 1
+                continue
+            }
+        }
+        out.add(log[i])
+        i += 1
+    }
+    return out
+}
+
+func lowered(c: u8): u8 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    return c
+}
+
+/// How long the turns of a loop took, in whole milliseconds, counted by their length: it is as large after a week as after a second,
+/// and tells of all of them.
+pub struct Times {
+    /// How many took so many milliseconds; the last one counts everything longer.
+    each: List<u64>
+    pub count: u64
+    sum: u64
+    longest: u64
+}
+const LENGTHS: u64 = 4096
+
+pub func times(): Times { return Times { each: List<u64>.filled(LENGTHS, 0), count: 0, sum: 0, longest: 0 } }
+
+pub func took(t: edit Times, ms: i64) {
+    let long: u64 = if ms > 0 { ms as u64 } else { 0 }
+    t.each[if long < LENGTHS { long } else { LENGTHS - 1 }] += 1
+    t.count += 1
+    t.sum += long
+    if long > t.longest { t.longest = long }
+}
+
+pub func mean(t: view Times): f64 { return if t.count == 0 { 0.0 } else { t.sum as f64 / (t.count as f64) } }
+pub func worst(t: view Times): f64 { return t.longest as f64 }
+
+/// 99 of 100 turns were not longer.
+pub func p99(t: view Times): f64 {
+    let place = t.count * 99 / 100
+    var shorter: u64 = 0
+    for ms in 0..(LENGTHS - 1) {
+        shorter += t.each[ms]
+        if shorter > place { return ms as f64 }
+    }
+    return worst(t)
+}

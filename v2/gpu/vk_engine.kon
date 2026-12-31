@@ -1,0 +1,931 @@
+// Track G4: the realtime 3D renderer of vulkan_realtime.kon, in Kon over the Vulkan loader
+// (docs/v3/roadmap/TRACK_G_GPU.md). It replaced vk_window.c, with the same passes and the same results:
+//
+//   pass 1  a 1024 x 1024 directional shadow map (D32_SFLOAT, slope-scaled depth bias)
+//   pass 2  the cel-shaded world sampling the shadow map, then ink outlines (front faces culled) over the
+//           vertices from `outline_start` on, then the 2D HUD, alpha-blended without depth
+//
+// World vertices are 36 bytes (position, normal, colour as vec3s); HUD vertices are 32 bytes (position vec2,
+// uv vec2, colour vec4). The uniform buffer is 176 bytes at binding 0; the shadow map is sampled at binding 1 and
+// the HUD atlas (1 x 1 white) at binding 2. The swapchain is rebuilt when the window's size changes. Short
+// square-wave sounds play through winmm while the window is visible.
+//
+// Programs link user32 and winmm (`-luser32 -lwinmm`) and the Vulkan loader (`--link v2/gpu/vulkan-1.def`).
+import "vk_compute.kon" as vk
+import "vk_render.kon" as render
+import "vk_window.kon" as win
+import "c_layout.kon" as c
+
+extern "C" func vkCreateSampler(device: u64, info: *u8, allocator: *u8, sampler: *u64): i32
+extern "C" func vkDestroySampler(device: u64, sampler: u64, allocator: *u8)
+extern "C" func vkCreateRenderPass(device: u64, info: *u8, allocator: *u8, pass: *u64): i32
+extern "C" func vkCreateFramebuffer(device: u64, info: *u8, allocator: *u8, framebuffer: *u64): i32
+extern "C" func vkCreateGraphicsPipelines(device: u64, cache: u64, count: u32, infos: *u8, allocator: *u8, pipelines: *u64): i32
+extern "C" func vkCmdBeginRenderPass(buffer: u64, info: *u8, contents: u32)
+extern "C" func vkCmdEndRenderPass(buffer: u64)
+extern "C" func vkCmdBindVertexBuffers(buffer: u64, first: u32, count: u32, buffers: *u64, offsets: *u64)
+extern "C" func vkCmdDraw(buffer: u64, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32)
+extern "C" func vkCmdSetViewport(buffer: u64, first: u32, count: u32, viewports: *u8)
+extern "C" func vkCmdSetScissor(buffer: u64, first: u32, count: u32, scissors: *u8)
+extern "C" func vkCmdPipelineBarrier(buffer: u64, source: u32, target: u32, flags: u32, memory_count: u32, memory: *u8,
+    buffer_count: u32, buffers: *u8, image_count: u32, images: *u8)
+extern "C" func vkCmdCopyBufferToImage(buffer: u64, source: u64, image: u64, layout: u32, count: u32, regions: *u8)
+
+extern "C" func waveOutOpen(device: *u64, id: u32, format: *u8, callback: u64, instance: u64, flags: u32): u32
+extern "C" func waveOutPrepareHeader(device: u64, header: *u8, size: u32): u32
+extern "C" func waveOutUnprepareHeader(device: u64, header: *u8, size: u32): u32
+extern "C" func waveOutWrite(device: u64, header: *u8, size: u32): u32
+extern "C" func waveOutClose(device: u64): u32
+extern "C" func waveOutReset(device: u64): u32
+
+const SHADOW_SIZE: u32 = 1024
+
+// Two sound buffers used in turn, each with its WAVEHDR. Both lists are made at their full size once, so the
+// addresses winmm holds stay valid while a buffer plays.
+struct Sound {
+    device: u64
+    opened: bool
+    headers: List<u8>
+    pcm: List<u8>
+    slot: u64
+}
+
+pub struct Engine {
+    pub handle: u64
+    pub presenter: win.Presenter
+    pub presented: u64
+    visible: bool
+    swap: win.Swap
+    frames: List<u64>
+    depth: render.Image
+    pass: u64
+    shadow: render.Image
+    shadow_pass: u64
+    shadow_frame: u64
+    sampler: u64
+    hud_sampler: u64
+    hud_atlas: render.Image
+    modules: List<u64>
+    set_layout: u64
+    pipeline_layout: u64
+    world: u64
+    shadow_pipeline: u64
+    outline: u64
+    hud: u64
+    pool: u64
+    set: u64
+    uniforms: vk.Buffer
+    mesh: vk.Buffer
+    mesh_count: u64
+    hud_mesh: vk.Buffer
+    hud_count: u64
+    commands: render.Commands
+    sync: win.FrameSync
+    sound: Sound
+}
+
+// ---------- building blocks ----------
+
+func no_buffer(): vk.Buffer { return vk.Buffer { buffer: 0, memory: 0, size: 0 } }
+func no_image(): render.Image { return render.Image { image: 0, memory: 0, attachment: 0 } }
+
+// A nearest-filtering, clamp-to-edge sampler.
+func sampler(gpu: view vk.Gpu): u64 {
+    var info = c.layout()
+    c.put32(edit info, 31)
+    c.put64(edit info, 0)
+    // flags, NEAREST mag and min, mipmap mode NEAREST, CLAMP_TO_EDGE u v w
+    let values: List<u32> = list[0 as u32, 0, 0, 0, 2, 2, 2]
+    c.put_all(edit info, view values)
+    // lod bias, no anisotropy (max 0), no compare, lod 0..1, border, normalized coordinates
+    c.putf(edit info, 0.0 as f32)
+    c.put32(edit info, 0)
+    c.putf(edit info, 0.0 as f32)
+    c.put32(edit info, 0)
+    c.put32(edit info, 0)
+    c.putf(edit info, 0.0 as f32)
+    c.putf(edit info, 1.0 as f32)
+    c.put32(edit info, 0)
+    c.put32(edit info, 0)
+    c.end(edit info)
+    var made: List<u64> = list[0]
+    unsafe { let status = vkCreateSampler(gpu.device, info.bytes.data(), 0 as *u8, made.data()) }
+    return made[0]
+}
+
+func attachment(l: edit c.Layout, format: u32, load: u32, store: u32, final_layout: u32) {
+    // flags, format, 1 sample, load, store, stencil don't care (load, store), undefined -> final_layout
+    let values: List<u32> = list[0 as u32, format, 1, load, store, 2, 1, 0, final_layout]
+    c.put_all(edit l, view values)
+}
+func dependency(l: edit c.Layout, source: u32, target: u32, source_stages: u32, target_stages: u32, source_access: u32, target_access: u32) {
+    let values: List<u32> = list[source, target, source_stages, target_stages, source_access, target_access, 0]
+    c.put_all(edit l, view values)
+}
+
+// A render pass of the `attachments` with one subpass (`color_ref` and `depth_ref` are layouts of the references;
+// an empty `color_ref` means no colour attachment) and the `dependencies` (`count` of them).
+func pass_of(gpu: view vk.Gpu, attachments: view c.Layout, attachment_count: u32, color_ref: view c.Layout, depth_ref: view c.Layout,
+    dependencies: view c.Layout, count: u32): u64 {
+    var subpass = c.layout()
+    c.put32(edit subpass, 0)
+    c.put32(edit subpass, 0)
+    c.put32(edit subpass, 0)
+    c.put64(edit subpass, 0)
+    if color_ref.bytes.length == 0 {
+        c.put32(edit subpass, 0)
+        c.put64(edit subpass, 0)
+    } else {
+        c.put32(edit subpass, 1)
+        c.put64(edit subpass, c.address(view color_ref))
+    }
+    c.put64(edit subpass, 0)
+    c.put64(edit subpass, c.address(view depth_ref))
+    c.put32(edit subpass, 0)
+    c.put64(edit subpass, 0)
+    c.end(edit subpass)
+    var info = c.layout()
+    c.put32(edit info, 38)
+    c.put64(edit info, 0)
+    c.put32(edit info, 0)
+    c.put32(edit info, attachment_count)
+    c.put64(edit info, c.address(view attachments))
+    c.put32(edit info, 1)
+    c.put64(edit info, c.address(view subpass))
+    c.put32(edit info, count)
+    c.put64(edit info, c.address(view dependencies))
+    c.end(edit info)
+    var made: List<u64> = list[0]
+    unsafe { let status = vkCreateRenderPass(gpu.device, info.bytes.data(), 0 as *u8, made.data()) }
+    return made[0]
+}
+
+// The main pass: colour of `format` presented afterwards, and depth, waiting for the previous frame's writes.
+func main_pass(gpu: view vk.Gpu, format: u32): u64 {
+    var attachments = c.layout()
+    attachment(edit attachments, format, 1, 0, 1000001002)
+    attachment(edit attachments, 126, 1, 1, 3)
+    var color_ref = c.layout()
+    c.put32(edit color_ref, 0)
+    c.put32(edit color_ref, 2)
+    var depth_ref = c.layout()
+    c.put32(edit depth_ref, 1)
+    c.put32(edit depth_ref, 3)
+    var dependencies = c.layout()
+    // external -> 0: COLOR_ATTACHMENT_OUTPUT | EARLY_FRAGMENT_TESTS; colour and depth writes
+    dependency(edit dependencies, 4294967295, 0, 1280, 1280, 0, 1280)
+    return pass_of(view gpu, view attachments, 2, view color_ref, view depth_ref, view dependencies, 1)
+}
+
+// The shadow pass: depth only, left SHADER_READ_ONLY_OPTIMAL for the main pass to sample.
+func shadow_pass(gpu: view vk.Gpu): u64 {
+    var attachments = c.layout()
+    attachment(edit attachments, 126, 1, 0, 5)
+    let no_color = c.layout()
+    var depth_ref = c.layout()
+    c.put32(edit depth_ref, 0)
+    c.put32(edit depth_ref, 3)
+    var dependencies = c.layout()
+    // FRAGMENT_SHADER reads -> EARLY_FRAGMENT_TESTS depth writes; LATE_FRAGMENT_TESTS writes -> FRAGMENT_SHADER reads
+    dependency(edit dependencies, 4294967295, 0, 128, 256, 32, 1024)
+    dependency(edit dependencies, 0, 4294967295, 512, 128, 1024, 32)
+    return pass_of(view gpu, view attachments, 1, view no_color, view depth_ref, view dependencies, 2)
+}
+
+func framebuffer(gpu: view vk.Gpu, pass: u64, views: view List<u64>, width: u32, height: u32): u64 {
+    var info = c.layout()
+    c.put32(edit info, 37)
+    c.put64(edit info, 0)
+    c.put32(edit info, 0)
+    c.put64(edit info, pass)
+    c.put32(edit info, views.length as u32)
+    c.put64(edit info, c.handles_address(view views))
+    c.put32(edit info, width)
+    c.put32(edit info, height)
+    c.put32(edit info, 1)
+    c.end(edit info)
+    var made: List<u64> = list[0]
+    unsafe { let status = vkCreateFramebuffer(gpu.device, info.bytes.data(), 0 as *u8, made.data()) }
+    return made[0]
+}
+
+// What a graphics pipeline varies by here.
+struct Spec {
+    vert: u64
+    frag: u64
+    stride: u32
+    // location, format, offset for each attribute
+    attributes: List<u32>
+    cull: u32
+    front_face: u32
+    depth_bias: bool
+    depth_test: bool
+    blend: bool
+    // viewport and scissor set while recording; otherwise fixed at width x height
+    dynamic: bool
+    width: u32
+    height: u32
+    pass: u64
+    layout: u64
+}
+
+func pipeline(gpu: view vk.Gpu, spec: view Spec): u64 {
+    var entry = c.text("main")
+    var stages = c.layout()
+    var stage_count: u32 = 1
+    if spec.frag != 0 { stage_count = 2 }
+    for stage in 0..(stage_count as u64) {
+        var stage_module = spec.vert
+        var bit: u32 = 1
+        if stage == 1 {
+            stage_module = spec.frag
+            bit = 16
+        }
+        c.put32(edit stages, 18)
+        c.put64(edit stages, 0)
+        c.put32(edit stages, 0)
+        c.put32(edit stages, bit)
+        c.put64(edit stages, stage_module)
+        c.put64(edit stages, c.bytes_address(view entry))
+        c.put64(edit stages, 0)
+        c.end(edit stages)
+    }
+    var binding = c.layout()
+    c.put32(edit binding, 0)
+    c.put32(edit binding, spec.stride)
+    c.put32(edit binding, 0)
+    var attributes = c.layout()
+    let attribute_count = spec.attributes.length / 3
+    for i in 0..attribute_count {
+        c.put32(edit attributes, spec.attributes[i * 3])
+        c.put32(edit attributes, 0)
+        c.put32(edit attributes, spec.attributes[i * 3 + 1])
+        c.put32(edit attributes, spec.attributes[i * 3 + 2])
+    }
+    var vertex_input = c.layout()
+    c.put32(edit vertex_input, 19)
+    c.put64(edit vertex_input, 0)
+    c.put32(edit vertex_input, 0)
+    c.put32(edit vertex_input, 1)
+    c.put64(edit vertex_input, c.address(view binding))
+    c.put32(edit vertex_input, attribute_count as u32)
+    c.put64(edit vertex_input, c.address(view attributes))
+    c.end(edit vertex_input)
+    var assembly = c.layout()
+    c.put32(edit assembly, 20)
+    c.put64(edit assembly, 0)
+    c.put32(edit assembly, 0)
+    c.put32(edit assembly, 3)
+    c.put32(edit assembly, 0)
+    c.end(edit assembly)
+    var viewport = c.layout()
+    c.putf(edit viewport, 0.0 as f32)
+    c.putf(edit viewport, 0.0 as f32)
+    c.putf(edit viewport, spec.width as f32)
+    c.putf(edit viewport, spec.height as f32)
+    c.putf(edit viewport, 0.0 as f32)
+    c.putf(edit viewport, 1.0 as f32)
+    var scissor = c.layout()
+    c.put32(edit scissor, 0)
+    c.put32(edit scissor, 0)
+    c.put32(edit scissor, spec.width)
+    c.put32(edit scissor, spec.height)
+    var viewport_state = c.layout()
+    c.put32(edit viewport_state, 22)
+    c.put64(edit viewport_state, 0)
+    c.put32(edit viewport_state, 0)
+    c.put32(edit viewport_state, 1)
+    c.put64(edit viewport_state, c.address(view viewport))
+    c.put32(edit viewport_state, 1)
+    c.put64(edit viewport_state, c.address(view scissor))
+    c.end(edit viewport_state)
+    var raster = c.layout()
+    c.put32(edit raster, 23)
+    c.put64(edit raster, 0)
+    // flags, no depth clamp, no discard, FILL, cull, front face, depth bias
+    c.put32(edit raster, 0)
+    c.put32(edit raster, 0)
+    c.put32(edit raster, 0)
+    c.put32(edit raster, 0)
+    c.put32(edit raster, spec.cull)
+    c.put32(edit raster, spec.front_face)
+    if spec.depth_bias {
+        c.put32(edit raster, 1)
+        c.putf(edit raster, 1.25 as f32)
+        c.putf(edit raster, 0.0 as f32)
+        c.putf(edit raster, 1.75 as f32)
+    } else {
+        c.put32(edit raster, 0)
+        c.putf(edit raster, 0.0 as f32)
+        c.putf(edit raster, 0.0 as f32)
+        c.putf(edit raster, 0.0 as f32)
+    }
+    c.putf(edit raster, 1.0 as f32)
+    c.end(edit raster)
+    var multisample = c.layout()
+    c.put32(edit multisample, 24)
+    c.put64(edit multisample, 0)
+    c.put32(edit multisample, 0)
+    c.put32(edit multisample, 1)
+    c.put32(edit multisample, 0)
+    c.putf(edit multisample, 0.0 as f32)
+    c.put64(edit multisample, 0)
+    c.put32(edit multisample, 0)
+    c.put32(edit multisample, 0)
+    c.end(edit multisample)
+    var depth = c.layout()
+    c.put32(edit depth, 25)
+    c.put64(edit depth, 0)
+    c.put32(edit depth, 0)
+    if spec.depth_test {
+        // test and write, LESS
+        c.put32(edit depth, 1)
+        c.put32(edit depth, 1)
+        c.put32(edit depth, 1)
+    } else {
+        c.put32(edit depth, 0)
+        c.put32(edit depth, 0)
+        c.put32(edit depth, 0)
+    }
+    for i in 0..(16 as u64) { c.put32(edit depth, 0) }
+    c.putf(edit depth, 0.0 as f32)
+    c.putf(edit depth, 0.0 as f32)
+    c.end(edit depth)
+    var blend_attachment = c.layout()
+    if spec.blend {
+        // SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ADD; alpha ONE, ONE_MINUS_SRC_ALPHA, ADD
+        let values: List<u32> = list[1 as u32, 6, 7, 0, 1, 7, 0, 15]
+        c.put_all(edit blend_attachment, view values)
+    } else {
+        for i in 0..(7 as u64) { c.put32(edit blend_attachment, 0) }
+        c.put32(edit blend_attachment, 15)
+    }
+    var blend = c.layout()
+    c.put32(edit blend, 26)
+    c.put64(edit blend, 0)
+    c.put32(edit blend, 0)
+    c.put32(edit blend, 0)
+    c.put32(edit blend, 0)
+    // A depth-only pipeline has no colour attachment.
+    if spec.frag == 0 {
+        c.put32(edit blend, 0)
+        c.put64(edit blend, 0)
+    } else {
+        c.put32(edit blend, 1)
+        c.put64(edit blend, c.address(view blend_attachment))
+    }
+    for i in 0..(4 as u64) { c.putf(edit blend, 0.0 as f32) }
+    c.end(edit blend)
+    // VIEWPORT, SCISSOR
+    let dynamic_states: List<u32> = list[0 as u32, 1]
+    var dynamic_info = c.layout()
+    c.put32(edit dynamic_info, 27)
+    c.put64(edit dynamic_info, 0)
+    c.put32(edit dynamic_info, 0)
+    c.put32(edit dynamic_info, 2)
+    var dynamic_address: u64 = 0
+    unsafe { dynamic_address = dynamic_states.data() as u64 }
+    c.put64(edit dynamic_info, dynamic_address)
+    c.end(edit dynamic_info)
+    var info = c.layout()
+    c.put32(edit info, 28)
+    c.put64(edit info, 0)
+    c.put32(edit info, 0)
+    c.put32(edit info, stage_count)
+    c.put64(edit info, c.address(view stages))
+    c.put64(edit info, c.address(view vertex_input))
+    c.put64(edit info, c.address(view assembly))
+    c.put64(edit info, 0)
+    c.put64(edit info, c.address(view viewport_state))
+    c.put64(edit info, c.address(view raster))
+    c.put64(edit info, c.address(view multisample))
+    c.put64(edit info, c.address(view depth))
+    c.put64(edit info, c.address(view blend))
+    if spec.dynamic { c.put64(edit info, c.address(view dynamic_info)) } else { c.put64(edit info, 0) }
+    c.put64(edit info, spec.layout)
+    c.put64(edit info, spec.pass)
+    c.put32(edit info, 0)
+    c.put64(edit info, 0)
+    c.put32(edit info, 4294967295)
+    c.end(edit info)
+    var made: List<u64> = list[0]
+    unsafe { let status = vkCreateGraphicsPipelines(gpu.device, 0, 1, info.bytes.data(), 0 as *u8, made.data()) }
+    return made[0]
+}
+
+// Makes `b` hold at least `size` bytes with `usage`: kept when it is large enough, else replaced (old one freed).
+func grow(gpu: view vk.Gpu, b: edit vk.Buffer, size: u64, usage: u32) {
+    if b.buffer != 0 && b.size >= size { return }
+    unsafe { let idle = win.vkDeviceWaitIdle(gpu.device) }
+    vk.free_buffer(view gpu, view b)
+    let made = vk.buffer_for(view gpu, size, usage)
+    b.buffer = made.buffer
+    b.memory = made.memory
+    b.size = made.size
+}
+
+// The descriptor write of one combined image sampler at `binding`.
+func write_image(gpu: view vk.Gpu, set: u64, binding: u32, image_sampler: u64, image_view: u64) {
+    var image_info = c.layout()
+    c.put64(edit image_info, image_sampler)
+    c.put64(edit image_info, image_view)
+    c.put32(edit image_info, 5)
+    c.end(edit image_info)
+    var writes: List<vk.WriteSet> = list[vk.WriteSet { s_type: 35, pad0: 0, next: 0, set: set, binding: binding, element: 0, count: 1, kind: 1,
+        images: c.address(view image_info), buffers: 0, texel_views: 0 }]
+    unsafe { vk.vkUpdateDescriptorSets(gpu.device, 1, writes.data(), 0, 0 as *u8) }
+}
+
+func image_barrier(cmd: u64, image: u64, source_access: u32, target_access: u32, old_layout: u32, new_layout: u32, source_stage: u32, target_stage: u32) {
+    var barrier = c.layout()
+    c.put32(edit barrier, 45)
+    c.put64(edit barrier, 0)
+    c.put32(edit barrier, source_access)
+    c.put32(edit barrier, target_access)
+    c.put32(edit barrier, old_layout)
+    c.put32(edit barrier, new_layout)
+    c.put32(edit barrier, 4294967295)
+    c.put32(edit barrier, 4294967295)
+    c.put64(edit barrier, image)
+    let range: List<u32> = list[1 as u32, 0, 1, 0, 1]
+    c.put_all(edit barrier, view range)
+    c.end(edit barrier)
+    unsafe { vkCmdPipelineBarrier(cmd, source_stage, target_stage, 0, 0, 0 as *u8, 0, 0 as *u8, 1, barrier.bytes.data()) }
+}
+
+// Fills `image` (width x height, R8G8B8A8) with `rgba` through a staging buffer and leaves it ready to sample.
+func upload_image(gpu: view vk.Gpu, cmd: u64, image: u64, rgba: view List<u8>, width: u32, height: u32): i32 {
+    // TRANSFER_SRC
+    let staging = vk.buffer_for(view gpu, rgba.length, 1)
+    if staging.buffer == 0 { return 2 }
+    vk.write_bytes(view gpu, view staging, view rgba)
+    var begin: List<vk.BeginInfo> = list[vk.BeginInfo { s_type: 42, pad0: 0, next: 0, flags: 1, pad1: 0, inheritance: 0 }]
+    unsafe {
+        let reset = win.vkResetCommandBuffer(cmd, 0)
+        let begun = vk.vkBeginCommandBuffer(cmd, begin.data())
+    }
+    // undefined -> TRANSFER_DST_OPTIMAL (TOP_OF_PIPE -> TRANSFER), copy, -> SHADER_READ_ONLY_OPTIMAL (-> FRAGMENT_SHADER)
+    image_barrier(cmd, image, 0, 4096, 0, 7, 1, 4096)
+    var region = c.layout()
+    c.put64(edit region, 0)
+    c.put32(edit region, 0)
+    c.put32(edit region, 0)
+    let values: List<u32> = list[1 as u32, 0, 0, 1, 0, 0, 0, width, height, 1]
+    c.put_all(edit region, view values)
+    c.end(edit region)
+    unsafe { vkCmdCopyBufferToImage(cmd, staging.buffer, image, 7, 1, region.bytes.data()) }
+    image_barrier(cmd, image, 4096, 32, 7, 5, 4096, 128)
+    var command: List<u64> = list[cmd]
+    var submit: List<vk.SubmitInfo> = list[]
+    var status: i32 = 0
+    unsafe {
+        status = vk.vkEndCommandBuffer(cmd)
+        submit.add(vk.SubmitInfo { s_type: 4, pad0: 0, next: 0, waits: 0, pad1: 0, wait_semaphores: 0, wait_stages: 0, command_buffers: 1, pad2: 0,
+            command_buffer_handles: command.data() as u64, signals: 0, pad3: 0, signal_semaphores: 0 })
+        if status == 0 { status = vk.vkQueueSubmit(gpu.queue, 1, submit.data(), 0) }
+        if status == 0 { status = vk.vkQueueWaitIdle(gpu.queue) }
+    }
+    vk.free_buffer(view gpu, view staging)
+    return status
+}
+
+// ---------- the swapchain-sized parts ----------
+
+func build_targets(e: edit Engine, old: u64) {
+    let s = win.swap(view e.presenter, e.handle, old)
+    var frames: List<u64> = list[]
+    var depth = no_image()
+    if s.swapchain != 0 {
+        depth = render.image(view e.presenter.gpu, s.width, s.height, 126, 32, 2)
+        for i in 0..s.views.length {
+            let views: List<u64> = list[s.views[i], depth.attachment]
+            frames.add(framebuffer(view e.presenter.gpu, e.pass, view views, s.width, s.height))
+        }
+    }
+    e.swap = take s
+    e.frames = take frames
+    e.depth = take depth
+}
+
+func free_targets(e: view Engine, keep_swapchain: bool) {
+    unsafe {
+        for i in 0..e.frames.length {
+            if e.frames[i] != 0 { render.vkDestroyFramebuffer(e.presenter.gpu.device, e.frames[i], 0 as *u8) }
+        }
+    }
+    render.free_image(view e.presenter.gpu, view e.depth)
+    win.free_swap(view e.presenter.gpu, view e.swap, keep_swapchain)
+}
+
+func rebuild(e: edit Engine) {
+    unsafe { let idle = win.vkDeviceWaitIdle(e.presenter.gpu.device) }
+    let old = e.swap.swapchain
+    free_targets(view e, true)
+    build_targets(edit e, old)
+    unsafe {
+        if old != 0 { win.vkDestroySwapchainKHR(e.presenter.gpu.device, old, 0 as *u8) }
+    }
+}
+
+// ---------- the engine ----------
+
+// A window of width x height (shown when `visible`) rendering with the five world shaders: the world's vertex
+// and fragment shaders, the shadow map's vertex shader, and the outline's vertex and fragment shaders. Errors:
+// 30 window, 31-34 device (see vk_window.presenter), 40 shaders, 41 swapchain, 42 shadow map, 43 pipelines,
+// 44 descriptors, 45 commands.
+pub func init(width: u32, height: u32, visible: bool, vert: view List<u8>, frag: view List<u8>, shadow_vert: view List<u8>,
+    outline_vert: view List<u8>, outline_frag: view List<u8>): Result<Engine, i32> {
+    let handle = win.make_window("KonEngine Vulkan 1.3 - Pure-Kon SPIR-V 3D", width, height, visible)
+    if handle == 0 { return err(30) }
+    let made = win.presenter(handle)
+    if made.isErr() {
+        win.destroy_window(handle)
+        return err((take made).unwrapError())
+    }
+    let p = (take made).unwrap()
+    var headers = c.zeros(96)
+    var pcm = c.zeros(2205 * 4 * 2)
+    var e = Engine { handle: handle, presenter: take p, presented: 0, visible: visible, swap: win.empty_swap(), frames: list[], depth: no_image(),
+        pass: 0, shadow: no_image(), shadow_pass: 0, shadow_frame: 0, sampler: 0, hud_sampler: 0, hud_atlas: no_image(), modules: list[],
+        set_layout: 0, pipeline_layout: 0, world: 0, shadow_pipeline: 0, outline: 0, hud: 0, pool: 0, set: 0, uniforms: no_buffer(),
+        mesh: no_buffer(), mesh_count: 0, hud_mesh: no_buffer(), hud_count: 0, commands: render.Commands { pool: 0, buffer: 0 },
+        sync: win.FrameSync { acquired: 0, finished: 0, fence: 0 },
+        sound: Sound { device: 0, opened: false, headers: take headers, pcm: take pcm, slot: 0 } }
+    let failure = setup(edit e, view vert, view frag, view shadow_vert, view outline_vert, view outline_frag)
+    if failure != 0 {
+        shutdown(take e)
+        return err(failure)
+    }
+    return ok(take e)
+}
+
+func setup(e: edit Engine, vert: view List<u8>, frag: view List<u8>, shadow_vert: view List<u8>, outline_vert: view List<u8>,
+    outline_frag: view List<u8>): i32 {
+    let modules: List<u64> = list[render.shader(view e.presenter.gpu, view vert), render.shader(view e.presenter.gpu, view frag),
+        render.shader(view e.presenter.gpu, view shadow_vert), render.shader(view e.presenter.gpu, view outline_vert),
+        render.shader(view e.presenter.gpu, view outline_frag)]
+    e.modules = take modules
+    for i in 0..e.modules.length {
+        if e.modules[i] == 0 { return 40 }
+    }
+    e.pass = main_pass(view e.presenter.gpu, e.presenter.format)
+    build_targets(edit e, 0)
+    if e.pass == 0 || e.swap.swapchain == 0 || e.depth.attachment == 0 { return 41 }
+    // DEPTH_STENCIL_ATTACHMENT | SAMPLED
+    e.shadow = render.image(view e.presenter.gpu, SHADOW_SIZE, SHADOW_SIZE, 126, 36, 2)
+    e.shadow_pass = shadow_pass(view e.presenter.gpu)
+    let shadow_views: List<u64> = list[e.shadow.attachment]
+    e.shadow_frame = framebuffer(view e.presenter.gpu, e.shadow_pass, view shadow_views, SHADOW_SIZE, SHADOW_SIZE)
+    e.sampler = sampler(view e.presenter.gpu)
+    e.hud_sampler = sampler(view e.presenter.gpu)
+    if e.shadow.attachment == 0 || e.shadow_pass == 0 || e.shadow_frame == 0 || e.sampler == 0 || e.hud_sampler == 0 { return 42 }
+    // binding 0: uniforms for both stages; 1 and 2: images for the fragment stage
+    var bindings: List<vk.SetBinding> = list[vk.SetBinding { binding: 0, kind: 6, count: 1, stages: 17, samplers: 0 },
+        vk.SetBinding { binding: 1, kind: 1, count: 1, stages: 16, samplers: 0 }, vk.SetBinding { binding: 2, kind: 1, count: 1, stages: 16, samplers: 0 }]
+    var set_layout_info: List<vk.SetLayoutInfo> = list[]
+    var set_layout: List<u64> = list[0]
+    var pipeline_layout_info: List<vk.PipelineLayoutInfo> = list[]
+    var pipeline_layout: List<u64> = list[0]
+    unsafe {
+        set_layout_info.add(vk.SetLayoutInfo { s_type: 32, pad0: 0, next: 0, flags: 0, bindings: 3, binding_infos: bindings.data() as u64 })
+        let made_set = vk.vkCreateDescriptorSetLayout(e.presenter.gpu.device, set_layout_info.data(), 0 as *u8, set_layout.data())
+        pipeline_layout_info.add(vk.PipelineLayoutInfo { s_type: 30, pad0: 0, next: 0, flags: 0, set_layouts: 1,
+            set_layout_handles: set_layout.data() as u64, push_ranges: 0, pad1: 0, push_range_infos: 0 })
+        if set_layout[0] != 0 {
+            let made_layout = vk.vkCreatePipelineLayout(e.presenter.gpu.device, pipeline_layout_info.data(), 0 as *u8, pipeline_layout.data())
+        }
+    }
+    e.set_layout = set_layout[0]
+    e.pipeline_layout = pipeline_layout[0]
+    if e.pipeline_layout == 0 { return 43 }
+    // R32G32B32_SFLOAT position, normal, colour
+    var world_attributes: List<u32> = list[0 as u32, 106, 0, 1, 106, 12, 2, 106, 24]
+    var spec = Spec { vert: e.modules[0], frag: e.modules[1], stride: 36, attributes: take world_attributes, cull: 0, front_face: 0,
+        depth_bias: false, depth_test: true, blend: false, dynamic: true, width: e.swap.width, height: e.swap.height, pass: e.pass,
+        layout: e.pipeline_layout }
+    e.world = pipeline(view e.presenter.gpu, view spec)
+    // The shadow map: position only, depth bias, fixed 1024 x 1024 viewport.
+    var shadow_attributes: List<u32> = list[0 as u32, 106, 0]
+    spec.vert = e.modules[2]
+    spec.frag = 0
+    spec.attributes = take shadow_attributes
+    spec.depth_bias = true
+    spec.dynamic = false
+    spec.width = SHADOW_SIZE
+    spec.height = SHADOW_SIZE
+    spec.pass = e.shadow_pass
+    e.shadow_pipeline = pipeline(view e.presenter.gpu, view spec)
+    // Ink outlines: position and normal, front faces culled, clockwise front (Y-flipped projection).
+    var outline_attributes: List<u32> = list[0 as u32, 106, 0, 1, 106, 12]
+    spec.vert = e.modules[3]
+    spec.frag = e.modules[4]
+    spec.attributes = take outline_attributes
+    spec.cull = 1
+    spec.front_face = 1
+    spec.depth_bias = false
+    spec.dynamic = true
+    spec.width = e.swap.width
+    spec.height = e.swap.height
+    spec.pass = e.pass
+    e.outline = pipeline(view e.presenter.gpu, view spec)
+    if e.world == 0 || e.shadow_pipeline == 0 || e.outline == 0 { return 43 }
+    // UNIFORM_BUFFER, 256 bytes
+    e.uniforms = vk.buffer_for(view e.presenter.gpu, 256, 16)
+    var pool_sizes: List<vk.PoolSize> = list[vk.PoolSize { kind: 6, count: 1 }, vk.PoolSize { kind: 1, count: 2 }]
+    var pool_info: List<vk.PoolInfo> = list[]
+    var pool: List<u64> = list[0]
+    var set_allocate: List<vk.SetAllocateInfo> = list[]
+    var set: List<u64> = list[0]
+    var ranges: List<vk.BufferRange> = list[vk.BufferRange { buffer: e.uniforms.buffer, offset: 0, range: 176 }]
+    var writes: List<vk.WriteSet> = list[]
+    unsafe {
+        pool_info.add(vk.PoolInfo { s_type: 33, pad0: 0, next: 0, flags: 0, max_sets: 1, sizes: 2, pad1: 0, size_infos: pool_sizes.data() as u64 })
+        if e.uniforms.buffer != 0 && vk.vkCreateDescriptorPool(e.presenter.gpu.device, pool_info.data(), 0 as *u8, pool.data()) == 0 {
+            set_allocate.add(vk.SetAllocateInfo { s_type: 34, pad0: 0, next: 0, pool: pool[0], sets: 1, pad1: 0, set_layouts: set_layout.data() as u64 })
+            let allocated = vk.vkAllocateDescriptorSets(e.presenter.gpu.device, set_allocate.data(), set.data())
+        }
+    }
+    e.pool = pool[0]
+    e.set = set[0]
+    if e.set == 0 { return 44 }
+    unsafe {
+        writes.add(vk.WriteSet { s_type: 35, pad0: 0, next: 0, set: e.set, binding: 0, element: 0, count: 1, kind: 6,
+            images: 0, buffers: ranges.data() as u64, texel_views: 0 })
+        vk.vkUpdateDescriptorSets(e.presenter.gpu.device, 1, writes.data(), 0, 0 as *u8)
+    }
+    write_image(view e.presenter.gpu, e.set, 1, e.sampler, e.shadow.attachment)
+    e.commands = render.commands(view e.presenter.gpu, true)
+    e.sync = win.frame_sync(view e.presenter.gpu)
+    if e.commands.buffer == 0 || e.sync.acquired == 0 || e.sync.finished == 0 || e.sync.fence == 0 { return 45 }
+    return 0
+}
+
+// The HUD: its two shaders, an alpha-blended pipeline without depth, and a 1 x 1 white atlas at binding 2.
+// Errors: 50 shaders, 51 pipeline, 52 atlas.
+pub func init_hud(e: edit Engine, vert: view List<u8>, frag: view List<u8>): i32 {
+    let hud_vert = render.shader(view e.presenter.gpu, view vert)
+    let hud_frag = render.shader(view e.presenter.gpu, view frag)
+    e.modules.add(hud_vert)
+    e.modules.add(hud_frag)
+    if hud_vert == 0 || hud_frag == 0 { return 50 }
+    // R32G32_SFLOAT position and uv, R32G32B32A32_SFLOAT colour
+    var attributes: List<u32> = list[0 as u32, 103, 0, 1, 103, 8, 2, 109, 16]
+    let spec = Spec { vert: hud_vert, frag: hud_frag, stride: 32, attributes: take attributes, cull: 0, front_face: 0, depth_bias: false,
+        depth_test: false, blend: true, dynamic: true, width: e.swap.width, height: e.swap.height, pass: e.pass, layout: e.pipeline_layout }
+    e.hud = pipeline(view e.presenter.gpu, view spec)
+    if e.hud == 0 { return 51 }
+    // TRANSFER_DST | SAMPLED, colour
+    e.hud_atlas = render.image(view e.presenter.gpu, 1, 1, 37, 6, 1)
+    if e.hud_atlas.attachment == 0 { return 52 }
+    let white: List<u8> = list[255, 255, 255, 255]
+    if upload_image(view e.presenter.gpu, e.commands.buffer, e.hud_atlas.image, view white, 1, 1) != 0 { return 52 }
+    write_image(view e.presenter.gpu, e.set, 2, e.hud_sampler, e.hud_atlas.attachment)
+    return 0
+}
+
+// The world's vertices, 36 bytes each; `count` of them in `vertices`.
+pub func upload_mesh(e: edit Engine, vertices: view List<u8>, count: u64): i32 {
+    if count == 0 || vertices.length < count * 36 { return 1 }
+    // VERTEX_BUFFER
+    grow(view e.presenter.gpu, edit e.mesh, count * 36, 128)
+    if e.mesh.buffer == 0 { return 2 }
+    vk.write_bytes(view e.presenter.gpu, view e.mesh, view vertices)
+    e.mesh_count = count
+    return 0
+}
+
+// The HUD's vertices, 32 bytes each; none hides the HUD.
+pub func upload_hud(e: edit Engine, vertices: view List<u8>, count: u64): i32 {
+    if count == 0 {
+        e.hud_count = 0
+        return 0
+    }
+    if vertices.length < count * 32 { return 1 }
+    grow(view e.presenter.gpu, edit e.hud_mesh, count * 32, 128)
+    if e.hud_mesh.buffer == 0 { return 2 }
+    vk.write_bytes(view e.presenter.gpu, view e.hud_mesh, view vertices)
+    e.hud_count = count
+    return 0
+}
+
+func begin_pass(cmd: u64, pass: u64, frame: u64, width: u32, height: u32, clears: view c.Layout, clear_count: u32) {
+    var info = c.layout()
+    c.put32(edit info, 43)
+    c.put64(edit info, 0)
+    c.put64(edit info, pass)
+    c.put64(edit info, frame)
+    c.put32(edit info, 0)
+    c.put32(edit info, 0)
+    c.put32(edit info, width)
+    c.put32(edit info, height)
+    c.put32(edit info, clear_count)
+    c.put64(edit info, c.address(view clears))
+    c.end(edit info)
+    unsafe { vkCmdBeginRenderPass(cmd, info.bytes.data(), 0) }
+}
+
+func draw_with(cmd: u64, e: view Engine, pipeline_handle: u64, buffer: u64, count: u32, first: u32) {
+    var sets: List<u64> = list[e.set]
+    var buffers: List<u64> = list[buffer]
+    var offsets: List<u64> = list[0]
+    unsafe {
+        vk.vkCmdBindPipeline(cmd, 0, pipeline_handle)
+        vk.vkCmdBindDescriptorSets(cmd, 0, e.pipeline_layout, 0, 1, sets.data(), 0, 0 as *u32)
+        vkCmdBindVertexBuffers(cmd, 0, 1, buffers.data(), offsets.data())
+        vkCmdDraw(cmd, count, 1, first, 0)
+    }
+}
+
+// Draws and presents one frame with the 176-byte `uniforms`; outlines are drawn over the vertices from
+// `outline_start` on. 0 when it was presented or skipped (minimized), else an error.
+pub func draw_frame(e: edit Engine, uniforms: view List<u8>, outline_start: u64): i32 {
+    if e.mesh_count == 0 || uniforms.length < 176 { return -1 }
+    let size = win.client_size(e.handle)
+    let stale = e.swap.swapchain == 0 || e.swap.width != size[0] || e.swap.height != size[1]
+    if stale && size[0] != 0 && size[1] != 0 { rebuild(edit e) }
+    if e.swap.swapchain == 0 { return 0 }
+    var index: List<u32> = list[0]
+    var status = win.acquire(view e.presenter.gpu, view e.sync, e.swap.swapchain, edit index)
+    if status == -1000001004 {
+        rebuild(edit e)
+        return 0
+    }
+    if status != 0 && status != 1000001003 { return -2 }
+    vk.write_bytes(view e.presenter.gpu, view e.uniforms, view uniforms)
+    let cmd = e.commands.buffer
+    var begin: List<vk.BeginInfo> = list[vk.BeginInfo { s_type: 42, pad0: 0, next: 0, flags: 1, pad1: 0, inheritance: 0 }]
+    unsafe {
+        let reset = win.vkResetCommandBuffer(cmd, 0)
+        if vk.vkBeginCommandBuffer(cmd, begin.data()) != 0 { return -4 }
+    }
+    // Pass 1: the shadow map, cleared to depth 1.
+    var shadow_clear = c.layout()
+    c.putf(edit shadow_clear, 1.0 as f32)
+    for i in 0..(3 as u64) { c.put32(edit shadow_clear, 0) }
+    begin_pass(cmd, e.shadow_pass, e.shadow_frame, SHADOW_SIZE, SHADOW_SIZE, view shadow_clear, 1)
+    draw_with(cmd, view e, e.shadow_pipeline, e.mesh.buffer, e.mesh_count as u32, 0)
+    unsafe { vkCmdEndRenderPass(cmd) }
+    // Pass 2: the world, its outlines and the HUD, cleared to (0.08, 0.11, 0.18, 1) and depth 1.
+    var clears = c.layout()
+    c.putf(edit clears, 0.08 as f32)
+    c.putf(edit clears, 0.11 as f32)
+    c.putf(edit clears, 0.18 as f32)
+    c.putf(edit clears, 1.0 as f32)
+    c.putf(edit clears, 1.0 as f32)
+    for i in 0..(3 as u64) { c.put32(edit clears, 0) }
+    let frame = e.frames[index[0] as u64]
+    begin_pass(cmd, e.pass, frame, e.swap.width, e.swap.height, view clears, 2)
+    var viewport = c.layout()
+    c.putf(edit viewport, 0.0 as f32)
+    c.putf(edit viewport, 0.0 as f32)
+    c.putf(edit viewport, e.swap.width as f32)
+    c.putf(edit viewport, e.swap.height as f32)
+    c.putf(edit viewport, 0.0 as f32)
+    c.putf(edit viewport, 1.0 as f32)
+    var scissor = c.layout()
+    c.put32(edit scissor, 0)
+    c.put32(edit scissor, 0)
+    c.put32(edit scissor, e.swap.width)
+    c.put32(edit scissor, e.swap.height)
+    unsafe {
+        vkCmdSetViewport(cmd, 0, 1, viewport.bytes.data())
+        vkCmdSetScissor(cmd, 0, 1, scissor.bytes.data())
+    }
+    draw_with(cmd, view e, e.world, e.mesh.buffer, e.mesh_count as u32, 0)
+    if outline_start < e.mesh_count {
+        draw_with(cmd, view e, e.outline, e.mesh.buffer, (e.mesh_count - outline_start) as u32, outline_start as u32)
+    }
+    if e.hud != 0 && e.hud_mesh.buffer != 0 && e.hud_count > 0 {
+        draw_with(cmd, view e, e.hud, e.hud_mesh.buffer, e.hud_count as u32, 0)
+    }
+    unsafe {
+        vkCmdEndRenderPass(cmd)
+        if vk.vkEndCommandBuffer(cmd) != 0 { return -5 }
+    }
+    status = win.present(view e.presenter.gpu, view e.sync, cmd, e.swap.swapchain, index[0])
+    if status == -1000001004 || status == 1000001003 {
+        rebuild(edit e)
+        status = 0
+    }
+    if status != 0 { return -7 }
+    e.presented += 1
+    return 0
+}
+
+pub func alive(e: view Engine): bool { return win.pump(e.handle) }
+pub func key_down(e: view Engine, code: i32): bool { return win.key_down(e.handle, code) }
+pub func width(e: view Engine): u32 { return e.swap.width }
+pub func height(e: view Engine): u32 { return e.swap.height }
+pub func swapchain_images(e: view Engine): u32 { return e.swap.images.length as u32 }
+
+@wraps
+func next_noise(rng: u32): u32 { return rng * 1664525 + 1013904223 }
+
+// A short square-wave chime (`kind` 0 rising, 1 falling, 2 noisy) at 22050 Hz stereo, at most 100 ms, while the
+// window is visible. Sounds use two buffers in turn.
+pub func play_sfx(e: edit Engine, frequency: i32, duration_ms: i32, kind: i32) {
+    if !e.visible || frequency <= 20 || duration_ms <= 0 { return }
+    if !e.sound.opened {
+        e.sound.opened = true
+        var format = c.layout()
+        // PCM, 2 channels, 22050 Hz, 88200 bytes/s, 4-byte frames, 16 bits
+        c.put16(edit format, 1)
+        c.put16(edit format, 2)
+        c.put32(edit format, 22050)
+        c.put32(edit format, 88200)
+        c.put16(edit format, 4)
+        c.put16(edit format, 16)
+        c.put16(edit format, 0)
+        var device: List<u64> = list[0]
+        unsafe {
+            if waveOutOpen(device.data(), 4294967295, format.bytes.data(), 0, 0, 0) == 0 { e.sound.device = device[0] }
+        }
+    }
+    if e.sound.device == 0 { return }
+    let slot = e.sound.slot & 1
+    e.sound.slot += 1
+    let header_address = c.bytes_address(view e.sound.headers) + slot * 48
+    let pcm_address = c.bytes_address(view e.sound.pcm) + slot * 8820
+    unsafe {
+        // WHDR_PREPARED
+        if (*((header_address + 24) as *u32) & 2) != 0 { let undone = waveOutUnprepareHeader(e.sound.device, header_address as *u8, 48) }
+    }
+    var frames = (22050 * duration_ms) / 1000
+    if frames > 2205 { frames = 2205 }
+    var phase: u32 = 0
+    var rng: u32 = 305419896 ^ ((frequency * 17) as u32)
+    for i in 0..(frames as u64) {
+        let step = i as i32
+        let envelope = (1.0 as f32) - (step as f32) / (frames as f32)
+        var f = frequency + (frequency * step) / (frames * 3)
+        if kind == 1 { f = frequency - (frequency * step) / (frames * 2) }
+        if f < 60 { f = 60 }
+        phase = phase + (((f * 65536) / 22050) as u32)
+        var square: i32 = -7000
+        if (phase & 32768) != 0 { square = 7000 }
+        if kind == 2 {
+            rng = next_noise(rng)
+            square = (((rng >> 16) as i32) - 32768) / 4 + square / 2
+        }
+        let sample = ((square as f32) * envelope * envelope) as i16
+        let bits = sample as u16
+        unsafe {
+            let at = pcm_address + i * 4
+            *(at as *u16) = bits
+            *((at + 2) as *u16) = bits
+        }
+    }
+    unsafe {
+        for k in 0..(48 as u64) { *((header_address + k) as *u8) = 0 }
+        *(header_address as *u64) = pcm_address
+        *((header_address + 8) as *u32) = (frames * 4) as u32
+        let prepared = waveOutPrepareHeader(e.sound.device, header_address as *u8, 48)
+        let written = waveOutWrite(e.sound.device, header_address as *u8, 48)
+    }
+}
+
+// Waits for the GPU, destroys everything, closes the sound device and the window.
+pub func shutdown(e: Engine) {
+    let en = take e
+    let gpu = en.presenter.gpu.device
+    unsafe { let idle = win.vkDeviceWaitIdle(gpu) }
+    win.free_frame_sync(view en.presenter.gpu, view en.sync)
+    render.free_commands(view en.presenter.gpu, view en.commands)
+    unsafe {
+        if en.pool != 0 { vk.vkDestroyDescriptorPool(gpu, en.pool, 0 as *u8) }
+        if en.hud != 0 { vk.vkDestroyPipeline(gpu, en.hud, 0 as *u8) }
+        if en.outline != 0 { vk.vkDestroyPipeline(gpu, en.outline, 0 as *u8) }
+        if en.shadow_pipeline != 0 { vk.vkDestroyPipeline(gpu, en.shadow_pipeline, 0 as *u8) }
+        if en.world != 0 { vk.vkDestroyPipeline(gpu, en.world, 0 as *u8) }
+        if en.pipeline_layout != 0 { vk.vkDestroyPipelineLayout(gpu, en.pipeline_layout, 0 as *u8) }
+        if en.set_layout != 0 { vk.vkDestroyDescriptorSetLayout(gpu, en.set_layout, 0 as *u8) }
+        for i in 0..en.modules.length {
+            if en.modules[i] != 0 { vk.vkDestroyShaderModule(gpu, en.modules[i], 0 as *u8) }
+        }
+        if en.hud_sampler != 0 { vkDestroySampler(gpu, en.hud_sampler, 0 as *u8) }
+        if en.sampler != 0 { vkDestroySampler(gpu, en.sampler, 0 as *u8) }
+        if en.shadow_frame != 0 { render.vkDestroyFramebuffer(gpu, en.shadow_frame, 0 as *u8) }
+        if en.shadow_pass != 0 { render.vkDestroyRenderPass(gpu, en.shadow_pass, 0 as *u8) }
+    }
+    render.free_image(view en.presenter.gpu, view en.hud_atlas)
+    render.free_image(view en.presenter.gpu, view en.shadow)
+    vk.free_buffer(view en.presenter.gpu, view en.mesh)
+    vk.free_buffer(view en.presenter.gpu, view en.hud_mesh)
+    vk.free_buffer(view en.presenter.gpu, view en.uniforms)
+    free_targets(view en, false)
+    unsafe {
+        if en.pass != 0 { render.vkDestroyRenderPass(gpu, en.pass, 0 as *u8) }
+    }
+    if en.sound.device != 0 {
+        let base = c.bytes_address(view en.sound.headers)
+        unsafe {
+            let stopped = waveOutReset(en.sound.device)
+            for slot in 0..(2 as u64) {
+                if (*((base + slot * 48 + 24) as *u32) & 2) != 0 { let undone = waveOutUnprepareHeader(en.sound.device, (base + slot * 48) as *u8, 48) }
+            }
+            let closed = waveOutClose(en.sound.device)
+        }
+    }
+    win.free_presenter(take en.presenter)
+    win.destroy_window(en.handle)
+}

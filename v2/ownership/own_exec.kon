@@ -1,0 +1,351 @@
+// Completes and verifies execution facts (v2/ir/EXECUTABLE-CFG.md) against the
+// checked canonical body. Lowering records value, local and ownership events and
+// terminators; once the move pass has decided each drop, finalize places cleanup
+// events (Drop, FlagSet, FlagClear) directly after the instructions they follow.
+// verify proves what a structural validator cannot see: canonical edge equality,
+// exact instruction coverage and order, same-block value inputs, local mappings
+// and initialization of synthetic locals.
+//
+// Bridge implementation: compiled by frozen v1; models canonical v2 semantics.
+import "../ir/model.kon" as ir;
+import "../ir/executable.kon" as exec;
+import "own_ir.kon" as o;
+
+pub struct Finalized { facts:exec::Function, partial:bool }
+
+fn plan_of(b:Ref<o::Body>, inst:u64)->u64 {
+    let mut i:u64=0;
+    while i<len(b.drops) {
+        if get(b.drops,i).inst==inst { return i+1; }
+        i=i+1;
+    }
+    return 0;
+}
+
+// Runtime flag of a local (index+1 in flagged), or 0.
+fn flag_of(flagged:Ref<Vec<u64>>, local_id:u64)->u64 {
+    let mut i:u64=0;
+    while i<len(flagged) {
+        if get(flagged,i)==local_id { return i+1; }
+        i=i+1;
+    }
+    return 0;
+}
+
+fn first_plan(b:Ref<o::Body>, local_id:u64)->u64 {
+    let mut i:u64=0;
+    while i<len(b.drops) {
+        if get(b.drops,i).local==local_id { return i+1; }
+        i=i+1;
+    }
+    return 0;
+}
+
+fn cleanup_event(events:RefMut<Vec<exec::Event>>, cleanups:RefMut<Vec<exec::Cleanup>>, block_id:u64, entry:exec::Cleanup) {
+    push(cleanups,entry);
+    let id:u64=len(cleanups);
+    push(events,exec::Event{kind:exec::EventKind::Cleanup,block:block_id,node:0,ty:0,inputs:ir::empty_range(),
+        local:0,ownership:0,cleanup:id,place:0,variant:0});
+}
+
+fn remapped(map:Ref<Vec<u64>>, value:u64)->u64 {
+    if value==0 || value>len(map) { return value; }
+    return get(map,value-1);
+}
+
+fn moved_at(b:Ref<o::Body>, inst:u64, p:u64)->bool {
+    let mut i:u64=0;
+    while i<len(b.partial_moves) {
+        let value:o::PartialMove=get(b.partial_moves,i);
+        if value.inst==inst && value.place==p { return true; }
+        i=i+1;
+    }
+    return false;
+}
+
+fn moved_below(b:Ref<o::Body>, inst:u64, p:u64)->bool {
+    let mut i:u64=0;
+    while i<len(b.partial_moves) {
+        let value:o::PartialMove=get(b.partial_moves,i);
+        if value.inst==inst && value.place!=p && o::prefix(b,p,value.place) { return true; }
+        i=i+1;
+    }
+    return false;
+}
+
+// The variant whose payload a moved place belongs to, or 0.
+fn moved_variant(m:Ref<ir::Module>, b:Ref<o::Body>, inst:u64, p:u64, shape:ir::Type)->u64 {
+    let mut v:u64=0;
+    while v<shape.variants.count {
+        let item:ir::Variant=get(m.variants,shape.variants.start+v);
+        let mut f:u64=0;
+        while f<item.fields.count {
+            let mut i:u64=0;
+            while i<len(b.partial_moves) {
+                let value:o::PartialMove=get(b.partial_moves,i);
+                if value.inst==inst && o::prefix(b,p,value.place) && value.place!=p &&
+                   o::place_at(b,o::ancestor_at(b,value.place,o::depth(b,p)+1)).field==item.fields.start+f+1 {
+                    return shape.variants.start+v+1;
+                }
+                i=i+1;
+            }
+            f=f+1;
+        }
+        v=v+1;
+    }
+    return 0;
+}
+
+// Drops what remains of a partly moved value: each part not moved, field by field.
+fn drop_remaining(m:Ref<ir::Module>, b:RefMut<o::Body>, events:RefMut<Vec<exec::Event>>, cleanups:RefMut<Vec<exec::Cleanup>>, block_id:u64, plan_id:u64, inst:u64, p:u64, ty:u64)->bool {
+    if ty==0 || ty>len(m.types) { return false; }
+    let shape:ir::Type=get(m.types,ty-1);
+    let mut fields:ir::Range=shape.fields;
+    if shape.kind==ir::TypeKind::Enum {
+        let variant:u64=moved_variant(m,b,inst,p,shape);
+        if variant==0 { return false; }
+        fields=get(m.variants,variant-1).fields;
+    } else if shape.kind!=ir::TypeKind::Struct { return false; }
+    let mut i:u64=0;
+    while i<fields.count {
+        let field:u64=fields.start+i+1;
+        let part:u64=o::field(b,p,field);
+        let part_ty:u64=get(m.fields,field-1).ty;
+        if moved_at(b,inst,part) { }
+        else if moved_below(b,inst,part) {
+            if !drop_remaining(m,b,events,cleanups,block_id,plan_id,inst,part,part_ty) { return false; }
+        } else if get(m.types,part_ty-1).drop!=ir::DropState::Trivial {
+            cleanup_event(events,cleanups,block_id,exec::Cleanup{kind:exec::CleanupKind::Drop,plan:plan_id,place:part,flag:0});
+        }
+        i=i+1;
+    }
+    return true;
+}
+
+pub fn finalize(m:Ref<ir::Module>, b:RefMut<o::Body>, raw:Ref<exec::Function>)->Finalized {
+    let mut partial:bool=false;
+    let mut flagged:Vec<u64>=vec();
+    let mut d:u64=0;
+    while d<len(b.drops) {
+        let plan:o::DropPlan=get(b.drops,d);
+        if plan.kind==o::DropKind::Flagged {
+            let mut missing:bool=false;
+            { let known:Ref<Vec<u64>>=borrow(flagged);missing=flag_of(known,plan.local)==0; }
+            if missing { push(flagged,plan.local); }
+        }
+        d=d+1;
+    }
+    let mut events:Vec<exec::Event>=vec();
+    let mut cleanups:Vec<exec::Cleanup>=vec();
+    let mut inputs:Vec<u64>=vec();
+    let mut map:Vec<u64>=vec();
+    let mut f:u64=0;
+    while f<len(flagged) {
+        let local_id:u64=get(flagged,f);
+        let events_out:RefMut<Vec<exec::Event>>=borrow_mut(events);
+        let cleanups_out:RefMut<Vec<exec::Cleanup>>=borrow_mut(cleanups);
+        let whole:u64=o::root(b,local_id);
+        cleanup_event(events_out,cleanups_out,1,exec::Cleanup{kind:exec::CleanupKind::FlagClear,plan:first_plan(b,local_id),place:whole,flag:f+1});
+        f=f+1;
+    }
+    let mut i:u64=0;
+    while i<len(raw.events) {
+        let value:exec::Event=get(raw.events,i);
+        let mut range:ir::Range=ir::empty_range();
+        if value.inputs.count>0 {
+            range=ir::Range{start:len(inputs),count:value.inputs.count};
+            let mut j:u64=0;
+            while j<value.inputs.count {
+                let old:u64=get(raw.inputs,value.inputs.start+j);
+                let mapping:Ref<Vec<u64>>=borrow(map);
+                let updated:u64=remapped(mapping,old);
+                let list:RefMut<Vec<u64>>=borrow_mut(inputs);
+                push(list,updated);
+                j=j+1;
+            }
+        }
+        {
+            let out:RefMut<Vec<exec::Event>>=borrow_mut(events);
+            push(out,exec::Event{kind:value.kind,block:value.block,node:value.node,ty:value.ty,inputs:range,
+                local:value.local,ownership:value.ownership,cleanup:value.cleanup,place:value.place,variant:value.variant});
+        }
+        {
+            let id:u64=len(events);
+            let mapping:RefMut<Vec<u64>>=borrow_mut(map);
+            push(mapping,id);
+        }
+        if value.kind==exec::EventKind::Ownership {
+            let inst:o::Inst=get(b.insts,value.ownership-1);
+            let events_out:RefMut<Vec<exec::Event>>=borrow_mut(events);
+            let cleanups_out:RefMut<Vec<exec::Cleanup>>=borrow_mut(cleanups);
+            let known:Ref<Vec<u64>>=borrow(flagged);
+            let flag:u64=flag_of(known,inst.local);
+            if inst.op==o::Op::Access && inst.access==o::Access::Drop {
+                let plan_id:u64=plan_of(b,value.ownership);
+                if plan_id==0 { partial=true; }
+                else {
+                    let plan:o::DropPlan=get(b.drops,plan_id-1);
+                    if plan.kind==o::DropKind::Static {
+                        cleanup_event(events_out,cleanups_out,value.block,exec::Cleanup{kind:exec::CleanupKind::Drop,plan:plan_id,place:inst.place,flag:0});
+                    } else if plan.kind==o::DropKind::Flagged {
+                        cleanup_event(events_out,cleanups_out,value.block,exec::Cleanup{kind:exec::CleanupKind::Drop,plan:plan_id,place:inst.place,flag:flag});
+                    } else if plan.kind==o::DropKind::Partial {
+                        // Only a partial move certain on every path has a static remainder.
+                        let mut certain:bool=true;
+                        let mut j:u64=0;
+                        while j<len(b.partial_moves) {
+                            let moved:o::PartialMove=get(b.partial_moves,j);
+                            if moved.inst==value.ownership && !moved.certain { certain=false; }
+                            j=j+1;
+                        }
+                        let ty:u64=get(raw.locals,inst.local-1).ty;
+                        if !certain || ty==0 || !drop_remaining(m,b,events_out,cleanups_out,value.block,plan_id,value.ownership,inst.place,ty) { partial=true; }
+                    }
+                }
+            } else if flag!=0 {
+                let whole:u64=o::root(b,inst.local);
+                let plan_id:u64=first_plan(b,inst.local);
+                let defined:bool=inst.op==o::Op::Init || inst.op==o::Op::Access && inst.access==o::Access::Write && inst.place==whole;
+                if defined {
+                    cleanup_event(events_out,cleanups_out,value.block,exec::Cleanup{kind:exec::CleanupKind::FlagSet,plan:plan_id,place:whole,flag:flag});
+                }
+                if inst.op==o::Op::Access && inst.access==o::Access::Move {
+                    if inst.place==whole {
+                        cleanup_event(events_out,cleanups_out,value.block,exec::Cleanup{kind:exec::CleanupKind::FlagClear,plan:plan_id,place:whole,flag:flag});
+                    } else { partial=true; }
+                }
+            }
+        }
+        i=i+1;
+    }
+    let mut terminators:Vec<exec::Terminator>=vec();
+    let mut t:u64=0;
+    while t<len(raw.terminators) {
+        let exit:exec::Terminator=get(raw.terminators,t);
+        let mapping:Ref<Vec<u64>>=borrow(map);
+        let condition:u64=remapped(mapping,exit.condition);
+        let result:u64=remapped(mapping,exit.value);
+        push(terminators,exec::Terminator{kind:exit.kind,node:exit.node,condition:condition,yes:exit.yes,no:exit.no,value:result});
+        t=t+1;
+    }
+    let mut locals:Vec<exec::Local>=vec();
+    let mut l:u64=0;
+    while l<len(raw.locals) { push(locals,get(raw.locals,l));l=l+1; }
+    return Finalized{facts:exec::Function{version:raw.version,function:raw.function,locals:locals,events:events,
+        inputs:inputs,terminators:terminators,cleanups:cleanups},partial:partial};
+}
+
+fn produces_value(f:Ref<exec::Function>, id:u64)->bool {
+    if id==0 || id>len(f.events) { return false; }
+    let k:exec::EventKind=get(f.events,id-1).kind;
+    return k==exec::EventKind::Evaluate || k==exec::EventKind::ReadLocal || k==exec::EventKind::ReadPlace ||
+        k==exec::EventKind::AddressPlace || k==exec::EventKind::TestVariant;
+}
+
+fn value_in_block(f:Ref<exec::Function>, id:u64, block_id:u64)->bool {
+    return produces_value(f,id) && get(f.events,id-1).block==block_id;
+}
+
+// Edges from `block_id` in the canonical body match the terminator's targets.
+fn edges_match(b:Ref<o::Body>, exit:exec::Terminator, block_id:u64)->bool {
+    let mut saw_yes:bool=false;
+    let mut saw_no:bool=false;
+    let mut e:u64=0;
+    while e<len(b.edges) {
+        let edge:o::Edge=get(b.edges,e);
+        if edge.from==block_id {
+            let allowed:bool=(exit.kind==exec::ExitKind::Jump || exit.kind==exec::ExitKind::Branch) && edge.to==exit.yes ||
+                exit.kind==exec::ExitKind::Branch && edge.to==exit.no;
+            if !allowed { return false; }
+            if edge.to==exit.yes { saw_yes=true; }
+            if edge.to==exit.no { saw_no=true; }
+        }
+        e=e+1;
+    }
+    if exit.kind==exec::ExitKind::Jump { return saw_yes; }
+    if exit.kind==exec::ExitKind::Branch { return saw_yes && saw_no; }
+    return true;
+}
+
+// Proof obligations against the actual body. True when every one holds.
+pub fn verify(m:Ref<ir::Module>, b:Ref<o::Body>, f:Ref<exec::Function>)->bool {
+    if f.version!=exec::version() || len(f.locals)!=len(b.locals) || len(f.terminators)!=b.blocks { return false; }
+    // Local mappings: unique sources with the source type; typed synthetic locals.
+    let mut l:u64=0;
+    while l<len(f.locals) {
+        let value:exec::Local=get(f.locals,l);
+        if value.source!=0 {
+            if value.source>len(m.locals) || get(m.locals,value.source-1).ty!=value.ty { return false; }
+            let mut k:u64=l+1;
+            while k<len(f.locals) {
+                if get(f.locals,k).source==value.source { return false; }
+                k=k+1;
+            }
+        }
+        l=l+1;
+    }
+    // Every instruction exactly once, in order, in its own block.
+    let mut expected:u64=1;
+    let mut i:u64=0;
+    while i<len(f.events) {
+        let value:exec::Event=get(f.events,i);
+        if value.block==0 || value.block>b.blocks { return false; }
+        if value.kind==exec::EventKind::Ownership {
+            if value.ownership!=expected || value.ownership>len(b.insts) { return false; }
+            if get(b.insts,value.ownership-1).block!=value.block { return false; }
+            expected=expected+1;
+        }
+        // Inputs are earlier values of the same block.
+        let mut j:u64=0;
+        while j<value.inputs.count {
+            let input:u64=get(f.inputs,value.inputs.start+j);
+            if input>i || !value_in_block(f,input,value.block) { return false; }
+            j=j+1;
+        }
+        if value.kind==exec::EventKind::ReadLocal || value.kind==exec::EventKind::WriteLocal {
+            if value.local==0 || value.local>len(f.locals) { return false; }
+            let storage:exec::Local=get(f.locals,value.local-1);
+            if storage.ty==0 { return false; }
+            if value.kind==exec::EventKind::ReadLocal && value.ty!=storage.ty { return false; }
+            if value.node==0 && storage.source!=0 { return false; }
+            if value.kind==exec::EventKind::WriteLocal && value.inputs.count!=1 { return false; }
+            // A synthetic read follows the write that initialized its storage.
+            if value.kind==exec::EventKind::ReadLocal && storage.source==0 {
+                let mut k:u64=0;
+                let mut written:bool=false;
+                while k<i {
+                    let earlier:exec::Event=get(f.events,k);
+                    if earlier.kind==exec::EventKind::WriteLocal && earlier.local==value.local { written=true; }
+                    k=k+1;
+                }
+                if !written { return false; }
+            }
+        }
+        if value.kind==exec::EventKind::Cleanup && (value.cleanup==0 || value.cleanup>len(f.cleanups)) { return false; }
+        // Place events name a real place of this body; only WritePlace has no value type.
+        if value.kind==exec::EventKind::ReadPlace || value.kind==exec::EventKind::WritePlace ||
+           value.kind==exec::EventKind::AddressPlace || value.kind==exec::EventKind::TestVariant {
+            if value.place==0 || value.place>len(b.places) { return false; }
+            if value.kind!=exec::EventKind::WritePlace && value.ty==0 { return false; }
+            if value.kind==exec::EventKind::WritePlace || value.kind==exec::EventKind::ReadPlace || value.kind==exec::EventKind::AddressPlace {
+                let mut count:u64=0;let mut place:u64=value.place;
+                while place!=0 { let projection:o::Place=get(b.places,place-1);if projection.dynamic { count=count+1; }place=projection.parent; }
+                if value.kind==exec::EventKind::WritePlace { count=count+1; }
+                if value.inputs.count!=count { return false; }
+            }
+            if value.kind==exec::EventKind::TestVariant && (value.variant==0 || value.variant>len(m.variants)) { return false; }
+        }
+        i=i+1;
+    }
+    if expected!=len(b.insts)+1 { return false; }
+    // One terminator per block, on exactly the canonical edges, with values in place.
+    let mut t:u64=0;
+    while t<len(f.terminators) {
+        let exit:exec::Terminator=get(f.terminators,t);
+        if !edges_match(b,exit,t+1) { return false; }
+        if exit.kind==exec::ExitKind::Branch && !value_in_block(f,exit.condition,t+1) { return false; }
+        if exit.kind==exec::ExitKind::Return && exit.value!=0 && !value_in_block(f,exit.value,t+1) { return false; }
+        t=t+1;
+    }
+    return true;
+}

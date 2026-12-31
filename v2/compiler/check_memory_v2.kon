@@ -1,0 +1,464 @@
+// What `kon check` remembers of a large program, so that the next check reads again only what an edit can reach
+// (docs/v3/roadmap/CHECK_MEMORY.md).
+//
+// After a check that accepted the program, a file in the object cache holds the facts other functions read about each
+// function and an outline of each module (units_v2.kon), as the editor's server keeps them in memory. The next check loads
+// the texts, compares their hashes, and lets the editor's session check what the changed ones reach (lsp_session_v2.kon).
+// What it finds is reported as it is. A program that is the same byte for byte is not checked again at all.
+//
+// Contracts (@noalloc and the like), costs and @portable follow calls through the whole program. The file says which
+// functions one of them can reach. When a function that is read again is among them, or may have become one, the whole
+// program is checked as without the file.
+import "source_ir_v2.kon" as front
+import "source_passes_v2.kon" as source_passes
+import "source_graph_v2.kon" as graph
+import "stable_names_v2.kon" as stable
+import "own_split_v2.kon" as split_own
+import "llvm_attrs_v2.kon" as llvm_attrs
+import "units_v2.kon" as units
+import "lsp_session_v2.kon" as session
+import "effect_flow_v2.kon" as flow
+import "attributes_v2.kon" as decl_attrs
+import "attribute_words_v2.kon" as attribute_words
+import "object_cache_v2.kon" as objects
+import "lexer.kon" as lexer
+import "tokens.kon" as tok
+import "platform_v2.kon" as platform
+import "cli_host_v2.kon" as host
+import "../ir/model_v2.kon" as ir
+import "../ownership/own_v2.kon" as own
+import "../ownership/own_digest_gen_v2.kon" as canonical
+
+// Below so many bytes of text a whole check takes less than half a second.
+const WORTH: u64 = 1000000
+
+// What contracts reach: plain functions by their stable value, and the units with others (closures, instances).
+struct Reached {
+    functions: List<u64>
+    units: List<bool>
+    loose: bool
+    dynamic: bool
+}
+struct Kept {
+    manifest: units.Manifest
+    outlines: List<units.Outline>
+    under: Reached
+    assets: List<Asset>
+    // The bytes of the program at its last whole check: one that grew much is checked as a whole, for the limits of a
+    // program (`--large-program`) count all of it.
+    size: u64
+}
+pub struct Memory {
+    // The file, or empty: nothing is remembered in this run.
+    pub file: String
+    pub settings: String
+    // The texts of a whole check that is to be remembered.
+    pub graph: Option<graph.Graph>
+    // What to write when all other checks pass too.
+    next: Option<Kept>
+}
+pub enum Found {
+    // Not what the file is of, or something only a whole check can say.
+    Unknown
+    // The program that was accepted.
+    Same
+    // As the frontend of a whole check gives them.
+    Failed(front.Diagnostic)
+    Read(front.Analysis, own.Outcome)
+}
+
+pub func nothing(): Memory { return Memory { file: String(""), settings: String(""), graph: none, next: none } }
+pub func wanted(m: view Memory): bool { return m.file.byteLength > 0 }
+
+@wraps
+func text_hash(value: view str): u64 {
+    var h: u64 = 14695981039346656037
+    for i in 0..value.byteLength { h = (h ^ value.byte(i) as u64) * 1099511628211 }
+    return h
+}
+// The memory of the program at `source`, one file for each.
+pub func open(source: view str, settings: String, windows: bool): Memory {
+    var out = nothing()
+    let root = objects.location(windows)
+    let place = platform.canonical(source)
+    if root.isNone() || place.isNone() { return take out }
+    let path = (take place).unwrap()
+    let folder = (take root).unwrap()
+    out.file = "{folder}/check-{text_hash(path.sliceBytes(0, path.byteLength))}"
+    out.settings = take settings
+    return take out
+}
+// KON_CHECK_MEMORY=always: every program is remembered, which is what the tests want.
+func always(): bool {
+    let configured = host.env_var("KON_CHECK_MEMORY")
+    if configured.isErr() { return false }
+    let value = (take configured).unwrap()
+    if value.isNone() { return false }
+    let given = (take value).unwrap()
+    return given == "always"
+}
+/// Whether a program is large enough to be remembered. Blanks do not count: they stand for what a program does not use.
+pub func worth(g: view graph.Graph): bool {
+    if always() { return true }
+    var count: u64 = 0
+    for i in 0..g.bytes.length { if g.bytes[i] > 32 { count += 1 } }
+    return count >= WORTH
+}
+
+// ---------- the file ----------
+
+func encode(k: view Kept): List<u8> {
+    var out: List<u8> = list[75, 67, 72, 50]
+    units.put(edit out, k.size)
+    let manifest = units.encode(view k.manifest)
+    units.put_bytes(edit out, view manifest)
+    units.put(edit out, k.outlines.length)
+    for i in 0..k.outlines.length {
+        let o = view k.outlines[i]
+        units.put_bytes(edit out, view o.rest)
+        units.put(edit out, if o.templates { 1 } else { 0 })
+        units.put(edit out, o.bodies.length)
+        for j in 0..o.bodies.length {
+            let b = o.bodies[j]
+            for value in [b.start, b.end, b.plain, b.inner, b.hash, b.name, b.head] { units.put(edit out, value) }
+            units.put(edit out, if b.public { 1 } else { 0 })
+        }
+    }
+    units.put(edit out, k.under.functions.length)
+    for i in 0..k.under.functions.length { units.put(edit out, k.under.functions[i]) }
+    units.put(edit out, k.under.units.length)
+    for i in 0..k.under.units.length { units.put(edit out, if k.under.units[i] { 1 } else { 0 }) }
+    units.put(edit out, (if k.under.loose { 1 } else { 0 }) + (if k.under.dynamic { 2 } else { 0 }))
+    units.put(edit out, k.assets.length)
+    for i in 0..k.assets.length {
+        units.put_string(edit out, view k.assets[i].name)
+        units.put_bytes(edit out, view k.assets[i].hash)
+    }
+    // Whatever is damaged is no memory at all.
+    let sum = units.sha(view out)
+    out.addAll(sum.slice(0, sum.length))
+    return take out
+}
+func decode(bytes: view List<u8>): Option<Kept> {
+    if bytes.length < 36 || bytes[0] != 75 || bytes[1] != 67 || bytes[2] != 72 || bytes[3] != 50 { return none }
+    var body: List<u8> = list[]
+    body.addAll(bytes.slice(0, bytes.length - 32))
+    let sum = units.sha(view body)
+    for i in 0..sum.length { if bytes[body.length + i] != sum[i] { return none } }
+    var r = units.Reader { at: 4, sound: true }
+    let size = units.get(edit r, view body)
+    let inner = units.get_bytes(edit r, view body)
+    let read = units.decode(view inner)
+    if read.isNone() { return none }
+    let count = units.get(edit r, view body)
+    if !r.sound || count > body.length { return none }
+    var outlines: List<units.Outline> = list[]
+    for i in 0..count {
+        var o = units.Outline { rest: units.get_bytes(edit r, view body), templates: units.get(edit r, view body) != 0, bodies: list[] }
+        let many = units.get(edit r, view body)
+        if !r.sound || many > body.length { return none }
+        for j in 0..many {
+            var v: [u64; 8] = [0; 8]
+            for k in 0..(8 as u64) { v[k] = units.get(edit r, view body) }
+            o.bodies.add(units.Body { start: v[0], end: v[1], plain: v[2], inner: v[3], hash: v[4], name: v[5], head: v[6], public: v[7] != 0 })
+        }
+        outlines.add(take o)
+    }
+    var under = Reached { functions: list[], units: list[], loose: false, dynamic: false }
+    let functions = units.get(edit r, view body)
+    if !r.sound || functions > body.length { return none }
+    for i in 0..functions { under.functions.add(units.get(edit r, view body)) }
+    let many = units.get(edit r, view body)
+    if !r.sound || many > body.length { return none }
+    for i in 0..many { under.units.add(units.get(edit r, view body) != 0) }
+    let flags = units.get(edit r, view body)
+    let files = units.get(edit r, view body)
+    if !r.sound || files > body.length { return none }
+    var kept: List<Asset> = list[]
+    for i in 0..files {
+        let name = units.get_string(edit r, view body)
+        kept.add(Asset { name: take name, hash: units.get_bytes(edit r, view body) })
+    }
+    if !r.sound || r.at != body.length { return none }
+    under.loose = flags & 1 != 0
+    under.dynamic = flags & 2 != 0
+    return some(Kept { manifest: (take read).unwrap(), outlines: take outlines, under: take under, assets: take kept, size: size })
+}
+func load(m: view Memory): Option<Kept> {
+    let read = host.read_bytes_view(m.file.sliceBytes(0, m.file.byteLength))
+    if read.isErr() { return none }
+    let bytes = (take read).unwrap()
+    let kept = decode(view bytes)
+    if kept.isNone() { return none }
+    let found = (take kept).unwrap()
+    if !units.same_text(view found.manifest.settings, view m.settings) { return none }
+    return some(take found)
+}
+/// Writes what the accepted check found, when there is something new.
+pub func save(given: Memory) {
+    var m = take given
+    if m.next.isNone() { return }
+    let kept = (take m.next).unwrap()
+    let bytes = encode(view kept)
+    let temporary = "{m.file}.{host.process_id()}"
+    let from = temporary.sliceBytes(0, temporary.byteLength)
+    if host.write_bytes_view(from, view bytes).isErr() || !host.publish(from, m.file.sliceBytes(0, m.file.byteLength)) { let _ = host.remove_file_view(from) }
+}
+
+// ---------- what contracts reach ----------
+
+// The words that follow calls through the program (contracts_v2.kon, costs_v2.kon, portable_v2.kon).
+func far(name: view List<u8>): bool {
+    let words = ["noalloc", "pure", "deterministic", "no_blocking", "render_thread", "audio_thread", "terminates", "cached", "cost", "alloc_at_most", "portable"]
+    for word in words { if decl_attrs.named(name, word) { return true } }
+    return false
+}
+func reached(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, instances: view List<u64>, names: view stable.Names, count: u64): Reached {
+    var out = Reached { functions: list[], units: list[], loose: false, dynamic: false }
+    for i in 0..count { out.units.add(false) }
+    var roots: List<u64> = list[]
+    // The instances of a generic function that states one have its place.
+    var places: List<ir.Span> = list[]
+    for i in 0..attributes.length {
+        let d = attributes[i].declaration
+        if d == 0 || d > m.declarations.length || !far(view attributes[i].name) { continue }
+        roots.add(d)
+        let span = m.declarations[d - 1].span
+        if span != 0 && span <= m.spans.length { places.add(m.spans[span - 1]) }
+    }
+    if roots.length == 0 { return take out }
+    for i in 0..instances.length {
+        let span = m.declarations[instances[i] - 1].span
+        if span == 0 || span > m.spans.length { continue }
+        let site = m.spans[span - 1]
+        for place in places { if place.source == site.source && place.start == site.start && place.end == site.end { roots.add(instances[i])
+            break } }
+    }
+    let graph = flow.build(m)
+    let under = flow.under(view graph, view roots)
+    out.loose = under.loose
+    out.dynamic = under.dynamic
+    let copies = units.copied(m, instances)
+    var function_of: List<u64> = list[]
+    for d in 0..m.declarations.length { function_of.add(0) }
+    for f in 0..m.functions.length {
+        let d = m.functions[f].declaration
+        if d != 0 && function_of[d - 1] == 0 { function_of.set(d - 1, f + 1) }
+    }
+    for d in 0..m.declarations.length {
+        if !under.reached[d] || function_of[d] == 0 { continue }
+        let unit = units.unit_of(m, d + 1)
+        if units.kon_function(m, d + 1) && !copies[d] && m.functions[function_of[d] - 1].specialization == 0 { out.functions.add(names.decl_values[d]) }
+        // A closure or an instance has no name of its own that lasts: all of its unit.
+        else if unit != 0 && unit <= out.units.length { out.units.set(unit - 1, true) }
+    }
+    return take out
+}
+// Whether a function that was read again is one that a contract reaches, or may have become one.
+func touches(under: view Reached, m: view ir.Module, attributes: view List<decl_attrs.Attribute>, names: view stable.Names, before: view List<u64>): bool {
+    var known = units.table(under.functions.length)
+    for i in 0..under.functions.length { units.put_entry(edit known, under.functions[i], 1) }
+    var had = units.table(before.length)
+    for i in 0..before.length { units.put_entry(edit had, before[i], 1) }
+    var read: List<bool> = list[]
+    for d in 0..m.declarations.length { read.add(false) }
+    for f in 0..m.functions.length {
+        let d = m.functions[f].declaration
+        if d == 0 { continue }
+        read.set(d - 1, true)
+        let unit = units.unit_of(m, d)
+        if unit != 0 && unit <= under.units.length && under.units[unit - 1] || units.get_entry(view known, names.decl_values[d - 1]) != 0 { return true }
+        if under.dynamic && m.declarations[d - 1].kind == ir.DeclKind.Method && units.get_entry(view had, names.decl_values[d - 1]) == 0 { return true }
+    }
+    for i in 0..attributes.length {
+        let d = attributes[i].declaration
+        if d != 0 && d <= read.length && read[d - 1] && far(view attributes[i].name) { return true }
+    }
+    if under.loose {
+        for i in 0..m.nodes.length { if m.nodes[i].kind == ir.NodeKind.FunctionValue || m.nodes[i].kind == ir.NodeKind.Closure { return true } }
+    }
+    return false
+}
+
+// ---------- the two checks ----------
+
+// A file that the program puts into itself with `embedBytes`: it can change while the program's own text stays.
+struct Asset {
+    name: String
+    hash: List<u8>
+}
+func same_assets(a: view List<Asset>, b: view List<Asset>): bool {
+    if a.length != b.length { return false }
+    for i in 0..a.length { if a[i].name != b[i].name || !units.same_bytes(view a[i].hash, view b[i].hash) { return false } }
+    return true
+}
+// Those files in the order of the text, or nothing when a call does not name one as it should.
+func assets(g: view graph.Graph): Option<List<Asset>> {
+    let word = "embedBytes"
+    let letters = g.bytes.slice(0, g.bytes.length)
+    var out: List<Asset> = list[]
+    // The names start at the folder of the program's first file.
+    var folder = units.path_text(view g.units[0].path)
+    var end = folder.byteLength
+    while end > 0 && folder.byte(end - 1) != 47 && folder.byte(end - 1) != 92 { end -= 1 }
+    folder = String(folder.sliceBytes(0, end))
+    for unit in g.units {
+        var there = false
+        for at in unit.start..unit.end {
+            // Its rarest letter first.
+            if letters[at] != 66 || at < unit.start + 5 || at + 5 > unit.end { continue }
+            var same = true
+            for i in 0..word.byteLength { if letters[at - 5 + i] != word.byte(i) { same = false } }
+            if same { there = true }
+        }
+        if !there { continue }
+        // Not in a text or a comment.
+        let source = g.bytes.slice(unit.start, unit.end)
+        let read = lexer.lex_budget_large(source, 16777216)
+        for i in 1..read.tokens.length {
+            let token = read.tokens[i - 1]
+            if read.tokens[i].kind != tok.Kind.LParen || token.end - token.start != word.byteLength { continue }
+            var same = true
+            for k in 0..word.byteLength { if source[token.start + k] != word.byte(k) { same = false } }
+            if !same { continue }
+            if i + 1 >= read.tokens.length || read.tokens[i + 1].kind != tok.Kind.String { return none }
+            let given = read.tokens[i + 1]
+            var bytes: List<u8> = list[]
+            for k in given.start + 1..given.end - 1 { bytes.add(source[k]) }
+            let written = String.fromBytes(take bytes)
+            if written.isNone() { return none }
+            let name = (take written).unwrap()
+            let found = platform.readAsset(folder.sliceBytes(0, folder.byteLength), name.sliceBytes(0, name.byteLength), 1048576)
+            if found.isErr() { return none }
+            let data = (take found).unwrap()
+            out.add(Asset { name: take name, hash: units.sha(view data) })
+        }
+    }
+    return some(take out)
+}
+
+/// The embedded files of a program for the settings of a unit build: an object holds what they were. "" when it has none.
+pub func files_mark(g: view graph.Graph): String {
+    let found = assets(g)
+    if found.isNone() { return String("") }
+    let files = (take found).unwrap()
+    if files.length == 0 { return String("") }
+    var all: List<u8> = list[]
+    for i in 0..files.length { all.addAll(files[i].hash.slice(0, files[i].hash.length)) }
+    var out = String(";files=")
+    let sum = units.sha(view all)
+    units.hex(edit out, view sum)
+    return take out
+}
+
+const USUAL_IR_BYTES: u64 = 268435456
+
+// What a part of the program cannot be checked with (units_v2.kon says why).
+func refused(): List<str> { return list["ghost", "always", "within", "simulation", "diff", "schedule", "multi", "saved"] }
+
+func about_worker(failure: view front.Diagnostic): bool {
+    let word = "worker: "
+    if failure.detail.length < word.byteLength { return false }
+    for i in 0..word.byteLength { if failure.detail[i] != word.byte(i) { return false } }
+    return true
+}
+/// Checks what changed since the check the file is of.
+pub func recall(m: edit Memory, source: view str, selected: front.Profile): Found {
+    let read = load(view m)
+    if read.isNone() { return Found.Unknown }
+    var kept = (take read).unwrap()
+    let loaded = source_passes.load_file_known(source, units.known_units(view kept.manifest, view m.settings))
+    if loaded.isErr() { return Found.Unknown }
+    let texts = (take loaded).unwrap()
+    if texts.bytes.length > kept.size + kept.size / 10 { return Found.Unknown }
+    let root = String(source)
+    let words = refused()
+    var before: List<u64> = list[]
+    if kept.under.dynamic { for i in 0..kept.manifest.functions.length { before.add(kept.manifest.functions[i].key) } }
+    var s = session.restore(view root, take texts, take kept.manifest, view kept.outlines)
+    let files = assets(view s.graph)
+    if files.isNone() { return Found.Unknown }
+    let now = (take files).unwrap()
+    if !same_assets(view now, view kept.assets) { return Found.Unknown }
+    if session.untouched(view s) { return Found.Same }
+    let found = attribute_words.used(view s.graph, view words)
+    if attribute_words.any(view found) { return Found.Unknown }
+    var checked = session.check(take s, selected)
+    if checked.failed { return failed(source, selected, take checked) }
+    // Of a limit only the whole program can tell. The check of a part allows the typed IR of a large program, `kon check`
+    // and `kon build` do not.
+    if checked.outcome.limits.length > 0 || !canonical.module_bytes_within(view checked.analysis.module, USUAL_IR_BYTES) { return Found.Unknown }
+    if checked.outcome.status != own.Status.Checked { return Found.Read(take checked.analysis, take checked.outcome) }
+    if checked.analysis.module.stage == ir.Stage.Templates || !own.certified_part(view checked.outcome, view checked.analysis.module) { return Found.Unknown }
+    for word in words { if decl_attrs.any(view checked.analysis.attributes, word) { return Found.Unknown } }
+    let names = stable.names(view checked.analysis.module)
+    if touches(view kept.under, view checked.analysis.module, view checked.analysis.attributes, view names, view before) { return Found.Unknown }
+    let entry = source_passes.with_entry(take checked.analysis, view checked.session.graph)
+    if entry.isErr() { return Found.Failed((take entry).unwrapError()) }
+    let after = session.remember(take checked.session, view m.settings)
+    m.next = some(Kept { manifest: take after.manifest, outlines: take after.outlines, under: take kept.under, assets: take kept.assets, size: kept.size })
+    return Found.Read((take entry).unwrap(), take checked.outcome)
+}
+/// The same for a program in which `texts` stand for some of its files, where a mistake was taken out (mistakes_v2.kon).
+/// Nothing is kept of it, and contracts are not asked about.
+pub func look(m: view Memory, source: view str, selected: front.Profile, texts: view List<graph.Overlay>): Found {
+    let read = load(m)
+    if read.isNone() { return Found.Unknown }
+    let kept = (take read).unwrap()
+    let loaded = source_passes.load_overlays_known(source, texts, units.known_units(view kept.manifest, view m.settings))
+    if loaded.isErr() { return Found.Failed((take loaded).unwrapError()) }
+    let now = (take loaded).unwrap()
+    if now.bytes.length > kept.size + kept.size / 10 { return Found.Unknown }
+    let root = String(source)
+    let s = session.restore(view root, take now, take kept.manifest, view kept.outlines)
+    if session.untouched(view s) { return Found.Same }
+    let words = refused()
+    let found = attribute_words.used(view s.graph, view words)
+    if attribute_words.any(view found) { return Found.Unknown }
+    let checked = session.check(take s, selected)
+    if checked.failed { return failed(source, selected, take checked) }
+    if checked.outcome.limits.length > 0 || !canonical.module_bytes_within(view checked.analysis.module, USUAL_IR_BYTES) { return Found.Unknown }
+    if checked.outcome.status != own.Status.Checked { return Found.Read(take checked.analysis, take checked.outcome) }
+    if checked.analysis.module.stage == ir.Stage.Templates { return Found.Unknown }
+    let entry = source_passes.with_entry(take checked.analysis, view checked.session.graph)
+    if entry.isErr() { return Found.Failed((take entry).unwrapError()) }
+    return Found.Read((take entry).unwrap(), take checked.outcome)
+}
+func failed(source: view str, selected: front.Profile, given: session.Check): Found {
+    var checked = take given
+    // Another worker, of a function that was not read again, may stand before this one.
+    if about_worker(view checked.failure) { return Found.Unknown }
+    // A whole check reads the generic bodies as they are written first, and what is wrong is said there with the names
+    // of generic functions too.
+    var texts = take checked.session
+    texts.graph.templates_checked = false
+    let again = source_passes.from_graph_for_build_large(source, selected, view texts.graph, false)
+    if again.isErr() { return Found.Failed((take again).unwrapError()) }
+    return Found.Failed(take checked.failure)
+}
+/// Keeps what a whole check of the texts in `m.graph` found.
+pub func learn(given: Memory, module: view ir.Module, outcome: view own.Outcome, summaries: view split_own.Summaries, attributes: view List<decl_attrs.Attribute>, instances: view List<u64>): Memory {
+    var m = take given
+    if m.graph.isNone() { return take m }
+    let texts = (take m.graph).unwrap()
+    let words = refused()
+    let files = assets(view texts)
+    if files.isNone() { return Memory { file: take m.file, settings: take m.settings, graph: none, next: none } }
+    for word in words { if decl_attrs.any(attributes, word) { return Memory { file: take m.file, settings: take m.settings, graph: none, next: none } } }
+    let seeds = units.seeds(attributes)
+    let module_attrs = llvm_attrs.analyze_seeded(module, outcome, view seeds.summaries, view seeds.effects, attributes)
+    let names = stable.names(module)
+    let copies = units.copied(module, instances)
+    let nobody = units.Reach { all: list[], named: list[], names: list[] }
+    let build = units.plan_editor(view texts, false, units.empty(), view nobody, 0)
+    let facts = units.facts(module, view names, summaries, view module_attrs, view copies, view build)
+    let no_keys: List<u64> = list[]
+    let no_texts: List<String> = list[]
+    let no_text = String("")
+    let manifest = units.next(view build, view texts, view m.settings, take facts, view no_keys, view no_texts, view no_texts, view no_text, view no_text)
+    let under = reached(module, attributes, instances, view names, texts.units.length)
+    let size = texts.bytes.length
+    let outlines = session.outlines(view texts)
+    let next = Kept { manifest: take manifest, outlines: take outlines, under: take under, assets: (take files).unwrap(), size: size }
+    return Memory { file: take m.file, settings: take m.settings, graph: none, next: some(take next) }
+}

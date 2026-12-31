@@ -1,0 +1,838 @@
+// The instrumentation of `--race` builds (extra roadmap X6.3, docs/v3/language/RACE_DETECTOR.md). Like dce_v2.kon it
+// works on the module's LLVM text, which both Konpiler backends read, so nothing else in the compiler knows about it and
+// a build without `--race` is the same byte for byte.
+//
+// In the program's functions:
+//   - before a load, a store, a copy or a fill of memory: a call that tells the address, the size and the source line.
+//     A variable of the function whose address goes nowhere is left out: nobody else can reach it;
+//   - when a variable whose address does go somewhere begins to exist: a call that forgets what was on the stack there;
+//   - around an atomic operation: a call before and one after, with its order;
+//   - around a call of another function: calls that keep the stack of calls, for the reports.
+// Calls that start, stop or order threads, and those that end the program, go to runtime/race.o instead
+// (`kon_race_NAME`). A library object (`--kon-opt --shared -o NAME.o`) gets only that last part: so are the runtime's own
+// thread, channel, task and lock sources built for `--race` programs.
+
+func begins(t: view str, at: u64, word: str): bool {
+    if at + word.byteLength > t.byteLength { return false }
+    for i in 0..word.byteLength { if t.byte(at + i) != word.byte(i) { return false } }
+    return true
+}
+func name_byte(c: u8): bool {
+    return c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 46 || c == 95 || c == 36 || c == 45
+}
+// The end of the name whose `@` or `%` is at `at`.
+func name_end(t: view str, at: u64): u64 {
+    var end = at + 1
+    if end < t.byteLength && t.byte(end) == 34 {
+        end += 1
+        while end < t.byteLength && t.byte(end) != 34 { end += 1 }
+        return end + 1
+    }
+    while end < t.byteLength && name_byte(t.byte(end)) { end += 1 }
+    return end
+}
+func line_end(t: view str, at: u64): u64 {
+    var end = at
+    while end < t.byteLength && t.byte(end) != 10 { end += 1 }
+    return end
+}
+func after_line(t: view str, end: u64): u64 {
+    if end < t.byteLength { return end + 1 }
+    return end
+}
+@wraps
+func hashed(t: view str, start: u64, end: u64): u64 {
+    var hash: u64 = 14695981039346656037
+    for i in start..end { hash = (hash ^ (t.byte(i) as u64)) * 1099511628211 }
+    return hash ^ (hash >> 29)
+}
+func is_name(t: view str, start: u64, end: u64, word: str): bool { return end - start == word.byteLength && begins(t, start, word) }
+
+// Calls of the program that runtime/race.o answers. The runtime's own sources use the first ones.
+func redirected(t: view str, start: u64, end: u64, program: bool): bool {
+    let runtime: List<str> = list["_beginthreadex", "WaitForSingleObject", "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+        "AcquireSRWLockShared", "ReleaseSRWLockShared", "TryAcquireSRWLockExclusive", "TryAcquireSRWLockShared",
+        "SleepConditionVariableSRW"]
+    for i in 0..runtime.length { if is_name(t, start, end, runtime[i]) { return true } }
+    if !program { return false }
+    let more: List<str> = list["kon_v2_parallel_for", "kon_v2_parallel_for_shared", "kon_v2_parallel_for_index",
+        "kon_v2_parallel_for_shared_index", "exit", "_exit", "ExitProcess", "CreateThread",
+        "ExitThread", "_endthreadex", "WaitForSingleObjectEx", "WaitForMultipleObjects", "SetEvent", "ReleaseMutex", "ReleaseSemaphore",
+        "PostQueuedCompletionStatus", "GetQueuedCompletionStatus", "EnterCriticalSection", "TryEnterCriticalSection",
+        "LeaveCriticalSection", "SleepConditionVariableCS", "CreateThreadpoolWork", "SubmitThreadpoolWork",
+        "WaitForThreadpoolWorkCallbacks", "malloc", "calloc", "realloc", "free"]
+    for i in 0..more.length { if is_name(t, start, end, more[i]) { return true } }
+    return false
+}
+// The same for C sources, as flags of clang: a macro for each name, and no import attributes on their declarations.
+pub func c_flags(): List<String> {
+    var out: List<String> = list[String("-Xclang=-fsanitize=thread"), String("-D_KERNEL32_"), String("-D_CRTIMP=")]
+    let names: List<str> = list["_beginthreadex", "WaitForSingleObject", "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+        "AcquireSRWLockShared", "ReleaseSRWLockShared", "TryAcquireSRWLockExclusive", "TryAcquireSRWLockShared",
+        "SleepConditionVariableSRW", "exit", "_exit", "ExitProcess", "CreateThread",
+        "ExitThread", "_endthreadex", "WaitForSingleObjectEx", "WaitForMultipleObjects", "SetEvent", "ReleaseMutex", "ReleaseSemaphore",
+        "PostQueuedCompletionStatus", "GetQueuedCompletionStatus", "EnterCriticalSection", "TryEnterCriticalSection",
+        "LeaveCriticalSection", "SleepConditionVariableCS", "CreateThreadpoolWork", "SubmitThreadpoolWork",
+        "WaitForThreadpoolWorkCallbacks", "malloc", "calloc", "realloc", "free"]
+    for i in 0..names.length { out.add("-D{names[i]}=kon_race_{names[i]}") }
+    return take out
+}
+
+// A local name that is an address inside a variable of the function: its variable is `root` (an index in the same list).
+struct Local implements Copy {
+    start: u64
+    end: u64
+    root: u64
+    shared: bool
+}
+struct Text {
+    out: List<u8>
+    // Made names so far, and the sites as (descriptor's end-of-name positions, line).
+    count: u64
+    sites: List<Site>
+    whole: bool
+}
+struct Site implements Copy {
+    start: u64
+    end: u64
+    line: u64
+}
+// The function being written.
+struct Body {
+    locals: List<Local>
+    table: List<u64>
+    // Its descriptor's name in the text, or an empty range.
+    about: Site
+    line: u64
+    is_main: bool
+}
+
+func put(x: edit Text, text: str) { x.out.addAll(text) }
+func put_view(x: edit Text, text: view str) { for i in 0..text.byteLength { x.out.add(text.byte(i)) } }
+func put_number(x: edit Text, value: u64) {
+    let text = "{value}"
+    put_view(edit x, text.sliceBytes(0, text.byteLength))
+}
+// A stretch of the text, with the redirected names changed.
+func copy(x: edit Text, t: view str, start: u64, end: u64) {
+    var at = start
+    var quoted = false
+    while at < end {
+        let c = t.byte(at)
+        if c == 34 { quoted = !quoted }
+        if c != 64 || quoted {
+            x.out.add(c)
+            at += 1
+            continue
+        }
+        let stop = name_end(t, at)
+        x.out.add(c)
+        if redirected(t, at + 1, stop, x.whole) { put(edit x, "kon_race_") }
+        for i in at + 1..stop { x.out.add(t.byte(i)) }
+        at = stop
+    }
+}
+
+func find(b: view Body, t: view str, start: u64, end: u64): u64 {
+    let mask = b.table.length - 1
+    var slot = hashed(t, start, end) & mask
+    while b.table[slot] != 0 {
+        let l = b.locals[b.table[slot] - 1]
+        if l.end - l.start == end - start {
+            var same = true
+            for i in 0..end - start { if t.byte(l.start + i) != t.byte(start + i) { same = false } }
+            if same { return b.table[slot] }
+        }
+        slot = (slot + 1) & mask
+    }
+    return 0
+}
+func add(b: edit Body, t: view str, start: u64, end: u64, root: u64) {
+    b.locals.add(Local { start: start, end: end, root: root, shared: false })
+    let index = b.locals.length
+    if root == 0 {
+        var own = b.locals[index - 1]
+        own.root = index
+        b.locals[index - 1] = own
+    }
+    if b.locals.length * 2 > b.table.length {
+        let size = b.table.length * 2
+        b.table = list[]
+        for i in 0..size { b.table.add(0) }
+        for i in 0..b.locals.length { place(edit b, t, i + 1) }
+    } else { place(edit b, t, index) }
+}
+func place(b: edit Body, t: view str, index: u64) {
+    let l = b.locals[index - 1]
+    let mask = b.table.length - 1
+    var slot = hashed(t, l.start, l.end) & mask
+    while b.table[slot] != 0 { slot = (slot + 1) & mask }
+    b.table[slot] = index
+}
+func share(b: edit Body, index: u64) {
+    let root = b.locals[index - 1].root
+    var l = b.locals[root - 1]
+    l.shared = true
+    b.locals[root - 1] = l
+}
+// Whether the address is in a variable that only this function can reach.
+func hidden(b: view Body, t: view str, start: u64, end: u64): bool {
+    if end <= start || t.byte(start) != 37 { return false }
+    let index = find(b, t, start, end)
+    if index == 0 { return false }
+    return !b.locals[b.locals[index - 1].root - 1].shared
+}
+
+// A line of a function: `  %x = WORD ...` or `  WORD ...`. The place after `= ` or the two spaces; the name.
+struct Shape implements Copy {
+    name: u64
+    name_stop: u64
+    word: u64
+}
+func shape(t: view str, line: u64, end: u64): Shape {
+    var at = line
+    while at < end && t.byte(at) == 32 { at += 1 }
+    if at < end && t.byte(at) == 37 {
+        let stop = name_end(t, at)
+        if begins(t, stop, " = ") { return Shape { name: at, name_stop: stop, word: stop + 3 } }
+    }
+    return Shape { name: 0, name_stop: 0, word: at }
+}
+// The next `, ptr ` outside brackets, from `at`; `end` when there is none. The address begins 6 after it.
+func pointer_at(t: view str, from_: u64, end: u64): u64 {
+    var depth: u64 = 0
+    var at = from_
+    while at < end {
+        let c = t.byte(at)
+        if c == 123 || c == 91 || c == 40 || c == 60 { depth += 1 }
+        else if (c == 125 || c == 93 || c == 41 || c == 62) && depth > 0 { depth -= 1 }
+        else if c == 44 && depth == 0 && begins(t, at, ", ptr ") { return at }
+        at += 1
+    }
+    return end
+}
+// The end of the operand that begins at `at`: a comma outside brackets, a closing bracket, or the line's end.
+func operand_end(t: view str, from_: u64, end: u64): u64 {
+    var depth: u64 = 0
+    var at = from_
+    while at < end {
+        let c = t.byte(at)
+        if c == 123 || c == 91 || c == 40 || c == 60 { depth += 1 }
+        else if c == 125 || c == 93 || c == 41 || c == 62 {
+            if depth == 0 { return at }
+            depth -= 1
+        }
+        else if c == 44 && depth == 0 { return at }
+        at += 1
+    }
+    return end
+}
+// The first `@` of a call's callee, or `end` for a call through a value. Types before it hold no `@`.
+func callee(t: view str, from_: u64, end: u64): u64 {
+    var at = from_
+    while at < end && t.byte(at) != 40 && t.byte(at) != 64 { at += 1 }
+    // `call void (ptr, ...) @printf(`: a function type stands before the name.
+    if at < end && t.byte(at) == 40 && at > 0 && t.byte(at - 1) == 32 {
+        at = operand_end(t, at + 1, end)
+        while at < end && t.byte(at) != 64 { at += 1 }
+    }
+    if at < end && t.byte(at) == 64 { return at }
+    return end
+}
+// The value of argument `index` of the call whose `(` is before `open`: what follows its type.
+func argument(t: view str, open: u64, end: u64, index: u64): Site {
+    var at = open
+    for i in 0..index { at = operand_end(t, at, end) + 2 }
+    let stop = operand_end(t, at, end)
+    // The value is the last word outside brackets.
+    var start = at
+    var depth: u64 = 0
+    for i in at..stop {
+        let c = t.byte(i)
+        if c == 40 || c == 91 || c == 123 { depth += 1 }
+        if (c == 41 || c == 93 || c == 125) && depth > 0 { depth -= 1 }
+        if c == 32 && depth == 0 && !begins(t, i + 1, "(") { start = i + 1 }
+    }
+    return Site { start: start, end: stop, line: 0 }
+}
+func call_word(t: view str, word: u64): u64 {
+    if begins(t, word, "call ") { return word + 5 }
+    if begins(t, word, "tail call ") { return word + 10 }
+    if begins(t, word, "notail call ") { return word + 12 }
+    return 0
+}
+// What a memory function touches: 0 none, 1 writes argument 0, 2 writes 0 and reads 1, 3 reads 0 and 1.
+func memory_call(t: view str, name: u64, stop: u64): u64 {
+    if begins(t, name, "@llvm.memcpy.") || begins(t, name, "@llvm.memmove.") { return 2 }
+    if begins(t, name, "@llvm.memset.") { return 1 }
+    if is_name(t, name, stop, "@memcpy") || is_name(t, name, stop, "@memmove") { return 2 }
+    if is_name(t, name, stop, "@memset") { return 1 }
+    if is_name(t, name, stop, "@memcmp") { return 3 }
+    return 0
+}
+
+// The variables of the function, and which of them others may reach.
+// `@fN.store`, which cached_v2.kon makes; a name of the program has no dot.
+func own_store(t: view str, start: u64, end: u64): bool {
+    let last = ".store"
+    return begins(t, start, "@f") && end > start + 2 + last.byteLength && begins(t, end - last.byteLength, last)
+}
+
+func study(b: edit Body, t: view str, start: u64, end: u64) {
+    var line = start
+    while line < end {
+        let stop = line_end(t, line)
+        let s = shape(t, line, stop)
+        if s.name != 0 {
+            if begins(t, s.word, "alloca ") { add(edit b, t, s.name, s.name_stop, 0) }
+            else if begins(t, s.word, "getelementptr ") {
+                let base = pointer_at(t, s.word, stop)
+                if base < stop {
+                    // A thread's own store of a `@cached` function (attack round 6, finding 30): `parallelFor` counts each
+                    // element as a thread of its own, and those that run on one thread find each other's results there.
+                    if own_store(t, base + 6, operand_end(t, base + 6, stop)) {
+                        add(edit b, t, s.name, s.name_stop, 0)
+                        line = after_line(t, stop)
+                        continue
+                    }
+                    let known = find(view b, t, base + 6, operand_end(t, base + 6, stop))
+                    if known != 0 {
+                        let root = b.locals[known - 1].root
+                        add(edit b, t, s.name, s.name_stop, root)
+                    }
+                }
+            }
+        }
+        line = after_line(t, stop)
+    }
+    line = start
+    while line < end {
+        let stop = line_end(t, line)
+        let s = shape(t, line, stop)
+        // Where an address may stand without being handed on.
+        var fine = stop
+        var also = stop
+        if begins(t, s.word, "load ") || begins(t, s.word, "store ") || begins(t, s.word, "atomicrmw ") || begins(t, s.word, "cmpxchg ") {
+            fine = pointer_at(t, s.word, stop)
+            if begins(t, s.word, "atomicrmw ") || begins(t, s.word, "cmpxchg ") {
+                fine = s.word
+                while fine < stop && !begins(t, fine, "ptr ") { fine += 1 }
+                if fine < stop { fine -= 2 }
+            }
+        } else if begins(t, s.word, "getelementptr ") {
+            // Followed further by its own name, if it has one here.
+            if find(view b, t, s.name, s.name_stop) != 0 { fine = pointer_at(t, s.word, stop) }
+        } else if call_word(t, s.word) != 0 {
+            let name = callee(t, call_word(t, s.word), stop)
+            if name < stop {
+                let name_stop = name_end(t, name)
+                let kind = memory_call(t, name, name_stop)
+                if kind != 0 {
+                    fine = argument(t, name_stop + 1, stop, 0).start - 6
+                    if kind != 1 { also = argument(t, name_stop + 1, stop, 1).start - 6 }
+                }
+            }
+        }
+        var at = s.word
+        while at < stop {
+            if t.byte(at) != 37 {
+                at += 1
+                continue
+            }
+            let name_stop = name_end(t, at)
+            if at != fine + 6 && at != also + 6 {
+                let known = find(view b, t, at, name_stop)
+                if known != 0 { share(edit b, known) }
+            }
+            at = name_stop
+        }
+        line = after_line(t, stop)
+    }
+}
+
+// Puts `%kon.race.N = ` and gives N.
+func fresh(x: edit Text): u64 {
+    x.count += 1
+    put(edit x, "  %kon.race.")
+    put_number(edit x, x.count)
+    put(edit x, " = ")
+    return x.count
+}
+func put_fresh(x: edit Text, number: u64) {
+    put(edit x, "%kon.race.")
+    put_number(edit x, number)
+}
+// The size of the type at start..end, as a number when it is a plain one; otherwise the text computes it first and the
+// result is the made name's number, with `plain` false.
+struct Size implements Copy {
+    plain: bool
+    value: u64
+}
+func size_of(x: edit Text, t: view str, start: u64, end: u64): Size {
+    if is_name(t, start, end, "ptr") || is_name(t, start, end, "double") { return Size { plain: true, value: 8 } }
+    if is_name(t, start, end, "float") { return Size { plain: true, value: 4 } }
+    if end > start + 1 && t.byte(start) == 105 {
+        var bits: u64 = 0
+        var digits = true
+        for i in start + 1..end {
+            let c = t.byte(i)
+            if c < 48 || c > 57 { digits = false } else { bits = bits * 10 + (c as u64) - 48 }
+        }
+        if digits {
+            var bytes: u64 = 1
+            while bytes * 8 < bits { bytes = bytes * 2 }
+            return Size { plain: true, value: bytes }
+        }
+    }
+    let pointer = fresh(edit x)
+    put(edit x, "getelementptr ")
+    copy(edit x, t, start, end)
+    put(edit x, ", ptr null, i64 1\n")
+    let number = fresh(edit x)
+    put(edit x, "ptrtoint ptr ")
+    put_fresh(edit x, pointer)
+    put(edit x, " to i64\n")
+    return Size { plain: false, value: number }
+}
+func put_size(x: edit Text, size: Size) {
+    if size.plain { put_number(edit x, size.value) } else { put_fresh(edit x, size.value) }
+}
+// `ptr SITE`, where the statement being written stands in the source.
+func put_site(x: edit Text, b: view Body) {
+    if b.about.end == b.about.start {
+        put(edit x, "ptr null")
+        return
+    }
+    let last = x.sites.length
+    if last == 0 || x.sites[last - 1].start != b.about.start || x.sites[last - 1].line != b.line {
+        x.sites.add(Site { start: b.about.start, end: b.about.end, line: b.line })
+    }
+    put(edit x, "ptr @kon.race.site.")
+    put_number(edit x, x.sites.length)
+}
+func put_access(x: edit Text, b: view Body, t: view str, write: bool, start: u64, end: u64, size: Size) {
+    put(edit x, "  call void @kon_race_")
+    if write { put(edit x, "write(ptr ") } else { put(edit x, "read(ptr ") }
+    copy(edit x, t, start, end)
+    put(edit x, ", i64 ")
+    put_size(edit x, size)
+    put(edit x, ", ")
+    put_site(edit x, b)
+    put(edit x, ")\n")
+}
+// Data the compiler made and nobody writes.
+func fixed(t: view str, start: u64, end: u64): bool { return begins(t, start, "@kon.") || begins(t, start, "null") || begins(t, start, "undef") }
+
+func put_begin(x: edit Text, t: view str, start: u64, end: u64) {
+    put(edit x, "  call void @kon_race_atomic_begin(ptr ")
+    copy(edit x, t, start, end)
+    put(edit x, ")\n")
+}
+// `changed` is a made name's number, or 0 for 1.
+func put_end(x: edit Text, b: view Body, t: view str, start: u64, end: u64, size: Size, operation: u64, order: view str, changed: u64) {
+    put(edit x, "  call void @kon_race_atomic_end(ptr ")
+    copy(edit x, t, start, end)
+    put(edit x, ", i64 ")
+    put_size(edit x, size)
+    put(edit x, ", i64 ")
+    put_number(edit x, operation)
+    put(edit x, ", i64 ")
+    put_view(edit x, order)
+    put(edit x, ", i64 ")
+    if changed == 0 { put(edit x, "1") } else { put_fresh(edit x, changed) }
+    put(edit x, ", ")
+    put_site(edit x, b)
+    put(edit x, ")\n")
+}
+// The order named in start..end, as race.o wants it.
+func order_in(t: view str, start: u64, end: u64): str {
+    for at in start..end {
+        if t.byte(at) != 32 { continue }
+        if begins(t, at, " monotonic") || begins(t, at, " unordered") { return "0" }
+        if begins(t, at, " acquire") { return "1" }
+        if begins(t, at, " release") { return "2" }
+        if begins(t, at, " acq_rel") || begins(t, at, " seq_cst") { return "3" }
+    }
+    return "3"
+}
+
+// An atomic instruction of the text itself (kon_atomic_add64 and its kind). Whether the line was one.
+func atomic_line(x: edit Text, b: view Body, t: view str, line: u64, stop: u64, s: Shape): bool {
+    let next = after_line(t, stop)
+    if begins(t, s.word, "fence ") {
+        copy(edit x, t, line, next)
+        put(edit x, "  call void @kon_race_fence(i64 ")
+        put(edit x, order_in(t, s.word, stop))
+        put(edit x, ")\n")
+        return true
+    }
+    let reads = begins(t, s.word, "load atomic ")
+    let writes = begins(t, s.word, "store atomic ")
+    let changes = begins(t, s.word, "atomicrmw ")
+    let compares = begins(t, s.word, "cmpxchg ")
+    if !reads && !writes && !changes && !compares { return false }
+    var place_ = s.word
+    var type_start: u64 = 0
+    var type_end: u64 = 0
+    if reads || writes {
+        place_ = pointer_at(t, s.word, stop) + 6
+        type_start = s.word + 13
+        if reads { type_start = s.word + 12 }
+        type_end = type_start
+        while type_end < stop && t.byte(type_end) != 32 && t.byte(type_end) != 44 { type_end += 1 }
+    } else {
+        while !begins(t, place_, "ptr ") { place_ += 1 }
+        place_ += 4
+        type_start = operand_end(t, place_, stop) + 2
+        type_end = type_start
+        while type_end < stop && t.byte(type_end) != 32 { type_end += 1 }
+    }
+    let place_end = operand_end_word(t, place_, stop)
+    let size = size_of(edit x, t, type_start, type_end)
+    put_begin(edit x, t, place_, place_end)
+    copy(edit x, t, line, next)
+    let order = order_in(t, place_end, stop)
+    if compares {
+        let changed = fresh(edit x)
+        put(edit x, "extractvalue {{ ")
+        copy(edit x, t, type_start, type_end)
+        put(edit x, ", i1 }} ")
+        copy(edit x, t, s.name, s.name_stop)
+        put(edit x, ", 1\n")
+        let number = fresh(edit x)
+        put(edit x, "zext i1 ")
+        put_fresh(edit x, changed)
+        put(edit x, " to i64\n")
+        put_end(edit x, b, t, place_, place_end, size, 3, order, number)
+        return true
+    }
+    var operation: u64 = 2
+    if reads { operation = 0 }
+    if writes { operation = 1 }
+    put_end(edit x, b, t, place_, place_end, size, operation, order, 0)
+    return true
+}
+// `%p monotonic, align 8`: the address ends at the space.
+func operand_end_word(t: view str, start: u64, stop: u64): u64 {
+    var at = start
+    while at < stop && t.byte(at) != 32 && t.byte(at) != 44 { at += 1 }
+    return at
+}
+
+// `@kon.atomic.NAME64(ptr P, [i64 V, [i64 W,]] i64 ORDER)`: the typed atomics.
+func typed_atomic(x: edit Text, b: view Body, t: view str, line: u64, stop: u64, s: Shape, name: u64, name_stop: u64) {
+    var operation: u64 = 2
+    var inputs: u64 = 1
+    if begins(t, name, "@kon.atomic.load") {
+        operation = 0
+        inputs = 0
+    } else if begins(t, name, "@kon.atomic.store") { operation = 1 }
+    else if begins(t, name, "@kon.atomic.cas") {
+        operation = 3
+        inputs = 2
+    }
+    let address = argument(t, name_stop + 1, stop, 0)
+    let order = argument(t, name_stop + 1, stop, inputs + 1)
+    put_begin(edit x, t, address.start, address.end)
+    copy(edit x, t, line, after_line(t, stop))
+    var changed: u64 = 0
+    if operation == 3 {
+        let wanted = argument(t, name_stop + 1, stop, 1)
+        let same = fresh(edit x)
+        put(edit x, "icmp eq i64 ")
+        copy(edit x, t, s.name, s.name_stop)
+        put(edit x, ", ")
+        copy(edit x, t, wanted.start, wanted.end)
+        put(edit x, "\n")
+        changed = fresh(edit x)
+        put(edit x, "zext i1 ")
+        put_fresh(edit x, same)
+        put(edit x, " to i64\n")
+    }
+    put_end(edit x, b, t, address.start, address.end, Size { plain: true, value: 8 }, operation, t.sliceBytes(order.start, order.end), changed)
+}
+
+func range_call(x: edit Text, b: view Body, t: view str, kind: u64, open: u64, stop: u64) {
+    let count = argument(t, open, stop, 2)
+    for i in 0..(2 as u64) {
+        if i == 1 && kind == 1 { continue }
+        let place_ = argument(t, open, stop, i)
+        if hidden(b, t, place_.start, place_.end) || fixed(t, place_.start, place_.end) { continue }
+        put(edit x, "  call void @kon_race_")
+        if i == 0 && kind != 3 { put(edit x, "write(ptr ") } else { put(edit x, "read(ptr ") }
+        copy(edit x, t, place_.start, place_.end)
+        put(edit x, ", i64 ")
+        copy(edit x, t, count.start, count.end)
+        put(edit x, ", ")
+        put_site(edit x, b)
+        put(edit x, ")\n")
+    }
+}
+
+func number_at(t: view str, from_: u64, end: u64): u64 {
+    var value: u64 = 0
+    var at = from_
+    while at < end && t.byte(at) >= 48 && t.byte(at) <= 57 {
+        value = value * 10 + (t.byte(at) as u64) - 48
+        at += 1
+    }
+    return value
+}
+
+// The function whose first line, `define`, is start..first and whose body ends at `end`, the line `}` included.
+func function(x: edit Text, b: edit Body, t: view str, start: u64, first: u64, end: u64) {
+    study(edit b, t, first, end)
+    copy(edit x, t, start, first)
+    // Variables whose beginning is still to be told: before anything is stored in them, or the store would be compared
+    // with what an earlier piece of work left on this stack.
+    var waiting: List<Site> = list[]
+    var line = first
+    if b.is_main {
+        if t.byte(line) != 32 {
+            let label = after_line(t, line_end(t, line))
+            copy(edit x, t, line, label)
+            line = label
+        }
+        put(edit x, "  call void @kon_race_start()\n")
+    }
+    while line < end {
+        let stop = line_end(t, line)
+        let next = after_line(t, stop)
+        if begins(t, line, ";line ") {
+            b.line = number_at(t, line + 6, stop)
+            copy(edit x, t, line, next)
+            line = next
+            continue
+        }
+        // A label or the end.
+        if t.byte(line) != 32 {
+            copy(edit x, t, line, next)
+            line = next
+            continue
+        }
+        let s = shape(t, line, stop)
+        let begins_variable = begins(t, s.word, "alloca ")
+        if waiting.length > 0 && !begins_variable {
+            for i in 0..waiting.length {
+                let size = size_of(edit x, t, waiting[i].start, waiting[i].end)
+                put(edit x, "  call void @kon_race_local(ptr ")
+                let known = b.locals[waiting[i].line - 1]
+                copy(edit x, t, known.start, known.end)
+                put(edit x, ", i64 ")
+                put_size(edit x, size)
+                put(edit x, ")\n")
+            }
+            waiting = list[]
+        }
+        if begins_variable {
+            copy(edit x, t, line, next)
+            let index = find(view b, t, s.name, s.name_stop)
+            if index != 0 && b.locals[index - 1].shared {
+                waiting.add(Site { start: s.word + 7, end: operand_end(t, s.word + 7, stop), line: index })
+            }
+            line = next
+            continue
+        }
+        if atomic_line(edit x, view b, t, line, stop, s) {
+            line = next
+            continue
+        }
+        if begins(t, s.word, "load ") || begins(t, s.word, "store ") {
+            let writes = begins(t, s.word, "store ")
+            let comma = pointer_at(t, s.word, stop)
+            let place_ = comma + 6
+            let place_end = operand_end(t, place_, stop)
+            var ty = s.word + 5
+            if writes { ty = s.word + 6 }
+            if begins(t, ty, "volatile ") { ty += 9 }
+            if comma < stop && !hidden(view b, t, place_, place_end) && !fixed(t, place_, place_end) {
+                var ty_end = comma
+                if writes {
+                    // The type ends at the space before the value, outside brackets.
+                    var depth: u64 = 0
+                    ty_end = ty
+                    while ty_end < comma && (t.byte(ty_end) != 32 || depth > 0) {
+                        let c = t.byte(ty_end)
+                        if c == 123 || c == 91 || c == 60 || c == 40 { depth += 1 }
+                        if (c == 125 || c == 93 || c == 62 || c == 41) && depth > 0 { depth -= 1 }
+                        ty_end += 1
+                    }
+                }
+                let size = size_of(edit x, t, ty, ty_end)
+                put_access(edit x, view b, t, writes, place_, place_end, size)
+            }
+            copy(edit x, t, line, next)
+            line = next
+            continue
+        }
+        let call = call_word(t, s.word)
+        if call != 0 {
+            let name = callee(t, call, stop)
+            if name < stop {
+                let name_stop = name_end(t, name)
+                if begins(t, name, "@kon.atomic.") {
+                    typed_atomic(edit x, view b, t, line, stop, s, name, name_stop)
+                    line = next
+                    continue
+                }
+                let kind = memory_call(t, name, name_stop)
+                if kind != 0 { range_call(edit x, view b, t, kind, name_stop + 1, stop) }
+                if kind != 0 || begins(t, name, "@llvm.") || begins(t, name, "@kon.") {
+                    copy(edit x, t, line, next)
+                    line = next
+                    continue
+                }
+            }
+            let kept = b.about.end != b.about.start && !has_word(t, call, stop, " asm ")
+            if kept {
+                put(edit x, "  call void @kon_race_call(")
+                put_site(edit x, view b)
+                put(edit x, ")\n")
+            }
+            copy(edit x, t, line, next)
+            if kept { put(edit x, "  call void @kon_race_back()\n") }
+            line = next
+            continue
+        }
+        if b.is_main && begins(t, s.word, "ret i32 ") {
+            let status = fresh(edit x)
+            put(edit x, "call i32 @kon_race_finish(i32 ")
+            copy(edit x, t, s.word + 8, stop)
+            put(edit x, ")\n  ret i32 ")
+            put_fresh(edit x, status)
+            put(edit x, "\n")
+            line = next
+            continue
+        }
+        copy(edit x, t, line, next)
+        line = next
+    }
+}
+func has_word(t: view str, start: u64, end: u64, word: str): bool {
+    for at in start..end { if t.byte(at) == 32 && begins(t, at, word) { return true } }
+    return false
+}
+
+func hex(c: u8): u64 {
+    if c >= 48 && c <= 57 { return (c as u64) - 48 }
+    if c >= 65 && c <= 70 { return (c as u64) - 55 }
+    return 99
+}
+// The compiler writes a foreign function's name as `@"\43\72..."`. Here it becomes `@Cr...`, the same name.
+func plain_names(t: view str): Option<String> {
+    var out: List<u8> = list[]
+    out.reserve(t.byteLength)
+    var at: u64 = 0
+    var quoted = false
+    while at < t.byteLength {
+        let c = t.byte(at)
+        if c == 64 && !quoted && at + 1 < t.byteLength && t.byte(at + 1) == 34 {
+            let stop = name_end(t, at)
+            var name: List<u8> = list[]
+            var good = (stop - at) % 3 == 0
+            var i = at + 2
+            while good && i + 1 < stop {
+                let high = hex(t.byte(i + 1))
+                if t.byte(i) != 92 || high > 15 || hex(t.byte(i + 2)) > 15 { good = false } else {
+                    name.add((high * 16 + hex(t.byte(i + 2))) as u8)
+                    if !name_byte(name[name.length - 1]) { good = false }
+                }
+                i += 3
+            }
+            if good && name.length > 0 {
+                out.add(64)
+                for k in 0..name.length { out.add(name[k]) }
+            } else { for k in at..stop { out.add(t.byte(k)) } }
+            at = stop
+            continue
+        }
+        if c == 34 { quoted = !quoted }
+        if c == 10 { quoted = false }
+        out.add(c)
+        at += 1
+    }
+    return String.fromBytes(take out)
+}
+
+// The module's text for a `--race` build; `whole` for a program, false for a library object.
+pub func instrument(text: view str, whole: bool): Option<String> {
+    let plain = plain_names(text)
+    if plain.isNone() { return none }
+    let kept = (take plain).unwrap()
+    return rewritten(kept.sliceBytes(0, kept.byteLength), whole)
+}
+func rewritten(t: view str, whole: bool): Option<String> {
+    var x = Text { out: list[], count: 0, sites: list[], whole: whole }
+    x.out.reserve(t.byteLength * 2)
+    var line: u64 = 0
+    while line < t.byteLength {
+        let stop = line_end(t, line)
+        let next = after_line(t, stop)
+        if !whole || !begins(t, line, "define ") {
+            copy(edit x, t, line, next)
+            line = next
+            continue
+        }
+        var end = next
+        while end < t.byteLength && !(t.byte(end) == 125 && line_end(t, end) == end + 1) { end = after_line(t, line_end(t, end)) }
+        end = after_line(t, line_end(t, end))
+        var name = line
+        while name < stop && t.byte(name) != 64 { name += 1 }
+        // Trap reports, atomics by order and the compiler's other helpers stay as they are.
+        if begins(t, name, "@kon.") {
+            copy(edit x, t, line, end)
+            line = end
+            continue
+        }
+        var b = Body { locals: list[], table: list[], about: Site { start: 0, end: 0, line: 0 }, line: 0,
+            is_main: is_name(t, name, name_end(t, name), "@main") }
+        for i in 0..(64 as u64) { b.table.add(0) }
+        // `;fn @kon.j2.fn.N LINE` after the body names its descriptor.
+        var about = end
+        while about < t.byteLength && t.byte(about) == 10 { about += 1 }
+        if begins(t, about, ";fn @") {
+            let about_stop = name_end(t, about + 4)
+            b.about = Site { start: about + 4, end: about_stop, line: 0 }
+            b.line = number_at(t, about_stop + 1, line_end(t, about))
+        }
+        function(edit x, edit b, t, line, next, end)
+        line = end
+    }
+    if whole {
+        put(edit x, "\ndeclare void @kon_race_start()\ndeclare i32 @kon_race_finish(i32)\ndeclare void @kon_race_read(ptr, i64, ptr)\ndeclare void @kon_race_write(ptr, i64, ptr)\ndeclare void @kon_race_local(ptr, i64)\ndeclare void @kon_race_call(ptr)\ndeclare void @kon_race_back()\ndeclare void @kon_race_atomic_begin(ptr)\ndeclare void @kon_race_atomic_end(ptr, i64, i64, i64, i64, ptr)\ndeclare void @kon_race_fence(i64)\n")
+        for i in 0..x.sites.length {
+            let site = x.sites[i]
+            put(edit x, "@kon.race.site.")
+            put_number(edit x, i + 1)
+            put(edit x, " = private constant {{ ptr, i64 }} {{ ptr @kon.race.")
+            copy(edit x, t, site.start + 5, site.end)
+            put(edit x, ", i64 ")
+            put_number(edit x, site.line)
+            put(edit x, " }}\n")
+        }
+    }
+    // The descriptors the sites name, with their texts: Konpiler keeps the trap reports' own in a table without addresses.
+    if whole {
+        line = 0
+        while line < t.byteLength {
+            let next = after_line(t, line_end(t, line))
+            if begins(t, line, "@kon.j2.fn.") || begins(t, line, "@kon.j2.name.") || begins(t, line, "@kon.j2.source.") {
+                var at = line
+                var quoted = false
+                while at < next {
+                    let c = t.byte(at)
+                    if c == 34 { quoted = !quoted }
+                    if c == 64 && !quoted && begins(t, at, "@kon.j2.") {
+                        put(edit x, "@kon.race.")
+                        at += 5
+                        continue
+                    }
+                    x.out.add(c)
+                    at += 1
+                }
+            }
+            line = next
+        }
+    }
+    return String.fromBytes(take x.out)
+}

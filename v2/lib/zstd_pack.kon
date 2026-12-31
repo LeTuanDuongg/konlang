@@ -1,0 +1,1002 @@
+// What packs for std/zstd: `zstd.pack` and `zstd.writer` are its doors.
+//
+// Data goes out in blocks of at most 128 KB. Each is looked through for what came before (`quick` or `patient`), which leaves literals and
+// steps: so many literals, then so many bytes from so far back. The literals get a Huffman code, the three numbers of a step codes whose
+// states share bits (FSE). For each of these the packer reckons to a fraction of a bit what a new code, the last one, the usual one and
+// none at all would cost, and takes the cheapest; a block that does not shrink goes out as it is.
+//
+// Written anew from the format's document (RFC 8878). How the levels look for matches is after facebook/zstd, whose notice is in
+// THIRD_PARTY_NOTICES.md; its bytes are not copied, and v2/lib/zstd_test.kon and v2/absorb/zstd compare what comes out again.
+import "bytes.kon" as bytes
+import "deflate.kon" as deflate
+import "xxhash.kon" as xxhash
+
+pub const BLOCK: u64 = 131072
+// The bits behind the codes of a number of literals from code 16 on, and of a length of a match from code 32 on.
+pub const LENGTH_BITS: [u8; 20] = [1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+pub const MATCH_BITS: [u8; 21] = [1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+// How often each code comes where nothing better is said, -1 for less than once.
+pub const LENGTH_USUAL: [i32; 36] = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+pub const MATCH_USUAL: [i32; 53] = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
+pub const OFFSET_USUAL: [i32; 29] = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+
+const LENGTHS: u64 = 0
+const OFFSETS: u64 = 1
+const MATCHES: u64 = 2
+const WEIGHTS: u64 = 3
+// A match has at least four bytes.
+const SHORTEST: u64 = 4
+// A match so long is taken at once.
+const NICE: u64 = 256
+// A cost that nothing has: more than any block.
+const NEVER: u64 = 0x4000000000
+
+func least(a: u64, b: u64): u64 { return if a < b { a } else { b } }
+func most(a: u64, b: u64): u64 { return if a > b { a } else { b } }
+/// The place of the highest bit of a number from 1 to 2^52.
+pub func highest(value: u64): u64 { return ((value as i64 as f64).bits() >> 52) - 1023 }
+
+// ---- Bits, the first one lowest ----
+
+struct Bits derive(Copy) {
+    to: u64
+    held: u64
+    count: u64
+    // At most 56 bits between two calls of `out`.
+    func add(edit self, value: u64, count: u64) {
+        self.held = self.held | (value & ((1 << count) - 1)) << self.count
+        self.count += count
+    }
+    func out(edit self, all: edit EditSlice<u8>) {
+        bytes.setU64At(edit all, self.to, self.held)
+        self.to += self.count >> 3
+        self.held = self.held >> (self.count & 56)
+        self.count = self.count & 7
+    }
+    // The bit that says where a stream read backwards begins. Gives where the stream ends.
+    func close(edit self, all: edit EditSlice<u8>): u64 {
+        self.add(1, 1)
+        self.out(edit all)
+        return self.to + (self.count + 7) / 8
+    }
+}
+func copy(out: edit EditSlice<u8>, to: u64, from: ViewSlice<u8>) {
+    let whole = from.length - from.length % 16
+    var at: u64 = 0
+    while at < whole {
+        bytes.copyU64x2(edit out, to + at, from, at)
+        at += 16
+    }
+    for i in whole..from.length { out[to + i] = from[i] }
+}
+func bitsAt(to: u64): Bits { return Bits { to: to, held: 0, count: 0 } }
+
+// ---- Codes that share bits ----
+
+// How a set of symbols is written: 2^log states, of which each symbol has as many as it is frequent.
+struct Table {
+    log: u64
+    // 0 for a symbol without a state.
+    shares: List<i32>
+    // The states in the order of their symbols.
+    states: List<u16>
+    // For each symbol the bits a state gives away, times 65536, less where it gives one fewer; and where its states begin, less its share.
+    gives: List<u32>
+    begins: List<i64>
+
+    func start(view self, symbol: u64): u64 {
+        let gives = self.gives[symbol] as u64
+        let count = (gives + 32768) >> 16
+        return self.states[(((count << 16) - gives) >> count) as i64 + self.begins[symbol]] as u64
+    }
+    func next(view self, state: u64, symbol: u64, to: edit Bits): u64 {
+        let count = (state + self.gives[symbol] as u64) >> 16
+        to.add(state, count)
+        return self.states[(state >> count) as i64 + self.begins[symbol]] as u64
+    }
+}
+func noTable(): Table {
+    return Table { log: 0, shares: list[], states: List<u16>.filled(512, 0), gives: List<u32>.filled(64, 0), begins: List<i64>.filled(64, 0) }
+}
+// The table for these shares. The order of its states is the format's.
+func makeTable(shares: List<i32>, log: u64, into: edit Table) {
+    let size: u64 = 1 << log
+    var symbols: [u8; 512] = [0; 512]
+    var high = size
+    for s in 0..shares.length {
+        if shares[s] == -1 {
+            high -= 1
+            symbols[high] = s as u8
+        }
+    }
+    let step = (size >> 1) + (size >> 3) + 3
+    var at: u64 = 0
+    for s in 0..shares.length {
+        if shares[s] <= 0 { continue }
+        for i in 0..(shares[s] as u64) {
+            symbols[at] = s as u8
+            at = (at + step) & (size - 1)
+            while at >= high { at = (at + step) & (size - 1) }
+        }
+    }
+    var starts: [u64; 64] = [0; 64]
+    var total: u64 = 0
+    for s in 0..shares.length {
+        starts[s] = total
+        if shares[s] == 0 { continue }
+        let share: u64 = if shares[s] < 0 { 1 } else { shares[s] as u64 }
+        let count = if share == 1 { log } else { log - highest(share - 1) }
+        into.gives[s] = ((count << 16) - (share << count)) as u32
+        into.begins[s] = total as i64 - share as i64
+        total += share
+    }
+    for i in 0..size {
+        let s = symbols[i] as u64
+        into.states[starts[s]] = (size + i) as u16
+        starts[s] += 1
+    }
+    into.log = log
+    into.shares = take shares
+}
+
+// 256 times the logarithm to the base 2 of every number up to 512: the same on every machine, so the same data packs the same everywhere.
+func logarithms(): List<u64> {
+    var out: List<u64> = list[0]
+    for n in 1..(513 as u64) {
+        let whole = highest(n)
+        // Squared eight times, it shows a bit of the fraction each time.
+        var x = n << (30 - whole)
+        var part: u64 = 0
+        for i in 0..8 {
+            x = x * x >> 30
+            part = part << 1
+            if x >= 1 << 31 {
+                x = x >> 1
+                part += 1
+            }
+        }
+        out.add(whole << 8 | part)
+    }
+    return take out
+}
+
+// How often each symbol came, up to the last one that did.
+struct Counts {
+    each: List<u32>
+    total: u64
+    different: u64
+}
+func counted(codes: view List<u8>, symbols: u64): Counts {
+    var each = List<u32>.filled(symbols, 0)
+    for code in codes { each[code as u64] += 1 }
+    var different: u64 = 0
+    var last: u64 = 0
+    for s in 0..symbols {
+        if each[s] == 0 { continue }
+        different += 1
+        last = s + 1
+    }
+    each.truncate(last)
+    return Counts { each: take each, total: codes.length, different: different }
+}
+// 2^log states shared out by how often each symbol came, at least one for each that did. The rest goes where it saves most.
+func shared(c: view Counts, log: u64): List<i32> {
+    let size: u64 = 1 << log
+    var out = List<i32>.filled(c.each.length, 0)
+    var given: u64 = 0
+    for s in 0..c.each.length {
+        let times = c.each[s] as u64
+        if times == 0 { continue }
+        let share = most(times * size / c.total, 1)
+        out[s] = share as i32
+        given += share
+    }
+    // One state more or less changes the cost by about `times / share`.
+    while given < size {
+        var best: u64 = 0
+        for s in 1..out.length {
+            if c.each[s] as u64 * (2 * out[best] as u64 + 1) > c.each[best] as u64 * (2 * out[s] as u64 + 1) { best = s }
+        }
+        out[best] += 1
+        given += 1
+    }
+    while given > size {
+        var best = out.length
+        for s in 0..out.length {
+            if out[s] < 2 { continue }
+            if best == out.length || c.each[s] as u64 * (2 * out[best] as u64 - 1) < c.each[best] as u64 * (2 * out[s] as u64 - 1) { best = s }
+        }
+        out[best] -= 1
+        given -= 1
+    }
+    return take out
+}
+// What the symbols cost with these shares, in 256ths of a bit, without the table. NEVER when one of them has no state.
+func costs(c: view Counts, shares: view List<i32>, log: u64, logs: view List<u64>): u64 {
+    if shares.length < c.each.length { return NEVER }
+    var sum: u64 = 0
+    for s in 0..c.each.length {
+        let times = c.each[s] as u64
+        if times == 0 { continue }
+        if shares[s] == 0 { return NEVER }
+        let share: u64 = if shares[s] < 0 { 1 } else { shares[s] as u64 }
+        sum += times * ((log << 8) - logs[share])
+    }
+    return sum
+}
+// The shares as they stand in the data. Gives where they end.
+func describe(shares: view List<i32>, log: u64, all: edit EditSlice<u8>, to: u64): u64 {
+    var w = bitsAt(to)
+    w.add(log - 5, 4)
+    var left = (1 << log) + 1
+    var half: u64 = 1 << log
+    var wide = log + 1
+    var s: u64 = 0
+    var nothing = false
+    while s < shares.length && left > 1 {
+        if nothing {
+            let from = s
+            while shares[s] == 0 { s += 1 }
+            var run = s - from
+            while run >= 3 {
+                w.add(3, 2)
+                w.out(edit all)
+                run -= 3
+            }
+            w.add(run, 2)
+        }
+        let share: u64 = if shares[s] < 0 { 1 } else { shares[s] as u64 }
+        let short = 2 * half - 1 - left
+        var value: u64 = if shares[s] < 0 { 0 } else { share + 1 }
+        nothing = value == 1
+        if value >= half { value += short }
+        // Small values have a bit less.
+        w.add(value, if value < short { wide - 1 } else { wide })
+        w.out(edit all)
+        left -= share
+        s += 1
+        while left < half && half > 1 {
+            half = half >> 1
+            wide -= 1
+        }
+    }
+    return w.to + (w.count + 7) / 8
+}
+struct Chosen {
+    shares: List<i32>
+    log: u64
+    // With the table, in 256ths of a bit.
+    cost: u64
+}
+// The size of table, up to 2^longest, with which table and symbols together are smallest. There are two different symbols or more.
+func chosen(c: view Counts, longest: u64, logs: view List<u64>): Chosen {
+    var best = Chosen { shares: list[], log: 0, cost: NEVER }
+    var room = List<u8>.filled(256, 0)
+    var all = room.editSlice(0, 256)
+    for log in 5..(longest + 1) {
+        if c.different > 1 << log { continue }
+        let shares = shared(c, log)
+        let size = describe(shares, log, edit all, 0)
+        let cost = costs(c, shares, log, logs) + size * 2048
+        if cost < best.cost { best = Chosen { shares: take shares, log: log, cost: cost } }
+        // A larger table costs more and gains less from here on.
+        if c.total < 1 << (log - 1) { break }
+    }
+    return take best
+}
+
+// ---- Literals ----
+
+// For each byte its code from bit 8 on and the length of that below, 0 for a byte without one.
+struct Tree {
+    codes: List<u32>
+    deep: u64
+}
+func makeTree(counts: view List<u32>): Tree {
+    var lengths = List<u8>.filled(256, 0)
+    var codes = List<u32>.filled(256, 0)
+    deflate.makeCode(counts, 256, 11, edit lengths, edit codes)
+    var sizes: [u32; 12] = [0; 12]
+    var deep: u64 = 0
+    for i in 0..(256 as u64) {
+        sizes[lengths[i] as u64] += 1
+        deep = most(deep, lengths[i] as u64)
+    }
+    // The longest codes are the smallest numbers.
+    var next: [u32; 12] = [0; 12]
+    var from: u32 = 0
+    var length = deep
+    while length > 0 {
+        next[length] = from
+        from = (from + sizes[length]) >> 1
+        length -= 1
+    }
+    for i in 0..(256 as u64) {
+        let size = lengths[i] as u64
+        codes[i] = if size == 0 { 0 } else { next[size] << 8 | size as u32 }
+        next[size] += 1
+    }
+    return Tree { codes: take codes, deep: deep }
+}
+// The bits of the literals with this tree, NEVER when one of them has no code.
+func treeCosts(counts: view List<u32>, tree: view Tree): u64 {
+    var sum: u64 = 0
+    for i in 0..(256 as u64) {
+        if counts[i] == 0 { continue }
+        let size = (tree.codes[i] & 255) as u64
+        if size == 0 { return NEVER }
+        sum += counts[i] as u64 * size
+    }
+    return sum
+}
+// The tree as it stands in the data, empty when it cannot be told.
+func describeTree(tree: view Tree, logs: view List<u64>): List<u8> {
+    var weights: List<u8> = list[]
+    for i in 0..(256 as u64) {
+        let size = tree.codes[i] & 255
+        weights.add(if size == 0 { 0 } else { (tree.deep as u32 + 1 - size) as u8 })
+    }
+    // The last one is what the others leave.
+    while weights[weights.length - 1] == 0 { weights.truncate(weights.length - 1) }
+    weights.truncate(weights.length - 1)
+    let many = weights.length
+    var out: List<u8> = list[]
+    let counts = counted(weights, 16)
+    if many > 1 && counts.different > 1 {
+        let best = chosen(counts, 6, logs)
+        var room = List<u8>.filled(512, 0)
+        var all = room.editSlice(0, 512)
+        let end = describe(best.shares, best.log, edit all, 1)
+        var table = noTable()
+        makeTable(best.shares.clone(), best.log, edit table)
+        // Two states take turns.
+        var w = bitsAt(end)
+        var states: [u64; 2] = [0, 0]
+        var at = many
+        while at > 0 {
+            at -= 1
+            let symbol = weights[at] as u64
+            states[at & 1] = if at + 2 >= many { table.start(symbol) } else { table.next(states[at & 1], symbol, edit w) }
+            w.out(edit all)
+        }
+        w.add(states[1], best.log)
+        w.add(states[0], best.log)
+        let size = w.close(edit all)
+        if size - 1 < 128 {
+            room[0] = (size - 1) as u8
+            room.truncate(size)
+            out = take room
+        }
+    }
+    if many <= 128 && (out.length == 0 || 1 + (many + 1) / 2 < out.length) {
+        out = list[(127 + many) as u8]
+        for i in 0..(many + 1) / 2 {
+            out.add(weights[i * 2] << 4 | (if i * 2 + 1 < many { weights[i * 2 + 1] } else { 0 }))
+        }
+    }
+    return take out
+}
+// One stream of literals. Gives where it ends.
+func stream(codes: ViewSlice<u32>, from: ViewSlice<u8>, all: edit EditSlice<u8>, to: u64): u64 {
+    var w = bitsAt(to)
+    var at = from.length
+    while at >= 4 {
+        let a = codes[from[at - 1] as u64]
+        let b = codes[from[at - 2] as u64]
+        let c = codes[from[at - 3] as u64]
+        let d = codes[from[at - 4] as u64]
+        var held = w.held | ((a >> 8) as u64) << w.count
+        var count = w.count + (a & 255) as u64
+        held = held | ((b >> 8) as u64) << count
+        count += (b & 255) as u64
+        held = held | ((c >> 8) as u64) << count
+        count += (c & 255) as u64
+        held = held | ((d >> 8) as u64) << count
+        count += (d & 255) as u64
+        bytes.setU64At(edit all, w.to, held)
+        w = Bits { to: w.to + (count >> 3), held: held >> (count & 56), count: count & 7 }
+        at -= 4
+    }
+    while at > 0 {
+        at -= 1
+        let one = codes[from[at] as u64]
+        w.add((one >> 8) as u64, (one & 255) as u64)
+    }
+    w.out(edit all)
+    return w.close(edit all)
+}
+
+// ---- Looking for what came before ----
+
+struct Step derive(Copy) {
+    // So many literals, then so many bytes from before.
+    plain: u32
+    length: u32
+    // How the distance is told: 1 to 3 for one of the last three, or 3 more than it is.
+    value: u32
+}
+struct Level derive(Copy) {
+    // How far back it looks, as a power of two, and the size of the tables.
+    window: u64
+    near: u64
+    far: u64
+    // How many places a row has, as a power of two.
+    row: u64
+    // How many places are tried, 0 for the quick way, and how many bytes ahead a better match is looked for.
+    tries: u64
+    ahead: u64
+}
+func levelOf(level: u8): Level {
+    if level <= 1 { return Level { window: 19, near: 14, far: 15, row: 0, tries: 0, ahead: 0 } }
+    if level == 2 { return Level { window: 20, near: 15, far: 16, row: 0, tries: 0, ahead: 0 } }
+    if level == 3 { return Level { window: 21, near: 16, far: 17, row: 0, tries: 0, ahead: 0 } }
+    if level == 4 { return Level { window: 21, near: 18, far: 0, row: 4, tries: 4, ahead: 1 } }
+    if level == 5 { return Level { window: 21, near: 18, far: 0, row: 4, tries: 8, ahead: 1 } }
+    if level == 6 { return Level { window: 21, near: 19, far: 0, row: 4, tries: 8, ahead: 2 } }
+    if level == 7 { return Level { window: 21, near: 19, far: 0, row: 4, tries: 16, ahead: 2 } }
+    if level == 8 { return Level { window: 22, near: 20, far: 0, row: 5, tries: 32, ahead: 2 } }
+    return Level { window: 23, near: 22, far: 0, row: 6, tries: 64, ahead: 2 }
+}
+
+// The products do not fit: only their upper bits are asked for.
+@wraps
+func hash5(word: u64, shift: u64): u64 { return ((word << 24) * 889523592379) >> shift }
+@wraps
+func hash8(word: u64, shift: u64): u64 { return (word * 0xcf1bbcdcb7a56463) >> shift }
+@wraps
+func hits(x: u64): u64 { return (x - 0x0101010101010101) & ~x & 0x8080808080808080 }
+// How many whole bytes from the lowest one on are 0.
+@wraps
+func zeros(x: u64): u64 { return (((x ^ (x - 1)) >> 8 & 0x0101010101010101) * 0x0101010101010101) >> 56 }
+
+// How many bytes from `a` and from `b` on are the same, up to where `b` comes to `end`.
+func same(data: ViewSlice<u8>, a: u64, b: u64, end: u64): u64 {
+    let back = b - a
+    var at = b
+    while at + 8 <= end {
+        let other = bytes.u64At(data, at - back) ^ bytes.u64At(data, at)
+        if other != 0 { return at + zeros(other) - b }
+        at += 8
+    }
+    while at < end && data[at - back] == data[at] { at += 1 }
+    return at - b
+}
+
+// A block as literals and steps, and the last three distances.
+struct Taken {
+    recent: [u64; 3]
+    literals: List<u8>
+    steps: List<Step>
+
+    // `plain` bytes from `from` on as literals, then `length` bytes from `distance` back.
+    func take_(edit self, data: ViewSlice<u8>, from: u64, plain: u64, length: u64, distance: u64) {
+        self.literals.addAll(data.slice(from, from + plain))
+        let r = self.recent
+        // Without literals the last distance is not worth a code: it would have been a longer match.
+        let turn: u64 = if plain == 0 { 1 } else { 0 }
+        var value = distance + 3
+        if distance == r[0] && turn == 0 {
+            value = 1
+        } else if distance == r[1] {
+            value = 2 - turn
+            self.recent = [r[1], r[0], r[2]]
+        } else if distance == r[2] {
+            value = 3 - turn
+            self.recent = [r[2], r[0], r[1]]
+        } else {
+            if turn == 1 && distance + 1 == r[0] { value = 3 }
+            self.recent = [distance, r[0], r[1]]
+        }
+        self.steps.add(Step { plain: plain as u32, length: length as u32, value: value as u32 })
+    }
+}
+
+/// What packs one frame, block after block.
+pub struct Packer {
+    how: Level
+    // Where a hash was last, as the place and 1, 0 for nowhere; a place that is too far away counts as nowhere.
+    near: List<u32>
+    far: List<u32>
+    // For the patient way, where `near` is in rows of places with one hash: eight bits more of the hash of each place, eight places to a
+    // word, the place of a row that was written last, and how far places are entered.
+    tags: List<u64>
+    heads: List<u8>
+    entered: u64
+    // The block at hand, and the codes of its steps.
+    block_: Taken
+    codes: [List<u8>; 3]
+    logs: List<u64>
+    // The codes of a number of literals up to 63 and of the length of a match, less 3, up to 127.
+    lengthCodes: List<u8>
+    matchCodes: List<u8>
+    // What the blocks before leave: the tree and the three tables, a `log` of 0 for none.
+    tree: Tree
+    tables: [Table; 3]
+    out: List<u8>
+    to: u64
+
+    func room(edit self, more: u64) {
+        if self.out.length >= self.to + more { return }
+        var larger = bytes.stretched(list[], self.to * 2 + more)
+        var all = larger.editSlice(0, self.to + more)
+        copy(edit all, 0, self.out.slice(0, self.to))
+        self.out = take larger
+    }
+    func put(edit self, value: u64, count: u64) {
+        for i in 0..count { self.out[self.to + i] = (value >> (i * 8) & 255) as u8 }
+        self.to += count
+    }
+
+    // Two tables, by eight and by five bytes, the first match taken; where nothing comes for long it looks at ever fewer places.
+    func quick(edit self, data: ViewSlice<u8>, from: u64, end: u64) {
+        var at = from
+        var anchor = from
+        let window: u64 = 1 << self.how.window
+        var nears = self.near.editSlice(0, 1 << self.how.near)
+        var fars = self.far.editSlice(0, 1 << self.how.far)
+        let nearShift = 64 - self.how.near
+        let farShift = 64 - self.how.far
+        while at + 9 <= end {
+            let low = if at > window { at - window } else { 0 }
+            let word = bytes.u64At(data, at)
+            let far = hash8(word, farShift)
+            let near = hash5(word, nearShift)
+            let long = fars[far] as u64
+            let short = nears[near] as u64
+            fars[far] = (at + 1) as u32
+            nears[near] = (at + 1) as u32
+            let last = self.block_.recent[0]
+            var begin = at
+            var other: u64 = 0
+            var length: u64 = 0
+            if last <= at - low && bytes.u32At(data, at + 1 - last) == bytes.u32At(data, at + 1) {
+                begin = at + 1
+                other = begin - last
+                length = same(data, other, begin, end)
+            } else {
+                if long > low && bytes.u64At(data, long - 1) == word {
+                    other = long - 1
+                } else if short > low && bytes.u32At(data, short - 1) == word as u32 {
+                    other = short - 1
+                    // The next byte may begin a long one.
+                    let ahead = bytes.u64At(data, at + 1)
+                    let place = hash8(ahead, farShift)
+                    let longer = fars[place] as u64
+                    fars[place] = (at + 2) as u32
+                    if longer > low + 1 && bytes.u64At(data, longer - 1) == ahead {
+                        other = longer - 1
+                        begin = at + 1
+                    }
+                } else {
+                    at += ((at - anchor) >> 8) + 1
+                    continue
+                }
+                length = same(data, other, begin, end)
+                while begin > anchor && other > low && data[begin - 1] == data[other - 1] {
+                    begin -= 1
+                    other -= 1
+                    length += 1
+                }
+            }
+            self.block_.take_(data, anchor, begin - anchor, length, begin - other)
+            at = begin + length
+            anchor = at
+            if at + 9 > end { break }
+            for place in [begin + 2, at - 2] {
+                let seen = bytes.u64At(data, place)
+                fars[hash8(seen, farShift)] = (place + 1) as u32
+                nears[hash5(seen, nearShift)] = (place + 1) as u32
+            }
+            // The distance before the last one often goes on at once.
+            while at + 9 <= end {
+                let before = self.block_.recent[1]
+                let start = if at > window { at - window } else { 0 }
+                if before > at - start || bytes.u32At(data, at - before) != bytes.u32At(data, at) { break }
+                let seen = bytes.u64At(data, at)
+                fars[hash8(seen, farShift)] = (at + 1) as u32
+                nears[hash5(seen, nearShift)] = (at + 1) as u32
+                let more = same(data, at - before, at, end)
+                self.block_.take_(data, at, 0, more, before)
+                at += more
+                anchor = at
+            }
+        }
+        self.block_.literals.addAll(data.slice(anchor, end))
+    }
+
+    // Enters every place before `at`, of a very long match only its ends.
+    func enter(edit self, data: ViewSlice<u8>, at: u64) {
+        if self.entered >= at { return }
+        if at - self.entered > 400 {
+            self.enter(data, self.entered + 100)
+            self.entered = at - 40
+        }
+        let shift = 56 - self.how.near + self.how.row
+        let row = self.how.row
+        let last: u64 = (1 << row) - 1
+        var heads = self.heads.editSlice(0, 1 << (self.how.near - row))
+        var tags = self.tags.editSlice(0, 1 << (self.how.near - 3))
+        var near = self.near.editSlice(0, 1 << self.how.near)
+        for i in self.entered..at {
+            let hash = hash5(bytes.u64At(data, i), shift)
+            let head = (heads[hash >> 8] as u64 + last) & last
+            heads[hash >> 8] = head as u8
+            let slot = hash >> 8 << row | head
+            let bit = (slot & 7) * 8
+            tags[slot >> 3] = tags[slot >> 3] & ~(255 << bit) | (hash & 255) << bit
+            near[slot] = (i + 1) as u32
+        }
+        self.entered = at
+    }
+    // The longest match at `at` with more than `atLeast` bytes, or no distance. The places with one hash stand in a row, the last one
+    // first from its head on, each with eight more bits of the hash, of which eight are compared at once: so most others are not even
+    // looked at.
+    func longest(edit self, data: ViewSlice<u8>, at: u64, atLeast: u64, end: u64): Found {
+        self.enter(data, at)
+        var best = Found { length: atLeast, distance: 0 }
+        if at + atLeast >= end { return best }
+        let row = self.how.row
+        let window: u64 = 1 << self.how.window
+        let low = if at > window { at - window } else { 0 }
+        let long = bytes.u64At(data, at)
+        let word = long as u32
+        let hash = hash5(long, 56 - self.how.near + row)
+        let head = self.heads[hash >> 8] as u64
+        let base = hash >> 8 << row
+        let tags = self.tags.slice(0, 1 << (self.how.near - 3))
+        let near = self.near.slice(0, 1 << self.how.near)
+        let wanted = (hash & 255) * 0x0101010101010101
+        let words: u64 = 1 << (row - 3)
+        let before: u64 = (1 << (head & 7) * 8) - 1
+        var tail = bytes.u32At(data, at + atLeast - 3)
+        var left = self.how.tries
+        for i in 0..(words + 1) {
+            let group = base | ((head >> 3) + i & (words - 1)) << 3
+            let other = tags[group >> 3] ^ wanted
+            var found = hits(other)
+            if i == 0 { found = found & ~before }
+            if i == words { found = found & before }
+            while found != 0 {
+                let one = near[group | zeros(found)] as u64
+                found = found & (found - 1)
+                if one <= low { return best }
+                let back = at + 1 - one
+                if bytes.u32At(data, at + best.length - 3 - back) == tail && bytes.u32At(data, at - back) == word {
+                    let length = same(data, at - back, at, end)
+                    if length > best.length {
+                        best = Found { length: length, distance: back }
+                        if length >= NICE || at + length >= end { return best }
+                        tail = bytes.u32At(data, at + length - 3)
+                    }
+                }
+                left -= 1
+                if left == 0 { return best }
+            }
+        }
+        return best
+    }
+    // How long the last distance goes on at `at`.
+    func again(view self, data: ViewSlice<u8>, at: u64, end: u64): u64 {
+        let last = self.block_.recent[0]
+        if last > least(at, 1 << self.how.window) || bytes.u32At(data, at - last) != bytes.u32At(data, at) { return 0 }
+        return same(data, at - last, at, end)
+    }
+    // Every place is entered; a match is taken when the next one or two bytes begin no better one.
+    func patient(edit self, data: ViewSlice<u8>, from: u64, end: u64) {
+        var at = from
+        var anchor = from
+        while at + 9 <= end {
+            // The last distance costs least.
+            var best = Found { length: self.again(data, at + 1, end), distance: self.block_.recent[0] }
+            var begin = at + 1
+            let first = self.longest(data, at, 3, end)
+            if first.distance != 0 && first.length > best.length {
+                best = first
+                begin = at
+            }
+            if best.length < SHORTEST {
+                at += ((at - anchor) >> 8) + 1
+                continue
+            }
+            var ahead: u64 = if best.length >= NICE { 0 } else { self.how.ahead }
+            while ahead > 0 && at + 10 <= end {
+                at += 1
+                ahead -= 1
+                let first_ = ahead + 1 == self.how.ahead
+                let now = highest(if best.distance == self.block_.recent[0] { 1 } else { best.distance + 3 })
+                let more = self.again(data, at, end)
+                if more >= SHORTEST && (if first_ { 3 * more + now > 3 * best.length + 1 } else { 4 * more + now > 4 * best.length + 1 }) {
+                    best = Found { length: more, distance: self.block_.recent[0] }
+                    begin = at
+                }
+                let next = self.longest(data, at, 3, end)
+                if next.distance == 0 { continue }
+                let worth = highest(if best.distance == self.block_.recent[0] { 1 } else { best.distance + 3 })
+                if 4 * next.length + worth > 4 * best.length + highest(next.distance + 3) + (if first_ { 4 } else { 7 }) {
+                    best = next
+                    begin = at
+                    ahead = self.how.ahead
+                }
+            }
+            while begin > anchor && begin > best.distance && data[begin - 1] == data[begin - 1 - best.distance] {
+                begin -= 1
+                best.length += 1
+            }
+            self.block_.take_(data, anchor, begin - anchor, best.length, best.distance)
+            at = begin + best.length
+            anchor = at
+            while at + 9 <= end {
+                let before = self.block_.recent[1]
+                if before > least(at, 1 << self.how.window) || bytes.u32At(data, at - before) != bytes.u32At(data, at) { break }
+                let more = same(data, at - before, at, end)
+                self.block_.take_(data, at, 0, more, before)
+                at += more
+                anchor = at
+            }
+        }
+        self.block_.literals.addAll(data.slice(anchor, end))
+    }
+
+    // The literals of the block, as they are or with a code.
+    func writeLiterals(edit self) {
+        let size = self.block_.literals.length
+        var counts = List<u32>.filled(256, 0)
+        for byte in self.block_.literals { counts[byte as u64] += 1 }
+        var different: u64 = 0
+        for i in 0..(256 as u64) { if counts[i] != 0 { different += 1 } }
+        if different == 1 && size > 3 {
+            self.sizeOf(1, size)
+            self.put(self.block_.literals[0] as u64, 1)
+            return
+        }
+        // The last tree costs nothing to say. A new one is asked for only where it can pay.
+        let old = if self.tree.deep == 0 { NEVER } else { (treeCosts(counts, self.tree) + 7) / 8 }
+        var fresh = NEVER
+        var said: List<u8> = list[]
+        if size >= 32 && different > 1 {
+            var tree = makeTree(counts)
+            said = describeTree(tree, self.logs)
+            if said.length > 0 { fresh = said.length + (treeCosts(counts, tree) + 7) / 8 }
+            if fresh < old && fresh + (size >> 6) + 8 < size { self.tree = take tree }
+        }
+        let packed = least(fresh, old)
+        if size < 8 || packed + (size >> 6) + 8 >= size {
+            self.sizeOf(0, size)
+            var all = self.out.editSlice(self.to, self.to + size)
+            copy(edit all, 0, self.block_.literals.slice(0, size))
+            self.to += size
+            return
+        }
+        // One stream for few, four for more.
+        let single = size < 256
+        let kind: u64 = if fresh < old { 2 } else { 3 }
+        let wide: u64 = if size < 1024 { 10 } else if size < 16384 { 14 } else { 18 }
+        let head = self.to
+        self.to += if wide == 10 { 3 } else if wide == 14 { 4 } else { 5 }
+        let start = self.to
+        if kind == 2 { for byte in said { self.put(byte as u64, 1) } }
+        let codes = self.tree.codes.slice(0, 256)
+        let from = self.block_.literals.slice(0, size)
+        if single {
+            var all = self.out.editSlice(0, self.out.length)
+            self.to = stream(codes, from, edit all, self.to)
+        } else {
+            let part = (size + 3) / 4
+            let jumps = self.to
+            self.to += 6
+            var all = self.out.editSlice(0, self.out.length)
+            for i in 0..(4 as u64) {
+                let stop = stream(codes, from.slice(i * part, least((i + 1) * part, size)), edit all, self.to)
+                if i < 3 { bytes.setU16At(edit all, jumps + i * 2, (stop - self.to) as u16) }
+                self.to = stop
+            }
+        }
+        let form: u64 = if single { 0 } else if wide == 10 { 1 } else if wide == 14 { 2 } else { 3 }
+        let end = self.to
+        self.to = head
+        self.put(kind | form << 2 | size << 4 | (end - start) << (4 + wide), start - head)
+        self.to = end
+    }
+    func sizeOf(edit self, kind: u64, size: u64) {
+        if size < 32 { self.put(kind | size << 3, 1) } else if size < 4096 { self.put(kind | 4 | size << 4, 2) } else { self.put(kind | 12 | size << 4, 3) }
+    }
+
+    // How the codes of one kind are told, and the table for them made ready. Gives the mode.
+    func settle(edit self, kind: u64): u64 {
+        let c = counted(self.codes[kind], 64)
+        let logs = view self.logs
+        let usualLog: u64 = if kind == OFFSETS { 5 } else { 6 }
+        let usual = costs(c, usualShares(kind), usualLog, logs)
+        let old = if self.tables[kind].log == 0 { NEVER } else { costs(c, self.tables[kind].shares, self.tables[kind].log, logs) }
+        if c.different == 1 {
+            if least(usual, old) > 2048 {
+                self.put(self.codes[kind][0] as u64, 1)
+                self.tables[kind].log = 0
+                return 1
+            }
+        } else {
+            let best = chosen(c, if kind == OFFSETS { 8 } else { 9 }, logs)
+            if best.cost < least(usual, old) {
+                var all = self.out.editSlice(0, self.out.length)
+                self.to = describe(best.shares, best.log, edit all, self.to)
+                makeTable(best.shares.clone(), best.log, edit self.tables[kind])
+                return 2
+            }
+        }
+        if old <= usual { return 3 }
+        makeTable(usualShares(kind), usualLog, edit self.tables[kind])
+        return 0
+    }
+    func writeSteps(edit self) {
+        let many = self.block_.steps.length
+        if many < 128 { self.put(many, 1) } else if many < 0x7f00 { self.put((many >> 8) + 128 | (many & 255) << 8, 2) } else { self.put(255 | (many - 0x7f00) << 8, 3) }
+        if many == 0 { return }
+        for kind in 0..(3 as u64) { self.codes[kind].clear() }
+        for step in self.block_.steps {
+            let plain = step.plain as u64
+            let length = step.length as u64 - 3
+            self.codes[LENGTHS].add(if plain < 64 { self.lengthCodes[plain] } else { (highest(plain) + 19) as u8 })
+            self.codes[OFFSETS].add(highest(step.value as u64) as u8)
+            self.codes[MATCHES].add(if length < 128 { self.matchCodes[length] } else { (highest(length) + 36) as u8 })
+        }
+        let modes = self.to
+        self.to += 1
+        let lengths = self.settle(LENGTHS)
+        let offsets = self.settle(OFFSETS)
+        let matches = self.settle(MATCHES)
+        self.out[modes] = (lengths << 6 | offsets << 4 | matches << 2) as u8
+        var all = self.out.editSlice(0, self.out.length)
+        self.to = writeStates([lengths == 1, offsets == 1, matches == 1], self.tables, self.codes, self.block_.steps, edit all, self.to)
+    }
+
+    /// The bytes from `from` to `end` of `data` as a block, at most `BLOCK` of them. What lies before them in `data` was packed before.
+    pub func block(edit self, data: ViewSlice<u8>, from: u64, end: u64, last: bool) {
+        let size = end - from
+        let head = self.to
+        self.room(size + size / 2 + 2048)
+        self.to += 3
+        let recent = self.block_.recent
+        self.block_.literals.clear()
+        self.block_.steps.clear()
+        if size >= 16 {
+            if self.how.tries == 0 { self.quick(data, from, end) } else { self.patient(data, from, end) }
+            let tree = self.tree.codes.clone()
+            let deep = self.tree.deep
+            self.writeLiterals()
+            self.writeSteps()
+            let packed = self.to - head - 3
+            if packed + (size >> 7) + 2 < size {
+                self.to = head
+                self.put((if last { 1 } else { 0 }) | 4 | packed << 3, 3)
+                self.to += packed
+                return
+            }
+            // It did not shrink. For the reader this block changes nothing.
+            self.block_.recent = recent
+            self.tree = Tree { codes: take tree, deep: deep }
+            for kind in 0..(3 as u64) { self.tables[kind].log = 0 }
+        }
+        self.to = head
+        self.put((if last { 1 } else { 0 }) | size << 3, 3)
+        if size > 0 {
+            var all = self.out.editSlice(self.to, self.to + size)
+            copy(edit all, 0, data.slice(from, end))
+        }
+        self.to += size
+    }
+    /// How far back it looks.
+    pub func window(view self): u64 { return 1 << self.how.window }
+    /// All that was packed.
+    pub func taken(edit self): List<u8> {
+        var all: List<u8> = list[]
+        all.addAll(self.out.slice(0, self.to))
+        self.to = 0
+        return take all
+    }
+    /// Puts what was packed since the last time behind `out`.
+    pub func sent(edit self, out: edit List<u8>) {
+        out.addAll(self.out.slice(0, self.to))
+        self.to = 0
+    }
+    /// Forgets everything and begins a new frame.
+    pub func again(edit self) {
+        self.forget(1 << 33)
+        self.block_.recent = [1, 4, 8]
+        self.tree.deep = 0
+        for kind in 0..(3 as u64) { self.tables[kind].log = 0 }
+        self.header(none)
+    }
+    /// The first `by` bytes of the data are gone, a whole number of windows.
+    pub func forget(edit self, by: u64) {
+        for i in 0..self.near.length { self.near[i] = if self.near[i] as u64 > by { self.near[i] - by as u32 } else { 0 } }
+        for i in 0..self.far.length { self.far[i] = if self.far[i] as u64 > by { self.far[i] - by as u32 } else { 0 } }
+        self.entered = if self.entered > by { self.entered - by } else { 0 }
+    }
+    /// What a frame begins with. `size` when it is known.
+    pub func header(edit self, size: Option<u64>) {
+        self.room(32)
+        self.put(4247762216, 4)
+        // With bit 2 for the checksum. A frame that is no larger than the window says only its size.
+        if some(whole) = size {
+            let single: u64 = if whole <= 1 << self.how.window { 32 } else { 0 }
+            let wide: u64 = if whole < 256 && single != 0 { 0 } else if whole >= 256 && whole < 65792 { 1 } else if whole < 1 << 32 { 2 } else { 3 }
+            self.put(4 | single | wide << 6, 1)
+            if single == 0 { self.put((self.how.window - 10) << 3, 1) }
+            self.put(if wide == 1 { whole - 256 } else { whole }, 1 << wide)
+            return
+        }
+        self.put(4, 1)
+        self.put((self.how.window - 10) << 3, 1)
+    }
+}
+struct Found derive(Copy) {
+    length: u64
+    distance: u64
+}
+func usualShares(kind: u64): List<i32> {
+    var out: List<i32> = list[]
+    if kind == LENGTHS { for share in LENGTH_USUAL { out.add(share) } }
+    if kind == OFFSETS { for share in OFFSET_USUAL { out.add(share) } }
+    if kind == MATCHES { for share in MATCH_USUAL { out.add(share) } }
+    return take out
+}
+// The steps from the last to the first, because they are read from the end. `only`: a kind of which there is one code, that is not written.
+func writeStates(only: [bool; 3], tables: view [Table; 3], codes: view [List<u8>; 3], steps: view List<Step>, all: edit EditSlice<u8>, to: u64): u64 {
+    var w = bitsAt(to)
+    var states: [u64; 3] = [0, 0, 0]
+    var at = steps.length
+    while at > 0 {
+        at -= 1
+        let step = steps[at]
+        for kind in [OFFSETS, MATCHES, LENGTHS] {
+            if only[kind] { continue }
+            let code = codes[kind][at] as u64
+            states[kind] = if at + 1 == steps.length { tables[kind].start(code) } else { tables[kind].next(states[kind], code, edit w) }
+        }
+        let length = codes[LENGTHS][at] as u64
+        let match_ = codes[MATCHES][at] as u64
+        if length >= 16 { w.add(step.plain as u64, LENGTH_BITS[length - 16] as u64) }
+        w.out(edit all)
+        if match_ >= 32 { w.add(step.length as u64 - 3, MATCH_BITS[match_ - 32] as u64) }
+        w.add(step.value as u64, codes[OFFSETS][at] as u64)
+        w.out(edit all)
+    }
+    for kind in [MATCHES, OFFSETS, LENGTHS] { if !only[kind] { w.add(states[kind], tables[kind].log) } }
+    return w.close(edit all)
+}
+
+/// A packer for `size` bytes, or for more than can be known with none.
+pub func packer(level: u8, size: Option<u64>): Packer {
+    var how = levelOf(level)
+    if some(whole) = size {
+        // Small data needs no large tables.
+        let wide = most(highest(most(whole, 1)) + 1, 10)
+        how.window = least(how.window, wide)
+        how.near = least(how.near, wide)
+        how.far = least(how.far, wide)
+    }
+    var lengthCodes: List<u8> = list[]
+    for i in 0..16 { lengthCodes.add(i as u8) }
+    for code in 0..(9 as u64) { for i in 0..(1 << LENGTH_BITS[code] as i64) { lengthCodes.add((code + 16) as u8) } }
+    var matchCodes: List<u8> = list[]
+    for i in 0..32 { matchCodes.add(i as u8) }
+    for code in 0..(11 as u64) { for i in 0..(1 << MATCH_BITS[code] as i64) { matchCodes.add((code + 32) as u8) } }
+    let quick = how.tries == 0
+    return Packer {
+        how: how,
+        near: List<u32>.filled(1 << how.near, 0),
+        far: if quick { List<u32>.filled(1 << how.far, 0) } else { list[] },
+        tags: if quick { list[] } else { List<u64>.filled(1 << (how.near - 3), 0) },
+        heads: if quick { list[] } else { List<u8>.filled(1 << (how.near - how.row), 0) },
+        entered: 0,
+        block_: Taken { recent: [1, 4, 8], literals: list[], steps: list[] },
+        codes: [list[], list[], list[]],
+        logs: logarithms(),
+        lengthCodes: take lengthCodes,
+        matchCodes: take matchCodes,
+        tree: Tree { codes: List<u32>.filled(256, 0), deep: 0 },
+        tables: [noTable(), noTable(), noTable()],
+        out: list[],
+        to: 0
+    }
+}

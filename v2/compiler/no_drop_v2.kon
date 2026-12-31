@@ -1,0 +1,445 @@
+// `@no_drop` before a struct (spec 26.52): a value of it may not end by itself. Only a method of the struct that takes
+// `self` ends one, so a function that forgets to call it, on any way out, is K2-DROP-001.
+//
+// Ownership has already decided what each function drops and where (own_check_v2.kon); this reads those decisions. What
+// it does not record is refused by shape: a value nobody binds, a container that drops its items inside the runtime, a
+// closure that takes one, and a builtin that is handed one.
+import "../ownership/pattern_ways_v2.kon" as ways
+import "../ir/model_v2.kon" as ir
+import "../ir/sync_types_v2.kon" as names
+import "../ownership/own_v2.kon" as own
+import "../ownership/own_ir_v2.kon" as o
+import "attributes_v2.kon" as attrs
+
+pub enum Way implements Copy { Dropped
+ Replaced
+ Unused
+ Held
+ Captured
+ Given
+ Copied
+ Again }
+
+pub struct Lost implements Copy {
+    // The marked struct.
+    pub declaration: u64
+    pub span: u64
+    pub way: Way
+}
+
+struct Rule {
+    // For each type, the marked struct it is or has inside it by value (0: none), and whether it is that struct itself.
+    inside: List<u64>
+    marked: List<bool>
+}
+
+func stated(attributes: view List<attrs.Attribute>): bool { return attrs.any(view attributes, "no_drop") }
+
+func borrows(kind: ir.TypeKind): bool {
+    return kind == ir.TypeKind.View || kind == ir.TypeKind.Edit || kind == ir.TypeKind.RawPointer || kind == ir.TypeKind.ViewSlice ||
+        kind == ir.TypeKind.EditSlice || kind == ir.TypeKind.Function || kind == ir.TypeKind.Closure || kind == ir.TypeKind.Dyn
+}
+
+func first_inside(m: view ir.Module, inside: view List<u64>, ty: u64): u64 {
+    let shape = m.types[ty - 1]
+    if borrows(shape.kind) { return 0 }
+    if shape.element != 0 && inside[shape.element - 1] != 0 { return inside[shape.element - 1] }
+    for i in 0..shape.arguments.count {
+        let argument = m.type_inputs[shape.arguments.start + i]
+        if argument != 0 && inside[argument - 1] != 0 { return inside[argument - 1] }
+    }
+    for i in 0..shape.fields.count {
+        let field = m.fields[shape.fields.start + i].ty
+        if field != 0 && inside[field - 1] != 0 { return inside[field - 1] }
+    }
+    for i in 0..shape.variants.count {
+        let payload = m.variants[shape.variants.start + i].fields
+        for k in 0..payload.count {
+            let field = m.fields[payload.start + k].ty
+            if field != 0 && inside[field - 1] != 0 { return inside[field - 1] }
+        }
+    }
+    return 0
+}
+
+func rule(m: view ir.Module, attributes: view List<attrs.Attribute>): Rule {
+    var inside: List<u64> = list[]
+    var marked: List<bool> = list[]
+    for t in 0..m.types.length {
+        var of: u64 = 0
+        for i in 0..attributes.length {
+            if !attrs.named(view attributes[i].name, "no_drop") { continue }
+            let d = attributes[i].declaration
+            if d == 0 || d > m.declarations.length { continue }
+            let declaration = m.declarations[d - 1]
+            let shape = m.types[t]
+            // The type of the struct, an instance of a generic one included.
+            if declaration.ty == t + 1 || shape.kind == ir.TypeKind.Struct && shape.symbol != 0 && shape.symbol == declaration.symbol { of = d }
+        }
+        inside.add(of)
+        marked.add(of != 0)
+    }
+    var changed = true
+    while changed {
+        changed = false
+        for t in 0..m.types.length {
+            if inside[t] != 0 { continue }
+            let found = first_inside(m, view inside, t + 1)
+            if found == 0 { continue }
+            inside.set(t, found)
+            changed = true
+        }
+    }
+    return Rule { inside: take inside, marked: take marked }
+}
+
+// Whether the values inside `ty` are where ownership sees each of them: a struct, an enum or an array that holds them in
+// fields it knows.
+func seen_through(m: view ir.Module, r: view Rule, ty: u64): bool {
+    let shape = m.types[ty - 1]
+    if shape.kind == ir.TypeKind.Array { return true }
+    if shape.kind != ir.TypeKind.Struct && shape.kind != ir.TypeKind.Enum { return false }
+    if r.marked[ty - 1] { return true }
+    for i in 0..shape.fields.count { if r.inside[m.fields[shape.fields.start + i].ty - 1] != 0 { return true } }
+    for i in 0..shape.variants.count {
+        let payload = m.variants[shape.variants.start + i].fields
+        for k in 0..payload.count { if r.inside[m.fields[payload.start + k].ty - 1] != 0 { return true } }
+    }
+    return false
+}
+
+func child_place(b: view o.Body, parent: u64, key: u64): u64 {
+    for i in 0..b.places.length {
+        if b.places[i].parent == parent && b.places[i].field == key && !b.places[i].dynamic { return i + 1 }
+    }
+    return 0
+}
+
+func moved_away(b: view o.Body, inst: u64, place: u64): bool {
+    if place == 0 { return false }
+    for i in 0..b.partial_moves.length {
+        let one = b.partial_moves[i]
+        if one.inst == inst && one.place == place && one.certain { return true }
+    }
+    return false
+}
+
+// Whether the pattern takes any value of its type.
+func always(m: view ir.Module, pattern: u64): bool {
+    let kind = m.patterns[pattern - 1].kind
+    return kind == ir.PatternKind.Wildcard || kind == ir.PatternKind.Binding
+}
+
+// Whether an arm before `arm` takes every value of `variant`, so `arm` never meets one.
+func taken_before(m: view ir.Module, first: u64, arm: u64, variant: u64): bool {
+    for i in first..arm {
+        let one = m.arms[i]
+        if one.guard == 0 && takes_every(m, one.pattern, variant) { return true }
+    }
+    return false
+}
+func takes_every(m: view ir.Module, pattern: u64, variant: u64): bool {
+    let shape = m.patterns[pattern - 1]
+    if shape.kind == ir.PatternKind.Choice {
+        for k in 0..shape.items.count { if takes_every(m, m.pattern_inputs[shape.items.start + k], variant) { return true } }
+        return false
+    }
+    if shape.kind != ir.PatternKind.Variant || shape.a != variant { return false }
+    for k in 0..shape.items.count { if !always(m, m.pattern_inputs[shape.items.start + k]) { return false } }
+    return true
+}
+// Whether the drop `inst` can come after the alternative `pattern` (spec 26.100). Alternatives that move parts have a drop
+// each, after their moves, so one whose names are not all moved there is another one.
+func came_by(m: view ir.Module, b: view o.Body, inst: u64, place: u64, pattern: u64): bool {
+    if !ways.moves(m, pattern) { return true }
+    let shape = m.patterns[pattern - 1]
+    if shape.kind == ir.PatternKind.Binding { return moved_away(b, inst, place) }
+    if shape.kind == ir.PatternKind.Choice {
+        for i in 0..shape.items.count { if came_by(m, b, inst, place, m.pattern_inputs[shape.items.start + i]) { return true } }
+        return false
+    }
+    for i in 0..shape.items.count {
+        var key = o.index_key() + i
+        if shape.kind == ir.PatternKind.Variant { key = m.variants[shape.a - 1].fields.start + i + 1 }
+        if !came_by(m, b, inst, child_of(b, place, key), m.pattern_inputs[shape.items.start + i]) { return false }
+    }
+    for i in 0..shape.fields.count {
+        let one = m.pattern_fields[shape.fields.start + i]
+        if !came_by(m, b, inst, child_of(b, place, one.field), one.pattern) { return false }
+    }
+    return true
+}
+
+// The marked struct whose value is still in `place` when instruction `inst` drops it; 0 when nothing is left. `pattern`,
+// when not 0, is what the value is known to look like; `first` and `arm` tell which arm of its `match` that is.
+func left(m: view ir.Module, r: view Rule, b: view o.Body, inst: u64, ty: u64, place: u64, pattern: u64, first: u64, arm: u64, own_self: bool): u64 {
+    if r.inside[ty - 1] == 0 || moved_away(b, inst, place) { return 0 }
+    if pattern != 0 && m.patterns[pattern - 1].kind == ir.PatternKind.Choice {
+        let ways_of = m.patterns[pattern - 1].items
+        for i in 0..ways_of.count {
+            let one = m.pattern_inputs[ways_of.start + i]
+            if !came_by(m, b, inst, place, one) { continue }
+            let found = left(m, r, b, inst, ty, place, one, first, arm, own_self)
+            if found != 0 { return found }
+        }
+        return 0
+    }
+    if r.marked[ty - 1] && !own_self { return r.inside[ty - 1] }
+    let shape = m.types[ty - 1]
+    if shape.kind == ir.TypeKind.Struct {
+        for i in 0..shape.fields.count {
+            let field = shape.fields.start + i
+            let found = left(m, r, b, inst, m.fields[field].ty, child_of(b, place, field + 1), field_pattern(m, pattern, field + 1), 0, 0, false)
+            if found != 0 { return found }
+        }
+        return 0
+    }
+    if shape.kind != ir.TypeKind.Enum { return r.inside[ty - 1] }
+    for i in 0..shape.variants.count {
+        let variant = shape.variants.start + i + 1
+        let payload = m.variants[variant - 1].fields
+        var known = ir.Pattern { kind: ir.PatternKind.Invalid, ty: 0, span: 0, a: 0, items: ir.empty_range(), fields: ir.empty_range(), mutable: false }
+        if pattern != 0 { known = m.patterns[pattern - 1] }
+        if known.kind == ir.PatternKind.Variant && known.a != variant { continue }
+        if known.kind == ir.PatternKind.Wildcard && taken_before(m, first, arm, variant) { continue }
+        for k in 0..payload.count {
+            let field = payload.start + k
+            var part: u64 = 0
+            if known.kind == ir.PatternKind.Variant && k < known.items.count { part = m.pattern_inputs[known.items.start + k] }
+            let found = left(m, r, b, inst, m.fields[field].ty, child_of(b, place, field + 1), part, 0, 0, false)
+            if found != 0 { return found }
+        }
+    }
+    return 0
+}
+
+// What a struct pattern says of a field, 0 for nothing.
+func field_pattern(m: view ir.Module, pattern: u64, field: u64): u64 {
+    if pattern == 0 { return 0 }
+    let fields = m.patterns[pattern - 1].fields
+    for i in 0..fields.count { if m.pattern_fields[fields.start + i].field == field { return m.pattern_fields[fields.start + i].pattern } }
+    return 0
+}
+func child_of(b: view o.Body, place: u64, key: u64): u64 {
+    if place == 0 { return 0 }
+    return child_place(b, place, key)
+}
+
+// Whether the node is `take self`: its own method takes the value apart, and `self` ends there as any value does.
+func whole_self(m: view ir.Module, id: u64): bool {
+    let node = m.nodes[id - 1]
+    if node.kind != ir.NodeKind.TransferIntent || node.a == 0 { return false }
+    let place = m.places[node.a - 1]
+    if place.projections.count != 0 || place.root == 0 { return false }
+    return m.locals[place.root - 1].role == ir.LocalRole.Parameter && self_named(m, m.locals[place.root - 1].name)
+}
+func self_named(m: view ir.Module, name: u64): bool { return name != 0 && names.name_is(m, name, "self") }
+
+// Whether `function` is a method that takes `self`, written with the marked struct: the one place where a value ends.
+func ends_own(m: view ir.Module, r: view Rule, function: u64): bool {
+    let d = m.functions[function - 1].declaration
+    if d == 0 || m.declarations[d - 1].kind != ir.DeclKind.Method || m.declarations[d - 1].signature == 0 { return false }
+    let signature = m.signatures[m.declarations[d - 1].signature - 1]
+    if signature.receiver != ir.Receiver.Take || signature.parameters.count == 0 { return false }
+    let ty = m.parameters[signature.parameters.start].ty
+    if ty == 0 || !r.marked[ty - 1] { return false }
+    let home = m.declarations[r.inside[ty - 1] - 1].span
+    let here = m.declarations[d - 1].span
+    if home == 0 || here == 0 { return false }
+    return m.spans[home - 1].source == m.spans[here - 1].source
+}
+
+func add(found: edit List<Lost>, one: Lost) {
+    for i in 0..found.length { if found[i].span == one.span && found[i].way == one.way { return } }
+    found.add(one)
+}
+
+// `Name { ..old }` outside the methods that end one: the fields that are copied make a second value of the same duty, and
+// `old` keeps its own (spec 26.103, attack round 6, finding 29). updates_v2.kon keeps `old` in a local of this name.
+func made_again(m: view ir.Module, r: view Rule, function: u64, found: edit List<Lost>) {
+    if ends_own(m, r, function) { return }
+    let mine = m.functions[function - 1].locals
+    for i in mine.start..mine.start + mine.count {
+        let local = m.locals[i]
+        if local.ty == 0 || local.name == 0 || !names.name_is(m, local.name, "$like") { continue }
+        var ty = local.ty
+        if m.types[ty - 1].kind == ir.TypeKind.View || m.types[ty - 1].kind == ir.TypeKind.Edit { ty = m.types[ty - 1].element }
+        if r.marked[ty - 1] { add(edit found, Lost { declaration: r.inside[ty - 1], span: local.span, way: Way.Again }) }
+    }
+}
+
+// What ownership drops in one function.
+func dropped(m: view ir.Module, r: view Rule, item: view own.Checked, found: edit List<Lost>) {
+    let b = view item.body
+    let own_method = ends_own(m, r, item.function)
+    // A block after a `return` drops nothing, whatever its plan says.
+    var reached: List<bool> = list[]
+    for i in 0..b.blocks { reached.add(i == 0) }
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..b.edges.length {
+            let edge = b.edges[i]
+            if reached[edge.source - 1] && !reached[edge.to - 1] {
+                reached.set(edge.to - 1, true)
+                changed = true
+            }
+        }
+    }
+    for i in 0..b.drops.length {
+        let plan = b.drops[i]
+        if plan.kind == o.DropKind.Skip || plan.local == 0 { continue }
+        let inst = b.insts[plan.inst - 1]
+        if !reached[inst.block - 1] { continue }
+        let local = item.execution.locals[plan.local - 1]
+        if local.ty == 0 { continue }
+        if (inst.flags & o.flag_assign_drop()) != 0 {
+            // `x = value` over a value that is still there: what `x` holds, or the part of it that is written.
+            let ty = written_type(m, r, b, local.ty, inst.place)
+            if ty == 0 { continue }
+            let lost = left(m, r, b, plan.inst, ty, inst.place, 0, 0, 0, false)
+            if lost != 0 { add(edit found, Lost { declaration: lost, span: plan.span, way: Way.Replaced }) }
+            continue
+        }
+        var own_self = own_method && local.source != 0 && m.locals[local.source - 1].role == ir.LocalRole.Parameter &&
+            self_named(m, m.locals[local.source - 1].name)
+        // What a `match` took: the arm that drops it knows what it looks like.
+        var pattern: u64 = 0
+        var first: u64 = 0
+        var arm: u64 = 0
+        if local.source == 0 && r.inside[local.ty - 1] != 0 {
+            for n in 0..m.nodes.length {
+                let node = m.nodes[n]
+                if node.kind != ir.NodeKind.Match { continue }
+                for k in 0..node.arms.count {
+                    let one = m.arms[node.arms.start + k]
+                    if one.span != plan.span || m.patterns[one.pattern - 1].ty != local.ty { continue }
+                    pattern = one.pattern
+                    first = node.arms.start
+                    arm = node.arms.start + k
+                    if own_method && whole_self(m, node.a) { own_self = true }
+                }
+            }
+        }
+        let lost = left(m, r, b, plan.inst, local.ty, inst.place, pattern, first, arm, own_self)
+        if lost != 0 { add(edit found, Lost { declaration: lost, span: plan.span, way: Way.Dropped }) }
+    }
+}
+
+// The type at `place`, found from the type of its local down.
+func written_type(m: view ir.Module, r: view Rule, b: view o.Body, root: u64, place: u64): u64 {
+    var path: List<u64> = list[]
+    var at = place
+    while at != 0 && b.places[at - 1].parent != 0 {
+        path.add(b.places[at - 1].field)
+        at = b.places[at - 1].parent
+    }
+    var ty = root
+    var i = path.length
+    while i > 0 {
+        i = i - 1
+        while m.types[ty - 1].kind == ir.TypeKind.View || m.types[ty - 1].kind == ir.TypeKind.Edit { ty = m.types[ty - 1].element }
+        let key = path[i]
+        if m.types[ty - 1].kind == ir.TypeKind.Array || m.types[ty - 1].kind == ir.TypeKind.List { ty = m.types[ty - 1].element }
+        else if key != 0 && key <= m.fields.length { ty = m.fields[key - 1].ty }
+        else { return 0 }
+        if ty == 0 { return 0 }
+    }
+    while m.types[ty - 1].kind == ir.TypeKind.View || m.types[ty - 1].kind == ir.TypeKind.Edit { ty = m.types[ty - 1].element }
+    return ty
+}
+
+func holds(r: view Rule, ty: u64): u64 {
+    if ty == 0 { return 0 }
+    return r.inside[ty - 1]
+}
+
+// A value made where a statement stands: nothing binds it.
+func unused(m: view ir.Module, r: view Rule, node: u64, found: edit List<Lost>) {
+    if node == 0 { return }
+    let lost = holds(r, m.nodes[node - 1].ty)
+    if lost != 0 { add(edit found, Lost { declaration: lost, span: m.nodes[node - 1].span, way: Way.Unused }) }
+}
+
+// A builtin that is given a value and hands it on whole.
+func passes_on(m: view ir.Module, declaration: u64): bool {
+    let symbol = m.declarations[declaration - 1].symbol
+    if symbol == 0 { return false }
+    let name = m.symbols[symbol - 1].name
+    return names.name_is(m, name, "unwrap") || names.name_is(m, name, "unwrapError") || names.name_is(m, name, "range")
+}
+
+func shapes(m: view ir.Module, r: view Rule, found: edit List<Lost>) {
+    for i in 0..m.nodes.length {
+        let node = m.nodes[i]
+        if node.kind == ir.NodeKind.Block {
+            var statements: u64 = node.operands.count
+            if node.ty != 0 && m.types[node.ty - 1].kind != ir.TypeKind.Unit && statements > 0 { statements -= 1 }
+            for s in 0..statements { unused(m, r, m.node_inputs[node.operands.start + s], edit found) }
+        }
+        if node.kind == ir.NodeKind.Defer { unused(m, r, node.a, edit found) }
+        // `make().id`: the part is kept and the rest is not.
+        if node.kind == ir.NodeKind.Extract || node.kind == ir.NodeKind.IndexValue { unused(m, r, node.a, edit found) }
+        if node.kind == ir.NodeKind.Match && holds(r, node.ty) == 0 {
+            for k in 0..node.arms.count { unused(m, r, m.arms[node.arms.start + k].body, edit found) }
+        }
+        if node.kind == ir.NodeKind.Call && node.call_target == ir.CallTargetKind.Declaration && node.a != 0 &&
+            m.declarations[node.a - 1].kind == ir.DeclKind.Builtin && !passes_on(m, node.a) {
+            var given: u64 = 0
+            if node.c != 0 { given = holds(r, m.nodes[node.c - 1].ty) }
+            for k in 0..node.operands.count {
+                if given == 0 { given = holds(r, m.nodes[m.node_inputs[node.operands.start + k] - 1].ty) }
+            }
+            if given != 0 { add(edit found, Lost { declaration: given, span: node.span, way: Way.Given }) }
+        }
+    }
+    for i in 0..m.captures.length {
+        let one = m.captures[i]
+        if one.mode != ir.CaptureMode.Take || one.place == 0 { continue }
+        let lost = holds(r, m.places[one.place - 1].ty)
+        if lost != 0 { add(edit found, Lost { declaration: lost, span: one.span, way: Way.Captured }) }
+    }
+    for t in 0..m.types.length {
+        if r.inside[t] == 0 { continue }
+        if r.marked[t] {
+            if m.types[t].copy == ir.CopyState.Copy {
+                let home = m.declarations[r.inside[t] - 1].span
+                add(edit found, Lost { declaration: r.inside[t], span: home, way: Way.Copied })
+            }
+            continue
+        }
+        if seen_through(m, r, t + 1) { continue }
+        add(edit found, Lost { declaration: r.inside[t], span: place_of(m, r, t + 1), way: Way.Held })
+    }
+}
+
+// Where the program first says the type `ty`.
+func place_of(m: view ir.Module, r: view Rule, ty: u64): u64 {
+    for i in 0..m.fields.length { if m.fields[i].ty == ty && m.fields[i].span != 0 { return m.fields[i].span } }
+    for i in 0..m.parameters.length { if m.parameters[i].ty == ty && m.parameters[i].span != 0 { return m.parameters[i].span } }
+    for i in 0..m.locals.length { if m.locals[i].ty == ty && m.locals[i].span != 0 { return m.locals[i].span } }
+    for i in 0..m.nodes.length { if m.nodes[i].ty == ty && m.nodes[i].span != 0 { return m.nodes[i].span } }
+    return m.declarations[r.inside[ty - 1] - 1].span
+}
+
+pub func check(m: view ir.Module, attributes: view List<attrs.Attribute>, outcome: view own.Outcome): List<Lost> {
+    var found: List<Lost> = list[]
+    if !stated(view attributes) { return take found }
+    let r = rule(m, view attributes)
+    shapes(m, view r, edit found)
+    for i in 1..m.functions.length + 1 { made_again(m, view r, i, edit found) }
+    for i in 0..outcome.functions.length { dropped(m, view r, view outcome.functions[i], edit found) }
+    return take found
+}
+
+// What happened to the value, for the message: `Name ... at PLACE`.
+pub func words(way: Way): str {
+    if way == Way.Dropped { return "can end here without a call that ends it" }
+    if way == Way.Replaced { return "is written over before it is ended" }
+    if way == Way.Unused { return "is made and not kept" }
+    if way == Way.Held { return "is inside a type that drops what it holds by itself" }
+    if way == Way.Captured { return "is taken by a closure, which can end without running" }
+    if way == Way.Given { return "is handed to a built-in function, which can drop it" }
+    if way == Way.Again { return "is made from another one by `..`, which leaves two to end" }
+    return "is Copy, as a generic struct with only Copy fields is, and a copy ends by itself"
+}

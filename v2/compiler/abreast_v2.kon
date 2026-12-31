@@ -1,0 +1,406 @@
+// Pass `abreast` of --kon-opt: numbers that lie beside each other in memory and are added up are added two, four or sixteen
+// at a time.
+//
+// `for x in xs { sum += x }` is eight or sixteen rounds in one block by now (loops_v2.kon): loads of `xs + i * 8`, of the 8
+// bytes after it and so on, and one sum of them all. Whole numbers may be added in any order, so vectors of them are, and at the
+// end the lanes of the one that is left. Nothing is carried from round to round but the sum itself: rounds do not wait for each
+// other's lanes, and what is in front of the loop and after it stays as it was.
+//
+//   numbers of 64 bits        from 8 of them, two lanes (paddq)
+//   numbers of 32 bits        from 12, four lanes (paddd)
+//   bytes that were widened   from 16, all sixteen at once (psadbw against nothing), into two lanes of 64 bits
+//   products of two bytes     from 16, into 32 bits: both are widened to 16 bits, and pmaddwd multiplies those and adds neighbours
+// Numbers of 32 bits that were widened stay as they are: two steps more for each two of them cost what the lanes save.
+//
+// Floats are not touched: the order they are added in is part of the answer. tallied_v2.kon checks the result on its own.
+import "ssa_lanes_v2.kon" as lanes
+import "ssa_v2.kon" as s
+
+const PADDQ: u64 = 212
+const PADDD: u64 = 254
+const PSADBW: u64 = 246
+const PMADDWD: u64 = 245
+// The first and the last eight bytes, each beside a byte of the other vector, which is nothing here.
+const PUNPCKL: u64 = 96
+const PUNPCKH: u64 = 104
+
+// A load, and where it reads: base + index * scale + at.
+struct Place implements Copy {
+    leaf: u64
+    load: u64
+    base: u64
+    index: u64
+    scale: u64
+    at: u64
+    kind: u64
+    size: u64
+}
+// `leaf` is one number times the other.
+struct Pair implements Copy {
+    leaf: u64
+    one: Place
+    two: Place
+}
+func third(op: u64): bool { return op == s.Select || op == s.Lanes || op == s.Atomic }
+// Writes memory, or may stop the program.
+func writes(op: u64): bool { return op != s.Load && op != s.Phi && !s.pure(op) }
+func each_use(g: view s.Graph, id: u64): List<u64> {
+    let item = g.ins[id]
+    var out: List<u64> = list[]
+    if item.op == s.Phi {
+        for k in 0..item.count { if k & 1 == 1 { out.add(s.meant(g, g.args[item.first + k])) } }
+        return take out
+    }
+    if item.a != 0 { out.add(s.meant(g, item.a)) }
+    if item.op != s.Call && item.b != 0 { out.add(s.meant(g, item.b)) }
+    if third(item.op) && item.c != 0 { out.add(s.meant(g, item.c)) }
+    for k in 0..item.count { out.add(s.meant(g, g.args[item.first + k])) }
+    return take out
+}
+@wraps
+func place_of(g: view s.Graph, leaf: u64, load: u64): Place {
+    let item = g.ins[load]
+    var out = Place { leaf: leaf, load: load, base: s.meant(g, item.a), index: 0, scale: 0, at: item.imm, kind: item.c, size: s.size_of(item.ty) }
+    for turn in 0..(4 as u64) {
+        let made = g.ins[out.base]
+        if made.op == s.Offset {
+            out.at = out.at + made.imm
+            out.base = s.meant(g, made.a)
+            continue
+        }
+        if made.op != s.Index || out.scale != 0 { break }
+        out.scale = made.imm
+        out.base = s.meant(g, made.a)
+        out.index = s.meant(g, made.b)
+        let further = g.ins[out.index]
+        if (further.op == s.Add || further.op == s.Sub) && further.ty == 5 && g.ins[s.meant(g, further.b)].op == s.Number {
+            let more = g.ins[s.meant(g, further.b)].imm * made.imm
+            if further.op == s.Add { out.at = out.at + more } else { out.at = out.at - more }
+            out.index = s.meant(g, further.a)
+        }
+    }
+    return out
+}
+// The numbers `root` is the sum of, through additions only it needs, in the order they are written.
+func leaves(g: view s.Graph, uses: view List<u64>, root: u64): List<u64> {
+    let item = g.ins[root]
+    var out: List<u64> = list[]
+    var todo: List<u64> = list[s.meant(g, item.b), s.meant(g, item.a)]
+    while todo.length > 0 {
+        let id = todo.pop().unwrap()
+        let one = g.ins[id]
+        if one.op == s.Add && one.ty == item.ty && one.block == item.block && uses[id] == 1 {
+            todo.add(s.meant(g, one.b))
+            todo.add(s.meant(g, one.a))
+        } else { out.add(id) }
+    }
+    return take out
+}
+// Adds one vector to the others.
+func gather(g: edit s.Graph, b: u64, code: u64, all_: u64, one: u64): u64 {
+    if all_ == 0 { return one }
+    return lanes.make(edit g, b, 12, lanes.Packed, code, all_, one, 0)
+}
+// The load of a byte that only `id` widens, for `users` readers of `id`.
+func byte_of(g: view s.Graph, uses: view List<u64>, b: u64, id: u64, users: u64): u64 {
+    let item = g.ins[id]
+    if item.op != s.Zext || item.ty != 4 || item.block != b || uses[id] != users { return s.none_() }
+    let from_ = s.meant(g, item.a)
+    let load = g.ins[from_]
+    if load.op != s.Load || load.ty != 2 || load.block != b || uses[from_] != 1 || load.imm >= 1 << 30 { return s.none_() }
+    return from_
+}
+// Sixteen bytes from where `load` reads, and `far` more.
+@wraps
+func sixteen(g: edit s.Graph, b: u64, load: u64, far: u64): u64 {
+    let from_ = g.ins[load]
+    var item = s.ins(s.Load, 12)
+    item.a = from_.a
+    item.imm = from_.imm + far
+    item.c = from_.c
+    return s.append(edit g, b, item)
+}
+// Four sums of 32 bits: what the sixteen bytes `x` and the sixteen bytes `y` give, one times the other.
+// `low` (KON_OPT_FAULT=95) takes the first eight twice.
+func products(g: edit s.Graph, b: u64, x: u64, y: u64, nothing: u64, low: bool): u64 {
+    var all_: u64 = 0
+    for half in 0..(2 as u64) {
+        let code = if half == 0 || low { PUNPCKL } else { PUNPCKH }
+        let one = lanes.make(edit g, b, 12, lanes.Packed, code, x, nothing, 0)
+        let two = if x == y { one } else { lanes.make(edit g, b, 12, lanes.Packed, code, y, nothing, 0) }
+        let made = lanes.make(edit g, b, 12, lanes.Packed, PMADDWD, one, two, 0)
+        all_ = gather(edit g, b, PADDD, all_, made)
+    }
+    return all_
+}
+// What the lanes of `all_` give together, as a number of type `ty`.
+func across(g: edit s.Graph, b: u64, code: u64, ty: u64, all_: u64): u64 {
+    let high = lanes.make(edit g, b, 12, lanes.Pick, 2 | 3 << 3 | 2 << 6 | 3 << 9, all_, all_, 0)
+    var sum = gather(edit g, b, code, all_, high)
+    if code == PADDD {
+        let odd = lanes.make(edit g, b, 12, lanes.Pick, 1 | 1 << 3 | 1 << 6 | 1 << 9, sum, sum, 0)
+        sum = gather(edit g, b, code, sum, odd)
+    }
+    return lanes.make(edit g, b, ty, lanes.Get, 0, sum, 0, 0)
+}
+func still_between(g: view s.Graph, items: view List<u64>, from_: u64, at: u64): bool {
+    for k in from_..at { if writes(g.ins[items[k]].op) { return false } }
+    return true
+}
+// The sum `root` of block `b`, whose items are `items` and `root` is the one at `at`. True when some of it is done in lanes.
+// `careless` (KON_OPT_FAULT=68) takes the second vector twice and the third never.
+@wraps
+func put_abreast(g: edit s.Graph, uses: view List<u64>, items: view List<u64>, where_: view List<u64>, b: u64, at: u64, root: u64, careless: bool, low: bool): bool {
+    let sum = g.ins[root]
+    let of = leaves(view g, uses, root)
+    if of.length < 8 { return false }
+    var rest: List<u64> = list[]
+    var places: List<Place> = list[]
+    var pairs: List<Pair> = list[]
+    for k in 0..of.length {
+        let id = of[k]
+        let item = g.ins[id]
+        var load = s.none_()
+        if item.block == b && uses[id] == 1 {
+            if item.op == s.Load && item.ty == sum.ty { load = id }
+            if item.op == s.Zext {
+                let from_ = s.meant(view g, item.a)
+                if g.ins[from_].op == s.Load && g.ins[from_].ty == 2 && g.ins[from_].block == b && uses[from_] == 1 { load = from_ }
+            }
+        }
+        if item.op == s.Mul && item.ty == 4 && sum.ty == 4 && item.block == b && uses[id] == 1 {
+            let x = s.meant(view g, item.a)
+            let y = s.meant(view g, item.b)
+            let users: u64 = if x == y { 2 } else { 1 }
+            let one = byte_of(view g, uses, b, x, users)
+            let two = byte_of(view g, uses, b, y, users)
+            if one != s.none_() && two != s.none_() {
+                pairs.add(Pair { leaf: id, one: place_of(view g, id, one), two: place_of(view g, id, two) })
+                continue
+            }
+        }
+        if load == s.none_() || g.ins[load].imm >= 1 << 30 { rest.add(id) } else { places.add(place_of(view g, id, load)) }
+    }
+    if places.length < 8 && pairs.length < 16 { return false }
+    // Each run of neighbours: the one with nobody in front of it, then who comes next.
+    var taken: List<bool> = list[]
+    for k in 0..places.length { taken.add(false) }
+    var sums: List<u64> = list[]
+    // New instructions stand where the sum is.
+    var tail: List<u64> = list[]
+    for k in at..items.length { tail.add(items[k]) }
+    var cut = false
+    for first in 0..places.length {
+        let head = places[first]
+        if taken[first] { continue }
+        var led = false
+        for k in 0..places.length { if !taken[k] && follows(places[k], head) { led = true } }
+        if led { continue }
+        var run: List<u64> = list[first]
+        while true {
+            var next = s.none_()
+            for k in 0..places.length { if !taken[k] && next == s.none_() && follows(places[run[run.length - 1]], places[k]) { next = k } }
+            if next == s.none_() { break }
+            run.add(next)
+        }
+        var least: u64 = 8
+        var step: u64 = 2
+        if head.size == 4 {
+            least = 12
+            step = 4
+        }
+        if head.size == 1 {
+            least = 16
+            step = 16
+        }
+        while run.length % step != 0 { let gone = run.pop() }
+        if run.length < least { continue }
+        // Nothing is written between the first of them and the sum.
+        var from_ = at
+        for k in 0..run.length { if where_[places[run[k]].load] < from_ { from_ = where_[places[run[k]].load] } }
+        if !still_between(view g, items, from_, at) { continue }
+        if !cut {
+            while g.blocks[b].items.length > at { let gone = g.blocks[b].items.pop() }
+            cut = true
+        }
+        for k in 0..run.length { taken[run[k]] = true }
+        let bytes = run.length * head.size
+        var all_: u64 = 0
+        var code = PADDQ
+        if step == 4 { code = PADDD }
+        var nothing: u64 = 0
+        if head.size == 1 { nothing = lanes.all(edit g, 0) }
+        for n in 0..bytes / 16 {
+            var far = n * 16
+            if careless && n == 2 { far = 16 }
+            var one = sixteen(edit g, b, head.load, far)
+            if head.size == 1 { one = lanes.make(edit g, b, 12, lanes.Packed, PSADBW, one, nothing, 0) }
+            all_ = gather(edit g, b, code, all_, one)
+        }
+        sums.add(across(edit g, b, code, sum.ty, all_))
+    }
+    // The same for products, whose two sides go on together.
+    var used: List<bool> = list[]
+    for k in 0..pairs.length { used.add(false) }
+    for first in 0..pairs.length {
+        let head = pairs[first]
+        if used[first] { continue }
+        var led = false
+        for k in 0..pairs.length { if !used[k] && follow(pairs[k], head) { led = true } }
+        if led { continue }
+        var run: List<u64> = list[first]
+        while true {
+            var next = s.none_()
+            for k in 0..pairs.length { if !used[k] && next == s.none_() && follow(pairs[run[run.length - 1]], pairs[k]) { next = k } }
+            if next == s.none_() { break }
+            run.add(next)
+        }
+        while run.length % 16 != 0 { let gone = run.pop() }
+        if run.length == 0 { continue }
+        var from_ = at
+        for k in 0..run.length {
+            from_ = least_of(from_, where_[pairs[run[k]].one.load])
+            from_ = least_of(from_, where_[pairs[run[k]].two.load])
+        }
+        if !still_between(view g, items, from_, at) { continue }
+        if !cut {
+            while g.blocks[b].items.length > at { let gone = g.blocks[b].items.pop() }
+            cut = true
+        }
+        for k in 0..run.length { used[run[k]] = true }
+        let nothing = lanes.all(edit g, 0)
+        var all_: u64 = 0
+        for n in 0..run.length / 16 {
+            let x = sixteen(edit g, b, head.one.load, n * 16)
+            let y = if head.one.load == head.two.load { x } else { sixteen(edit g, b, head.two.load, n * 16) }
+            let made = products(edit g, b, x, y, nothing, low)
+            all_ = gather(edit g, b, PADDD, all_, made)
+        }
+        sums.add(across(edit g, b, PADDD, sum.ty, all_))
+    }
+    if !cut { return false }
+    for k in 0..places.length { if !taken[k] { rest.add(places[k].leaf) } }
+    for k in 0..pairs.length { if !used[k] { rest.add(pairs[k].leaf) } }
+    for k in 0..sums.length { rest.add(sums[k]) }
+    // What comes from the round before is added last, so that the next round waits for one addition only.
+    let last = rest.length - 1
+    for k in 0..last {
+        if g.ins[rest[k]].op != s.Phi { continue }
+        let carried = rest[k]
+        rest[k] = rest[last]
+        rest[last] = carried
+        break
+    }
+    if rest.length == 1 {
+        // The sum is what comes out of the lanes.
+        let gone = g.blocks[b].items.pop()
+        g.ins[root] = g.ins[rest[0]]
+        g.ins[rest[0]] = s.ins(s.Nothing, 0)
+    } else {
+        var so_far = rest[0]
+        for k in 1..rest.length - 1 { so_far = s.make(edit g, b, s.Add, sum.ty, so_far, rest[k], 0) }
+        var item = sum
+        item.a = so_far
+        item.b = rest[rest.length - 1]
+        g.ins[root] = item
+    }
+    for k in 0..tail.length { g.blocks[b].items.add(tail[k]) }
+    return true
+}
+@wraps
+func follows(one: Place, two: Place): bool {
+    return one.base == two.base && one.index == two.index && one.scale == two.scale && one.kind == two.kind && one.size == two.size && one.at + one.size == two.at
+}
+func follow(one: Pair, two: Pair): bool { return follows(one.one, two.one) && follows(one.two, two.two) }
+func least_of(a: u64, b: u64): u64 { return if a < b { a } else { b } }
+// What nobody asks for any more.
+func sweep(g: edit s.Graph) {
+    var uses: List<u64> = list[]
+    for i in 0..g.ins.length { uses.add(0) }
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let of = each_use(view g, g.blocks[b].items[k])
+            for j in 0..of.length { uses[of[j]] += 1 }
+        }
+    }
+    var todo: List<u64> = list[]
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length { todo.add(g.blocks[b].items[k]) }
+    }
+    while todo.length > 0 {
+        let id = todo.pop().unwrap()
+        let op = g.ins[id].op
+        if uses[id] != 0 || op == s.Phi || !s.pure(op) && op != s.Load { continue }
+        let of = each_use(view g, id)
+        g.ins[id] = s.ins(s.Nothing, 0)
+        for j in 0..of.length {
+            uses[of[j]] -= 1
+            if uses[of[j]] == 0 && !s.floating_in(g.ins[of[j]].op) { todo.add(of[j]) }
+        }
+    }
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        var items: List<u64> = list[]
+        for k in 0..g.blocks[b].items.length { if g.ins[g.blocks[b].items[k]].op != s.Nothing { items.add(g.blocks[b].items[k]) } }
+        g.blocks[b].items = take items
+    }
+}
+pub func abreast(g: edit s.Graph, careless: bool, low: bool): bool {
+    var changed = false
+    var uses: List<u64> = list[]
+    var where_: List<u64> = list[]
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        // Cheap to say no: most blocks have no eight loads and as many sums.
+        var loads: u64 = 0
+        var adds: u64 = 0
+        for k in 0..g.blocks[b].items.length {
+            let item = g.ins[g.blocks[b].items[k]]
+            if item.op == s.Load && item.ty <= 5 && item.ty >= 2 { loads += 1 }
+            if item.op == s.Add && (item.ty == 4 || item.ty == 5) { adds += 1 }
+        }
+        if loads < 8 || adds < 7 { continue }
+        if uses.length == 0 {
+            for n in 0..g.ins.length {
+                uses.add(0)
+                where_.add(0)
+            }
+            for n in 0..g.order.length {
+                for k in 0..g.blocks[g.order[n]].items.length {
+                    let of = each_use(view g, g.blocks[g.order[n]].items[k])
+                    for j in 0..of.length { uses[of[j]] += 1 }
+                }
+            }
+        }
+        let items = g.blocks[b].items.clone()
+        for k in 0..items.length { where_[items[k]] = k }
+        // The last sums first: what stands in front of them keeps its place in `items`.
+        var at = items.length
+        while at > 0 {
+            at -= 1
+            let id = items[at]
+            let item = g.ins[id]
+            if item.op != s.Add || item.ty != 4 && item.ty != 5 { continue }
+            // A part of a longer sum is done with that.
+            var part = false
+            if uses[id] == 1 {
+                for k in at + 1..items.length {
+                    let user = g.ins[items[k]]
+                    if user.op == s.Add && user.ty == item.ty && (s.meant(view g, user.a) == id || s.meant(view g, user.b) == id) { part = true }
+                }
+            }
+            if part { continue }
+            if put_abreast(edit g, view uses, view items, view where_, b, at, id, careless, low) {
+                changed = true
+                break
+            }
+        }
+    }
+    if changed {
+        sweep(edit g)
+        s.arrange(edit g)
+    }
+    return changed
+}

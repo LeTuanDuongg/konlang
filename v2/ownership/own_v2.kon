@@ -1,0 +1,1393 @@
+// Public entry of the ownership module (v2/ir/CONTRACT.md "Checker result").
+//
+//   check(module) -> Outcome: Rejected (problems or diagnostics) | AnalysisOnly | Checked
+//
+// 1. Handoff validation (own_validate): malformed modules are rejected unread.
+// 2. Origin inference: every function is lowered and its returned loans traced
+//    to parameters (and to a field of a parameter when only that field is
+//    returned); callers without a `from` bound use the callee's summary.
+//    Imported callees use their Known ImportedSummary; unknown ones borrow from
+//    every borrowed argument. Iterated to a fixed point, so recursion converges.
+// 3. Each function's canonical CFG (own_lower) is checked (own_check) and kept
+//    with its cleanup plan, OriginSummary and effects.
+// 4. The same lowering yields each function's execution facts (own_exec); forms
+//    the native backend cannot take yet leave the function incomplete.
+// 5. The Outcome records the SHA-256 of the module's canonical bytes and of the
+//    facts; it is valid only for that exact module and those facts. Templates
+//    never certify, and certified_for is the only native-emission gate.
+//
+// Canonical replacement retains the bridge's exposed fields, so importers can build an
+// Outcome literally. Consumers must accept only certified_for(fresh check, module).
+import "../ir/model_v2.kon" as ir
+
+import "own_ir_v2.kon" as o
+
+import "own_check_v2.kon" as k
+
+import "own_lower_v2.kon" as lw
+
+import "own_validate_v2.kon" as ov
+
+import "own_digest_v2.kon" as dg
+import "own_digest_gen_v2.kon" as canonical
+
+import "own_effects_v2.kon" as ef
+
+import "own_exec_v2.kon" as ex
+
+import "../ir/executable_v2.kon" as exec
+
+
+pub enum Status implements Copy { Rejected
+ AnalysisOnly
+ Checked }
+// complete: execution holds every obligation for native emission. unsupported:
+// spans of forms it cannot represent yet.
+pub struct Checked { function:u64
+ body:o.Body
+ execution:exec.Function
+ complete:bool
+ unsupported:List<u64>
+ facts_digest:ir.Fingerprint }
+pub enum LimitKind implements Copy { EffectWork
+ TypedIrBytes }
+pub struct Limit implements Copy { kind:LimitKind
+ span:u64
+ used:u64
+ maximum:u64 }
+pub struct Outcome {
+    limits:List<Limit>
+    status:Status
+ version:u32
+ interface_ok:bool
+ digest:ir.Fingerprint
+
+    problems:List<ov.Problem>
+ functions:List<Checked>
+
+    // Checker-derived facts (contract "Origins, effects and imports").
+    origin_roots:List<ir.OriginRoot>
+ origin_summaries:List<ir.OriginSummary>
+
+    projections:List<ir.Projection>
+ effects:List<ir.Effect>
+ effect_ranges:List<ir.Range>
+}
+// A diagnostic with the typed-IR function it belongs to.
+pub struct Reported implements Copy { function:u64
+ code:o.Code
+ span:u64
+ related:u64 }
+pub struct Cached { body:o.Body
+ execution:exec.Function
+ unsupported:List<u64> }
+// What inference starts from: the effect flags, borrow types, starting summaries and imported projections.
+pub struct InferStart { inferred:ef.Inferred
+ borrows:lw.BorrowTypes
+ masks:List<u64>
+ aliases:List<bool>
+ imported:List<lw.Projected> }
+
+// One function lowered and checked ahead of inference's first round, from InferStart's summaries and
+// projections. The first round uses it when every summary the body consulted is still the starting one,
+// which is exactly when lowering it there would give the same body (own_split_v2.kon).
+pub struct Speculated { body:o.Body
+ execution:exec.Function
+ unsupported:List<u64>
+ consulted:List<u64> }
+
+pub struct Inference { masks:List<u64>
+ projections:List<lw.Projected>
+ // Where the entries of function 1 start in projections; each function's follow in order.
+ first:u64
+ flags:List<u64>
+ limits:List<Limit>
+ converged:bool
+ cached:List<Cached> }
+
+// 4: canonical IR-byte preflight; interface 2 and execution facts version 1 are unchanged.
+pub func checker_version():u32 { return 4
+ }
+
+func zero():ir.Fingerprint { return ir.Fingerprint{a:0,b:0,c:0,d:0}
+ }
+
+// Parameter index of CFG local `id` (parameters are created first, in order).
+func parameter_index(b:view o.Body, id:u64):u64 {
+    var  index:u64=0
+
+    var  i:u64=1
+
+    while i<id {
+        if o.local_at(view b,i).param { index=index+1
+ }
+        i=i+1
+
+    }
+    return index
+
+}
+
+func parameter_count(b:view o.Body):u64 {
+    var  count:u64=0
+
+    var  i:u64=1
+
+    while i<=(b.locals).length {
+        if o.local_at(view b,i).param { count=count+1
+ }
+        i=i+1
+
+    }
+    return count
+
+}
+
+// Parameters whose loans reach a returned value (bit i = parameter i), from the
+// per-output origins own_check recorded.
+pub func origin_mask(b:view o.Body):u64 {
+    var  mask:u64=0
+
+    var  i:u64=0
+
+    while i<(b.outputs).length {
+        let value:o.Output=(b.outputs)[i]
+
+        if value.parameter<63 { mask=mask | (1<<value.parameter)
+ }
+        i=i+1
+
+    }
+    return mask
+
+}
+
+
+// has_body of every declaration (index DeclarationId-1), from one pass over the functions.
+func bodies_present(m:view ir.Module):List<bool> {
+    var  out:List<bool> =list[]
+    var  d:u64=0
+    while d<(m.declarations).length { out.add(false)
+        d=d+1
+    }
+    var  f:u64=0
+    while f<(m.functions).length {
+        let declaration:u64=(m.functions)[f].declaration
+        if declaration!=0 && declaration<=(m.declarations).length { out.set(declaration-1,true)
+ }
+        f=f+1
+    }
+    return take out
+}
+
+func verified(hash:ir.Fingerprint):bool { return !dg.same(hash,zero())
+ }
+
+// Known imported summary of a declaration (verified hashes), or 0.
+func imported_summary(m:view ir.Module, declaration:u64):u64 {
+    var  i:u64=0
+
+    while i<(m.imported_summaries).length {
+        let value:ir.ImportedSummary=(m.imported_summaries)[i]
+
+        if value.declaration==declaration && value.knowledge==ir.Knowledge.Known &&
+           verified(value.module_hash) && verified(value.interface_hash) && verified(value.target_hash) {
+            return i+1
+
+        }
+        i=i+1
+
+    }
+    return 0
+
+}
+
+// Field path of a typed-IR projection range, stopping at the first non-field.
+func path_of_range(m:view ir.Module, range:ir.Range):o.Path {
+    var  path:o.Path=o.no_path()
+
+    var  i:u64=0
+
+    while i<range.count && i<4 && range.start+i<(m.projections).length {
+        let step:ir.Projection=(m.projections)[range.start+i]
+
+        if step.kind!=ir.ProjectionKind.Field { return path
+ }
+        if i==0 { path.a=step.field
+ }
+        if i==1 { path.b=step.field
+ }
+        if i==2 { path.c=step.field
+ }
+        if i==3 { path.d=step.field
+ }
+        i=i+1
+
+    }
+    return path
+
+}
+
+// Field of the first projection in a typed-IR projection range, or 0.
+func first_field_of(m:view ir.Module, range:ir.Range):u64 {
+    if range.count==0 || range.start>=(m.projections).length { return 0
+ }
+    let step:ir.Projection=(m.projections)[range.start]
+
+    if step.kind!=ir.ProjectionKind.Field { return 0
+ }
+    return step.field
+
+}
+
+// Origins of an imported summary: mask, plus field projections appended to `out`.
+func imported_mask(m:view ir.Module, declaration:u64, summary_id:u64, out:edit List<lw.Projected>):u64 {
+    let value:ir.ImportedSummary=(m.imported_summaries)[summary_id-1]
+
+    var  mask:u64=lw.known_bit()
+
+    var  i:u64=0
+
+    while i<value.origins.count && value.origins.start+i<(m.origin_summaries).length {
+        let summary:ir.OriginSummary=(m.origin_summaries)[value.origins.start+i]
+
+        var  j:u64=0
+
+        while j<summary.roots.count && summary.roots.start+j<(m.origin_roots).length {
+            let root:ir.OriginRoot=(m.origin_roots)[summary.roots.start+j]
+
+            if root.kind==ir.OriginRootKind.Parameter && root.parameter_index<63 {
+                mask=mask | (1<<root.parameter_index)
+
+                let output:o.Path=path_of_range(view m,summary.output)
+
+                let field:u64=first_field_of(view m,root.projection)
+
+                (out).add(lw.Projected{declaration:declaration,output:output,parameter:root.parameter_index,field:field})
+
+            }
+            j=j+1
+
+        }
+        i=i+1
+
+    }
+    return mask
+
+}
+
+func empty_exec():exec.Function {
+    return exec.Function{version:0,function:0,locals:list[],events:list[],inputs:list[],
+        terminators:list[],cleanups:list[]}
+}
+
+func empty_lowered():lw.Lowered {
+    return lw.Lowered{body:o.body(),execution:empty_exec(),unsupported:list[],consulted:list[],summaries:list[],projections:list[],effects:list[],borrows:lw.BorrowTypes{views:list[],edits:list[]}}
+
+}
+
+func base_type(m:view ir.Module, ty:u64):u64 {
+    if ty==0 || ty>(m.types).length { return 0 }
+    let info:ir.Type=(m.types)[ty-1]
+    if info.kind==ir.TypeKind.View || info.kind==ir.TypeKind.Edit { return info.element }
+    return ty
+}
+
+func sig_has_origin(m:view ir.Module, signature:ir.Signature, index:u64):bool {
+    var i:u64=0
+    while i<signature.origin_bounds.count {
+        let bound:ir.OriginBound=(m.origin_bounds)[signature.origin_bounds.start+i]
+        var j:u64=0
+        while j<bound.roots.count {
+            let rooted:ir.OriginRoot=(m.origin_roots)[bound.roots.start+j]
+            if rooted.kind==ir.OriginRootKind.Parameter && rooted.parameter_index==index { return true }
+            j=j+1
+        }
+        i=i+1
+    }
+    return false
+}
+
+func same_span(m:view ir.Module, a:u64, b:u64):bool {
+    if a==0 || b==0 || a>(m.spans).length || b>(m.spans).length { return false }
+    let sa:ir.Span=(m.spans)[a-1]
+    let sb:ir.Span=(m.spans)[b-1]
+    return sa.source==sb.source && sa.start==sb.start && sa.end==sb.end
+}
+
+func same_method_ast(m:view ir.Module, decl_id:u64, cand_id:u64):bool {
+    if decl_id==0 || decl_id>(m.declarations).length || cand_id==0 || cand_id>(m.declarations).length { return false }
+    let decl:ir.Declaration=(m.declarations)[decl_id-1]
+    let cand:ir.Declaration=(m.declarations)[cand_id-1]
+    if decl.kind!=ir.DeclKind.Method || cand.kind!=ir.DeclKind.Method || decl.imported { return false }
+    if decl.span==0 || cand.span==0 || decl.signature==0 || cand.signature==0 || decl.symbol==0 || cand.symbol==0 { return false }
+    if !same_span(view m,cand.span,decl.span) { return false }
+    let sym:ir.Symbol=(m.symbols)[decl.symbol-1]
+    let csym:ir.Symbol=(m.symbols)[cand.symbol-1]
+    let sig:ir.Signature=(m.signatures)[decl.signature-1]
+    let csig:ir.Signature=(m.signatures)[cand.signature-1]
+    return csym.source==sym.source && csym.name==sym.name &&
+        csig.receiver==sig.receiver && csig.parameters.count==sig.parameters.count
+}
+
+// True when a synthesized template-nominal method prototype (no direct
+// ir.Function) has at least one body-bearing declaration from the exact same
+// method AST span in the same module.
+func has_template_method_origin(m:view ir.Module, declaration:u64):bool {
+    var f:u64=0
+    while f<(m.functions).length {
+        if same_method_ast(view m,declaration,(m.functions)[f].declaration) { return true }
+        f=f+1
+    }
+    return false
+}
+
+func add_projected_unique(out:edit List<lw.Projected>, item:lw.Projected) {
+    var i:u64=0
+    while i<(out).length {
+        let old:lw.Projected=(out)[i]
+        if old.declaration==item.declaration && o.same_path(old.output,item.output) && old.parameter==item.parameter {
+            if old.field!=item.field {
+                (out).set(i,lw.Projected{declaration:item.declaration,output:item.output,parameter:item.parameter,field:0})
+            }
+            return
+        }
+        i=i+1
+    }
+    (out).add(item)
+}
+
+// Remaps a struct field id from an original template type to a parallel
+// instantiation of the same nominal struct; returns 0 (whole value) if unmatched.
+func remap_field(m:view ir.Module, from_ty:u64, to_ty:u64, field:u64):u64 {
+    if field==0 { return 0 }
+    let a:u64=base_type(view m,from_ty)
+    let b:u64=base_type(view m,to_ty)
+    if a==0 || b==0 || a>(m.types).length || b>(m.types).length { return 0 }
+    if a==b { return field }
+    let ta:ir.Type=(m.types)[a-1]
+    let tb:ir.Type=(m.types)[b-1]
+    if ta.kind==ir.TypeKind.Struct && tb.kind==ir.TypeKind.Struct &&
+       ta.symbol!=0 && ta.symbol==tb.symbol && ta.fields.count==tb.fields.count {
+        if field>ta.fields.start && field<=ta.fields.start+ta.fields.count {
+            let idx:u64=field-1-ta.fields.start
+            if (m.fields)[ta.fields.start+idx].name==(m.fields)[tb.fields.start+idx].name {
+                return tb.fields.start+idx+1
+            }
+        }
+    }
+    return 0
+}
+
+// Remaps a field-projection output path across two instantiations of the same return type.
+func remap_output_path(m:view ir.Module, from_ty:u64, to_ty:u64, path:o.Path):o.Path {
+    if path.a==0 { return o.no_path() }
+    var out:o.Path=o.no_path()
+    var fa:u64=from_ty
+    var fb:u64=to_ty
+    let ma:u64=remap_field(view m,fa,fb,path.a)
+    if ma==0 { return o.no_path() }
+    out.a=ma
+    if path.b==0 { return out }
+    fa=(m.fields)[path.a-1].ty
+    fb=(m.fields)[ma-1].ty
+    let mb:u64=remap_field(view m,fa,fb,path.b)
+    if mb==0 { return o.no_path() }
+    out.b=mb
+    if path.c==0 { return out }
+    fa=(m.fields)[path.b-1].ty
+    fb=(m.fields)[mb-1].ty
+    let mc:u64=remap_field(view m,fa,fb,path.c)
+    if mc==0 { return o.no_path() }
+    out.c=mc
+    if path.d==0 { return out }
+    fa=(m.fields)[path.c-1].ty
+    fb=(m.fields)[mc-1].ty
+    let md:u64=remap_field(view m,fa,fb,path.d)
+    if md==0 { return o.no_path() }
+    out.d=md
+    return out
+}
+
+// Interface-bounded method on a generic TypeParameter (no body in m.functions):
+// View/Edit parameters can only escape via declared `from` bounds (enforced on
+// every implementing body and checked by signature conformance); Owned parameters
+// that may hold borrows stay conservatively tracked.
+func interface_method_mask(m:view ir.Module, declaration:u64):u64 {
+    if declaration==0 || declaration>(m.declarations).length { return 0 }
+    let decl:ir.Declaration=(m.declarations)[declaration-1]
+    if decl.kind!=ir.DeclKind.Method || decl.imported || decl.signature==0 { return 0 }
+    let sig:ir.Signature=(m.signatures)[decl.signature-1]
+    if sig.receiver==ir.Receiver.None || sig.parameters.count==0 || sig.parameters.count>63 { return 0 }
+    let recv_base:u64=base_type(view m,(m.parameters)[sig.parameters.start].ty)
+    if recv_base==0 || recv_base>(m.types).length { return 0 }
+    if (m.types)[recv_base-1].kind!=ir.TypeKind.TypeParameter { return 0 }
+    var mask:u64=lw.known_bit()
+    var i:u64=0
+    while i<sig.parameters.count {
+        let param:ir.Parameter=(m.parameters)[sig.parameters.start+i]
+        if param.capability==ir.Capability.View || param.capability==ir.Capability.Edit {
+            if sig_has_origin(view m,sig,i) { mask=mask | (1<<i) }
+        } else if lw.holds_borrows(view m,param.ty) {
+            mask=mask | (1<<i)
+        }
+        i=i+1
+    }
+    return mask
+}
+
+pub func infer(m:view ir.Module):Inference { return infer_with_effect_budget(view m,1048576) }
+func body_projections(declaration:u64, b:view o.Body):List<lw.Projected> {
+    var  out:List<lw.Projected> =list[]
+    for i in 0..b.outputs.length {
+        let value:o.Output=b.outputs[i]
+        out.add(lw.Projected{declaration:declaration,output:value.output,parameter:value.parameter,field:value.field})
+    }
+    return take out
+}
+// Whether `entries` continues with exactly `wanted` from position `start`.
+func same_projections(wanted:view List<lw.Projected>, start:u64, entries:view List<lw.Projected>):bool {
+    if start>entries.length || wanted.length>entries.length-start { return false }
+    for i in 0..wanted.length {
+        let a:lw.Projected=wanted[i]
+        let b:lw.Projected=entries[start+i]
+        if a.declaration!=b.declaration || !o.same_path(a.output,b.output) || a.parameter!=b.parameter || a.field!=b.field { return false }
+    }
+    return true
+}
+func infer_with_effect_budget(m:view ir.Module, maximum:u64):Inference {
+    return infer_with_limits(view m,maximum,false)
+}
+pub func infer_start(m:view ir.Module, maximum:u64, large:bool):InferStart {
+    let seeds:List<ef.Seed> =list[]
+    return infer_start_seeded(view m,maximum,large,view seeds)
+}
+// infer_start where the functions of `seeds` have no body here and take part in effect inference as seeded.
+pub func infer_start_seeded(m:view ir.Module, maximum:u64, large:bool, seeds:view List<ef.Seed>):InferStart {
+    var inferred:ef.Inferred=ef.Inferred{flags:list[],complete:false,declaration:0,used:0,maximum:0}
+    if large { inferred=ef.infer_budgeted_large_seeded(view m,maximum,view seeds) } else { inferred=ef.infer_budgeted(view m,maximum) }
+    if !inferred.complete {
+        return InferStart{inferred:take inferred,borrows:lw.BorrowTypes{views:list[],edits:list[]},masks:list[],aliases:list[],imported:list[]}
+    }
+    let borrows:lw.BorrowTypes=lw.borrow_types(view m)
+
+    var  masks:List<u64> =list[]
+
+    var  aliases:List<bool> =list[]
+
+    var  imported:List<lw.Projected> =list[]
+
+    let present=bodies_present(view m)
+    let summary_ids=ef.summary_ids(view m)
+    var  d:u64=0
+
+    while d<(m.declarations).length {
+        var  value:u64=0
+        var  is_alias:bool=false
+
+        if present[d] { value=lw.known_bit()
+ } else {
+            let summary_id:u64=summary_ids[d]
+
+            if summary_id!=0 {
+                let out:edit List<lw.Projected> =edit imported
+
+                value=imported_mask(view m,d+1,summary_id,edit out)
+
+            } else if has_template_method_origin(view m,d+1) {
+                is_alias=true
+                value=lw.known_bit()
+            } else {
+                value=interface_method_mask(view m,d+1)
+            }
+        }
+        (masks).add(value)
+        (aliases).add(is_alias)
+
+        d=d+1
+
+    }
+    return InferStart{inferred:take inferred,borrows:take borrows,masks:take masks,aliases:take aliases,imported:take imported}
+}
+
+// Lowers and checks functions low..high (from 0) as inference's first round would, from the starting state,
+// adding one Speculated each to `out`. Only reads its inputs, so ranges can run side by side.
+pub func speculate_range(m:view ir.Module, start:view InferStart, low:u64, high:u64, out:edit List<Speculated>) {
+    var masks:List<u64> =list[]
+    for i in 0..start.masks.length { masks.add(start.masks[i]) }
+    var projections:List<lw.Projected> =list[]
+    for i in 0..start.imported.length { projections.add(start.imported[i]) }
+    var flags:List<u64> =list[]
+    for i in 0..start.inferred.flags.length { flags.add(start.inferred.flags[i]) }
+    var borrows:lw.BorrowTypes=lw.BorrowTypes{views:list[],edits:list[]}
+    for i in 0..start.borrows.views.length { borrows.views.add(start.borrows.views[i]) }
+    for i in 0..start.borrows.edits.length { borrows.edits.add(start.borrows.edits[i]) }
+    var f:u64=low+1
+    while f<=high {
+        var lowered:lw.Lowered=lw.function(view m,f,take masks,take projections,take flags,take borrows)
+        borrows=take lowered.borrows
+        masks=take lowered.summaries
+        projections=take lowered.projections
+        flags=take lowered.effects
+        var body:o.Body=take lowered.body
+        if true { let checked:edit o.Body =edit body
+k.check(edit checked)
+ }
+        out.add(Speculated{body:take body,execution:take lowered.execution,unsupported:take lowered.unsupported,consulted:take lowered.consulted})
+        f=f+1
+    }
+}
+
+func infer_with_limits(m:view ir.Module, maximum:u64, large:bool):Inference {
+    var nothing:List<Speculated> =list[]
+    return infer_from(view m,infer_start(view m,maximum,large),edit nothing)
+}
+
+// `speculated` holds one entry per function in reverse order, or nothing.
+func infer_from(m:view ir.Module, start:InferStart, speculated:edit List<Speculated>):Inference {
+    var opened:InferStart=take start
+    var inferred:ef.Inferred=take opened.inferred
+    var borrows:lw.BorrowTypes=take opened.borrows
+    var masks:List<u64> =take opened.masks
+    let aliases:List<bool> =take opened.aliases
+    let imported:List<lw.Projected> =take opened.imported
+    if !inferred.complete {
+        let span=m.declarations[inferred.declaration-1].span
+        return Inference{masks:list[],projections:list[],first:0,flags:list[],
+            limits:list[Limit{kind:LimitKind.EffectWork,span:span,used:inferred.used,maximum:inferred.maximum}],
+            converged:false,cached:list[]}
+    }
+    var flags=take inferred.flags
+    let present=bodies_present(view m)
+    // The summaries every speculated body was lowered against.
+    var starting:List<u64> =list[]
+    let use_speculated:bool=speculated.length==m.functions.length
+    if use_speculated { for i in 0..masks.length { starting.add(masks[i]) } }
+    var  projections:List<lw.Projected> =list[]
+
+    // Imported projections are fixed inputs, not outputs of a local body.
+    // No local change will invalidate a cached caller that missed them.
+    for i in 0..imported.length { projections.add(imported[i]) }
+
+    var  changed:bool=true
+
+    var  rounds:u64=0
+
+    // A body's result depends only on the summaries it consulted, so later rounds repeat a function only
+    // when one of those changed. `clock` orders mask changes and evaluations. A declaration's projections
+    // change between rounds. The final check can reuse a converged body's cached result.
+    var  clock:u64=1
+    var  mask_changed:List<u64> =list[]
+    var  projections_changed:List<u64> =list[]
+    var  evaluated:List<u64> =list[]
+    var  consulted:List<List<u64>> =list[]
+    var  outputs:List<List<lw.Projected>> =list[]
+    var  cached:List<Cached> =list[]
+    for i in 0..m.declarations.length {
+        mask_changed.add(0)
+        projections_changed.add(0)
+    }
+    for i in 0..m.functions.length {
+        evaluated.add(0)
+        let no_callees:List<u64> =list[]
+        consulted.add(take no_callees)
+        let no_outputs:List<lw.Projected> =list[]
+        outputs.add(take no_outputs)
+        cached.add(Cached{body:o.body(),execution:empty_exec(),unsupported:list[]})
+    }
+
+    while changed && rounds<=(m.functions).length {
+        changed=false
+
+        var  next:List<lw.Projected> =list[]
+
+        var  x:u64=0
+
+        while x<(imported).length { (next).add((imported)[x])
+x=x+1
+ }
+        var  f:u64=1
+
+        while f<=(m.functions).length {
+            var  repeat:bool=rounds==0
+            if !repeat {
+                for i in 0..consulted[f-1].length {
+                    let callee:u64=consulted[f-1][i]
+                    if mask_changed[callee-1]>evaluated[f-1] || projections_changed[callee-1]==rounds { repeat=true }
+                }
+            }
+            if !repeat {
+                for i in 0..outputs[f-1].length { next.add(outputs[f-1][i]) }
+                f=f+1
+                continue
+            }
+            var  body:o.Body=o.body()
+            var  raw_exec:exec.Function=empty_exec()
+            var  unsup:List<u64> =list[]
+            var  reads:List<u64> =list[]
+            var  ready:bool=false
+            if rounds==0 && use_speculated {
+                // Every function runs in the first round, in order, so the next entry is this one's.
+                let popped:Option<Speculated> =speculated.pop()
+                if popped.isSome() {
+                    var ahead:Speculated=(take popped).unwrap()
+                    var ahead_body:o.Body=take ahead.body
+                    var ahead_exec:exec.Function=take ahead.execution
+                    var ahead_unsup:List<u64> =take ahead.unsupported
+                    var ahead_reads:List<u64> =take ahead.consulted
+                    var same:bool=true
+                    for i in 0..ahead_reads.length {
+                        let callee:u64=ahead_reads[i]
+                        if masks[callee-1]!=starting[callee-1] { same=false }
+                    }
+                    if same {
+                        body=take ahead_body
+                        raw_exec=take ahead_exec
+                        unsup=take ahead_unsup
+                        reads=take ahead_reads
+                        ready=true
+                    }
+                }
+            }
+            if !ready {
+                var  lowered:lw.Lowered=empty_lowered()
+
+                lowered=lw.function(view m,f,take masks,take projections,take flags,take borrows)
+                borrows=take lowered.borrows
+                masks=take lowered.summaries
+                projections=take lowered.projections
+                flags=take lowered.effects
+                body=take lowered.body
+                raw_exec=take lowered.execution
+                unsup=take lowered.unsupported
+                reads=take lowered.consulted
+                if true { let checked:edit o.Body =edit body
+k.check(edit checked)
+ }
+            }
+
+            let declaration:u64=(m.functions)[f-1].declaration
+
+            var  mask:u64=0
+            consulted.set(f-1,take reads)
+            evaluated.set(f-1,clock)
+            clock=clock+1
+
+            if true {
+                let view_value:view o.Body =view body
+
+                mask=origin_mask(view view_value)
+                let produced:List<lw.Projected> =body_projections(declaration,view view_value)
+                if !same_projections(view produced,0,view outputs[f-1]) || produced.length!=outputs[f-1].length {
+                    projections_changed.set(declaration-1,rounds+1)
+                }
+                for q in 0..produced.length { next.add(produced[q]) }
+                outputs.set(f-1,take produced)
+            }
+            cached.set(f-1,Cached{body:take body,execution:take raw_exec,unsupported:take unsup})
+            let old:u64=(masks)[declaration-1]
+
+            if (old | mask)!=old { (masks).set(declaration-1,old | mask)
+mask_changed.set(declaration-1,clock)
+clock=clock+1
+changed=true
+ }
+            f=f+1
+
+        }
+        // Propagate inferred masks and field-remapped projections from every
+        // body-bearing declaration sharing the same method AST span (unioning
+        // across template + concrete specializations for soundness).
+        let body_proj_count:u64=(next).length
+        var a_idx:u64=0
+        while a_idx<(aliases).length {
+            if (aliases)[a_idx] {
+                let decl_sig:ir.Signature=(m.signatures)[(m.declarations)[a_idx].signature-1]
+                var fn_idx:u64=0
+                while fn_idx<(m.functions).length {
+                    let origin_decl:u64=(m.functions)[fn_idx].declaration
+                    if same_method_ast(view m,a_idx+1,origin_decl) {
+                        if projections_changed[origin_decl-1]==rounds+1 { projections_changed.set(a_idx,rounds+1) }
+                        let propagated:u64=(masks)[origin_decl-1]
+                        let old_alias:u64=(masks)[a_idx]
+                        if (old_alias | propagated)!=old_alias {
+                            (masks).set(a_idx,old_alias | propagated)
+                            mask_changed.set(a_idx,clock)
+                            clock=clock+1
+                            changed=true
+                        }
+                        let orig_sig:ir.Signature=(m.signatures)[(m.declarations)[origin_decl-1].signature-1]
+                        var p_idx:u64=0
+                        while p_idx<body_proj_count {
+                            let entry:lw.Projected=(next)[p_idx]
+                            if entry.declaration==origin_decl {
+                                let mapped_out:o.Path=remap_output_path(view m,orig_sig.result,decl_sig.result,entry.output)
+                                var mapped_field:u64=0
+                                if entry.field!=0 && entry.parameter<orig_sig.parameters.count && entry.parameter<decl_sig.parameters.count {
+                                    let orig_pty:u64=(m.parameters)[orig_sig.parameters.start+entry.parameter].ty
+                                    let decl_pty:u64=(m.parameters)[decl_sig.parameters.start+entry.parameter].ty
+                                    mapped_field=remap_field(view m,orig_pty,decl_pty,entry.field)
+                                }
+                                add_projected_unique(edit next,lw.Projected{declaration:a_idx+1,output:mapped_out,parameter:entry.parameter,field:mapped_field})
+                            }
+                            p_idx=p_idx+1
+                        }
+                    }
+                    fn_idx=fn_idx+1
+                }
+            }
+            a_idx=a_idx+1
+        }
+        if (next).length!=(projections).length { changed=true
+ } else {
+            var  y:u64=0
+
+            while y<(next).length {
+                let a:lw.Projected=(next)[y]
+
+                let b:lw.Projected=(projections)[y]
+
+                if a.declaration!=b.declaration || !o.same_path(a.output,b.output) || a.parameter!=b.parameter || a.field!=b.field { changed=true
+ }
+                y=y+1
+
+            }
+        }
+        projections=take next
+
+        rounds=rounds+1
+
+    }
+    return Inference{masks:take masks,projections:take projections,first:imported.length,flags:take flags,limits:list[],converged:!changed,cached:take cached}
+
+}
+
+func effect(r:edit Outcome, kind:ir.EffectKind, parameter:u64, span:u64) {
+    (r.effects).add(ir.Effect{kind:kind,parameter_index:parameter,projection:ir.empty_range(),span:span})
+
+}
+
+func closure_declarations(m:view ir.Module):List<bool> {
+    var found:List<bool> =list[]
+    for i in 0..m.declarations.length { found.add(false) }
+    // The module is immutable during checking; classify each declaration once,
+    // rather than scanning every IR node again for every call in every body.
+    for i in 0..m.nodes.length {
+        let n=m.nodes[i]
+        if n.kind==ir.NodeKind.Closure && n.a!=0 && n.a<=m.functions.length {
+            let declaration=m.functions[n.a-1].declaration
+            if declaration!=0 && declaration<=found.length { found.set(declaration-1,true) }
+        }
+    }
+    return take found
+}
+
+func listed(values:view List<u64>, value:u64):bool {
+    var  i:u64=0
+
+    while i<(values).length {
+        if (values)[i]==value { return true
+ }
+        i=i+1
+
+    }
+    return false
+
+}
+
+// Per-parameter Edit/Transfer effects, destructors run, callbacks invoked and
+// unknown calls of one checked body.
+func effects(m:view ir.Module, r:edit Outcome, b:view o.Body, flags:u64, closures:view List<bool>, present:view List<bool>) {
+    let start:u64=(r.effects).length
+
+    if (flags & ef.io())!=0 { effect(edit r,ir.EffectKind.Io,0,0)
+ }
+    if (flags & ef.allocate())!=0 { effect(edit r,ir.EffectKind.Allocate,0,0)
+ }
+    if (flags & ef.unknown())!=0 { effect(edit r,ir.EffectKind.Unsafe,0,0)
+ }
+    var  id:u64=1
+
+    while id<=(b.locals).length {
+        let value:o.Local=o.local_at(view b,id)
+
+        if value.param {
+            let index:u64=parameter_index(view b,id)
+
+            var  edited:u64=0
+
+            var  moved:u64=0
+
+            var  i:u64=0
+
+            while i<(b.insts).length {
+                let inst:o.Inst=(b.insts)[i]
+
+                if inst.op==o.Op.Access && inst.local==id {
+                    if (inst.access==o.Access.Write || inst.access==o.Access.EditLoan) && edited==0 { edited=inst.span
+ }
+                    if inst.access==o.Access.Move && moved==0 { moved=inst.span
+ }
+                }
+                i=i+1
+
+            }
+            if edited!=0 { effect(edit r,ir.EffectKind.Edit,index,edited)
+ }
+            if moved!=0 { effect(edit r,ir.EffectKind.Transfer,index,moved)
+ }
+        }
+        id=id+1
+
+    }
+    var  d:u64=0
+
+    while d<(b.drops).length {
+        let plan:o.DropPlan=(b.drops)[d]
+
+        let custom:view List<u64> =view b.destructors
+
+        if plan.kind!=o.DropKind.Skip && listed(view custom,plan.local) { effect(edit r,ir.EffectKind.Destructor,0,plan.span)
+ }
+        d=d+1
+
+    }
+    var  c:u64=0
+
+    while c<(b.calls).length {
+        let callee:u64=(b.calls)[c]
+
+        if callee==0 { effect(edit r,ir.EffectKind.Callback,0,0)
+ } else {
+            let declaration:ir.Declaration=(m.declarations)[callee-1]
+
+            if closures[callee-1] { effect(edit r,ir.EffectKind.Callback,0,declaration.span)
+ }
+            let foreign:bool=declaration.kind==ir.DeclKind.Foreign
+
+            if (foreign || declaration.imported) && imported_summary(view m,callee)==0 && !present[callee-1] {
+                effect(edit r,ir.EffectKind.UnknownCall,0,declaration.span)
+
+            }
+        }
+        c=c+1
+
+    }
+    (r.effect_ranges).add(ir.Range{start:start,count:(r.effects).length-start})
+
+}
+
+func path_range(r:edit Outcome, path:o.Path):ir.Range {
+    let start:u64=(r.projections).length
+
+    var  steps:List<u64> =list[]
+
+    if path.a!=0 { (steps).add(path.a)
+ }
+    if path.b!=0 { (steps).add(path.b)
+ }
+    if path.c!=0 { (steps).add(path.c)
+ }
+    if path.d!=0 { (steps).add(path.d)
+ }
+    if (steps).length==0 { return ir.empty_range()
+ }
+    var  i:u64=0
+
+    while i<(steps).length {
+        (r.projections).add(ir.Projection{kind:ir.ProjectionKind.Field,field:(steps)[i],index_node:0,constant:0,ty:0,span:0})
+
+        i=i+1
+
+    }
+    return ir.Range{start:start,count:(steps).length}
+
+}
+
+func field_range(r:edit Outcome, field:u64):ir.Range {
+    if field==0 { return ir.empty_range()
+ }
+    (r.projections).add(ir.Projection{kind:ir.ProjectionKind.Field,field:field,index_node:0,constant:0,ty:0,span:0})
+
+    return ir.Range{start:(r.projections).length-1,count:1}
+
+}
+
+// One OriginSummary per output field (0 = the whole result) of a checked body.
+func summary(r:edit Outcome, declaration:u64, b:view o.Body) {
+    var  i:u64=0
+
+    while i<(b.outputs).length {
+        let output:o.Path=(b.outputs)[i].output
+
+        var  repeated:bool=false
+
+        var  earlier:u64=0
+
+        while earlier<i {
+            if o.same_path((b.outputs)[earlier].output,output) { repeated=true
+ }
+            earlier=earlier+1
+
+        }
+        if !repeated {
+            let start:u64=(r.origin_roots).length
+
+            var  j:u64=0
+
+            while j<(b.outputs).length {
+                let value:o.Output=(b.outputs)[j]
+
+                if o.same_path(value.output,output) {
+                    let projection:ir.Range=field_range(edit r,value.field)
+
+                    (r.origin_roots).add(ir.OriginRoot{kind:ir.OriginRootKind.Parameter,parameter_index:value.parameter,projection:projection})
+
+                }
+                j=j+1
+
+            }
+            let target:ir.Range=path_range(edit r,output)
+
+            (r.origin_summaries).add(ir.OriginSummary{declaration:declaration,output:target,
+                roots:ir.Range{start:start,count:(r.origin_roots).length-start},capability:ir.Capability.View,
+                knowledge:ir.Knowledge.Known})
+
+        }
+        i=i+1
+
+    }
+}
+
+pub func check(m:view ir.Module):Outcome { return check_with_effect_budget(view m,1048576) }
+pub func check_large(m:view ir.Module):Outcome { return check_with_limits(view m,67108864,17179869184,true) }
+// A caller can tighten the budget; infer_budgeted never raises the frozen maximum.
+pub func check_with_effect_budget(m:view ir.Module, maximum:u64):Outcome {
+    return check_with_limits(view m,maximum,268435456,false)
+}
+func check_with_limits(m:view ir.Module, maximum:u64, max_ir_bytes:u64, large:bool):Outcome {
+    let nothing:List<Speculated> =list[]
+    return finish(view m,prepare(view m,maximum,max_ir_bytes,large),take nothing)
+}
+
+// A check split in two, so a caller can lower and check bodies ahead of inference in between
+// (own_split_v2.kon). `ready` is false when the outcome is already final.
+pub struct Prepared { result:Outcome
+ ready:bool
+ start:InferStart }
+
+// prepare_large with the limits of `check`.
+pub func prepare_usual(m:view ir.Module):Prepared { return prepare(view m,1048576,268435456,false) }
+pub func prepare_large(m:view ir.Module):Prepared { return prepare(view m,67108864,17179869184,true) }
+// prepare_large for a unit build: `seeds` are the functions whose bodies this module does not hold.
+pub func prepare_large_seeded(m:view ir.Module, seeds:view List<ef.Seed>):Prepared { return prepare_seeded(view m,67108864,17179869184,true,view seeds,true) }
+// The same for an editor, which emits nothing: the outcome is not bound to the module's bytes, so `matches` and
+// `certified_for` refuse it.
+pub func prepare_editor(m:view ir.Module, seeds:view List<ef.Seed>):Prepared { return prepare_seeded(view m,67108864,17179869184,true,view seeds,false) }
+
+func prepare(m:view ir.Module, maximum:u64, max_ir_bytes:u64, large:bool):Prepared {
+    let seeds:List<ef.Seed> =list[]
+    return prepare_seeded(view m,maximum,max_ir_bytes,large,view seeds,true)
+}
+func prepare_seeded(m:view ir.Module, maximum:u64, max_ir_bytes:u64, large:bool, seeds:view List<ef.Seed>, sealed:bool):Prepared {
+    var  result:Outcome=Outcome{limits:list[],status:Status.Rejected,version:checker_version(),interface_ok:false,
+        digest:zero(),problems:list[],functions:list[],origin_roots:list[],origin_summaries:list[],
+        projections:list[],effects:list[],effect_ranges:list[]}
+    let unstarted=InferStart{inferred:ef.Inferred{flags:list[],complete:false,declaration:0,used:0,maximum:0},borrows:lw.BorrowTypes{views:list[],edits:list[]},masks:list[],aliases:list[],imported:list[]}
+
+    let report:ov.Report=ov.validate_part(view m,seeds.length>0)
+
+    if (report.problems).length>0 { result.problems=take report.problems
+return Prepared{result:take result,ready:false,start:take unstarted}
+ }
+    result.interface_ok=true
+
+    if sealed && !canonical.module_bytes_within(view m,max_ir_bytes) {
+        var site:u64=0
+        if m.declarations.length>0 { site=m.declarations[0].span }
+        // Stop before the first excess byte, without allocating its serialization.
+        result.limits.add(Limit{kind:LimitKind.TypedIrBytes,span:site,used:max_ir_bytes,maximum:max_ir_bytes})
+        return Prepared{result:take result,ready:false,start:take unstarted}
+    }
+    if sealed { result.digest=dg.module(view m) }
+    let start=infer_start_seeded(view m,maximum,large,view seeds)
+    return Prepared{result:take result,ready:true,start:take start}
+}
+
+// `speculated`: speculate_range over every function, in reverse order, or nothing.
+// A check in three parts, so the middle one can run on workers (own_split_v2.kon): `settle` runs inference and
+// what writes the shared outcome, `finalize_pending` turns one function's lowered body into its facts, and
+// `conclude` adds the facts' digests in order and sets the status.
+pub struct Pending { function:u64
+ body:o.Body
+ raw:exec.Function
+ unsupported:List<u64> }
+pub struct Finalized { function:u64
+ body:o.Body
+ facts:exec.Function
+ complete:bool
+ unsupported:List<u64> }
+pub struct Settled { result:Outcome
+ rejected:bool
+ pending:List<Pending>
+ // The result is already final (not ready, or over a limit).
+ done:bool
+ // Inference's final summaries, by declaration: origin masks and effect flags, and the projections that
+ // follow the imported ones from `first` on. Unit builds cache them (docs/v3/roadmap/INCREMENTAL_CACHE.md).
+ masks:List<u64>
+ flags:List<u64>
+ projections:List<lw.Projected>
+ first:u64 }
+
+pub func settle(m:view ir.Module, prepared:Prepared, speculated:List<Speculated>):Settled {
+    var opened:Prepared=take prepared
+    var result:Outcome=take opened.result
+    let start:InferStart=take opened.start
+    var ahead:List<Speculated> =take speculated
+    if !opened.ready { return Settled{result:take result,rejected:false,pending:list[],done:true,masks:list[],flags:list[],projections:list[],first:0} }
+    var inference=infer_from(view m,take start,edit ahead)
+    if inference.limits.length>0 { result.limits=take inference.limits
+        return Settled{result:take result,rejected:false,pending:list[],done:true,masks:list[],flags:list[],projections:list[],first:0} }
+
+    let inf_first:u64=inference.first
+    let inf_converged:bool=inference.converged
+    var inf_masks:List<u64> =take inference.masks
+    var inf_projections:List<lw.Projected> =take inference.projections
+    var inf_flags:List<u64> =take inference.flags
+    var src_cached:List<Cached> =take inference.cached
+
+    let closures=closure_declarations(view m)
+    let present=bodies_present(view m)
+    var  rejected:bool=false
+    var  expected:u64=inf_first
+
+    let reuse_cached:bool=inf_converged && src_cached.length==(m.functions).length
+    var cached_stack:List<Cached> =list[]
+    if reuse_cached {
+        cached_stack.reserve(src_cached.length)
+        while src_cached.length>0 {
+            let popped:Option<Cached> =src_cached.pop()
+            if popped.isSome() {
+                cached_stack.add((take popped).unwrap())
+            }
+        }
+    }
+
+    var  borrows:lw.BorrowTypes=lw.borrow_types(view m)
+    var  pending:List<Pending> =list[]
+    var  f:u64=1
+
+    while f<=(m.functions).length {
+        var  body:o.Body=o.body()
+        var  raw:exec.Function=empty_exec()
+        var  unsupported:List<u64> =list[]
+
+        if reuse_cached {
+            let popped:Option<Cached> =cached_stack.pop()
+            if popped.isSome() {
+                let entry:Cached=(take popped).unwrap()
+                body=take entry.body
+                raw=take entry.execution
+                unsupported=take entry.unsupported
+            }
+            if (body.diagnostics).length>0 { rejected=true }
+        } else {
+            var  lowered:lw.Lowered=empty_lowered()
+
+            lowered=lw.function(view m,f,take inf_masks,take inf_projections,take inf_flags,take borrows)
+            borrows=take lowered.borrows
+            inf_masks=take lowered.summaries
+            inf_projections=take lowered.projections
+            inf_flags=take lowered.effects
+            body=take lowered.body
+            raw=take lowered.execution
+            unsupported=take lowered.unsupported
+
+            if true {
+                let b:edit o.Body =edit body
+
+                k.check(edit b)
+
+                if (b.diagnostics).length>0 { rejected=true }
+            }
+        }
+        if true {
+            let r:edit Outcome =edit result
+
+            let view_value:view o.Body =view body
+
+            let declaration:u64=(m.functions)[f-1].declaration
+
+            effects(view m,edit r,view view_value,(inf_flags)[declaration-1],view closures,view present)
+
+            summary(edit r,(m.functions)[f-1].declaration,view view_value)
+
+            // Inference may skip unchanged bodies. The summaries its callers relied on must still be
+            // exactly what this full check produces, so a wrong skip is a rejection and never unsound.
+            let produced:List<lw.Projected> =body_projections(declaration,view view_value)
+            let mask:u64=origin_mask(view view_value)
+            if ((inf_masks)[declaration-1] & mask)!=mask || !same_projections(view produced,expected,view inf_projections) { rejected=true }
+            expected=expected+produced.length
+
+        }
+        pending.add(Pending{function:f,body:take body,raw:take raw,unsupported:take unsupported})
+
+        f=f+1
+
+    }
+    return Settled{result:take result,rejected:rejected,pending:take pending,done:false,masks:take inf_masks,flags:take inf_flags,projections:take inf_projections,first:inf_first}
+
+}
+
+pub func finalize_pending(m:view ir.Module, item:Pending):Finalized {
+    var opened:Pending=take item
+    let function:u64=opened.function
+    var body:o.Body=take opened.body
+    let raw:exec.Function=take opened.raw
+    let unsupported:List<u64> =take opened.unsupported
+    var  finished:ex.Finalized=ex.Finalized{facts:exec.Function{version:0,function:0,locals:list[],events:list[],inputs:list[],
+        terminators:list[],cleanups:list[]},partial:false}
+    if true {
+        let b:edit o.Body =edit body
+        finished=ex.finalize(view m,edit b,view raw)
+    }
+    let facts:exec.Function=take finished.facts
+    var  complete:bool=!finished.partial && (unsupported).length==0
+    if complete { complete=ex.verify(view m,view body,view facts) }
+    return Finalized{function:function,body:take body,facts:take facts,complete:complete,unsupported:take unsupported}
+}
+
+// `finalized` holds finalize_pending of the settled check's pending functions, in the same order.
+pub func conclude(m:view ir.Module, settled_result:Outcome, rejected:bool, done:bool, finalized:List<Finalized>):Outcome {
+    var result:Outcome=take settled_result
+    var items:List<Finalized> =take finalized
+    if done { return take result }
+    var stack:List<Finalized> =list[]
+    while items.length>0 {
+        let popped:Option<Finalized> =items.pop()
+        if popped.isSome() { stack.add((take popped).unwrap()) }
+    }
+    while stack.length>0 {
+        let popped:Option<Finalized> =stack.pop()
+        if popped.isSome() {
+            var item:Finalized=(take popped).unwrap()
+            let function:u64=item.function
+            let complete:bool=item.complete
+            let body:o.Body=take item.body
+            let facts:exec.Function=take item.facts
+            let unsupported:List<u64> =take item.unsupported
+            let facts_digest:ir.Fingerprint=dg.execution(view facts)
+            result.functions.add(Checked{function:function,body:take body,execution:take facts,complete:complete,unsupported:take unsupported,facts_digest:facts_digest})
+        }
+    }
+    if rejected { result.status=Status.Rejected
+ } else if m.stage==ir.Stage.Concrete { result.status=Status.Checked
+ } else { result.status=Status.AnalysisOnly
+ }
+    return take result
+}
+
+pub func finish(m:view ir.Module, prepared:Prepared, speculated:List<Speculated>):Outcome {
+    var settled:Settled=settle(view m,take prepared,take speculated)
+    var result:Outcome=take settled.result
+    let rejected:bool=settled.rejected
+    let done:bool=settled.done
+    var pending:List<Pending> =take settled.pending
+    var stack:List<Pending> =list[]
+    while pending.length>0 {
+        let popped:Option<Pending> =pending.pop()
+        if popped.isSome() { stack.add((take popped).unwrap()) }
+    }
+    var finalized:List<Finalized> =list[]
+    while stack.length>0 {
+        let popped:Option<Pending> =stack.pop()
+        if popped.isSome() { finalized.add(finalize_pending(view m,(take popped).unwrap())) }
+    }
+    return conclude(view m,take result,rejected,done,take finalized)
+}
+
+pub func diagnostics(r:view Outcome):List<Reported> {
+    var  out:List<Reported> =list[]
+
+    var  i:u64=0
+
+    while i<(r.functions).length {
+        let item:view Checked =view r.functions[i]
+
+        var  j:u64=0
+
+        while j<(item.body.diagnostics).length {
+            let value:o.Diagnostic=(item.body.diagnostics)[j]
+
+            (out).add(Reported{function:item.function,code:value.code,span:value.span,related:value.related})
+
+            j=j+1
+
+        }
+        i=i+1
+
+    }
+    return take out
+
+}
+
+// Cleanup plan of one function (FunctionId), in CFG order.
+pub func cleanup(r:view Outcome, function:u64):List<o.DropPlan> {
+    var  out:List<o.DropPlan> =list[]
+
+    var  i:u64=0
+
+    while i<(r.functions).length {
+        let item:view Checked =view r.functions[i]
+
+        if item.function==function {
+            var  j:u64=0
+
+            while j<(item.body.drops).length { (out).add((item.body.drops)[j])
+j=j+1
+ }
+        }
+        i=i+1
+
+    }
+    return take out
+
+}
+
+// Inferred origin parameters of a declaration's returned loans (bit i = parameter i).
+pub func origins(r:view Outcome, declaration:u64):u64 {
+    var  mask:u64=0
+
+    var  i:u64=0
+
+    while i<(r.origin_summaries).length {
+        let value:ir.OriginSummary=(r.origin_summaries)[i]
+
+        if value.declaration==declaration {
+            var  j:u64=0
+
+            while j<value.roots.count {
+                mask=mask | (1<<(r.origin_roots)[value.roots.start+j].parameter_index)
+
+                j=j+1
+
+            }
+        }
+        i=i+1
+
+    }
+    return mask
+
+}
+
+// Field (FieldId) a declaration's result borrows from parameter `parameter`, or 0 (whole).
+pub func origin_field(r:view Outcome, declaration:u64, parameter:u64):u64 {
+    var  i:u64=0
+
+    while i<(r.origin_summaries).length {
+        let value:ir.OriginSummary=(r.origin_summaries)[i]
+
+        if value.declaration==declaration {
+            var  j:u64=0
+
+            while j<value.roots.count {
+                let root:ir.OriginRoot=(r.origin_roots)[value.roots.start+j]
+
+                if root.parameter_index==parameter && root.projection.count>0 {
+                    return (r.projections)[root.projection.start].field
+
+                }
+                j=j+1
+
+            }
+        }
+        i=i+1
+
+    }
+    return 0
+
+}
+
+// Effects of one function (FunctionId).
+pub func function_effects(r:view Outcome, function:u64):List<ir.Effect> {
+    var  out:List<ir.Effect> =list[]
+
+    if function==0 || function>(r.effect_ranges).length { return take out
+ }
+    let range:ir.Range=(r.effect_ranges)[function-1]
+
+    var  i:u64=0
+
+    while i<range.count { (out).add((r.effects)[range.start+i])
+i=i+1
+ }
+    return take out
+
+}
+
+// Spans of forms in one function that execution facts cannot represent yet.
+pub func unsupported_spans(r:view Outcome, function:u64):List<u64> {
+    var  out:List<u64> =list[]
+
+    var  i:u64=0
+
+    while i<(r.functions).length {
+        let item:view Checked =view r.functions[i]
+
+        if item.function==function {
+            var  j:u64=0
+
+            while j<(item.unsupported).length { (out).add((item.unsupported)[j])
+j=j+1
+ }
+        }
+        i=i+1
+
+    }
+    return take out
+
+}
+
+// Every function has complete execution facts, unchanged since they were checked.
+pub func execution_complete(r:view Outcome):bool {
+    var  i:u64=0
+
+    while i<(r.functions).length {
+        let item:view Checked =view r.functions[i]
+
+        if !item.complete || item.execution.function!=item.function { return false
+ }
+        let facts:view exec.Function =view item.execution
+
+        if !dg.same(item.facts_digest,dg.execution(view facts)) { return false
+ }
+        i=i+1
+
+    }
+    return true
+
+}
+
+// Ownership accepted a concrete module. Not sufficient for native emission.
+pub func certified(r:view Outcome):bool {
+    return r.status==Status.Checked && r.version==checker_version() && r.interface_ok && r.limits.length==0
+
+}
+
+// `certified_for` for an outcome of `prepare_editor`, which is of the part it was just made from and nothing is emitted from.
+pub func certified_part(r:view Outcome, m:view ir.Module):bool {
+    return certified(view r) && execution_complete(view r) && (r.functions).length==(m.functions).length
+}
+
+// The Outcome was produced for exactly this module (canonical-bytes SHA-256).
+pub func matches(r:view Outcome, m:view ir.Module):bool {
+    return r.interface_ok && dg.same(r.digest,dg.module(view m))
+
+}
+
+// Native-emission gate: ownership accepted exactly this module and every function
+// has complete, verified, unchanged execution facts.
+pub func certified_for(r:view Outcome, m:view ir.Module):bool {
+    return certified(view r) && matches(view r,view m) && execution_complete(view r) && (r.functions).length==(m.functions).length
+
+}

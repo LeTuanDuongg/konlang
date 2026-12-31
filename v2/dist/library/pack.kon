@@ -1,0 +1,638 @@
+// Writes the standard library as one file without readable source (v2/compiler/library_v2.kon has the format):
+//
+//   pack STD_FOLDER OUT.konlib COMPILER_FOLDER
+//
+// STD_FOLDER holds the modules as the package would have them, COMPILER_FOLDER the compiler's sources, whose texts say which
+// words it knows by itself. The last line printed is `digest HEX`, which the packed kon.exe is built with.
+import "../../compiler/lexer.kon" as lexer
+import "../../compiler/library_v2.kon" as library
+import "../../compiler/parser.kon" as parser
+import "../../compiler/source_graph_v2.kon" as graph
+import "../../compiler/source_hash_v2.kon" as hash
+import "../../compiler/source_ir_v2.kon" as front
+import "../../compiler/source_passes_v2.kon" as passes
+import "../../compiler/syntax.kon" as syn
+import "../../compiler/tokens.kon" as tok
+import "../../ir/model_v2.kon" as ir
+import "../../lib/map.kon" as maps
+import "../../lib/sys.kon" as sys
+import "../../tools/common/bytes.kon" as text
+import "../../tools/common/files.kon" as disk
+import "names.kon" as names
+import "words.kon" as words
+
+// A declaration, or a part of a type: its lines up to the first method, one method each, and the lines after the last.
+struct Piece implements Copy {
+    start: u64
+    end: u64
+    // The enclosing one from 1, and the word that names it: where it starts, or 0 for one that is always taken.
+    parent: u64
+    name: u64
+    public: bool
+}
+
+struct Module {
+    name: List<u8>
+    bytes: List<u8>
+    size: u64
+    needs: u64
+}
+
+func fail(what: view str, path: view List<u8>): bool {
+    var line = text.bytes("pack: ")
+    text.add(edit line, what)
+    text.add(edit line, ": ")
+    text.addBytes(edit line, path)
+    let shown = String.fromBytes(take line).unwrap()
+    print("{shown}")
+    return false
+}
+
+func isName(c: u8): bool {
+    return c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95
+}
+
+func addWords(out: edit maps.Set<u64>, bytes: ViewSlice<u8>, start: u64, end: u64) {
+    var at = start
+    while at < end {
+        if !isName(bytes[at]) {
+            at += 1
+            continue
+        }
+        let from = at
+        while at < end && isName(bytes[at]) { at += 1 }
+        let first = out.add(library.key(bytes, from, at))
+    }
+}
+
+// Every word in a text of the compiler, and every name it writes as a list of letters: `list[104, 111, 116]`.
+func compilerWords(folder: view List<u8>): maps.Set<u64> {
+    var out = maps.set<u64>()
+    let files = disk.filesUnder(folder)
+    for f in 0..files.length {
+        if !text.endsWith(view files[f], ".kon") || text.find(view files[f], "/", 0) < files[f].length { continue }
+        var source: List<u8> = list[]
+        let path = text.joined(folder, view files[f])
+        if !sys.readFileAt(view path, edit source) { continue }
+        let bytes = source.slice(0, source.length)
+        let read = lexer.lex_budget_large(bytes, 16777216)
+        var letters: List<u8> = list[]
+        for i in 0..read.tokens.length {
+            let token = read.tokens[i]
+            if token.kind == tok.Kind.String { addWords(edit out, bytes, token.start, token.end) }
+            if token.kind == tok.Kind.Integer && token.end - token.start <= 3 {
+                var value: u64 = 0
+                for k in token.start..token.end { if bytes[k] >= 48 && bytes[k] <= 57 { value = value * 10 + (bytes[k] - 48) as u64 } }
+                if value < 128 { letters.add(value as u8) } else { letters.add(32) }
+            } else if token.kind != tok.Kind.Comma {
+                if letters.length > 1 { addWords(edit out, letters.slice(0, letters.length), 0, letters.length) }
+                letters = list[]
+            }
+        }
+    }
+    return take out
+}
+
+func lineStart(source: view List<u8>, at: u64): u64 {
+    var i = at
+    while i > 0 && source[i - 1] != 10 { i -= 1 }
+    return i
+}
+
+// Past the line break that ends the line of `at`.
+func lineEnd(source: view List<u8>, at: u64): u64 {
+    var i = at
+    while i < source.length && source[i] != 10 { i += 1 }
+    if i < source.length { i += 1 }
+    return i
+}
+
+func isWord(source: view List<u8>, start: u64, end: u64, word: view str): bool {
+    if end - start != word.byteLength { return false }
+    for i in 0..word.byteLength { if source[start + i] != word.byte(i) { return false } }
+    return true
+}
+
+func membersOf(tree: view syn.Output, node: syn.Node): List<u64> {
+    var out: List<u64> = list[]
+    var next = node.head
+    while next != 0 {
+        out.add(tree.edges[next - 1].value)
+        next = tree.edges[next - 1].next
+    }
+    return take out
+}
+
+// The parts of a type whose methods stand on lines of their own, or none when it has no such methods.
+func typeParts(source: view List<u8>, tree: view syn.Output, node: syn.Node, start: u64, end: u64, id: u64, name: u64, reserved: view maps.Set<u64>, out: edit List<Piece>): bool {
+    let members = membersOf(tree, node)
+    let bytes = source.slice(0, source.length)
+    var body: u64 = 0
+    var parts: List<Piece> = list[]
+    // After the last field, or after the line of the opening brace.
+    for i in 0..tree.tokens.length {
+        let token = tree.tokens[i]
+        if token.start >= node.start && token.kind == tok.Kind.LBrace {
+            body = token.end
+            break
+        }
+    }
+    let public = (node.flags & 1) != 0
+    var last = lineEnd(source, body)
+    var began: u64 = 0
+    var methods: u64 = 0
+    for i in 0..members.length {
+        let member = tree.nodes[members[i] - 1]
+        if member.kind == syn.Kind.Attribute {
+            if began == 0 { began = member.start }
+            continue
+        }
+        if member.kind != syn.Kind.Function {
+            last = lineEnd(source, member.end)
+            began = 0
+            continue
+        }
+        if began == 0 { began = member.start }
+        if began < last || lineStart(source, began) < last { return false }
+        let after = lineEnd(source, member.end)
+        for k in member.end..after { if source[k] == 125 { return false } }
+        if methods == 0 { parts.add(Piece { start: start, end: last, parent: 0, name: name, public: public }) }
+        let token = tree.tokens[member.a - 1]
+        var called = token.start
+        if token.kind != tok.Kind.Ident || reserved.contains(library.key(bytes, token.start, token.end)) { called = 0 }
+        parts.add(Piece { start: last, end: after, parent: id, name: called, public: public && (member.flags & 1) != 0 })
+        methods += 1
+        last = after
+        began = 0
+    }
+    if methods == 0 || last >= end { return false }
+    parts.add(Piece { start: last, end: end, parent: id, name: 0, public: false })
+    for i in 0..parts.length { out.add(parts[i]) }
+    return true
+}
+
+// Whether a type says, before its body, that it implements something.
+func answers(source: view List<u8>, tree: view syn.Output, node: syn.Node): bool {
+    for i in node.a..tree.tokens.length {
+        let token = tree.tokens[i]
+        if token.kind == tok.Kind.LBrace { return false }
+        if isWord(source, token.start, token.end, "implements") { return true }
+    }
+    return false
+}
+
+struct Plan {
+    pieces: List<Piece>
+    // Functions whose parameters a caller may name, and types whose fields only this module sees.
+    open: List<names.Signature>
+    inner: List<names.Signature>
+    // Names that no private item may lose, and names written as `name: value` in a call.
+    kept: maps.Set<u64>
+    labels: maps.Set<u64>
+}
+
+func planOf(source: view List<u8>, tree: view syn.Output, known: bool, reserved: view maps.Set<u64>): Plan {
+    var plan = Plan { pieces: list[], open: list[], inner: list[], kept: maps.set<u64>(), labels: maps.set<u64>() }
+    let bytes = source.slice(0, source.length)
+    for i in 0..tree.nodes.length {
+        let node = tree.nodes[i]
+        if node.kind == syn.Kind.NamedArgument && node.a != 0 {
+            let token = tree.tokens[node.a - 1]
+            let first = plan.labels.add(library.key(bytes, token.start, token.end))
+        }
+        // What an attribute says in a text may name a function.
+        if node.kind == syn.Kind.Attribute { addWords(edit plan.kept, bytes, node.start, node.end) }
+        if node.kind == syn.Kind.ForeignFunction || node.kind == syn.Kind.Function && (node.flags & 2) != 0 {
+            let token = tree.tokens[node.a - 1]
+            let first = plan.kept.add(library.key(bytes, token.start, token.end))
+        }
+        if node.kind == syn.Kind.Function && (node.flags & 1) != 0 {
+            var end = node.end
+            if node.c != 0 { end = tree.nodes[node.c - 1].start }
+            plan.open.add(names.Signature { start: node.start, end: end })
+        }
+        if node.kind == syn.Kind.ForeignFunction || node.kind == syn.Kind.Macro || node.kind == syn.Kind.Actor { plan.open.add(names.Signature { start: node.start, end: node.end }) }
+        if node.kind == syn.Kind.Interface {
+            // What a method with a body declares inside it is its own (spec 26.108).
+            var from = node.start
+            let members = membersOf(tree, node)
+            for k in 0..members.length {
+                let member = tree.nodes[members[k] - 1]
+                if member.kind != syn.Kind.MethodSignature || member.c == 0 { continue }
+                let body = tree.nodes[member.c - 1]
+                plan.open.add(names.Signature { start: from, end: body.start })
+                from = body.end
+            }
+            plan.open.add(names.Signature { start: from, end: node.end })
+        }
+        // What an interface asks for is written by the types that implement it, here or in another module.
+        if node.kind == syn.Kind.Interface || (node.kind == syn.Kind.Struct || node.kind == syn.Kind.Enum) && answers(source, tree, node) {
+            let members = membersOf(tree, node)
+            for k in 0..members.length {
+                let member = tree.nodes[members[k] - 1]
+                if member.kind != syn.Kind.Function && member.kind != syn.Kind.MethodSignature || member.a == 0 { continue }
+                let token = tree.tokens[member.a - 1]
+                let first = plan.kept.add(library.key(bytes, token.start, token.end))
+            }
+        }
+        if node.kind == syn.Kind.Struct && (node.flags & 1) == 0 { plan.inner.add(names.Signature { start: node.start, end: node.end }) }
+    }
+    let items = membersOf(tree, tree.nodes[tree.root - 1])
+    var start: u64 = 0
+    var began: u64 = 0
+    var some_ = false
+    var always = false
+    for i in 0..items.length {
+        let node = tree.nodes[items[i] - 1]
+        if !some_ { began = node.start }
+        some_ = true
+        if node.kind == syn.Kind.Attribute {
+            let token = tree.tokens[node.a - 1]
+            // Attributes that make the compiler look for the declaration itself.
+            if !isWord(source, token.start, token.end, "noalloc") && !isWord(source, token.start, token.end, "no_blocking") &&
+                !isWord(source, token.start, token.end, "deterministic") && !isWord(source, token.start, token.end, "builder") &&
+                !isWord(source, token.start, token.end, "requires") && !isWord(source, token.start, token.end, "ensures") &&
+                !isWord(source, token.start, token.end, "invariant") && !isWord(source, token.start, token.end, "assume_noalloc") { always = true }
+            continue
+        }
+        let end = lineEnd(source, node.end)
+        // Two declarations on one line are one piece.
+        if i + 1 < items.length && tree.nodes[items[i + 1] - 1].start < end {
+            always = true
+            continue
+        }
+        var name: u64 = 0
+        if node.kind != syn.Kind.Import && node.a != 0 && (node.flags & 2) == 0 && !always {
+            let token = tree.tokens[node.a - 1]
+            name = token.start
+            // The compiler writes code that calls its own modules (std/actor, std/saved ...) by names in its texts.
+            if known && reserved.contains(library.key(bytes, token.start, token.end)) { name = 0 }
+            if node.kind == syn.Kind.MacroCall || token.kind != tok.Kind.Ident { name = 0 }
+        }
+        var split = false
+        if node.kind == syn.Kind.Struct || node.kind == syn.Kind.Enum {
+            let id = plan.pieces.length + 1
+            split = typeParts(source, tree, node, start, end, id, name, reserved, edit plan.pieces)
+        }
+        if !split { plan.pieces.add(Piece { start: start, end: end, parent: 0, name: name, public: (node.flags & 1) != 0 }) }
+        start = end
+        some_ = false
+        always = false
+    }
+    if start < source.length { plan.pieces.add(Piece { start: start, end: source.length, parent: 0, name: 0, public: false }) }
+    return take plan
+}
+
+struct Spellings {
+    all: List<List<u8>>
+    ids: maps.Map<u64, u64>
+}
+
+func spell(s: edit Spellings, word: List<u8>): u64 {
+    let key = library.key(word.slice(0, word.length), 0, word.length)
+    if some(id) = s.ids.get(key) {
+        // Two words with one key would be one word: refused by the comparison with the source below.
+        return id + 0
+    }
+    let id = s.all.length
+    s.all.add(take word)
+    let old = s.ids.insert(key, id)
+    return id
+}
+
+func number(out: edit List<u8>, value: u64) {
+    var left = value
+    while left >= 128 {
+        out.add((left & 127) as u8 | 128)
+        left = left >> 7
+    }
+    out.add(left as u8)
+}
+
+struct Written {
+    bytes: List<u8>
+    size: u64
+    lines: u64
+    // Line breaks not written yet.
+    waiting: u64
+}
+
+func flush(w: edit Written) {
+    if w.waiting == 1 { w.bytes.add(library.LineWord) }
+    if w.waiting > 1 {
+        w.bytes.add(library.LinesWord)
+        number(edit w.bytes, w.waiting)
+    }
+    w.size += w.waiting
+    w.lines += w.waiting
+    w.waiting = 0
+}
+
+func putSpelling(w: edit Written, s: edit Spellings, word: List<u8>, apart: bool) {
+    flush(edit w)
+    var code = library.SpellingWord
+    if apart {
+        code |= library.Apart
+        w.size += 1
+    }
+    w.size += word.length
+    for i in 0..word.length { if word[i] == 10 { w.lines += 1 } }
+    w.bytes.add(code)
+    number(edit w.bytes, spell(edit s, take word))
+}
+
+// The documentation that starts at `at`, a line's start, or nothing.
+func documentation(source: view List<u8>, at: u64): List<u8> {
+    var from = at
+    while from < source.length && (source[from] == 32 || source[from] == 9) { from += 1 }
+    if from + 3 > source.length || source[from] != 47 || source[from + 1] != 47 || source[from + 2] != 47 { return list[] }
+    var end = from
+    while end < source.length && source[end] != 10 { end += 1 }
+    while source[end - 1] == 32 || source[end - 1] == 9 { end -= 1 }
+    return text.cut(source, from, end)
+}
+
+func fixedCode(fixed: view List<str>, source: view List<u8>, word: words.Word): u64 {
+    for i in 0..fixed.length { if isWord(source, word.start, word.end, fixed[i]) { return i + 1 } }
+    return 0
+}
+
+func pack(folder: view List<u8>, file: view List<u8>, reserved: view maps.Set<u64>, out: edit List<Module>): bool {
+    let path = text.joined(folder, file)
+    var source: List<u8> = list[]
+    if !sys.readFileAt(view path, edit source) { return fail("cannot read", view path) }
+    for i in 0..source.length { if source[i] == 13 { return fail("has a carriage return", view path) } }
+    let name = text.cut(file, 0, file.length - 4)
+    let spelledPath = String.fromBytes(text.copy(view path)).unwrap()
+    let at: view str = spelledPath.sliceBytes(0, spelledPath.byteLength)
+    let tree = parser.parse_program_large(source.slice(0, source.length))
+    if tree.root == 0 { return fail("does not parse", view path) }
+    let made = words.of(view source)
+    if made.isNone() { return fail("has a text that cannot be taken apart", view path) }
+    let all = (take made).unwrap()
+    let ownModule = reserved.contains(library.key(name.slice(0, name.length), 0, name.length))
+    let plan = planOf(view source, view tree, ownModule, reserved)
+    // What each name refers to.
+    var known = names.nothingKnown(source.length)
+    let loaded = graph.from_file_large(at)
+    if loaded.isErr() { return fail("does not load", view path) }
+    let units = (take loaded).unwrap()
+    let seed: List<u8> = list[0]
+    let print_ = hash.digest(seed.slice(0, 1))
+    let profile = front.Profile { triple: "x86_64-w64-windows-gnu", pointer_bits: 64, little_endian: true, layout_hash: print_, spec_hash: print_, rules: false, overflow: false }
+    let concrete = passes.analyze_large(at, profile, view units)
+    if concrete.isErr() { return fail("does not compile", view path) }
+    let whole = (take concrete).unwrap()
+    names.learn(edit known, view whole.index, view plan.open, view plan.inner)
+    let generic = passes.name_templates(at, profile, view units)
+    if generic.isErr() { return fail("does not compile", view path) }
+    let second = (take generic).unwrap()
+    names.learn(edit known, view second.index, view plan.open, view plan.inner)
+    var ranges: List<names.Range> = list[]
+    for i in 0..plan.pieces.length { ranges.add(names.Range { start: plan.pieces[i].start, end: plan.pieces[i].end }) }
+    let renamed = names.rename(view source, view all, view known, view ranges, reserved, view plan.kept, view plan.labels)
+    // The declarations as numbers.
+    let fixed = library.fixedWords()
+    var spellings = Spellings { all: list[], ids: maps.map<u64, u64>() }
+    var body: List<u8> = list[]
+    var table: List<u8> = list[]
+    var size: u64 = 0
+    var k: u64 = 0
+    var words_: u64 = 0
+    var changed: u64 = 0
+    for p in 0..plan.pieces.length {
+        let piece = plan.pieces[p]
+        var public = piece.public
+        if piece.parent != 0 { public = public && plan.pieces[piece.parent - 1].public }
+        var w = Written { bytes: list[], size: 0, lines: 0, waiting: 0 }
+        var called: u64 = 0
+        if public {
+            let said = documentation(view source, piece.start)
+            if said.length > 0 { putSpelling(edit w, edit spellings, take said, false) }
+        }
+        while k < all.length && all[k].start < piece.end {
+            let word = all[k]
+            if word.form == words.Form.Break {
+                w.waiting += 1
+                if public && word.end < piece.end {
+                    let said = documentation(view source, word.end)
+                    if said.length > 0 { putSpelling(edit w, edit spellings, take said, false) }
+                }
+            } else if word.form == words.Form.Fixed {
+                flush(edit w)
+                let code = fixedCode(view fixed, view source, word)
+                if code == 0 { return fail("has a word the format does not know", view path) }
+                var one = (code - 1 + library.FirstFixed) as u8
+                if word.apart {
+                    one |= library.Apart
+                    w.size += 1
+                }
+                w.size += word.end - word.start
+                w.bytes.add(one)
+            } else {
+                var spelled = text.cut(view source, word.start, word.end)
+                if word.form == words.Form.Name { words_ += 1 }
+                if renamed.of[k] != 0 {
+                    let fresh = view renamed.fresh[renamed.of[k] - 1]
+                    spelled = text.bytes(fresh.sliceBytes(0, fresh.byteLength))
+                    changed += 1
+                }
+                if piece.name != 0 && word.start == piece.name { called = spell(edit spellings, text.copy(view spelled)) + 1 }
+                putSpelling(edit w, edit spellings, take spelled, word.apart)
+            }
+            k += 1
+        }
+        flush(edit w)
+        if piece.name != 0 && called == 0 { return fail("has a declaration without its name", view path) }
+        number(edit table, piece.parent)
+        number(edit table, called)
+        number(edit table, w.size)
+        number(edit table, w.lines)
+        number(edit table, w.bytes.length)
+        size += w.size
+        text.addBytes(edit body, view w.bytes)
+    }
+    // The text it stands for, and what loading needs to know of it.
+    var module: List<u8> = list[]
+    number(edit module, spellings.all.length)
+    for i in 0..spellings.all.length {
+        number(edit module, spellings.all[i].length)
+        text.addBytes(edit module, view spellings.all[i])
+    }
+    var tail: List<u8> = list[]
+    number(edit tail, plan.pieces.length)
+    text.addBytes(edit tail, view table)
+    text.addBytes(edit tail, view body)
+    var draft = text.copy(view module)
+    number(edit draft, 0)
+    text.addBytes(edit draft, view tail)
+    let bytes = textOf(view name, view draft, size)
+    if bytes.length != size { return fail("does not read back", view path) }
+    let again = words.of(view bytes)
+    if again.isNone() { return fail("reads back as something else", view path) }
+    let after = (take again).unwrap()
+    if !alike(view source, view all, view bytes, view after, view renamed) { return fail("reads back with other words", view path) }
+    let read = parser.parse_program_large(bytes.slice(0, bytes.length))
+    if read.root == 0 { return fail("does not parse after packing", view path) }
+    var imports: List<u64> = list[]
+    let needs = graph.scan_unit(bytes.slice(0, bytes.length), view read, edit imports)
+    number(edit module, imports.length / 4)
+    for i in 0..imports.length { number(edit module, imports[i]) }
+    text.addBytes(edit module, view tail)
+    let shown = String.fromBytes(text.copy(view name)).unwrap()
+    print("{shown}: {source.length} bytes of source, {module.length} packed, {plan.pieces.length} declarations, {changed} of {words_} names replaced")
+    out.add(Module { name: text.copy(view name), bytes: take module, size: size, needs: needs })
+    return true
+}
+
+// Its 32 bytes, the high one of each part first.
+func addPrint(out: edit List<u8>, made: ir.Fingerprint) {
+    let parts: [u64; 4] = [made.a, made.b, made.c, made.d]
+    let shifts: [u64; 8] = [56, 48, 40, 32, 24, 16, 8, 0]
+    for part in parts { for shift in shifts { out.add(((part >> shift) & 255) as u8) } }
+}
+
+func assemble(modules: view List<Module>): List<u8> {
+    var head: List<u8> = list[]
+    number(edit head, modules.length)
+    var at: u64 = 0
+    for i in 0..modules.length {
+        let m = view modules[i]
+        number(edit head, m.name.length)
+        text.addBytes(edit head, view m.name)
+        number(edit head, at)
+        number(edit head, m.bytes.length)
+        number(edit head, m.size)
+        number(edit head, m.needs)
+        addPrint(edit head, hash.digest(m.bytes.slice(0, m.bytes.length)))
+        at += m.bytes.length
+    }
+    var out = text.bytes("KONLIB01")
+    let shifts: [u64; 4] = [0, 8, 16, 24]
+    for shift in shifts { out.add(((head.length >> shift) & 255) as u8) }
+    text.addBytes(edit out, view head)
+    for i in 0..modules.length { text.addBytes(edit out, view modules[i].bytes) }
+    return take out
+}
+
+func headDigest(file: view List<u8>): ir.Fingerprint {
+    let head = file[8] as u64 | (file[9] as u64) << 8 | (file[10] as u64) << 16 | (file[11] as u64) << 24
+    return hash.digest(file.slice(0, 12 + head))
+}
+
+// One module as the compiler will read it.
+func textOf(name: view List<u8>, bytes: view List<u8>, size: u64): List<u8> {
+    var one: List<Module> = list[]
+    one.add(Module { name: text.copy(name), bytes: text.copy(bytes), size: size, needs: 0 })
+    let file = assemble(view one)
+    let digest = headDigest(view file)
+    match library.opened(take file, digest) {
+        library.Opened.Ready(opened) => {
+            let read = library.text(view opened, 1)
+            if read.isSome() { return (take read).unwrap() }
+        }
+        _ => {}
+    }
+    return list[]
+}
+
+func sameBytes(a: view List<u8>, x: words.Word, b: view List<u8>, y: words.Word): bool {
+    if x.end - x.start != y.end - y.start { return false }
+    for i in 0..x.end - x.start { if a[x.start + i] != b[y.start + i] { return false } }
+    return true
+}
+
+// The same words on the same lines, but for the names that were replaced.
+func alike(source: view List<u8>, before: view List<words.Word>, packed: view List<u8>, after: view List<words.Word>, renamed: view names.Renamed): bool {
+    if before.length != after.length { return false }
+    for i in 0..before.length {
+        if before[i].form != after[i].form { return false }
+        if renamed.of[i] == 0 && !sameBytes(source, before[i], packed, after[i]) { return false }
+    }
+    return true
+}
+
+// Each module compiled once more, now from the packed texts: every function, and the names in every generic body.
+func compiles(folder: view List<u8>, file: view List<u8>, modules: view List<Module>): bool {
+    let digest = headDigest(file)
+    var overlays: List<graph.Overlay> = list[]
+    match library.opened(text.copy(file), digest) {
+        library.Opened.Ready(opened) => {
+            for i in 0..modules.length {
+                var name = text.joined(folder, view modules[i].name)
+                text.add(edit name, ".kon")
+                let read = library.text(view opened, i + 1)
+                if read.isNone() { return fail("does not read back", view name) }
+                overlays.add(graph.Overlay { path: String.fromBytes(take name).unwrap(), bytes: (take read).unwrap() })
+            }
+        }
+        _ => { return fail("does not open", folder) }
+    }
+    let seed: List<u8> = list[0]
+    let print_ = hash.digest(seed.slice(0, 1))
+    let profile = front.Profile { triple: "x86_64-w64-windows-gnu", pointer_bits: 64, little_endian: true, layout_hash: print_, spec_hash: print_, rules: false, overflow: false }
+    var good = true
+    for i in 0..overlays.length {
+        let at: view str = overlays[i].path.sliceBytes(0, overlays[i].path.byteLength)
+        let shown = text.bytes(at)
+        let loaded = graph.from_overlays_mode(at, view overlays, true)
+        if loaded.isErr() {
+            good = fail("does not load after packing", view shown)
+            continue
+        }
+        let units = (take loaded).unwrap()
+        if passes.analyze_large(at, profile, view units).isErr() || passes.name_templates(at, profile, view units).isErr() {
+            good = fail("does not compile after packing", view shown)
+        }
+    }
+    return good
+}
+
+func hexText(bytes: view List<u8>): String {
+    let digits = "0123456789abcdef"
+    var out = String("")
+    for i in 0..bytes.length {
+        let high = (bytes[i] >> 4) as u64
+        let low = (bytes[i] & 15) as u64
+        out.append(digits.sliceBytes(high, high + 1))
+        out.append(digits.sliceBytes(low, low + 1))
+    }
+    return take out
+}
+
+func main(): i32 {
+    var folder: List<u8> = list[]
+    var target: List<u8> = list[]
+    var compiler: List<u8> = list[]
+    if !sys.argument(1, edit folder) || !sys.argument(2, edit target) || !sys.argument(3, edit compiler) {
+        print("usage: pack STD_FOLDER OUT.konlib COMPILER_FOLDER")
+        return 2
+    }
+    let reserved = compilerWords(view compiler)
+    let sample = text.bytes("embedBytes")
+    if !reserved.contains(library.key(sample.slice(0, sample.length), 0, sample.length)) {
+        print("pack: that folder does not hold the compiler's sources")
+        return 2
+    }
+    var modules: List<Module> = list[]
+    let files = disk.filesUnder(view folder)
+    var good = true
+    for i in 0..files.length {
+        if !text.endsWith(view files[i], ".kon") || text.find(view files[i], "/", 0) < files[i].length { continue }
+        if !pack(view folder, view files[i], view reserved, edit modules) { good = false }
+    }
+    if !good || modules.length == 0 { return 1 }
+    let file = assemble(view modules)
+    if !compiles(view folder, view file, view modules) { return 1 }
+    if !sys.writeFileAt(view target, view file) {
+        print("pack: cannot write the library")
+        return 1
+    }
+    let head = headDigest(view file)
+    var bytes: List<u8> = list[]
+    addPrint(edit bytes, head)
+    print("{modules.length} modules, {file.length} bytes")
+    let digits = hexText(view bytes)
+    print("digest {digits}")
+    return 0
+}

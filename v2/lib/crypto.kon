@@ -1,0 +1,282 @@
+// Experimental. No independent audit or platform timing guarantee.
+// Pure Kon modern cryptography: SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 2104),
+// HKDF-SHA256 (RFC 5869), ChaCha20-Poly1305 (RFC 8439) and XChaCha20-Poly1305, whose insides are in chacha.kon.
+// Written in canonical V2 with zero C dependencies.
+import "bytes.kon" as bytes
+import "chacha.kon" as chacha
+import "hash.kon" as hash
+
+pub enum CryptoError derive(Copy, Show, Order) {
+    InvalidKeyLength
+    InvalidNonceLength
+    InvalidOutputLength
+    AuthFailed
+    Truncated
+    // The other side sent a point that makes no secret.
+    WeakPoint
+    // Argon2 with no pass, no lane, or fewer than 8 blocks for a lane.
+    InvalidCost
+}
+
+// ---- Utilities --------------------------------------------------------------
+
+pub func constantTimeEq(a: view List<u8>, b: view List<u8>): bool {
+    if a.length != b.length { return false }
+    var diff: u8 = 0
+    for i in 0..a.length { diff = diff | (a[i] ^ b[i]) }
+    return diff == 0
+}
+
+func hexDigit(v: u8): u8 {
+    if v < 10 {
+        return 48 + v
+    }
+    return 87 + v
+}
+
+pub func hexEncode(data: view List<u8>): String {
+    var out: List<u8> = list[]
+    out.reserve(data.length * 2)
+    for b in data {
+        out.add(hexDigit((b >> 4) & 15))
+        out.add(hexDigit(b & 15))
+    }
+    return String.fromBytes(take out).unwrap()
+}
+
+// ---- SHA-256 (FIPS 180-4) ---------------------------------------------------
+
+/// Computes the 32-byte SHA-256 digest (std/hash.kon).
+/// ```kon
+/// import "crypto.kon" as cr
+/// func main(): i32 {
+///     let abc: List<u8> = list[97,98,99]
+///     let digest = cr.sha256(view abc)
+///     if digest.length != 32 || digest[0] != 186 { return 1 }
+///     return 0
+/// }
+/// ```
+pub func sha256(data: view List<u8>): List<u8> {
+    return hash.digest(data)
+}
+
+// ---- HMAC-SHA256 & HKDF-SHA256 (RFC 2104 / 5869) ----------------------------
+
+pub func hmacSha256(key: view List<u8>, data: view List<u8>): List<u8> {
+    var kBlock: List<u8> = list[]
+    kBlock.reserve(64)
+    if key.length > 64 {
+        let hashed = sha256(key)
+        kBlock.addAll(hashed.slice(0, 32))
+    } else {
+        kBlock.addAll(key.slice(0, key.length))
+    }
+    while kBlock.length < 64 {
+        kBlock.add(0)
+    }
+
+    var inner: List<u8> = list[]
+    inner.reserve(64 + data.length)
+    for byte in kBlock { inner.add(byte ^ 0x36) }
+    inner.addAll(data.slice(0, data.length))
+    let innerHash = sha256(view inner)
+
+    var outer: List<u8> = list[]
+    outer.reserve(96)
+    for byte in kBlock { outer.add(byte ^ 0x5c) }
+    outer.addAll(innerHash.slice(0, 32))
+    return sha256(view outer)
+}
+
+pub func hkdfExtract(salt: view List<u8>, ikm: view List<u8>): List<u8> {
+    if salt.length == 0 {
+        let zeroSalt = List<u8>.filled(32, 0)
+        return hmacSha256(view zeroSalt, ikm)
+    }
+    return hmacSha256(salt, ikm)
+}
+
+pub func hkdfExpand(prk: view List<u8>, info: view List<u8>, outLen: u64): Result<
+    List<u8>,
+    CryptoError> {
+    if prk.length < 32 { return err(CryptoError.InvalidKeyLength) }
+    if outLen > 255 * 32 {
+        return err(CryptoError.InvalidOutputLength)
+    }
+    var okm: List<u8> = list[]
+    okm.reserve(outLen)
+    var prev: List<u8> = list[]
+    var counter: u64 = 1
+    while okm.length < outLen {
+        var blockInput: List<u8> = list[]
+        blockInput.reserve(prev.length + info.length + 1)
+        blockInput.addAll(prev.slice(0, prev.length))
+        blockInput.addAll(info.slice(0, info.length))
+        blockInput.add(counter as u8)
+        prev = hmacSha256(prk, view blockInput)
+        var left = outLen - okm.length
+        if left > prev.length { left = prev.length }
+        okm.addAll(prev.slice(0, left))
+        counter += 1
+    }
+    return ok(take okm)
+}
+
+pub func hkdfSha256(salt: view List<u8>, ikm: view List<u8>, info: view List<u8>, outLen: u64): Result<
+    List<u8>,
+    CryptoError> {
+    let prk = hkdfExtract(salt, ikm)
+    return hkdfExpand(view prk, info, outLen)
+}
+
+// ---- ChaCha20, Poly1305 and what is sealed with them (RFC 8439) -------------
+//
+// Never use a nonce twice with one key: who sees both messages can read them and make others. A nonce of 24 bytes
+// (XChaCha20) is long enough to be drawn at random each time; one of 12 bytes is not, it has to be counted.
+
+/// ChaCha20 with a nonce of 12 bytes, without a tag: nobody notices when somebody changes the result.
+pub func chacha20Xor(key: view List<u8>, counter: u32, nonce: view List<u8>, input: view List<u8>): Result<List<u8>, CryptoError> {
+    if nonce.length != 12 && key.length == 32 { return err(CryptoError.InvalidNonceLength) }
+    let start = try streamAt(key, nonce)
+    // Never past the last block: the original goes on in the nonce there.
+    let remaining = ((1 as u64) << 32) - (counter as u64)
+    if input.length > remaining * 64 { return err(CryptoError.InvalidOutputLength) }
+    return ok(chacha.flow(start.cipher, start.counter + (counter as u64), input.slice(0, input.length)))
+}
+
+/// XChaCha20: the same with a nonce of 24 bytes and a counter of 64 bits.
+pub func xchacha20Xor(key: view List<u8>, counter: u64, nonce: view List<u8>, input: view List<u8>): Result<List<u8>, CryptoError> {
+    if nonce.length != 24 && key.length == 32 { return err(CryptoError.InvalidNonceLength) }
+    let start = try streamAt(key, nonce)
+    return ok(chacha.flow(start.cipher, counter, input.slice(0, input.length)))
+}
+
+/// The 16 bytes of Poly1305. `key` is good for one message: with two, others can be forged.
+pub func poly1305Mac(key: view List<u8>, msg: view List<u8>): Result<List<u8>, CryptoError> {
+    if key.length != 32 { return err(CryptoError.InvalidKeyLength) }
+    var sum = chacha.poly(key.slice(0, 32))
+    sum.addLast(msg.slice(0, msg.length))
+    return ok(sum.tag())
+}
+
+struct Start implements Copy {
+    cipher: chacha.ChaCha
+    counter: u64
+    // The most blocks before the counter would run into the nonce.
+    most: u64
+}
+
+func streamAt(key: view List<u8>, nonce: view List<u8>): Result<Start, CryptoError> {
+    if key.length != 32 { return err(CryptoError.InvalidKeyLength) }
+    let whole = key.slice(0, 32)
+    if nonce.length == 24 {
+        let inner = chacha.derived(whole, nonce.slice(0, 16))
+        return ok(Start { cipher: chacha.chacha(inner.slice(0, 32), bytes.u64At(nonce, 16)), counter: 0, most: 1 << 57 })
+    }
+    if nonce.length == 12 {
+        return ok(Start {
+                cipher: chacha.chacha(whole, bytes.u64At(nonce, 4)),
+                counter: (bytes.u32At(nonce, 0) as u64) << 32,
+                most: 0xffffffff
+        })
+    }
+    if nonce.length == 8 {
+        return ok(Start { cipher: chacha.chacha(whole, bytes.u64At(nonce, 0)), counter: 0, most: 1 << 57 })
+    }
+    return err(CryptoError.InvalidNonceLength)
+}
+
+// The first block gives the key of the tag, and 32 bytes for the key of the next message of a `Seal`.
+func firstBlock(start: Start): List<u8> {
+    let zeros = List<u8>.filled(64, 0)
+    return chacha.flow(start.cipher, start.counter, zeros.slice(0, 64))
+}
+
+func tagOf(first: view List<u8>, aad: ViewSlice<u8>, ciphertext: ViewSlice<u8>): List<u8> {
+    var sum = chacha.poly(first.slice(0, 32))
+    sum.addPadded(aad)
+    sum.addPadded(ciphertext)
+    sum.addWords(aad.length, ciphertext.length)
+    return sum.tag()
+}
+
+func sealed(start: Start, first: view List<u8>, aad: view List<u8>, plaintext: view List<u8>): Result<List<u8>, CryptoError> {
+    if plaintext.length > start.most * 64 { return err(CryptoError.InvalidOutputLength) }
+    var out = chacha.flow(start.cipher, start.counter + 1, plaintext.slice(0, plaintext.length))
+    let tag = tagOf(first, aad.slice(0, aad.length), out.slice(0, out.length))
+    out.addAll(tag.slice(0, 16))
+    return ok(take out)
+}
+
+func opened(start: Start, first: view List<u8>, aad: view List<u8>, data: view List<u8>): Result<List<u8>, CryptoError> {
+    if data.length < 16 { return err(CryptoError.Truncated) }
+    let count = data.length - 16
+    if count > start.most * 64 { return err(CryptoError.InvalidOutputLength) }
+    let tag = tagOf(first, aad.slice(0, aad.length), data.slice(0, count))
+    // Without a branch for each byte: how many of them are right stays unknown.
+    let differ = (bytes.u64At(view tag, 0) ^ bytes.u64At(data, count)) | (bytes.u64At(view tag, 8) ^ bytes.u64At(data, count + 8))
+    if differ != 0 { return err(CryptoError.AuthFailed) }
+    return ok(chacha.flow(start.cipher, start.counter + 1, data.slice(0, count)))
+}
+
+/// Seals `plaintext` with a key of 32 and a nonce of 12 bytes. `aad` is not secret and not in the result, but opening asks
+/// for the same. The result is the ciphertext and a tag of 16 bytes.
+pub func chacha20Poly1305Encrypt(key: view List<u8>, nonce: view List<u8>, aad: view List<u8>, plaintext: view List<u8>): Result<List<u8>, CryptoError> {
+    if nonce.length != 12 && key.length == 32 { return err(CryptoError.InvalidNonceLength) }
+    let start = try streamAt(key, nonce)
+    let first = firstBlock(start)
+    return sealed(start, view first, aad, plaintext)
+}
+
+/// What was sealed, or `AuthFailed` when a single bit of it, of `aad`, the nonce or the key is another one.
+pub func chacha20Poly1305Decrypt(key: view List<u8>, nonce: view List<u8>, aad: view List<u8>, ciphertextWithTag: view List<u8>): Result<List<u8>, CryptoError> {
+    if nonce.length != 12 && key.length == 32 { return err(CryptoError.InvalidNonceLength) }
+    let start = try streamAt(key, nonce)
+    let first = firstBlock(start)
+    return opened(start, view first, aad, ciphertextWithTag)
+}
+
+/// The same with a nonce of 24 bytes, which may be random: XChaCha20-Poly1305.
+pub func xchacha20Poly1305Encrypt(key: view List<u8>, nonce: view List<u8>, aad: view List<u8>, plaintext: view List<u8>): Result<List<u8>, CryptoError> {
+    if nonce.length != 24 && key.length == 32 { return err(CryptoError.InvalidNonceLength) }
+    let start = try streamAt(key, nonce)
+    let first = firstBlock(start)
+    return sealed(start, view first, aad, plaintext)
+}
+
+pub func xchacha20Poly1305Decrypt(key: view List<u8>, nonce: view List<u8>, aad: view List<u8>, ciphertextWithTag: view List<u8>): Result<List<u8>, CryptoError> {
+    if nonce.length != 24 && key.length == 32 { return err(CryptoError.InvalidNonceLength) }
+    let start = try streamAt(key, nonce)
+    let first = firstBlock(start)
+    return opened(start, view first, aad, ciphertextWithTag)
+}
+
+/// Many messages in a row with one key and one nonce, begun by `newSeal` on both sides. Each message gets a key of its
+/// own, and they open only in the order in which they were sealed, none left out. It is the stream of Monocypher.
+pub struct Seal {
+    start: Start
+
+    pub func encrypt(edit self, aad: view List<u8>, plaintext: view List<u8>): Result<List<u8>, CryptoError> {
+        let first = firstBlock(self.start)
+        let made = try sealed(self.start, view first, aad, plaintext)
+        self.next(view first)
+        return ok(take made)
+    }
+
+    /// After an error the stream stands where it stood, and the right message still opens.
+    pub func decrypt(edit self, aad: view List<u8>, ciphertextWithTag: view List<u8>): Result<List<u8>, CryptoError> {
+        let first = firstBlock(self.start)
+        let made = try opened(self.start, view first, aad, ciphertextWithTag)
+        self.next(view first)
+        return ok(take made)
+    }
+
+    func next(edit self, first: view List<u8>) {
+        self.start.cipher = self.start.cipher.rekeyed(first.slice(32, 64))
+    }
+}
+
+/// A nonce of 24 bytes (XChaCha20), 12 (RFC 8439) or 8 (D. J. Bernstein's).
+pub func newSeal(key: view List<u8>, nonce: view List<u8>): Result<Seal, CryptoError> {
+    return ok(Seal { start: try streamAt(key, nonce) })
+}

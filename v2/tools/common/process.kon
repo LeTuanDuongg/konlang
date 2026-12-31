@@ -1,0 +1,751 @@
+// Runs a program with its three streams in files, a time limit, a memory limit and a limit on processes, all of them in
+// one Windows job, so nothing it started outlives the call. Windows only: kernel32 is called directly.
+import "../../lib/sys.kon" as sys
+import "bytes.kon" as text
+
+extern "C" func CreateFileW(
+    name: *u8,
+    access: u32,
+    share: u32,
+    security: *u8,
+    disposition: u32,
+    flags: u32,
+    template: u64
+): u64
+extern "C" func CloseHandle(handle: u64): i32
+extern "C" func GetFileSizeEx(handle: u64, size: *u64): i32
+extern "C" func CreateProcessW(
+    program: *u8,
+    line: *u8,
+    process: *u8,
+    thread: *u8,
+    inherit: i32,
+    flags: u32,
+    environment: *u8,
+    folder: *u8,
+    startup: *u8,
+    information: *u8
+): i32
+extern "C" func ResumeThread(thread: u64): u32
+extern "C" func WaitForSingleObject(handle: u64, millis: u32): u32
+extern "C" func GetExitCodeProcess(process: u64, code: *u32): i32
+extern "C" func TerminateProcess(process: u64, code: u32): i32
+extern "C" func GetLastError(): u32
+extern "C" func CreateJobObjectW(security: *u8, name: *u8): u64
+extern "C" func SetInformationJobObject(job: u64, kind: i32, information: *u8, length: u32): i32
+extern "C" func QueryInformationJobObject(
+    job: u64,
+    kind: i32,
+    information: *u8,
+    length: u32,
+    written: *u8
+): i32
+extern "C" func AssignProcessToJobObject(job: u64, process: u64): i32
+extern "C" func TerminateJobObject(job: u64, code: u32): i32
+extern "C" func InitializeProcThreadAttributeList(list_: *u8, count: u32, flags: u32, size: *u64): i32
+extern "C" func UpdateProcThreadAttribute(
+    list_: *u8,
+    flags: u32,
+    attribute: u64,
+    value: *u8,
+    size: u64,
+    previous: *u8,
+    returned: *u8
+): i32
+extern "C" func DeleteProcThreadAttributeList(list_: *u8)
+extern "C" func OpenProcess(access: u32, inherit: i32, id: u32): u64
+extern "C" func GetCurrentProcess(): u64
+extern "C" func DuplicateHandle(
+    from: u64,
+    handle: u64,
+    to: u64,
+    made: *u64,
+    access: u32,
+    inherit: i32,
+    options: u32
+): i32
+
+const InvalidHandle: u64 = 18446744073709551615
+/// The exit code of a program this module stopped.
+pub const StoppedCode: u32 = 0xC0DE0001
+/// `error` of a program runAll had no time to start.
+pub const NotTried: u32 = 0xC0DE0002
+
+pub struct Launch {
+    /// A path, never a name to search for.
+    pub program: List<u8>
+    pub arguments: List<List<u8>>
+    /// The working folder.
+    pub folder: List<u8>
+    /// Empty: the program reads nothing.
+    pub stdin: List<u8>
+    pub stdout: List<u8>
+    pub stderr: List<u8>
+    /// 0: no limit.
+    pub millis: u64
+    pub memory: u64
+    pub processes: u32
+    /// The most bytes of each output file before the program is stopped. 0: no limit.
+    pub output: u64
+    /// A folder the program may fill, and the most bytes its files may have together before it is stopped. Empty: none.
+    pub filled: List<u8>
+    pub room: u64
+    /// NAME=value entries in place of this process's environment. Empty: the same environment.
+    pub environment: List<List<u8>>
+    /// A SECURITY_CAPABILITIES to start in an AppContainer with, or 0 (v2/tools/sandbox).
+    pub container: u64
+}
+
+pub struct Exit implements Copy {
+    pub started: bool
+    /// Windows' error when it did not start.
+    pub error: u32
+    pub code: u32
+    pub timedOut: bool
+    pub tooMuchOutput: bool
+    pub millis: i64
+    /// The most memory the job committed.
+    pub peakMemory: u64
+}
+
+/// UTF-16 with a final zero, as bytes. Bytes that are not UTF-8 become U+FFFD.
+pub func wide(value: view List<u8>): List<u8> {
+    var out: List<u8> = list[]
+    var i: u64 = 0
+    while i < value.length {
+        let first = value[i] as u32
+        var code: u32 = 0xFFFD
+        var size: u64 = 1
+        if first < 128 {
+            code = first
+        } else {
+            var more: u64 = 0
+            if first >= 194 && first < 224 {
+                more = 1
+                code = first & 31
+            } else if first >= 224 && first < 240 {
+                more = 2
+                code = first & 15
+            } else if first >= 240 && first < 245 {
+                more = 3
+                code = first & 7
+            }
+            if more == 0 || i + more >= value.length {
+                code = 0xFFFD
+            } else {
+                for k in 0..more {
+                    let next = value[i + k + 1] as u32
+                    if (next & 192) != 128 {
+                        code = 0xFFFD
+                        more = 0
+                        break
+                    }
+                    code = (code << 6) | (next & 63)
+                }
+                size = more + 1
+            }
+        }
+        i += size
+        if code >= 0x10000 {
+            let rest = code - 0x10000
+            addUnit(edit out, 0xD800 + (rest >> 10))
+            addUnit(edit out, 0xDC00 + (rest & 1023))
+        } else {
+            addUnit(edit out, code)
+        }
+    }
+    addUnit(edit out, 0)
+    return out
+}
+
+func addUnit(out: edit List<u8>, unit_: u32) {
+    out.add((unit_ & 255) as u8)
+    out.add((unit_ >> 8) as u8)
+}
+
+pub func put32(block: edit List<u8>, at: u64, value: u32) {
+    for i in 0..(4 as u64) {
+        block[at + i] = ((value >> ((i * 8) as u32)) & 255) as u8
+    }
+}
+
+pub func put64(block: edit List<u8>, at: u64, value: u64) {
+    for i in 0..(8 as u64) {
+        block[at + i] = ((value >> (i * 8)) & 255) as u8
+    }
+}
+
+pub func get64(block: view List<u8>, at: u64): u64 {
+    var out: u64 = 0
+    for i in 0..(8 as u64) {
+        out = out | ((block[at + i] as u64) << (i * 8))
+    }
+    return out
+}
+
+/// One argument as the C runtime reads it back.
+func quote(line: edit List<u8>, word: view List<u8>) {
+    if line.length > 0 {
+        line.add(32)
+    }
+    var plain = word.length > 0
+    for i in 0..word.length {
+        if word[i] == 32 || word[i] == 9 || word[i] == 34 || word[i] == 10 || word[i] == 11 {
+            plain = false
+        }
+    }
+    if plain {
+        text.addBytes(edit line, word)
+        return
+    }
+    line.add(34)
+    var slashes: u64 = 0
+    for i in 0..word.length {
+        if word[i] == 92 {
+            slashes += 1
+            continue
+        }
+        // Backslashes count only before a quote: each is doubled there.
+        var count = slashes
+        if word[i] == 34 {
+            count = slashes * 2 + 1
+        }
+        for k in 0..count {
+            line.add(92)
+        }
+        slashes = 0
+        line.add(word[i])
+    }
+    for k in 0..(slashes * 2) {
+        line.add(92)
+    }
+    line.add(34)
+}
+
+/// Backslashes: CreateProcess takes a relative path with forward slashes for a name to search.
+pub func backslashes(path: view List<u8>): List<u8> {
+    var out = text.copy(path)
+    for i in 0..out.length {
+        if out[i] == 47 {
+            out[i] = 92
+        }
+    }
+    return out
+}
+
+/// A file this process opened so a child can inherit it, or InvalidHandle. An empty path is NUL.
+func stream(path: view List<u8>, write: bool): u64 {
+    var name = wide(backslashes(path))
+    if path.length == 0 {
+        name = wide(text.bytes("NUL"))
+    }
+    var security = List<u8>.filled(24, 0 as u8)
+    put32(edit security, 0, 24)
+    put32(edit security, 16, 1)
+    // Reading: GENERIC_READ, OPEN_EXISTING. Writing: GENERIC_WRITE, CREATE_ALWAYS. Others may read either.
+    var access: u32 = 0x80000000
+    var how: u32 = 3
+    if write {
+        access = 0x40000000
+        how = 2
+    }
+    unsafe {
+        return CreateFileW(name.data(), access, 3, security.data(), how, 128, 0)
+    }
+}
+
+func close(handle: u64) {
+    if handle == 0 || handle == InvalidHandle {
+        return
+    }
+    unsafe {
+        let closed = CloseHandle(handle)
+    }
+}
+
+func sizeOfFile(handle: u64): u64 {
+    var size: List<u64> = list[0]
+    unsafe {
+        if GetFileSizeEx(handle, size.data()) == 0 {
+            return 0
+        }
+    }
+    return size[0]
+}
+
+func failed(error: u32): Exit {
+    return Exit {
+        started: false,
+        error: error,
+        code: 0,
+        timedOut: false,
+        tooMuchOutput: false,
+        millis: 0,
+        peakMemory: 0
+    }
+}
+
+func lastError(): u32 {
+    unsafe {
+        return GetLastError()
+    }
+}
+
+/// A job that ends with its handle, with the limits asked for.
+func job(launch: view Launch): u64 {
+    var handle: u64 = 0
+    unsafe {
+        handle = CreateJobObjectW(0 as *u8, 0 as *u8)
+    }
+    if handle == 0 {
+        return 0
+    }
+    var limits = List<u8>.filled(144, 0 as u8)
+    // KILL_ON_JOB_CLOSE and DIE_ON_UNHANDLED_EXCEPTION, so a crash shows no window.
+    var flags: u32 = 0x2400
+    if launch.memory > 0 {
+        flags = flags | 0x300
+        put64(edit limits, 112, launch.memory)
+        put64(edit limits, 120, launch.memory)
+    }
+    if launch.processes > 0 {
+        flags = flags | 8
+        put32(edit limits, 40, launch.processes)
+    }
+    put32(edit limits, 16, flags)
+    unsafe {
+        if SetInformationJobObject(handle, 9, limits.data(), 144) == 0 {
+            close(handle)
+            return 0
+        }
+        if launch.container != 0 {
+            // No clipboard, desktop, hooks, or windows of others.
+            var restrictions: List<u32> = list[255]
+            if SetInformationJobObject(handle, 4, restrictions.data() as u64 as *u8, 4) == 0 {
+                close(handle)
+                return 0
+            }
+        }
+    }
+    return handle
+}
+
+/// What ties this program to the one that started it.
+pub struct Tie derive(Copy) {
+    starter: u64
+    job: u64
+}
+
+/// Ends this program and all it starts as soon as the process `parent` ends, however that happens: they are in a job
+/// whose only handle is the parent's. None when the parent has ended already.
+pub func tieTo(parent: u64): Option<Tie> {
+    var made = Tie { starter: 0, job: 0 }
+    unsafe {
+        // PROCESS_DUP_HANDLE
+        made.starter = OpenProcess(0x40, 0, parent as u32)
+        if made.starter == 0 {
+            return none
+        }
+        let handle = CreateJobObjectW(0 as *u8, 0 as *u8)
+        var limits = List<u8>.filled(144, 0 as u8)
+        // KILL_ON_JOB_CLOSE
+        put32(edit limits, 16, 0x2000)
+        var remote: List<u64> = list[0]
+        // 3: the same rights, and this program keeps no handle of its own.
+        if handle == 0 || SetInformationJobObject(handle, 9, limits.data(), 144) == 0 || AssignProcessToJobObject(
+            handle,
+            GetCurrentProcess()
+        ) == 0 || DuplicateHandle(GetCurrentProcess(), handle, made.starter, remote.data(), 0, 0, 3) == 0 {
+            close(made.starter)
+            return none
+        }
+        made.job = remote[0]
+    }
+    return some(made)
+}
+
+/// Takes the handle back before this program ends by itself, since a parent such as `kon mcp` goes on for long.
+pub func untie(tie: Tie) {
+    var own: List<u64> = list[0]
+    unsafe {
+        let back = DuplicateHandle(tie.starter, tie.job, GetCurrentProcess(), own.data(), 0, 0, 3)
+        close(tie.starter)
+    }
+}
+
+/// A program that was started, until `step` says it ended. Its handles are closed by the `step` that says so.
+pub struct Running {
+    pub exit: Exit
+    pub done: bool
+    /// The longest it may run, launch.millis unless the caller lowers it. 0: no limit.
+    pub limit: u64
+    input: u64
+    output: u64
+    errors: u64
+    group: u64
+    process: u64
+    begun: i64
+    looked: i64
+}
+
+func notStarted(error: u32): Running {
+    return Running {
+        exit: failed(error),
+        done: true,
+        limit: 0,
+        input: 0,
+        output: 0,
+        errors: 0,
+        group: 0,
+        process: 0,
+        begun: 0,
+        looked: 0
+    }
+}
+
+/// Runs it to its end, or to a limit.
+pub func run(launch: view Launch): Exit {
+    var running = begin(launch)
+    while !step(launch, edit running, 0xFFFFFFFF) {
+    }
+    return running.exit
+}
+
+/// Starts it and returns at once; `step` watches its limits.
+pub func begin(launch: view Launch): Running {
+    if !sys.isWindows() {
+        return notStarted(120)
+    }
+    let input = stream(view launch.stdin, false)
+    let output = stream(view launch.stdout, true)
+    let errors = stream(view launch.stderr, true)
+    // Closed here only when it does not start.
+    var kept = false
+    defer {
+        if !kept {
+            close(input)
+            close(output)
+            close(errors)
+        }
+    }
+    if input == InvalidHandle || output == InvalidHandle || errors == InvalidHandle {
+        return notStarted(lastError())
+    }
+    let group = job(launch)
+    if group == 0 {
+        return notStarted(lastError())
+    }
+    defer {
+        if !kept {
+            close(group)
+        }
+    }
+    var line: List<u8> = list[]
+    let program = backslashes(view launch.program)
+    quote(edit line, view program)
+    for i in 0..launch.arguments.length {
+        quote(edit line, view launch.arguments[i])
+    }
+    let wideProgram = wide(view program)
+    let wideLine = wide(view line)
+    let wideFolder = wide(backslashes(view launch.folder))
+    // Only the three streams are inherited, whatever else this process has open.
+    var size: List<u64> = list[0]
+    unsafe {
+        let asked = InitializeProcThreadAttributeList(0 as *u8, 3, 0, size.data())
+    }
+    var attributes = List<u8>.filled(size[0] + 16, 0 as u8)
+    var handles: List<u64> = list[input, output, errors]
+    var count: u32 = 1
+    if launch.container != 0 {
+        count = 3
+    }
+    var withoutPackages: List<u32> = list[1]
+    var startup = List<u8>.filled(112, 0 as u8)
+    unsafe {
+        if InitializeProcThreadAttributeList(attributes.data(), count, 0, size.data()) == 0 {
+            return notStarted(lastError())
+        }
+        defer {
+            unsafe {
+                DeleteProcThreadAttributeList(attributes.data())
+            }
+        }
+        if UpdateProcThreadAttribute(
+            attributes.data(),
+            0,
+            0x20002,
+            handles.data() as u64 as *u8,
+            24,
+            0 as *u8,
+            0 as *u8
+        ) == 0 {
+            return notStarted(lastError())
+        }
+        if launch.container != 0 {
+            if UpdateProcThreadAttribute(
+                attributes.data(),
+                0,
+                0x20009,
+                launch.container as *u8,
+                24,
+                0 as *u8,
+                0 as *u8
+            ) == 0 {
+                return notStarted(lastError())
+            }
+            // Not one of ALL APPLICATION PACKAGES either: what Windows opens to every app stays closed to it.
+            if UpdateProcThreadAttribute(
+                attributes.data(),
+                0,
+                0x2000F,
+                withoutPackages.data() as u64 as *u8,
+                4,
+                0 as *u8,
+                0 as *u8
+            ) == 0 {
+                return notStarted(lastError())
+            }
+        }
+        put32(edit startup, 0, 112)
+        put32(edit startup, 60, 256)
+        put64(edit startup, 80, input)
+        put64(edit startup, 88, output)
+        put64(edit startup, 96, errors)
+        put64(edit startup, 104, attributes.data() as u64)
+        var block: List<u8> = list[]
+        for i in 0..launch.environment.length {
+            let entry = wide(view launch.environment[i])
+            text.addBytes(edit block, view entry)
+        }
+        addUnit(edit block, 0)
+        addUnit(edit block, 0)
+        var environment: *u8 = 0 as *u8
+        if launch.environment.length > 0 {
+            environment = block.data()
+        }
+        var information = List<u8>.filled(24, 0 as u8)
+        // EXTENDED_STARTUPINFO_PRESENT, UNICODE_ENVIRONMENT, NO_WINDOW, SUSPENDED: it joins the job before it runs.
+        let made = CreateProcessW(
+            wideProgram.data(),
+            wideLine.data(),
+            0 as *u8,
+            0 as *u8,
+            1,
+            0x08080404,
+            environment,
+            wideFolder.data(),
+            startup.data(),
+            information.data()
+        )
+        if made == 0 {
+            return notStarted(lastError())
+        }
+        let process = get64(view information, 0)
+        let thread = get64(view information, 8)
+        defer {
+            if !kept {
+                close(process)
+            }
+            close(thread)
+        }
+        if AssignProcessToJobObject(group, process) == 0 {
+            let why = lastError()
+            let stopped = TerminateProcess(process, StoppedCode)
+            return notStarted(why)
+        }
+        let begun = sys.monotonicMillis()
+        let resumed = ResumeThread(thread)
+        kept = true
+        return Running {
+            exit: Exit {
+                started: true,
+                error: 0,
+                code: 0,
+                timedOut: false,
+                tooMuchOutput: false,
+                millis: 0,
+                peakMemory: 0
+            },
+            done: false,
+            limit: launch.millis,
+            input: input,
+            output: output,
+            errors: errors,
+            group: group,
+            process: process,
+            begun: begun,
+            looked: begun
+        }
+    }
+}
+
+/// The bytes of a folder's files, however deep. A file still open counts with the size it has now.
+func bytesIn(folder: view List<u8>): u64 {
+    let count = sys.listDirectoryAt(folder)
+    var names: List<List<u8>> = list[]
+    var folders: List<bool> = list[]
+    var i: i32 = 0
+    while i < count {
+        var name: List<u8> = list[]
+        if sys.entryName(i, edit name) {
+            names.add(take name)
+            folders.add(sys.entryIsDirectory(i))
+        }
+        i += 1
+    }
+    var total: u64 = 0
+    for k in 0..names.length {
+        let path = text.joined(folder, view names[k])
+        if folders[k] {
+            total += bytesIn(view path)
+            continue
+        }
+        // Opening a file tells its size now; the folder's list tells it only after the file is closed.
+        let name = wide(backslashes(view path))
+        unsafe {
+            let handle = CreateFileW(name.data(), 0x80, 7, 0 as *u8, 3, 0, 0)
+            if handle != InvalidHandle {
+                total += sizeOfFile(handle)
+                close(handle)
+            }
+        }
+    }
+    return total
+}
+
+/// Waits up to `most` milliseconds for it to end or to pass a limit, and says whether it did; `exit` is then complete.
+pub func step(launch: view Launch, running: edit Running, most: u32): bool {
+    if running.done {
+        return true
+    }
+    let spent = sys.monotonicMillis() - running.begun
+    var wait = most
+    if (launch.output > 0 || launch.filled.length > 0) && wait > 10 {
+        wait = 10
+    }
+    if running.limit > 0 {
+        if spent as u64 >= running.limit {
+            running.exit.timedOut = true
+            finish(edit running)
+            return true
+        }
+        let left = running.limit - (spent as u64)
+        if left < (wait as u64) {
+            wait = left as u32
+        }
+    }
+    var state: u32 = 0
+    unsafe {
+        state = WaitForSingleObject(running.process, wait)
+    }
+    if launch.filled.length > 0 && sys.monotonicMillis() - running.looked >= 50 {
+        running.looked = sys.monotonicMillis()
+        if bytesIn(view launch.filled) > launch.room {
+            running.exit.tooMuchOutput = true
+        }
+    }
+    if launch.output > 0 && (sizeOfFile(running.output) > launch.output || sizeOfFile(
+            running.errors
+        ) > launch.output) {
+        running.exit.tooMuchOutput = true
+    }
+    // 258: still running.
+    if state == 258 && !running.exit.tooMuchOutput {
+        return false
+    }
+    finish(edit running)
+    return true
+}
+
+func finish(running: edit Running) {
+    running.exit.millis = sys.monotonicMillis() - running.begun
+    var code: List<u32> = list[0]
+    var limits = List<u8>.filled(144, 0 as u8)
+    unsafe {
+        if !running.exit.timedOut && !running.exit.tooMuchOutput {
+            let got = GetExitCodeProcess(running.process, code.data())
+        } else {
+            code[0] = StoppedCode
+        }
+        // Whatever it left running ends too, before its files are read.
+        let stopped = TerminateJobObject(running.group, StoppedCode)
+        let ended = WaitForSingleObject(running.process, 5000)
+        if QueryInformationJobObject(running.group, 9, limits.data(), 144, 0 as *u8) != 0 {
+            running.exit.peakMemory = get64(view limits, 136)
+        }
+    }
+    running.exit.code = code[0]
+    running.done = true
+    close(running.process)
+    close(running.group)
+    close(running.input)
+    close(running.output)
+    close(running.errors)
+}
+
+/// Runs them all, at most `most` at once, and gives their exits in order. None starts after `deadline` (a time of
+/// sys.monotonicMillis, 0: none), and those running then are stopped as timed out; one never started has `started`
+/// false and `error` NotTried.
+pub func runAll(launches: view List<Launch>, most: u64, deadline: i64): List<Exit> {
+    var out: List<Exit> = list[]
+    for i in 0..launches.length {
+        out.add(failed(NotTried))
+    }
+    var active: List<Running> = list[]
+    var places: List<u64> = list[]
+    var next: u64 = 0
+    while next < launches.length || active.length > 0 {
+        let now = sys.monotonicMillis()
+        if deadline > 0 && now >= deadline {
+            next = launches.length
+        }
+        while next < launches.length && active.length < most {
+            var running = begin(view launches[next])
+            if deadline > 0 && deadline > now {
+                let left = (deadline - now) as u64
+                if running.limit == 0 || left < running.limit {
+                    running.limit = left
+                }
+            }
+            active.add(take running)
+            places.add(next)
+            next += 1
+        }
+        var ended = false
+        var i: u64 = 0
+        while i < active.length {
+            if step(view launches[places[i]], edit active[i], 0) {
+                let finished = active.remove(i)
+                out[places.remove(i)] = finished.exit
+                ended = true
+            } else {
+                i += 1
+            }
+        }
+        if !ended && active.length > 0 {
+            // One of them, briefly: with a single program this waits for its end.
+            let over = step(view launches[places[0]], edit active[0], 2)
+        }
+    }
+    return out
+}
+
+pub func launch(program: List<u8>, arguments: List<List<u8>>, folder: List<u8>): Launch {
+    return Launch {
+        program: take program,
+        arguments: take arguments,
+        folder: take folder,
+        stdin: list[],
+        stdout: list[],
+        stderr: list[],
+        millis: 0,
+        memory: 0,
+        processes: 0,
+        output: 0,
+        filled: list[],
+        room: 0,
+        environment: list[],
+        container: 0
+    }
+}

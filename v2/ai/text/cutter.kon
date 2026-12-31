@@ -1,0 +1,601 @@
+// The text cutter: text into pieces, each piece a number, for the large brain (docs/v3/ai/TEXT_CUTTER.md).
+//
+// It learns its own table from the 256 bytes up: again and again the pair of neighbouring pieces seen most often becomes one
+// new piece. Text is first cut into stretches (a word with the space or the one mark before it, up to three digits, a line end
+// with the indentation and the word after it, a run of marks), and no piece crosses the end of a stretch. Any bytes at all can
+// be cut, broken UTF-8 too, and joining the pieces again gives back every byte.
+import "../../lib/crc.kon" as crc
+
+pub const BYTES: u64 = 256
+/// The most pieces a table may have: a pair of pieces is kept in 32 bits.
+pub const MOST: u64 = 65536
+/// The longest stretch; a longer run is cut into stretches of this many bytes.
+pub const LONGEST: u64 = 32
+/// What `joined` gives for a pair that is no piece.
+pub const NONE: u32 = 4294967295
+const EMPTY: u64 = 18446744073709551615
+const CACHE_SLOTS: u64 = 1048576
+
+// ---------- stretches ----------
+
+const LETTER: u8 = 0
+const DIGIT: u8 = 1
+const SPACE: u8 = 2
+const LINE: u8 = 3
+const MARK: u8 = 4
+
+/// Letters are ASCII letters, `_` and every byte from 128 on, so a Vietnamese word stays one stretch.
+pub func kind(b: u8): u8 {
+    if b >= 128 || b == 95 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { return LETTER }
+    if b >= 48 && b <= 57 { return DIGIT }
+    if b == 32 || b == 9 { return SPACE }
+    if b == 10 || b == 13 { return LINE }
+    return MARK
+}
+
+/// Where the stretch that begins at `at` ends, `end` being the end of the text.
+pub func stretchEnd(data: view List<u8>, at: u64, end: u64): u64 {
+    let room = if end - at > LONGEST { at + LONGEST } else { end }
+    let first = kind(data[at])
+    var i = at + 1
+    if first == LINE {
+        while i < room && kind(data[i]) == LINE { i += 1 }
+        while i < room && kind(data[i]) == SPACE { i += 1 }
+        // and the word that begins the line: `\n    let`
+        while i < room && kind(data[i]) == LETTER { i += 1 }
+        return i
+    }
+    var run = first
+    // One mark goes with the name after it: `.length`, `(x`, `[i`.
+    if first == MARK && i < room && kind(data[i]) == LETTER {
+        run = LETTER
+        i += 1
+    }
+    if first == SPACE {
+        while i < room && kind(data[i]) == SPACE { i += 1 }
+        if i == room || kind(data[i]) == LINE { return i }
+        // The last space goes with the word after it.
+        if i - at > 1 { return i - 1 }
+        run = kind(data[i])
+        i += 1
+    }
+    // Digits go three at a time, so that numbers share their pieces.
+    let most = if run == DIGIT && i + 2 < room { i + 2 } else { room }
+    while i < most && kind(data[i]) == run { i += 1 }
+    return i
+}
+
+@wraps
+pub func hashOf(data: view List<u8>, at: u64, end: u64): u64 {
+    var h: u64 = 14695981039346656037
+    for i in at..end { h = (h ^ data[i] as u64) * 1099511628211 }
+    if h == 0 { return 1 }
+    return h
+}
+
+@wraps
+func slotOf(key: u64, mask: u64): u64 { return ((key + 1) * 11400714819323198485 >> 20) & mask }
+
+func pairKey(a: u32, b: u32): u64 { return (a as u64 << 16) | b as u64 }
+
+// ---------- the table ----------
+
+pub struct Table {
+    /// The two pieces that each learnt piece is made of, in the order they were learnt; piece 256 + i is `left[i]` then `right[i]`.
+    pub left: List<u32>
+    pub right: List<u32>
+    // The bytes of every piece: piece p is spelled[starts[p] .. starts[p + 1]].
+    spelled: List<u8>
+    starts: List<u64>
+    // Pair of pieces to the piece they make.
+    keys: List<u64>
+    joins: List<u32>
+    mask: u64
+    // Stretches already cut.
+    cacheKeys: List<u64>
+    cacheAt: List<u32>
+    cacheText: List<u8>
+    cacheTextStart: List<u64>
+    cachePieces: List<u32>
+    cachePieceStart: List<u64>
+
+    /// How many pieces, the 256 bytes counted.
+    pub func pieces(view self): u64 { return BYTES + self.left.length }
+
+    /// The piece that `a` then `b` make, or NONE.
+    pub func joined(view self, a: u32, b: u32): u32 {
+        let key = pairKey(a, b)
+        var at = slotOf(key, self.mask)
+        while self.keys[at] != EMPTY {
+            if self.keys[at] == key { return self.joins[at] }
+            at = (at + 1) & self.mask
+        }
+        return NONE
+    }
+
+    /// Adds the bytes of `piece` to `out`.
+    pub func spell(view self, piece: u32, out: edit List<u8>) {
+        for i in self.starts[piece as u64]..self.starts[piece as u64 + 1] { out.add(self.spelled[i]) }
+    }
+
+    pub func pieceLength(view self, piece: u32): u64 { return self.starts[piece as u64 + 1] - self.starts[piece as u64] }
+
+    /// The pieces of data[at .. end], one stretch, added to `out`; `work` is room to work in.
+    pub func cutStretch(view self, data: view List<u8>, at: u64, end: u64, work: edit List<u32>, out: edit List<u32>) {
+        work.clear()
+        for i in at..end { work.add(data[i] as u32) }
+        while work.length > 1 {
+            // The pair learnt first is joined first, everywhere in the stretch.
+            var best = NONE
+            for j in 0..work.length - 1 {
+                let made = self.joined(work[j], work[j + 1])
+                if made < best { best = made }
+            }
+            if best == NONE { break }
+            let a = self.left[best as u64 - BYTES]
+            let b = self.right[best as u64 - BYTES]
+            var put: u64 = 0
+            var j: u64 = 0
+            while j < work.length {
+                if j + 1 < work.length && work[j] == a && work[j + 1] == b {
+                    work[put] = best
+                    j += 2
+                } else {
+                    work[put] = work[j]
+                    j += 1
+                }
+                put += 1
+            }
+            while work.length > put { let gone = work.pop() }
+        }
+        for p in work { out.add(p) }
+    }
+
+    func cached(view self, data: view List<u8>, at: u64, end: u64, key: u64): u64 {
+        var slot = key & (CACHE_SLOTS - 1)
+        while self.cacheKeys[slot] != 0 {
+            if self.cacheKeys[slot] == key {
+                let entry = self.cacheAt[slot] as u64
+                let from = self.cacheTextStart[entry]
+                if self.cacheTextStart[entry + 1] - from == end - at {
+                    var same = true
+                    for i in 0..end - at {
+                        if self.cacheText[from + i] != data[at + i] {
+                            same = false
+                            break
+                        }
+                    }
+                    if same { return entry }
+                }
+            }
+            slot = (slot + 1) & (CACHE_SLOTS - 1)
+        }
+        return EMPTY
+    }
+
+    func forget(edit self) {
+        self.cacheKeys = List<u64>.filled(CACHE_SLOTS, 0)
+        self.cacheAt = List<u32>.filled(CACHE_SLOTS, 0)
+        self.cacheText = list[]
+        self.cacheTextStart = list[0]
+        self.cachePieces = list[]
+        self.cachePieceStart = list[0]
+    }
+
+    func remember(edit self, data: view List<u8>, at: u64, end: u64, key: u64, pieces: view List<u32>, from: u64) {
+        if self.cacheKeys.length == 0 || self.cacheTextStart.length > CACHE_SLOTS / 2 { self.forget() }
+        var slot = key & (CACHE_SLOTS - 1)
+        while self.cacheKeys[slot] != 0 { slot = (slot + 1) & (CACHE_SLOTS - 1) }
+        self.cacheKeys[slot] = key
+        self.cacheAt[slot] = (self.cacheTextStart.length - 1) as u32
+        for i in at..end { self.cacheText.add(data[i]) }
+        self.cacheTextStart.add(self.cacheText.length)
+        for i in from..pieces.length { self.cachePieces.add(pieces[i]) }
+        self.cachePieceStart.add(self.cachePieces.length)
+    }
+
+    /// The pieces of all of `data`, added to `out`. Stretches met before are taken from what was kept.
+    pub func cut(edit self, data: view List<u8>, out: edit List<u32>) {
+        if self.cacheKeys.length == 0 { self.forget() }
+        var work: List<u32> = list[]
+        var at: u64 = 0
+        while at < data.length {
+            let end = stretchEnd(data, at, data.length)
+            let key = hashOf(data, at, end)
+            let entry = self.cached(data, at, end, key)
+            if entry != EMPTY {
+                for i in self.cachePieceStart[entry]..self.cachePieceStart[entry + 1] { out.add(self.cachePieces[i]) }
+            } else {
+                let from = out.length
+                self.cutStretch(data, at, end, edit work, edit out)
+                self.remember(data, at, end, key, out, from)
+            }
+            at = end
+        }
+    }
+
+    /// The same without what was kept: slower, for checking.
+    pub func cutPlain(view self, data: view List<u8>, out: edit List<u32>) {
+        var work: List<u32> = list[]
+        var at: u64 = 0
+        while at < data.length {
+            let end = stretchEnd(data, at, data.length)
+            self.cutStretch(data, at, end, edit work, edit out)
+            at = end
+        }
+    }
+
+    /// The bytes of the pieces, added to `out`; false when a piece is not in the table.
+    pub func join(view self, pieces: view List<u32>, out: edit List<u8>): bool {
+        let count = self.pieces()
+        for p in pieces {
+            if p as u64 >= count { return false }
+            self.spell(p, out)
+        }
+        return true
+    }
+
+    /// The table of the first `count` pieces: the same as if learning had stopped there.
+    pub func first(view self, count: u64): Table {
+        var left: List<u32> = list[]
+        var right: List<u32> = list[]
+        for i in 0..count - BYTES {
+            left.add(self.left[i])
+            right.add(self.right[i])
+        }
+        return made(take left, take right).unwrap()
+    }
+
+    /// The table as a file: "KONCUT1\n", the number of learnt pieces, each one's two pieces, then CRC-32 of all before it.
+    pub func file(view self): List<u8> {
+        var out: List<u8> = list[75, 79, 78, 67, 85, 84, 49, 10]
+        putU32(edit out, self.left.length as u32)
+        for i in 0..self.left.length {
+            putU32(edit out, self.left[i])
+            putU32(edit out, self.right[i])
+        }
+        let sum = crc.crc32(out.slice(0, out.length))
+        putU32(edit out, sum)
+        return out
+    }
+}
+
+func putU32(out: edit List<u8>, v: u32) {
+    out.add(v as u8)
+    out.add((v >> 8) as u8)
+    out.add((v >> 16) as u8)
+    out.add((v >> 24) as u8)
+}
+
+func u32At(data: view List<u8>, at: u64): u32 {
+    return data[at] as u32 | (data[at + 1] as u32 << 8) | (data[at + 2] as u32 << 16) | (data[at + 3] as u32 << 24)
+}
+
+/// The table made of these learnt pieces; none when one is made of pieces not there before it, or a pair comes twice.
+pub func made(left: List<u32>, right: List<u32>): Option<Table> {
+    if left.length != right.length || BYTES + left.length > MOST { return none }
+    var spelled: List<u8> = list[]
+    var starts: List<u64> = list[]
+    for b in 0..BYTES {
+        starts.add(spelled.length)
+        spelled.add(b as u8)
+    }
+    var size: u64 = 1024
+    while size < left.length * 4 { size *= 2 }
+    var keys = List<u64>.filled(size, EMPTY)
+    var joins = List<u32>.filled(size, 0)
+    let mask = size - 1
+    for i in 0..left.length {
+        let a = left[i] as u64
+        let b = right[i] as u64
+        if a >= BYTES + i || b >= BYTES + i { return none }
+        let key = pairKey(left[i], right[i])
+        var at = slotOf(key, mask)
+        while keys[at] != EMPTY {
+            if keys[at] == key { return none }
+            at = (at + 1) & mask
+        }
+        keys[at] = key
+        joins[at] = (BYTES + i) as u32
+        starts.add(spelled.length)
+        let aEnd = if a + 1 < starts.length { starts[a + 1] } else { spelled.length }
+        for k in starts[a]..aEnd { spelled.add(spelled[k]) }
+        let bEnd = if b + 1 < starts.length { starts[b + 1] } else { spelled.length }
+        for k in starts[b]..bEnd { spelled.add(spelled[k]) }
+    }
+    starts.add(spelled.length)
+    return some(Table { left: take left, right: take right, spelled: take spelled, starts: take starts, keys: take keys, joins: take joins, mask: mask,
+        cacheKeys: list[], cacheAt: list[], cacheText: list[], cacheTextStart: list[], cachePieces: list[], cachePieceStart: list[] })
+}
+
+/// The table in a file made by `file`; none when the file is not whole or not right.
+pub func read(data: view List<u8>): Option<Table> {
+    if data.length < 16 { return none }
+    let magic: List<u8> = list[75, 79, 78, 67, 85, 84, 49, 10]
+    for i in 0..8 { if data[i] != magic[i] { return none } }
+    let count = u32At(data, 8) as u64
+    if data.length != 16 + count * 8 { return none }
+    if crc.crc32(data.slice(0, data.length - 4)) != u32At(data, data.length - 4) { return none }
+    var left: List<u32> = list[]
+    var right: List<u32> = list[]
+    for i in 0..count {
+        left.add(u32At(data, 12 + i * 8))
+        right.add(u32At(data, 16 + i * 8))
+    }
+    return made(take left, take right)
+}
+
+// ---------- learning ----------
+
+/// The stretches of all the text to learn from, each different one once, with how often it was seen.
+pub struct Stretches {
+    keys: List<u64>
+    at: List<u32>
+    mask: u64
+    text: List<u8>
+    starts: List<u64>
+    pub seen: List<u64>
+    /// Bytes added.
+    pub bytes: u64
+
+    pub func count(view self): u64 { return self.seen.length }
+
+    func grow(edit self) {
+        let size = self.keys.length * 2
+        self.keys = List<u64>.filled(size, 0)
+        self.at = List<u32>.filled(size, 0)
+        self.mask = size - 1
+        for w in 0..self.seen.length {
+            let key = hashOf(self.text, self.starts[w], self.starts[w + 1])
+            var slot = slotOf(key, self.mask)
+            while self.keys[slot] != 0 { slot = (slot + 1) & self.mask }
+            self.keys[slot] = key
+            self.at[slot] = w as u32
+        }
+    }
+
+    /// Counts the stretches of `data`.
+    pub func add(edit self, data: view List<u8>) {
+        self.bytes += data.length
+        var at: u64 = 0
+        while at < data.length {
+            let end = stretchEnd(data, at, data.length)
+            let key = hashOf(data, at, end)
+            var slot = slotOf(key, self.mask)
+            var found = false
+            while self.keys[slot] != 0 {
+                if self.keys[slot] == key {
+                    let w = self.at[slot] as u64
+                    let from = self.starts[w]
+                    if self.starts[w + 1] - from == end - at {
+                        var same = true
+                        for i in 0..end - at {
+                            if self.text[from + i] != data[at + i] {
+                                same = false
+                                break
+                            }
+                        }
+                        if same {
+                            self.seen[w] += 1
+                            found = true
+                            break
+                        }
+                    }
+                }
+                slot = (slot + 1) & self.mask
+            }
+            if !found {
+                self.keys[slot] = key
+                self.at[slot] = self.seen.length as u32
+                for i in at..end { self.text.add(data[i]) }
+                self.starts.add(self.text.length)
+                self.seen.add(1)
+                if self.seen.length * 2 > self.keys.length { self.grow() }
+            }
+            at = end
+        }
+    }
+}
+
+pub func stretches(): Stretches {
+    return Stretches { keys: List<u64>.filled(1024, 0), at: List<u32>.filled(1024, 0), mask: 1023, text: list[], starts: list[0], seen: list[], bytes: 0 }
+}
+
+// Pairs of pieces while learning: how often each is seen, and in which stretches.
+struct Pairs {
+    keys: List<u64>
+    at: List<u32>
+    mask: u64
+    pub key: List<u64>
+    pub seen: List<i64>
+    pub users: List<List<u32>>
+    pub lastUser: List<u32>
+    pub touched: List<u32>
+
+    func grow(edit self) {
+        let size = self.keys.length * 2
+        self.keys = List<u64>.filled(size, EMPTY)
+        self.at = List<u32>.filled(size, 0)
+        self.mask = size - 1
+        for p in 0..self.key.length {
+            var slot = slotOf(self.key[p], self.mask)
+            while self.keys[slot] != EMPTY { slot = (slot + 1) & self.mask }
+            self.keys[slot] = self.key[p]
+            self.at[slot] = p as u32
+        }
+    }
+
+    /// The place of the pair, made when it is new.
+    func of(edit self, key: u64): u64 {
+        var slot = slotOf(key, self.mask)
+        while self.keys[slot] != EMPTY {
+            if self.keys[slot] == key { return self.at[slot] as u64 }
+            slot = (slot + 1) & self.mask
+        }
+        let p = self.key.length
+        self.keys[slot] = key
+        self.at[slot] = p as u32
+        self.key.add(key)
+        self.seen.add(0)
+        self.users.add(list[])
+        self.lastUser.add(NONE)
+        self.touched.add(NONE)
+        if self.key.length * 2 > self.keys.length { self.grow() }
+        return p
+    }
+}
+
+// Lower comes first: more often seen, and of two seen as often the pair with the smaller number.
+func rank(seen: i64, key: u64): i64 { return 0 - ((seen << 32) | (4294967295 - key) as i64) }
+
+// A min-heap of ranks with the pair beside each.
+struct Queue {
+    ranks: List<i64>
+    keys: List<u64>
+
+    func push(edit self, r: i64, key: u64) {
+        self.ranks.add(r)
+        self.keys.add(key)
+        var at = self.ranks.length - 1
+        while at > 0 {
+            let up = (at - 1) / 2
+            if self.ranks[up] <= self.ranks[at] { return }
+            let r2 = self.ranks[up]
+            self.ranks[up] = self.ranks[at]
+            self.ranks[at] = r2
+            let k2 = self.keys[up]
+            self.keys[up] = self.keys[at]
+            self.keys[at] = k2
+            at = up
+        }
+    }
+
+    func pop(edit self) {
+        let last = self.ranks.length - 1
+        self.ranks[0] = self.ranks[last]
+        self.keys[0] = self.keys[last]
+        let gone = self.ranks.pop()
+        let gone2 = self.keys.pop()
+        var at: u64 = 0
+        let size = self.ranks.length
+        while at * 2 + 1 < size {
+            var child = at * 2 + 1
+            if child + 1 < size && self.ranks[child + 1] < self.ranks[child] { child += 1 }
+            if self.ranks[at] <= self.ranks[child] { return }
+            let r2 = self.ranks[child]
+            self.ranks[child] = self.ranks[at]
+            self.ranks[at] = r2
+            let k2 = self.keys[child]
+            self.keys[child] = self.keys[at]
+            self.keys[at] = k2
+            at = child
+        }
+    }
+}
+
+/// Learns a table of up to `count` pieces from the stretches. It stops early when no pair is seen twice.
+pub func learn(from: view Stretches, count: u64): Table {
+    let most = if count > MOST { MOST } else { count }
+    // Each stretch as pieces: syms[start[w] .. start[w] + length[w]].
+    var syms: List<u32> = list[]
+    var start: List<u64> = list[]
+    var length: List<u64> = list[]
+    for w in 0..from.seen.length {
+        start.add(syms.length)
+        for i in from.starts[w]..from.starts[w + 1] { syms.add(from.text[i] as u32) }
+        length.add(from.starts[w + 1] - from.starts[w])
+    }
+    var pairs = Pairs { keys: List<u64>.filled(1024, EMPTY), at: List<u32>.filled(1024, 0), mask: 1023, key: list[], seen: list[], users: list[], lastUser: list[], touched: list[] }
+    for w in 0..from.seen.length {
+        let s = start[w]
+        let many = from.seen[w] as i64
+        for j in 1..length[w] {
+            let p = pairs.of(pairKey(syms[s + j - 1], syms[s + j]))
+            pairs.seen[p] += many
+            if pairs.lastUser[p] != w as u32 {
+                pairs.lastUser[p] = w as u32
+                pairs.users[p].add(w as u32)
+            }
+        }
+    }
+    var queue = Queue { ranks: list[], keys: list[] }
+    for p in 0..pairs.key.length { queue.push(rank(pairs.seen[p], pairs.key[p]), pairs.key[p]) }
+    var left: List<u32> = list[]
+    var right: List<u32> = list[]
+    var done = List<u32>.filled(from.seen.length, NONE)
+    var news: List<u64> = list[]
+    while BYTES + left.length < most && queue.ranks.length > 0 {
+        let r = queue.ranks[0]
+        let key = queue.keys[0]
+        queue.pop()
+        let p = pairs.of(key)
+        let now = pairs.seen[p]
+        if rank(now, key) != r {
+            if now > 0 { queue.push(rank(now, key), key) }
+            continue
+        }
+        if now < 2 { break }
+        let a = (key >> 16) as u32
+        let b = (key & 65535) as u32
+        let z = (BYTES + left.length) as u32
+        left.add(a)
+        right.add(b)
+        news.clear()
+        let users = pairs.users[p].clone()
+        pairs.users[p] = list[]
+        for w32 in users {
+            let w = w32 as u64
+            if done[w] == z { continue }
+            done[w] = z
+            let s = start[w]
+            let n = length[w]
+            var has = false
+            for j in 1..n {
+                if syms[s + j - 1] == a && syms[s + j] == b {
+                    has = true
+                    break
+                }
+            }
+            if !has { continue }
+            let many = from.seen[w] as i64
+            for j in 1..n {
+                let q = pairs.of(pairKey(syms[s + j - 1], syms[s + j]))
+                pairs.seen[q] -= many
+            }
+            var put: u64 = 0
+            var j: u64 = 0
+            while j < n {
+                if j + 1 < n && syms[s + j] == a && syms[s + j + 1] == b {
+                    syms[s + put] = z
+                    j += 2
+                } else {
+                    syms[s + put] = syms[s + j]
+                    j += 1
+                }
+                put += 1
+            }
+            length[w] = put
+            for k in 1..put {
+                let x = syms[s + k - 1]
+                let y = syms[s + k]
+                let q = pairs.of(pairKey(x, y))
+                pairs.seen[q] += many
+                if x == z || y == z {
+                    if pairs.lastUser[q] != w32 {
+                        pairs.lastUser[q] = w32
+                        pairs.users[q].add(w32)
+                    }
+                    if pairs.touched[q] != z {
+                        pairs.touched[q] = z
+                        news.add(pairs.key[q])
+                    }
+                }
+            }
+        }
+        for k in news {
+            let q = pairs.of(k)
+            if pairs.seen[q] > 0 { queue.push(rank(pairs.seen[q], k), k) }
+        }
+    }
+    return made(take left, take right).unwrap()
+}

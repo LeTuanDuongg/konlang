@@ -1,0 +1,274 @@
+// The steps of a plan on the processor, on as many threads as it is given. What a card does cell by cell (kernels.kon) is done eight cells at once here (fast.kon).
+//
+// A step is cut into pieces; whoever is free takes the next one, and nobody begins a step before all pieces of the last are done. That is the bargain a card makes too: within one step no cell
+// is written by two and none is read that another writes. net_test holds every net of it on several threads against one.
+import "../lib/simd.kon" as simd
+import "fast.kon" as fast
+import "graph.kon" as graph
+import "kernels.kon" as k
+
+pub struct Cpu {
+    pub v: List<f32>
+    pub d: List<u32>
+    /// Behind the numbers of the plan there is room for tables turned over.
+    pub room: u64
+    pub threads: u64
+    /// About so many products of two numbers, or as long, make a piece worth handing out.
+    pub worth: u64
+}
+
+func wideOf(p: k.Push): u64 { return (p.cols as u64 + 7) / 8 * 8 }
+func roomOf(s: graph.Step): u64 { return if s.which == graph.PRODUCT && (s.p.op & 2) != 0 { s.p.e as u64 * wideOf(s.p) * (s.p.f * s.p.g) as u64 } else { 0 } }
+pub func open(p: view graph.Plan, threads: u64): Cpu {
+    var most: u64 = 0
+    for s in p.there { if roomOf(s) > most { most = roomOf(s) } }
+    for s in p.back { if roomOf(s) > most { most = roomOf(s) } }
+    return Cpu { v: List<f32>.filled(p.numbers + most, 0.0), d: List<u32>.filled(p.words, 0 as u32), room: p.numbers, threads: if threads == 0 { 1 } else { threads }, worth: 60000 }
+}
+
+/// A step, how many units it has (cells, rows, or rows of a product) and how many of them make a piece.
+struct Work derive(Copy) {
+    s: graph.Step
+    turns: bool
+    units: u64
+    piece: u64
+}
+func pieces(w: Work): u64 { return (w.units + w.piece - 1) / w.piece }
+func work(s: graph.Step, turns: bool, units: u64, each: u64, worth: u64): Work {
+    var piece = worth / (each + 1) + 1
+    // Rows of a product go by threes.
+    if s.which == graph.PRODUCT && !turns { piece = (piece + 2) / 3 * 3 }
+    return Work { s: s, turns: turns, units: units, piece: piece }
+}
+func laidOut(steps: view List<graph.Step>, worth: u64): List<Work> {
+    var out: List<Work> = list[]
+    for s in steps {
+        if s.which == graph.HALF { continue }
+        let p = s.p
+        if s.which == graph.PRODUCT {
+            let many = p.f as u64 * p.g as u64
+            if many == 0 || p.rows == 0 { continue }
+            if (p.op & 2) != 0 { out.add(work(s, true, many * p.e as u64, wideOf(p) * 4, worth)) }
+            out.add(work(s, false, many * upTo3(p.rows as u64), p.e as u64 * wideOf(p) / 4, worth))
+            continue
+        }
+        if s.threads == 0 { continue }
+        let heads = (p.cols / k.HEAD) as u64
+        let rows = p.rows as u64
+        let cols = p.cols as u64
+        // How many units there are, and how long one takes beside a product of two numbers.
+        match s.which {
+            graph.CLEAN | graph.ADAM => { out.add(Work { s: s, turns: false, units: rows, piece: if worth < 8 { 8 } else { 8192 } }) }
+            graph.SQUARES => { out.add(work(s, false, s.threads, 256, worth)) }
+            graph.HEAR_ => { out.add(work(s, false, s.threads, p.h as u64 * 10, worth)) }
+            graph.HEAR_BACK => { out.add(work(s, false, rows * heads, p.h as u64 * 8, worth)) }
+            graph.RECALL_ => { if p.op < 2 { out.add(work(s, false, rows * heads, p.h as u64 * 40, worth)) } }
+            graph.LOOK_ | graph.LOOK_BACK => { out.add(work(s, false, rows * heads, p.h as u64 * 40, worth)) }
+            graph.LOOK_KEYS => { out.add(work(s, false, p.i as u64, cols, worth)) }
+            graph.CARRY_ | graph.CARRY_BACK => { out.add(work(s, false, cols, rows * 4, worth)) }
+            graph.UNARY_ | graph.UNARY_BACK | graph.PARTS_ | graph.PARTS_BACK => { out.add(work(s, false, rows, cols * 5, worth)) }
+            graph.BINARY_BACK | graph.SUMS => { out.add(work(s, false, rows, cols * p.f as u64 * (if p.g == 1 { 1 as u64 } else { p.g as u64 * 8 }), worth)) }
+            _ => { out.add(work(s, false, rows, cols * 2, worth)) }
+        }
+    }
+    return take out
+}
+func upTo3(x: u64): u64 { return (x + 2) / 3 * 3 }
+
+/// One who works. `v` and `d` are the same memory for all of them, lent for one run and given back unowned.
+struct Hand {
+    v: List<f32>
+    d: List<u32>
+    room: u64
+}
+struct Bench {
+    works: List<Work>
+    /// For each work the next unit nobody took, and how many are done.
+    next: List<AtomicU64>
+    done: List<AtomicU64>
+}
+
+pub func run(c: edit Cpu, steps: view List<graph.Step>) {
+    var works = laidOut(steps, c.worth)
+    var whole: u64 = 0
+    for w in works { whole += pieces(w) }
+    if c.threads == 1 || whole < works.length + 4 {
+        for w in works { piece(edit c.v, view c.d, c.room, w, 0, w.units) }
+        return
+    }
+    var bench = Bench { works: take works, next: list[], done: list[] }
+    for w in bench.works {
+        bench.next.add(AtomicU64(0))
+        bench.done.add(AtomicU64(0))
+    }
+    var hands: List<Hand> = list[]
+    // Each hand has a list of its own over the memory of `c`, which keeps it. None may grow or free it: below all are taken apart again before they end.
+    unsafe {
+        for i in 0..c.threads {
+            let emptyV: List<f32> = list[]
+            var v = (take emptyV).intoRawParts()
+            v.data = c.v.data()
+            v.len = c.v.length
+            v.capacity = c.v.length
+            let emptyD: List<u32> = list[]
+            var d = (take emptyD).intoRawParts()
+            d.data = c.d.data()
+            d.len = c.d.length
+            d.capacity = c.d.length
+            hands.add(Hand { v: List.fromRawParts(v), d: List.fromRawParts(d), room: c.room })
+        }
+    }
+    parallelFor(edit hands, c.threads, helps, view bench)
+    while some(h) = hands.pop() {
+        var one = take h
+        unsafe {
+            let gone = (take one.v).intoRawParts()
+            let gone2 = (take one.d).intoRawParts()
+        }
+    }
+}
+func helps(h: edit Hand, b: view Bench) {
+    for i, w in b.works {
+        while true {
+            let from = b.next[i].fetchAdd(w.piece, MemoryOrder.Relaxed)
+            if from >= w.units { break }
+            let to = if from + w.piece < w.units { from + w.piece } else { w.units }
+            piece(edit h.v, view h.d, h.room, w, from, to)
+            if b.done[i].fetchAdd(to - from, MemoryOrder.Release) + to - from == w.units { b.done[i].wake(b.works.length + 64) }
+        }
+        // The last piece is mostly done at once; if not, whoever has it may need this very processor.
+        var waits: u64 = 0
+        while true {
+            let done = b.done[i].load(MemoryOrder.Acquire)
+            if done >= w.units { break }
+            waits += 1
+            if waits > 3000 { b.done[i].waitWhile(done) }
+        }
+    }
+}
+
+/// The units from `from` to `to` of a work.
+func piece(v_: edit List<f32>, d_: view List<u32>, room: u64, w: Work, from: u64, to: u64) {
+    let p = w.s.p
+    if w.s.which == graph.PRODUCT {
+        let deep = p.e as u64
+        let wide = wideOf(p)
+        // How many units each of the products that go together has.
+        let own = if w.turns { deep } else { upTo3(p.rows as u64) }
+        var at = from
+        while at < to {
+            let which = at / own
+            let end = if (which + 1) * own < to { (which + 1) * own } else { to }
+            let i = (which / p.g as u64) as u32
+            let j = (which % p.g as u64) as u32
+            let b = p.b + i * p.br + j * p.bc
+            let turned = room + which * deep * wide
+            if w.turns {
+                for r in at - which * own..end - which * own { for n in 0..wide { v_[turned + r * wide + n] = if n < p.cols as u64 { v_[b as u64 + n * p.bd as u64 + r] } else { 0.0 } } }
+            } else {
+                let last = if end - which * own < p.rows as u64 { end - which * own } else { p.rows as u64 }
+                product(edit v_, k.Push { a: p.a + i * p.ar + j * p.ac, c: p.c + i * p.h + j * p.i, ..p }, if (p.op & 2) != 0 { turned } else { b as u64 }, if (p.op & 2) != 0 { wide } else { p.bd as u64 }, at - which * own, last)
+            }
+            at = end
+        }
+        return
+    }
+    let d = d_.slice(0, d_.length)
+    var v = v_.editSlice(0, v_.length)
+    match w.s.which {
+        graph.CLEAN => { fast.clean(edit v, p, from, to) }
+        graph.ADAM => { fast.adam(edit v, p, from, to) }
+        graph.UNARY_ => { for i in from..to { fast.unary(i, edit v, p) } }
+        graph.UNARY_BACK => { for i in from..to { fast.unaryBack(i, edit v, p) } }
+        graph.BINARY_ => { for i in from..to { fast.binary(i, edit v, p) } }
+        graph.BINARY_BACK => { for i in from..to { fast.binaryBack(i, edit v, p) } }
+        graph.SUMS => { for i in from..to { fast.sums(i, edit v, p) } }
+        graph.SPREAD => { for i in from..to { fast.spread(i, edit v, p) } }
+        graph.PARTS_ => { for i in from..to { fast.parts(i, edit v, p) } }
+        graph.PARTS_BACK => { for i in from..to { fast.partsBack(i, edit v, p) } }
+        graph.NORM_ => { for i in from..to { fast.norm(i, edit v, p) } }
+        graph.NORM_BACK => { for i in from..to { fast.normBack(i, edit v, p) } }
+        graph.ROWS => { for i in from..to { fast.rowsOf(i, edit v, d, p) } }
+        graph.ROWS_BACK => { for i in from..to { fast.rowsOfBack(i, edit v, d, p) } }
+        graph.PICK_ => { for i in from..to { k.pick(i as u32, edit v, d, p) } }
+        graph.MOVE => { for i in from..to { fast.move_(i, edit v, p) } }
+        graph.HEAR_ => { for i in from..to { fast.hear(i, edit v, d, p) } }
+        graph.HEAR_BACK => { for i in from..to { fast.hearBack(i, edit v, d, p) } }
+        graph.RECALL_ => { for i in from..to { fast.recall(i, edit v, d, p) } }
+        graph.LOOK_ => { for i in from..to { fast.look(i, edit v, d, p) } }
+        graph.LOOK_BACK => { for i in from..to { fast.lookBack(i, edit v, d, p) } }
+        graph.LOOK_KEYS => { for i in from..to { fast.lookKeys(i, edit v, d, p) } }
+        graph.CARRY_ => { for i in from..to { k.carry(i as u32, edit v, d, p) } }
+        graph.CARRY_BACK => { for i in from..to { k.carryBack(i as u32, edit v, d, p) } }
+        graph.SQUARES => { for i in from..to { fast.squares(i, edit v, p) } }
+        _ => { }
+    }
+}
+
+// ---------- products ----------
+
+func get(v: view List<f32>, at: u64): simd.F32x8 { return simd.f32x8Load(v.slice(0, v.length), at) }
+func put(v: edit List<f32>, at: u64, eight: simd.F32x8) {
+    var all = v.editSlice(0, v.length)
+    eight.store(edit all, at)
+}
+
+/// Eight columns at a time; the last may reach into what fills a row up, where all is nought. The rows from `first` to `last` of c = a * b, where b begins at `b` with its rows `bd` apart.
+func product(v: edit List<f32>, p: k.Push, b: u64, bd: u64, first: u64, last: u64) {
+    let deep = p.e as u64
+    let wide = wideOf(p)
+    let down = if (p.op & 1) != 0 { 1 as u64 } else { p.ad as u64 }
+    let across = if (p.op & 1) != 0 { p.ad as u64 } else { 1 as u64 }
+    let adds = (p.op & 4) != 0
+    var j: u64 = 0
+    while j < wide {
+        var i = first
+        while i + 3 <= last {
+            three(edit v, p.a as u64 + i * down, down, across, b + j, bd, p.c as u64 + i * p.cd as u64 + j, p.cd as u64, deep, adds)
+            i += 3
+        }
+        while i < last {
+            single(edit v, p.a as u64 + i * down, across, b + j, bd, p.c as u64 + i * p.cd as u64 + j, deep, adds)
+            i += 1
+        }
+        j += 8
+    }
+}
+func three(v: edit List<f32>, a0: u64, up: u64, on: u64, b0: u64, bd: u64, c0: u64, cd: u64, deep: u64, adds: bool) {
+    let start = simd.f32x8Of(0.0)
+    var s0 = if adds { get(view v, c0) } else { start }
+    var s1 = if adds { get(view v, c0 + cd) } else { start }
+    var s2 = if adds { get(view v, c0 + 2 * cd) } else { start }
+    let a = v.slice(a0, v.length)
+    let b = v.slice(b0, v.length)
+    var at: u64 = 0
+    var bt: u64 = 0
+    for i in 0..deep {
+        let p = simd.f32x8Load(b, bt)
+        let x0 = simd.f32x8Of(a[at])
+        s0 = s0 + p * x0
+        let x1 = simd.f32x8Of(a[at + up])
+        s1 = s1 + p * x1
+        let x2 = simd.f32x8Of(a[at + 2 * up])
+        s2 = s2 + p * x2
+        at += on
+        bt += bd
+    }
+    put(edit v, c0, s0)
+    put(edit v, c0 + cd, s1)
+    put(edit v, c0 + 2 * cd, s2)
+}
+func single(v: edit List<f32>, a0: u64, on: u64, b0: u64, bd: u64, c0: u64, deep: u64, adds: bool) {
+    let start = simd.f32x8Of(0.0)
+    var sum = if adds { get(view v, c0) } else { start }
+    let a = v.slice(a0, v.length)
+    let b = v.slice(b0, v.length)
+    var at: u64 = 0
+    var bt: u64 = 0
+    for i in 0..deep {
+        sum = sum + simd.f32x8Load(b, bt) * simd.f32x8Of(a[at])
+        at += on
+        bt += bd
+    }
+    put(edit v, c0, sum)
+}

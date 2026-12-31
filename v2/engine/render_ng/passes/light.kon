@@ -1,0 +1,492 @@
+// KonRender-NG: deferred lighting. One invocation per pixel: the surface from the G-buffer and depth, the sun with
+// its cascaded shadow, the hemisphere ambient times the blurred ambient occlusion (or, with voxel GI on, the diffuse
+// light of five 60-degree cones traced through the radiance grid and a reflection cone's specular occlusion), the
+// tile's point and spot lights, emissive; into an RGBA16F image. Glass shows the environment (env_shared.kon). With an environment map (Env.mode.x) its irradiance and
+// prefiltered reflection replace the hemisphere.
+// `rich` false leaves out the environment map and the extended materials: the two entry points light_comp.kon and
+// light_rich_comp.kon are this function with the constant false and true, so frames without those features run the
+// smaller shader.
+import "../../../gpu/shader.kon" as s
+import "../pbr.kon" as p
+import "../lamp_shared.kon" as ls
+import "../env_shared.kon" as es
+import "../rt_shared.kon" as rs
+import "../mirror.kon" as mr
+import "ddgi.kon" as dd
+import "lens.kon" as le
+import "plain.kon" as pr
+import "../gloss_shared.kon" as gl
+import "../water_shared.kon" as wt
+import "../within_shared.kon" as wi
+
+pub func shade(rich: bool, id: s.UVec3, albedo: s.TextureF, normal: s.TextureF, emissive: s.TextureF, depth: s.DepthTexture, shadow: s.DepthTexture,
+    lights: ViewSlice<f32>, counts: ViewSlice<u32>, indices: ViewSlice<u32>, cam: p.Camera, ao: s.DepthTexture, grid: ViewSlice<f32>,
+    coarse: ViewSlice<f32>, env_map: s.TextureF, env: es.Env, materials: ViewSlice<f32>, probes: ViewSlice<f32>, volume: ViewSlice<f32>, sunny: s.TextureF, around_: s.TextureF, pc: p.LightPush): s.Vec4 {
+    let x = id.x as i32
+    let y = id.y as i32
+    let d = s.texelDepth(depth, x, y)
+    if d >= (1.0 as f32) {
+        // (flags 4: a mirrored view, whose far plane is tilted: the mirror's own plane, at depth 0, gives the ray's direction.)
+        if (pc.flags & 4) != 0 {
+            let on = p.world_at(cam, ((x as f32) + 0.5) * cam.screen.z, ((y as f32) + 0.5) * cam.screen.w, 0.0)
+            let dir = s.normalize3(s.sub3(on, s.xyz(cam.eye)))
+            return s.extend(s.add3(es.radiance(rich, env_map, env, cam, dir, 0.0), es.sun_disc(rich, env, cam, dir)), 1.0)
+        }
+        return s.extend(es.background(rich, env_map, env, cam, x, y), 1.0 as f32)
+    }
+    let nb = s.texelF(normal, x, y, 0)
+    var sf = p.surface_if(rich, materials, p.surface(cam, x, y, d, s.texelF(albedo, x, y, 0), nb, s.texelF(emissive, x, y, 0)), nb.w)
+    if (pc.flags & 16) != 0 { sf = p.profiled(sf, nb.w) }
+    // (flags 256: how much of the sun comes here is known.)
+    let own = sf.open
+    if (pc.flags & 256) != 0 {
+        // (flags 4096: but not the shadows of plants (stands.kon), which move all the time; those are in the cascades.)
+        let plants = if (pc.flags & 4096) != 0 { p.sun_shadow(cam, shadow, sf) } else { 1.0 }
+        sf.open = 2.0 + s.texelF(sunny, x, y, 0).x * own * plants
+    }
+    var occlusion = 1.0 as f32
+    // (flags 64: it was reckoned for one pixel in four.)
+    if (pc.flags & 1) != 0 { occlusion = if (pc.flags & 64) != 0 { s.texelDepth(ao, x/2, y/2) } else { s.texelDepth(ao, x, y) } }
+    return lit(rich, x, y, sf, nb.w, own, occlusion, shadow, lights, counts, indices, cam, grid, coarse, env_map, env, materials, probes, volume, around_, pc)
+}
+
+/// The light a surface sends to the eye, seen at pixel (x, y) with `nw` in its normal's fourth part. `own`: how open its hollows are to the sun;
+/// `occlusion`: what the things about it leave of the light from everywhere.
+pub func lit(rich: bool, x: i32, y: i32, face: p.Surface, nw: f32, own: f32, occlusion: f32, shadow: s.DepthTexture, lights: ViewSlice<f32>, counts: ViewSlice<u32>,
+    indices: ViewSlice<u32>, cam: p.Camera, grid: ViewSlice<f32>, coarse: ViewSlice<f32>, env_map: s.TextureF, env: es.Env, materials: ViewSlice<f32>, probes: ViewSlice<f32>,
+    volume: ViewSlice<f32>, around_: s.TextureF, pc: p.LightPush): s.Vec4 {
+    var sf = face
+    var color = s.vec3(0.0 as f32, 0.0 as f32, 0.0 as f32)
+    let mapped = rich && env.mode.x > (0.5 as f32)
+    var clear = false
+    var within = color
+    if mapped && nw > (0.5 as f32) {
+        let b = (((nw + (0.5 as f32)) as u32) * p.MATERIAL_FLOATS) as u64
+        if materials[b + 6] > (0.5 as f32) {
+            // Glass: the environment in it and through it; of the lamps and the sun only their highlights and a trace of glow.
+            clear = true
+            let tint = sf.diffuse
+            sf.diffuse = s.scale3(tint, 0.05 as f32)
+            within = es.glass(env_map, env, cam, materials, b, sf, tint)
+        }
+    }
+    // The sun, and the hemisphere where nothing better tells of the light from everywhere. (Here once for all the ways below: a driver copies it into each place.)
+    let plain = !clear && (pc.flags & 34) == 0 && !mapped
+    color = p.sun_and_ambient(cam, shadow, sf, if plain { occlusion } else { 0.0 })
+    if clear { color = s.scale3(s.add3(color, within), occlusion * 0.5 + 0.5) } else if !plain && (pc.flags & 2) == 0 {
+        // Image-based light; flag 32: bounced light from the probes.
+        let open = sf.ao * occlusion
+        // (flags 512: each pixel's own rays know the light about it, and what stands before it; 1024: the probes were asked already.)
+        let known = (pc.flags & 1536) != 0
+        var around = s.vec3(0.0, 0.0, 0.0)
+        if known { around = s.scale3(s.xyz(s.texelF(around_, x, y, 0)), pc.gi.x) } else { around = es.irradiance(env, cam, sf.n) }
+        if (pc.flags & 32) != 0 {
+            if !known { around = s.scale3(dd.about(around, sf.pos, sf.n, sf.v, probes, volume), pc.gi.x) }
+            // The sun's light through glass.
+            let sun = s.xyz(cam.sun_dir)
+            if s.dot3(sf.n, sun) > 0.0 { color = s.add3(color, p.brdf(sf, sun, s.mul3(le.light(sf.pos, sun, probes, volume), s.scale3(s.xyz(cam.sun_color), cam.sun_dir.w * own)))) }
+        }
+        let fill = s.scale3(s.mul3(es.diffuse_tint(sf), around), if (pc.flags & 512) != 0 { sf.ao } else { open })
+        color = s.add3(color, s.add3(fill, s.scale3(es.reflection(env_map, env, cam, sf), open)))
+    } else if !plain {
+        // Voxel GI: cones through the grid.
+        let zero = 0.0 as f32
+        let one = 1.0 as f32
+        let cell = pc.grid.w
+        let origin = s.add3(sf.pos, s.scale3(sf.n, cell * (1.5 as f32)))
+        var t1 = s.vec3(one, zero, zero)
+        if s.abs(sf.n.x) > (0.5 as f32) { t1 = s.vec3(zero, one, zero) }
+        // Per pixel and frame, the cones turn and start a little further out (interleaved gradient noise): TAA then
+        // averages away the grid's blocks.
+        let shift = cam.jitter.z * (5.588238 as f32)
+        let noise = p.ign((x as f32) + shift, (y as f32) + shift)
+        let turn = noise * (6.2831853 as f32)
+        let u1 = s.normalize3(p.cross3(sf.n, t1))
+        let u2 = p.cross3(u1, sf.n)
+        let t2 = s.add3(s.scale3(u1, s.cos(turn)), s.scale3(u2, s.sin(turn)))
+        let t3 = p.cross3(t2, sf.n)
+        var indirect = s.vec3(zero, zero, zero)
+        var spec_occlusion = zero
+        var spec_seen = s.vec3(zero, zero, zero)
+        var d: u32 = 0
+        // (flags 8, games: each frame takes the cone about the normal and one of the two pairs aside, in longer steps; the
+        // anti-aliasing averages them.)
+        let quick = (pc.flags & 8) != 0
+        var skip: u32 = 1
+        if s.fract(cam.jitter.z * 0.5) > 0.25 { skip = 3 }
+        var limit: u32 = 20
+        var stride = one
+        var cones = 5.0 as f32
+        if quick {
+            limit = 12
+            stride = 1.35
+            cones = 3.0
+        }
+        while d < 6 {
+            if quick && (d == skip || d == skip + 1) {
+                d += 1
+                continue
+            }
+            var dir = sf.n
+            var spread = 0.577 as f32
+            if d == 1 { dir = s.normalize3(s.add3(sf.n, s.scale3(t2, 1.2 as f32))) }
+            if d == 2 { dir = s.normalize3(s.sub3(sf.n, s.scale3(t2, 1.2 as f32))) }
+            if d == 3 { dir = s.normalize3(s.add3(sf.n, s.scale3(t3, 1.2 as f32))) }
+            if d == 4 { dir = s.normalize3(s.sub3(sf.n, s.scale3(t3, 1.2 as f32))) }
+            if d == 5 {
+                // The reflection cone, narrow for smooth surfaces: how much the grid hides of it.
+                dir = p.reflect3(s.scale3(sf.v, zero - one), sf.n)
+                spread = s.max(sf.rough, 0.1 as f32)
+            }
+            var seen = s.vec3(zero, zero, zero)
+            var alpha = zero
+            var t: f32 = cell * (one + noise)
+            var k: u32 = 0
+            while k < limit && alpha < (0.95 as f32) {
+                let q = s.add3(origin, s.scale3(dir, t))
+                let radius = t * spread
+                var g: u64 = 0
+                var size: f32 = cell
+                var n: i32 = 64
+                if radius > cell {
+                    size = cell * (2.0 as f32)
+                    n = 32
+                }
+                let c = p.cell_of(q, pc.grid, size)
+                let limit = n as f32
+                let inside = c.x >= zero && c.y >= zero && c.z >= zero && c.x < limit && c.y < limit && c.z < limit
+                if !inside {
+                    // Leaving the grid: the sky.
+                    seen = s.add3(seen, s.scale3(es.radiance(rich, env_map, env, cam, dir, 3.0 as f32), one - alpha))
+                    alpha = one
+                } else {
+                    g = p.grid_index(c.x as i32, c.y as i32, c.z as i32, n)
+                    var r = zero
+                    var gg = zero
+                    var b = zero
+                    var a = zero
+                    if n == 64 {
+                        r = grid[g]
+                        gg = grid[g + 1]
+                        b = grid[g + 2]
+                        a = grid[g + 3]
+                    } else {
+                        r = coarse[g]
+                        gg = coarse[g + 1]
+                        b = coarse[g + 2]
+                        a = coarse[g + 3]
+                    }
+                    let part = s.scale3(s.vec3(r, gg, b), (one - alpha) * a)
+                    seen = s.add3(seen, part)
+                    if rich && d == 5 { spec_seen = s.add3(spec_seen, part) }
+                    alpha = alpha + (one - alpha) * a
+                }
+                t = t + s.max(size, radius) * stride
+                k += 1
+            }
+            if d == 5 { spec_occlusion = alpha } else { indirect = s.add3(indirect, seen) }
+            d += 1
+        }
+        var diffuse_gi = s.scale3(s.mul3(sf.diffuse, indirect), pc.gi.x / cones)
+        var spec_ambient = s.scale3(s.mul3(sf.f0, s.xyz(cam.sky)), (0.25 as f32) * (one - spec_occlusion * pc.gi.y))
+        if mapped {
+            diffuse_gi = s.scale3(s.mul3(es.diffuse_tint(sf), indirect), pc.gi.x / cones)
+            // What hides the sky from the reflection is seen there instead (a metal between walls is not black).
+            spec_ambient = s.add3(s.scale3(es.reflection(env_map, env, cam, sf), one - spec_occlusion * pc.gi.y), s.scale3(s.mul3(sf.f0, spec_seen), pc.gi.x))
+        }
+        color = s.add3(color, s.scale3(s.add3(diffuse_gi, spec_ambient), sf.ao * occlusion))
+    }
+    let tile = (((y as u32) >> 4) * pc.tiles_x + ((x as u32) >> 4)) as u64
+    // (flags 128: there is no lamp, and nobody counted.)
+    var count: u32 = 0
+    if (pc.flags & 128) == 0 { count = counts[tile] }
+    var i: u32 = 0
+    while i < count {
+        let b = (indices[tile * 128 + (i as u64)] * 16) as u64
+        let light = p.Light { pos: s.vec4(lights[b], lights[b + 1], lights[b + 2], lights[b + 3]),
+            color: s.vec4(lights[b + 4], lights[b + 5], lights[b + 6], lights[b + 7]),
+            dir: s.vec4(lights[b + 8], lights[b + 9], lights[b + 10], lights[b + 11]),
+            view: s.vec4(lights[b + 12], lights[b + 13], lights[b + 14], lights[b + 15]) }
+        color = s.add3(color, ls.lamp(cam, shadow, sf, light))
+        i += 1
+    }
+    color = s.add3(color, sf.emissive)
+    return s.extend(color, 1.0 as f32)
+}
+
+// ---------- glass and pools without ray queries ----------
+
+// Where a ray runs into the finished picture: state 1 it passes behind something there, 2 it runs its length in view and meets nothing,
+// 0 it leaves the view. (u, v) the last place on the screen, `at` the last point.
+struct Run implements Copy {
+    state: u32
+    u: f32
+    v: f32
+    at: s.Vec3
+}
+
+// How far away what the picture shows at (u, v) is.
+func view_seen(screen: s.TextureF, cam: p.Camera, u: f32, v: f32): f32 {
+    let x = s.clamp(s.floor(u * cam.screen.x), 0.0, cam.screen.x - 1.0) as i32
+    let y = s.clamp(s.floor(v * cam.screen.y), 0.0, cam.screen.y - 1.0) as i32
+    return s.max(s.texelF(screen, x, y, 0).w, 0.01)
+}
+
+// Follows the ray from `start` along `dir`, `reach` long, through `screen` (colour, view distance in alpha) in even steps of pixels, at most
+// `steps`. Where it goes from before what is drawn to behind it, halving finds the place: a surface it met, or only the edge of something in
+// front, behind which it goes on.
+func run_through(screen: s.TextureF, cam: p.Camera, start: s.Vec3, dir: s.Vec3, reach: f32, steps: u32): Run {
+    var out = Run { state: 0, u: -1.0, v: -1.0, at: start }
+    let c0 = s.transform(cam.view_proj, s.extend(start, 1.0))
+    var c1 = s.transform(cam.view_proj, s.extend(s.add3(start, s.scale3(dir, reach)), 1.0))
+    if c0.w <= 0.05 { return out }
+    // The ray ends in front of the camera.
+    var long = reach
+    if c1.w < 0.05 {
+        long = reach * (c0.w - 0.05) / (c0.w - c1.w)
+        c1 = s.transform(cam.view_proj, s.extend(s.add3(start, s.scale3(dir, long)), 1.0))
+    }
+    // On the picture the place and one over the view distance go evenly from one end to the other.
+    let from_ = s.vec3(c0.x / c0.w * 0.5 + 0.5, c0.y / c0.w * 0.5 + 0.5, 1.0 / c0.w)
+    let way = s.sub3(s.vec3(c1.x / c1.w * 0.5 + 0.5, c1.y / c1.w * 0.5 + 0.5, 1.0 / c1.w), from_)
+    if from_.x < 0.0 || from_.x > 1.0 || from_.y < 0.0 || from_.y > 1.0 { return out }
+    // As far as the edge of the picture.
+    var end = 1.0 as f32
+    if way.x > 0.000001 { end = s.min(end, (1.0 - from_.x) / way.x) }
+    if way.x < -0.000001 { end = s.min(end, 0.0 - from_.x / way.x) }
+    if way.y > 0.000001 { end = s.min(end, (1.0 - from_.y) / way.y) }
+    if way.y < -0.000001 { end = s.min(end, 0.0 - from_.y / way.y) }
+    let pixels = s.max(s.abs(way.x) * cam.screen.x, s.abs(way.y) * cam.screen.y) * end
+    let count = s.clamp(s.floor(pixels), 1.0, steps as f32)
+    var before = 0.0 as f32
+    var in_front = true
+    var i: u32 = 0
+    while (i as f32) < count {
+        let at = end * ((i as f32) + 1.0) / count
+        if from_.z + way.z * at >= 1.0 / view_seen(screen, cam, from_.x + way.x * at, from_.y + way.y * at) { in_front = true }
+        else if in_front {
+            in_front = false
+            var lo = before
+            var hi = at
+            var k: u32 = 0
+            while k < 6 {
+                let mid = (lo + hi) * 0.5
+                if from_.z + way.z * mid < 1.0 / view_seen(screen, cam, from_.x + way.x * mid, from_.y + way.y * mid) { hi = mid } else { lo = mid }
+                k += 1
+            }
+            let there = view_seen(screen, cam, from_.x + way.x * hi, from_.y + way.y * hi)
+            if 1.0 / (from_.z + way.z * hi) - there < 0.05 + there * 0.01 {
+                out.state = 1
+                end = hi
+                break
+            }
+        }
+        before = at
+        i += 1
+    }
+    if out.state == 0 && end >= 1.0 { out.state = 2 }
+    out.u = from_.x + way.x * end
+    out.v = from_.y + way.y * end
+    out.at = s.add3(start, s.scale3(dir, long * end / (c1.w * (from_.z + way.z * end))))
+    return out
+}
+
+// How far (u, v) is from the screen's edge, 0 at it to 1 a tenth inside.
+func well_inside(u: f32, v: f32): f32 { return s.clamp(s.min(s.min(u, 1.0 - u), s.min(v, 1.0 - v)) * 12.0, 0.0, 1.0) }
+
+// The light a clear surface at `pos` mirrors from `dir`: what the screen shows there, or the sky.
+func mirrored_light(screen: s.TextureF, cam: p.Camera, env_map: s.TextureF, env: es.Env, pos: s.Vec3, dir: s.Vec3, lod: f32): s.Vec3 {
+    let sky = es.radiance(true, env_map, env, cam, dir, lod)
+    let r = run_through(screen, cam, pos, dir, 13.0, 48)
+    if r.state != 1 { return sky }
+    let hit = s.xyz(p.bilinear(screen, r.u, r.v, cam.screen.x, cam.screen.y))
+    return p.mix3(sky, hit, well_inside(r.u, r.v))
+}
+
+// How round the face at (x, y) is: 0 flat, 1 as a ball of `size` or rounder, from how far the normal turns to the pixels beside it.
+func roundness(cam: p.Camera, normal: s.TextureF, depth: s.DepthTexture, x: i32, y: i32, n: s.Vec3, material: f32, size: f32): f32 {
+    let here = p.world_at(cam, ((x as f32) + 0.5) * cam.screen.z, ((y as f32) + 0.5) * cam.screen.w, s.texelDepth(depth, x, y))
+    var out = 0.0 as f32
+    var k: i32 = 0
+    while k < 4 {
+        var ox: i32 = 0
+        var oy: i32 = 0
+        if k == 0 { ox = 2 } else if k == 1 { ox = -2 } else if k == 2 { oy = 2 } else { oy = -2 }
+        k += 1
+        let (qx, qy) = (x + ox, y + oy)
+        if qx < 0 || qy < 0 || qx >= cam.screen.x as i32 || qy >= cam.screen.y as i32 { continue }
+        let there = s.texelF(normal, qx, qy, 0)
+        if s.abs(there.w - material) > 0.5 { continue }
+        let at = p.world_at(cam, ((qx as f32) + 0.5) * cam.screen.z, ((qy as f32) + 0.5) * cam.screen.w, s.texelDepth(depth, qx, qy))
+        let turned = s.length3(s.sub3(p.oct_decode(s.vec2(there.x, there.y)), n))
+        // (An edge turns at once: that is not round.)
+        if turned > 0.3 { continue }
+        out = s.max(out, turned * size / s.max(s.length3(s.sub3(at, here)), 0.0001))
+    }
+    return s.clamp(out, 0.0, 1.0)
+}
+
+// Glass (and a pool) over the finished picture `screen`: the ray is bent into the glass and out of its far side, then followed
+// through the picture to what it meets there, each colour on its own way when the glass splits them; what the surface mirrors
+// comes from the picture or the sky, and for a pool from its mirrored view.
+pub func glass(id: s.UVec3, b: u64, albedo: s.TextureF, normal: s.TextureF, nb: s.Vec4, emissive: s.TextureF, depth: s.DepthTexture, shadow: s.DepthTexture, lights: ViewSlice<f32>,
+    screen: s.TextureF, mirrored: s.TextureF, mirrored_depth: s.DepthTexture, behind: mr.Behind, cam: p.Camera, water: ViewSlice<f32>, env_map: s.TextureF, env: es.Env,
+    materials: ViewSlice<f32>, panes: s.TextureF, face: s.TextureF, held: ViewSlice<f32>, pc: mr.GlassPush): s.Vec4 {
+    let x = id.x as i32
+    let y = id.y as i32
+    let d = s.texelDepth(depth, x, y)
+    var sf = p.surface_if(true, materials, p.surface(cam, x, y, d, s.texelF(albedo, x, y, 0), nb, s.texelF(emissive, x, y, 0)), nb.w)
+    let pool = materials[b + 6] > 1.5
+    let toward = s.scale3(sf.v, -1.0)
+    let shift = cam.jitter.z * 5.588238
+    let noise = p.ign((x as f32) + shift, (y as f32) + shift)
+    let own = s.xyz(s.texelF(screen, x, y, 0))
+    let tint = sf.diffuse
+    // The lamps' and the sun's highlights.
+    sf.diffuse = s.vec3(0.0, 0.0, 0.0)
+    if pool { sf.f0 = s.vec3(0.02, 0.02, 0.02) }
+    var shine = s.vec3(0.0, 0.0, 0.0)
+    let sun = s.xyz(cam.sun_dir)
+    // (Of glass with something in it the sun lights that too, from behind as well.)
+    var falls = 0.0 as f32
+    if s.dot3(sf.n, sun) > 0.0 || !pool { falls = cam.sun_dir.w * p.sun_shadow(cam, shadow, sf) }
+    if s.dot3(sf.n, sun) > 0.0 { shine = p.brdf(sf, sun, s.scale3(s.xyz(cam.sun_color), falls)) }
+    var i: u32 = 0
+    while i < pc.light_count && i < 16 {
+        let q = (i * p.LIGHT_FLOATS) as u64
+        shine = s.add3(shine, ls.lamp(cam, shadow, sf, p.Light { pos: s.vec4(lights[q], lights[q + 1], lights[q + 2], lights[q + 3]),
+            color: s.vec4(lights[q + 4], lights[q + 5], lights[q + 6], lights[q + 7]), dir: s.vec4(lights[q + 8], lights[q + 9], lights[q + 10], lights[q + 11]),
+            view: s.vec4(lights[q + 12], lights[q + 13], lights[q + 14], lights[q + 15]) }))
+        i += 1
+    }
+    let nv = s.clamp(s.dot3(sf.n, sf.v), 0.02, 1.0)
+    var up = p.reflect3(toward, sf.n)
+    if pool {
+        up = s.normalize3(s.vec3(up.x, s.max(up.y, 0.02), up.z))
+        let f = rs.schlick(0.02, nv)
+        // What the pool mirrors: its mirrored view, read where the ripple sends the ray.
+        var seen = es.radiance(true, env_map, env, cam, up, 0.0)
+        if (pc.flags & 2) != 0 {
+            let u0 = ((x as f32) + 0.5) * cam.screen.z
+            let v0 = ((y as f32) + 0.5) * cam.screen.w
+            let far = s.texelDepth(mirrored_depth, s.floor(u0 * behind.screen.x) as i32, s.floor(v0 * behind.screen.y) as i32)
+            var reach = 40.0 as f32
+            if far < 1.0 { reach = s.clamp(s.length3(s.sub3(mr.world_of(behind, u0, v0, far), sf.pos)), 0.3, 40.0) }
+            // (The mirrored camera sees the world as it is; the pool is the window it looks through.)
+            let m = mr.in_view(behind, s.add3(sf.pos, s.scale3(up, reach)))
+            let mu = s.clamp(m.x, 0.001, 0.999)
+            let mv = s.clamp(m.y, 0.001, 0.999)
+            if m.z > 0.0 { seen = p.mix3(seen, s.xyz(s.sampleF(mirrored, s.vec2(mu, mv))), well_inside(m.x, m.y)) }
+        } else if (pc.flags & 4) != 0 {
+            // Rays brought it (plain_glass.kon): also what the screen does not show.
+            let ray = pr.whole(x, y, face, normal, cam)
+            seen = s.xyz(ray)
+            if (pc.flags & gl.ON) != 0 {
+                // Kept is what calm water mirrors: the ripple says where in it to look. Where that is no longer the pool, less far off.
+                let reach = s.clamp(ray.w, 0.3, 40.0)
+                let far = s.add3(sf.pos, s.vec3(up.x * reach, 0.0 - up.y * reach, up.z * reach))
+                let c = s.transform(cam.view_proj, s.extend(far, 1.0))
+                let (u0, v0) = (((x as f32) + 0.5) * cam.screen.z, ((y as f32) + 0.5) * cam.screen.w)
+                var du = 0.0 as f32
+                var dv = 0.0 as f32
+                if c.w > 0.05 {
+                    du = c.x / c.w * 0.5 + 0.5 - u0
+                    dv = c.y / c.w * 0.5 + 0.5 - v0
+                }
+                for k in 0..(4 as u32) {
+                    let part = if k == 0 { 1.0 as f32 } else if k == 1 { 0.5 } else if k == 2 { 0.25 } else { 0.0 }
+                    let one = gl.calm(u0 + du * part, v0 + dv * part, sf.pos.y, held, cam, pc.flags)
+                    if one.w > 0.0 {
+                        seen = s.xyz(one)
+                        break
+                    }
+                }
+            }
+        } else { seen = mirrored_light(screen, cam, env_map, env, sf.pos, up, 0.0) }
+        // What lies under it.
+        let down = rs.refract3(toward, sf.n, 1.0 / wt.INDEX)
+        let r = run_through(screen, cam, sf.pos, down, 5.0, 40)
+        var color = own
+        var length = s.max(s.texelF(screen, x, y, 0).w - p.view_depth(cam, sf.pos), 0.0) * 0.8
+        var at = s.add3(sf.pos, s.scale3(down, length))
+        if r.state == 1 {
+            // (Toward the picture's edge back to what lies straight behind, or the last row would show twice.)
+            color = p.mix3(own, s.xyz(p.bilinear(screen, r.u, r.v, cam.screen.x, cam.screen.y)), well_inside(r.u, r.v))
+            at = r.at
+            length = s.length3(s.sub3(at, sf.pos))
+        }
+        color = wt.gathered(water, color, at, sun, cam.sun_dir.w)
+        color = wt.veiled(water, color, s.min(length, 20.0), es.daylight(true, env_map, env, cam))
+        let clear = s.add3(shine, s.add3(s.scale3(seen, f), s.scale3(color, 1.0 - f)))
+        let air = wt.air(water, sf.pos.x, sf.pos.z)
+        if air < 0.02 { return s.extend(clear, 1.0) }
+        let sunny = s.scale3(s.xyz(cam.sun_color), falls * s.max(s.dot3(sf.n, sun), 0.0))
+        return s.extend(wt.foamy(clear, air, sf.pos, sunny, es.daylight(true, env_map, env, cam), cam.jitter.w), 1.0)
+    }
+    let f = rs.schlick3(sf.f0, nv)
+    let lod = es.rough_lod(env, sf.rough)
+    let mirror = mirrored_light(screen, cam, env_map, env, s.add3(sf.pos, s.scale3(sf.n, 0.02)), up, lod)
+    let dispersion = materials[b + 5]
+    // Frosted glass turns its surface at random, pixel by pixel and frame by frame.
+    var n = sf.n
+    if sf.rough > 0.06 {
+        let turn = noise * 6.2831853
+        let t = rs.tangent_of(n)
+        let side = p.cross3(n, t)
+        let k = sf.rough * s.sqrt(s.fract(noise * 7.31))
+        n = s.normalize3(s.add3(n, s.add3(s.scale3(t, s.cos(turn) * k), s.scale3(side, s.sin(turn) * k))))
+    }
+    // The far side: as in a ball of the item's size where the face is round, parallel where it is flat, between them for the rest.
+    let size = (materials[b + 6] - 1.0) * 100.0
+    let round = roundness(cam, normal, depth, x, y, sf.n, nb.w, size)
+    var through = s.vec3(0.0, 0.0, 0.0)
+    var c: u32 = 0
+    while c < 3 {
+        let ior = rs.channel_ior(materials[b + 7], dispersion, c)
+        let inside = rs.refract3(toward, n, 1.0 / ior)
+        let across = s.dot3(n, inside)
+        let back = s.normalize3(p.mix3(n, s.sub3(s.scale3(inside, 2.0 * across), n), round))
+        var out = rs.refract3(inside, back, ior)
+        if s.dot3(out, out) < 0.5 { out = inside }
+        let exit = s.add3(sf.pos, s.scale3(inside, size * s.abs(across) * 2.0))
+        var l = es.radiance(true, env_map, env, cam, out, lod)
+        if (pc.flags & 1) != 0 {
+            let r = run_through(screen, cam, exit, out, 30.0, 48)
+            if r.u >= 0.0 {
+                let seen = p.bilinear(screen, r.u, r.v, cam.screen.x, cam.screen.y)
+                // (Something standing before the glass is not behind it.)
+                if seen.w > p.view_depth(cam, sf.pos) - 0.15 {
+                    var sure = well_inside(r.u, r.v)
+                    if r.state == 0 { sure = sure * 0.6 }
+                    // (Less what the panes behind this one take there: panes_frag.kon.)
+                    let lost = s.texelF(panes, s.floor(r.u * cam.screen.x) as i32, s.floor(r.v * cam.screen.y) as i32, 0)
+                    l = p.mix3(l, s.vec3(seen.x * s.exp2(-lost.x), seen.y * s.exp2(-lost.y), seen.z * s.exp2(-lost.z)), sure)
+                }
+            }
+        }
+        if dispersion <= 0.0 {
+            through = l
+            break
+        }
+        if c == 0 { through.x = l.x }
+        if c == 1 { through.y = l.y }
+        if c == 2 { through.z = l.z }
+        c += 1
+    }
+    let thick = s.mix(0.6, 1.6, nv)
+    let own_ = wi.of(materials, b)
+    var colored = s.vec3(s.pow(s.max(tint.x, 0.001), thick), s.pow(s.max(tint.y, 0.001), thick), s.pow(s.max(tint.z, 0.001), thick))
+    if own_.clear > 0.0 {
+        // As far as a ball of its size goes where it is round, as far as its box where it is flat.
+        let down = rs.refract3(toward, sf.n, 1.0 / materials[b + 7])
+        let (from, along) = (wi.placed(materials, b, sf.pos), wi.turned(materials, b, down))
+        let box = wi.across(materials, b, from, along)
+        let long = s.mix(box, s.min(size * 2.0 * s.abs(s.dot3(sf.n, down)), box), round)
+        let met = wi.crossed(from, along, long, tint, own_, noise)
+        colored = s.scale3(wi.kept(tint, own_.clear, long), met.left)
+        let sky = es.irradiance(env, cam, sf.n)
+        let bright = s.scale3(s.xyz(cam.sun_color), falls * (s.max(s.dot3(sf.n, sun), 0.0) * 0.6 + 0.4) * 0.31831)
+        shine = s.add3(shine, s.mul3(met.light, s.add3(sky, bright)))
+    }
+    return s.extend(s.add3(shine, s.add3(s.mul3(mirror, f), s.mul3(s.mul3(through, colored), s.vec3(1.0 - f.x, 1.0 - f.y, 1.0 - f.z)))), 1.0)
+}

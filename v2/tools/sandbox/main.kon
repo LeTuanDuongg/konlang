@@ -1,0 +1,953 @@
+// `kon sandbox run`: a program nobody has to trust, run with limits. docs/guide/SANDBOX.md says what holds it and what
+// does not. A .kon or .wasm program is interpreted (vm.kon) by this same program started again in an AppContainer;
+// with --native an .exe runs in the container itself.
+import "../../lib/sys.kon" as sys
+import "../../lib/port_wire.kon" as wire
+import "../../compiler/lexer.kon" as lexer
+import "../../compiler/tokens.kon" as tok
+import "../common/bytes.kon" as text
+import "../common/files.kon" as disk
+import "../common/imports.kon" as imports
+import "../common/process.kon" as process
+import "../web/bundle.kon" as web
+import "container.kon" as container
+import "host.kon" as host
+import "link.kon" as link
+import "../../lib/wasm_code.kon" as wasm
+import "../../lib/wasm_machine.kon" as core
+import "vm.kon" as vm
+
+extern "C" func kon_cli_print(bytes: *u8, length: u64): i32
+extern "C" func kon_cli_error(bytes: *u8, length: u64): i32
+extern "C" func kon_cli_stdio_binary(): i32
+
+/// Past the program's own time, for starting and ending its process.
+const Grace: u64 = 3000
+/// The most bytes of one given file, and of all of them.
+const LargestFile: u64 = 67108864
+
+struct Options {
+    program: List<u8>
+    native: bool
+    /// `--check-overflow` or `--no-check-overflow`, where one was said.
+    overflow: List<List<u8>>
+    millis: u64
+    fuel: u64
+    memory: u64
+    output: u64
+    files: u64
+    /// Folders whose files the program may read, by name.
+    read: List<List<u8>>
+    input: List<u8>
+    out: List<u8>
+    json: bool
+    arguments: List<List<u8>>
+    kon: List<u8>
+}
+
+struct Outcome {
+    status: List<u8>
+    exit: i64
+    output: List<u8>
+    errors: List<u8>
+    millis: i64
+    peak: u64
+    fuel: u64
+    truncated: bool
+    files: List<host.Given>
+}
+
+func show(message: view List<u8>) {
+    unsafe {
+        let written = kon_cli_print(message.data(), message.length)
+    }
+}
+
+func complain(message: view List<u8>) {
+    unsafe {
+        let written = kon_cli_error(message.data(), message.length)
+    }
+}
+
+func usage(): i32 {
+    complain(
+        text.bytes(
+            "usage: kon sandbox run PROGRAM.kon|PROGRAM.wasm|PROGRAM.exe [--native] [--timeout MS] [--fuel STEPS] [--memory BYTES] [--output BYTES]\n       [--read FOLDER]... [--stdin FILE] [--out FOLDER] [--json] [-- ARGUMENTS]\n       kon sandbox build PROGRAM.kon --out PROGRAM.wasm\n"
+        )
+    )
+    return 2
+}
+
+func outcome(status: view str, why: List<u8>): Outcome {
+    return Outcome {
+        status: text.bytes(status),
+        exit: -1,
+        output: list[],
+        errors: take why,
+        millis: 0,
+        peak: 0,
+        fuel: 0,
+        truncated: false,
+        files: list[]
+    }
+}
+
+func read(path: view List<u8>): List<u8> {
+    var out: List<u8> = list[]
+    let got = sys.readFileAt(path, edit out)
+    return out
+}
+
+/// Without the folders of absolute paths: a message names files, not where this computer keeps them.
+pub func withoutPaths(message: view List<u8>): List<u8> {
+    var out: List<u8> = list[]
+    var i: u64 = 0
+    while i < message.length {
+        let b = message[i]
+        let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        var alone = true
+        if i > 0 {
+            let before = message[i - 1]
+            alone = !((before >= 65 && before <= 90) || (before >= 97 && before <= 122) || (before >= 48 && before <= 57))
+        }
+        var drive = letter && alone && i + 2 < message.length && message[i + 1] == 58 && (message[i + 2] == 92 || message[i + 2] == 47)
+        // \\server\share and \\?\C:\...
+        if b == 92 && i + 2 < message.length && message[i + 1] == 92 && message[i + 2] != 92 {
+            drive = true
+        }
+        if !drive {
+            out.add(b)
+            i += 1
+            continue
+        }
+        var end = i
+        var last = i
+        while end < message.length && message[end] != 10 && message[end] != 13 && message[end] != 34 && message[end] != 39 && message[end] != 60 && message[end] != 62 && message[end] != 124 {
+            if message[end] == 92 || message[end] == 47 {
+                last = end + 1
+            }
+            // A path ends at a second colon: file:line:column.
+            if message[end] == 58 && end > i + 1 && !(end + 1 < message.length && (message[end + 1] == 92 || message[end + 1] == 47)) {
+                break
+            }
+            end += 1
+        }
+        i = last
+    }
+    return out
+}
+
+// ---- The worker: this program again, inside the container ----
+
+func addHex(out: edit List<u8>, data: view List<u8>) {
+    wire.addBytes(edit out, data)
+    out.add(10)
+}
+
+func addNumber(out: edit List<u8>, value: u64) {
+    text.addUint(edit out, value)
+    out.add(10)
+}
+
+func wordAt(index: i32): u64 {
+    var word: List<u8> = list[]
+    if !sys.argument(index, edit word) {
+        return 0
+    }
+    return wire.integer(view word)
+}
+
+func stopped(stop: core.Stop, short: bool): str {
+    if short && stop != core.Stop.Done && stop != core.Stop.Exit && stop != core.Stop.Fuel && stop != core.Stop.Time {
+        return "memory"
+    }
+    match stop {
+        core.Stop.Done => {
+            return "ok"
+        }
+        core.Stop.Exit => {
+            return "ok"
+        }
+        core.Stop.Fuel => {
+            return "fuel"
+        }
+        core.Stop.Time => {
+            return "timeout"
+        }
+        _ => {
+            return "trap"
+        }
+    }
+}
+
+/// worker FUEL MILLIS PAGES OUTPUT FILES, in the container's folder: module.wasm, stdin, args and given/. What happened
+/// goes to standard output, one item a line.
+func worker(): i32 {
+    let pages = wordAt(4)
+    var status = text.bytes("ok")
+    var exit: i64 = -1
+    var why: List<u8> = list[]
+    var fuelUsed: u64 = 0
+    var peak: u64 = 0
+    var truncated = false
+    var output: List<u8> = list[]
+    var errors: List<u8> = list[]
+    var written: List<host.Given> = list[]
+    let fuel = wordAt(2)
+    let loaded = wasm.read(read(text.bytes("module.wasm")), pages)
+    if loaded.isErr() {
+        let what = (take loaded).unwrapError()
+        status = text.bytes("invalid")
+        why = text.bytes("the module is refused: ")
+        text.add(edit why, what)
+    } else {
+        let module = (take loaded).unwrap()
+        let calls = link.linked(view module)
+        if calls.isErr() {
+            status = text.bytes("denied")
+            why = (take calls).unwrapError()
+        } else {
+            var files: List<host.Given> = list[]
+            if sys.isDirectory("given") {
+                let names = disk.filesUnder(text.bytes("given"))
+                for i in 0..names.length {
+                    files.add(
+                        host.Given {
+                            name: text.copy(view names[i]),
+                            data: read(
+                                text.joined(
+                                    text.bytes(
+                                        "given"
+                                    ),
+                                    view names[i]
+                                )
+                            )
+                        }
+                    )
+                }
+            }
+            var arguments: List<List<u8>> = list[]
+            let words = wire.lines(read(text.bytes("args")))
+            for i in 0..words.length {
+                arguments.add(wire.bytesOf(view words[i]))
+            }
+            var machine = vm.machine(take module, host.Host {
+                    calls: (take calls).unwrap(),
+                    output: list[],
+                    errors: list[],
+                    most: wordAt(5),
+                    truncated: false,
+                    input: read(text.bytes("stdin")),
+                    arguments: take arguments,
+                    files: take files,
+                    written: list[],
+                    room: wordAt(6)
+                }, fuel, wordAt(3))
+            var stop = core.Stop.Done
+            var results: List<u64> = list[]
+            let first = vm.starts(view machine)
+            let nothing: List<u64> = list[]
+            if first != 0 {
+                stop = vm.call(edit machine, first, view nothing, edit results)
+            }
+            let main_ = vm.exported(view machine, "main")
+            if main_ == 0 {
+                status = text.bytes("invalid")
+                why = text.bytes("the module has no function main")
+            } else {
+                if stop == core.Stop.Done {
+                    stop = vm.call(edit machine, main_, view nothing, edit results)
+                }
+                status = text.bytes(stopped(stop, machine.inner.short))
+                if stop == core.Stop.Done {
+                    exit = 0
+                    if results.length == 1 {
+                        exit = results[0] as u32 as i32 as i64
+                    }
+                } else if stop == core.Stop.Exit {
+                    exit = machine.inner.exitCode as i32 as i64
+                } else {
+                    why = text.bytes(link.reason(stop))
+                    text.add(edit why, " (function ")
+                    text.addUint(edit why, machine.inner.place)
+                    why.add(41)
+                    if machine.inner.short {
+                        text.add(edit why, ", after memory past the limit was refused")
+                    }
+                }
+            }
+            fuelUsed = fuel - machine.inner.fuel
+            peak = machine.inner.peak
+            truncated = machine.host.truncated
+            output = text.copy(view machine.host.output)
+            errors = text.copy(view machine.host.errors)
+            for i in 0..machine.host.written.length {
+                written.add(
+                    host.Given {
+                        name: text.copy(view machine.host.written[i].name),
+                        data: text.copy(
+                            view machine.host.written[i].data
+                        )
+                    }
+                )
+            }
+        }
+    }
+    var out: List<u8> = list[]
+    text.addBytes(edit out, view status)
+    out.add(10)
+    wire.addSigned(edit out, exit)
+    out.add(10)
+    addNumber(edit out, fuelUsed)
+    addNumber(edit out, peak)
+    var cut_: u64 = 0
+    if truncated {
+        cut_ = 1
+    }
+    addNumber(edit out, cut_)
+    addHex(edit out, view output)
+    if why.length > 0 {
+        if errors.length > 0 && errors[errors.length - 1] != 10 {
+            errors.add(10)
+        }
+        text.addBytes(edit errors, view why)
+        errors.add(10)
+    }
+    addHex(edit out, view errors)
+    for i in 0..written.length {
+        addHex(edit out, view written[i].name)
+        addHex(edit out, view written[i].data)
+    }
+    text.add(edit out, "end\n")
+    show(view out)
+    return 0
+}
+
+// ---- The parent ----
+
+func environment(folder: view List<u8>): List<List<u8>> {
+    var out: List<List<u8>> = list[]
+    var system: List<u8> = list[]
+    if sys.environment("SystemRoot", edit system) {
+        var root = text.bytes("SystemRoot=")
+        text.addBytes(edit root, view system)
+        out.add(take root)
+    }
+    // Windows does not start a container without LOCALAPPDATA.
+    let names: List<str> = list["TEMP=", "TMP=", "LOCALAPPDATA="]
+    for i in 0..names.length {
+        var entry = text.bytes(names[i])
+        text.addBytes(edit entry, process.backslashes(folder))
+        out.add(take entry)
+    }
+    return out
+}
+
+func number(value: u64): List<u8> {
+    var out: List<u8> = list[]
+    text.addUint(edit out, value)
+    return out
+}
+
+/// What a source may not have, since it acts while the program is built, outside the sandbox: assembler text, files
+/// taken into the program, and declarations of C functions. Or "".
+func forbidden(path: view List<u8>, native: bool): List<u8> {
+    let source = read(path)
+    let lexed = lexer.lex_budget_large(source.slice(0, source.length), 16777216)
+    let name = text.lastPart(path)
+    var why: List<u8> = list[]
+    for i in 0..lexed.tokens.length {
+        let t = lexed.tokens[i]
+        let word = text.cut(view source, t.start, t.end)
+        if t.kind == tok.Kind.At && i + 1 < lexed.tokens.length {
+            let next = lexed.tokens[i + 1]
+            let attribute = text.cut(view source, next.start, next.end)
+            let allowed: List<str> = list[
+                "noalloc",
+                "pure",
+                "deterministic",
+                "boundary",
+                "snapshot",
+                "tweak",
+                "sanitize",
+                "taint",
+                "wraps"
+            ]
+            var known = false
+            for k in 0..allowed.length {
+                if text.isText(view attribute, allowed[k]) {
+                    known = true
+                }
+            }
+            if !known {
+                why = text.bytes("a sandboxed source may not use @")
+                text.addBytes(edit why, view attribute)
+            }
+        } else if text.isText(view word, "embedBytes") {
+            why = text.bytes("a sandboxed source may not use embedBytes")
+        } else if !native && t.kind == tok.Kind.Extern {
+            why = text.bytes(
+                "a sandboxed source may not declare C functions; std/sandbox.kon has what there is"
+            )
+        }
+        if why.length > 0 {
+            text.add(edit why, ": ")
+            text.addBytes(edit why, view name)
+            return why
+        }
+    }
+    return list[]
+}
+
+/// Builds a .kon program into the container's folder: "" or what is wrong with it.
+func compile(asked: view Options, folder: view List<u8>, target: view List<u8>): Outcome {
+    let top = disk.folderOf(view asked.program)
+    let sources = imports.closure(view asked.program, text.bytes(""))
+    for i in 0..sources.length {
+        let inside = sources[i].length > top.length && text.same(
+            text.cut(
+                view sources[i],
+                0,
+                top.length
+            ),
+            view top
+        ) && sources[i][top.length] == 47
+        if !inside {
+            return outcome(
+                "denied",
+                text.bytes(
+                    "a sandboxed source imports a file outside its folder\n"
+                )
+            )
+        }
+        var why = forbidden(view sources[i], asked.native)
+        if why.length > 0 {
+            why.add(10)
+            return outcome("denied", take why)
+        }
+    }
+    var words: List<List<u8>> = list[]
+    words.add(text.bytes("build"))
+    words.add(text.copy(view asked.program))
+    words.add(text.bytes("-o"))
+    words.add(text.copy(target))
+    words.add(text.bytes("--release"))
+    for i in 0..asked.overflow.length {
+        words.add(text.copy(view asked.overflow[i]))
+    }
+    if !asked.native {
+        let clang = web.findClang(view asked.kon)
+        if clang.isNone() {
+            return outcome(
+                "error",
+                text.bytes(
+                    "no Clang that makes WebAssembly was found (docs/guide/WEB.md)\n"
+                )
+            )
+        }
+        web.setEnvironment("KON_WASM_CC", (take clang).unwrap())
+        words.add(text.bytes("--target"))
+        words.add(text.bytes("wasm32-sandbox"))
+    }
+    var launch = process.launch(text.copy(view asked.kon), take words, text.copy(folder))
+    launch.stdout = text.joined(folder, text.bytes("build.out"))
+    launch.stderr = text.joined(folder, text.bytes("build.err"))
+    // A source can make its own compiler work hard too.
+    launch.millis = 60000
+    launch.memory = 4294967296
+    launch.output = 4194304
+    let exit = process.run(view launch)
+    if exit.started && exit.code == 0 {
+        return outcome("ok", list[])
+    }
+    if exit.timedOut {
+        return outcome("compile-error", text.bytes("the program takes too long to build\n"))
+    }
+    var said = read(view launch.stdout)
+    text.addBytes(edit said, read(view launch.stderr))
+    return outcome("compile-error", withoutPaths(view said))
+}
+
+/// Copies what the program may read into the container: it never sees the folder itself.
+func copyGiven(asked: view Options, to: view List<u8>): List<u8> {
+    let made = sys.makeDirectoryAt(to)
+    var total: u64 = 0
+    for f in 0..asked.read.length {
+        let count = sys.listDirectoryAt(view asked.read[f])
+        if count < 0 {
+            return text.bytes("a folder given with --read was not found\n")
+        }
+        var names: List<List<u8>> = list[]
+        var i: i32 = 0
+        while i < count {
+            var name: List<u8> = list[]
+            if !sys.entryIsDirectory(i) && sys.entryName(i, edit name) && host.isName(view name) {
+                names.add(take name)
+            }
+            i += 1
+        }
+        for k in 0..names.length {
+            let data = read(text.joined(view asked.read[f], view names[k]))
+            total += data.length
+            if total > LargestFile {
+                return text.bytes("the files given with --read are larger than 64 MiB together\n")
+            }
+            if !sys.writeFileAt(text.joined(to, view names[k]), view data) {
+                return text.bytes("a file given with --read could not be copied\n")
+            }
+        }
+    }
+    return list[]
+}
+
+/// Reads what the worker said, as carefully as if the program had written it.
+func told(report: view List<u8>, exit: view process.Exit): Outcome {
+    let lines = wire.lines(report)
+    if lines.length < 8 || !text.isText(view lines[lines.length - 1], "end") || lines.length % 2 != 0 {
+        if exit.timedOut {
+            return outcome("timeout", text.bytes("out of time\n"))
+        }
+        return outcome("error", text.bytes("the sandbox itself stopped\n"))
+    }
+    var out = outcome("error", list[])
+    let known: List<str> = list["ok", "trap", "fuel", "timeout", "memory", "invalid", "denied"]
+    for i in 0..known.length {
+        if text.isText(view lines[0], known[i]) {
+            out.status = text.copy(view lines[0])
+        }
+    }
+    out.exit = wire.integer(view lines[1]) as i64
+    out.fuel = wire.integer(view lines[2])
+    out.peak = wire.integer(view lines[3])
+    out.truncated = wire.integer(view lines[4]) == 1
+    out.output = wire.bytesOf(view lines[5])
+    out.errors = wire.bytesOf(view lines[6])
+    var at: u64 = 7
+    while at + 2 < lines.length {
+        let name = wire.bytesOf(view lines[at])
+        if host.isName(view name) {
+            out.files.add(host.Given { name: take name, data: wire.bytesOf(view lines[at + 1]) })
+        }
+        at += 2
+    }
+    return out
+}
+
+func interpreted(asked: view Options, box: view container.Container, module: view List<u8>): Outcome {
+    let folder = view box.folder
+    // Windows maps the program for the container, which cannot read the toolchain's folder itself.
+    let own = text.joined(disk.folderOf(view asked.kon), text.bytes("kon-sandbox.exe"))
+    if !sys.writeFileAt(text.joined(folder, text.bytes("module.wasm")), module) {
+        return outcome("error", text.bytes("the sandbox folder cannot be written\n"))
+    }
+    let wrote = sys.writeFileAt(text.joined(folder, text.bytes("stdin")), view asked.input)
+    var words: List<u8> = list[]
+    for i in 0..asked.arguments.length {
+        addHex(edit words, view asked.arguments[i])
+    }
+    let wroteWords = sys.writeFileAt(text.joined(folder, text.bytes("args")), view words)
+    var arguments: List<List<u8>> = list[]
+    arguments.add(text.bytes("worker"))
+    arguments.add(number(asked.fuel))
+    arguments.add(number(asked.millis))
+    arguments.add(number(asked.memory / wasm.PageSize))
+    arguments.add(number(asked.output))
+    arguments.add(number(asked.files))
+    var launch = process.launch(text.copy(view own), take arguments, text.copy(folder))
+    launch.stdout = text.joined(folder, text.bytes("report"))
+    launch.stderr = text.joined(folder, text.bytes("trouble"))
+    launch.millis = asked.millis + Grace
+    // The interpreter's own lists, twice the memory while it grows, and the report with its hex digits.
+    launch.memory = asked.memory * 2 + asked.output * 12 + asked.files * 6 + 402653184
+    launch.processes = 1
+    launch.output = (asked.output * 2 + asked.files) * 2 + 1048576
+    launch.environment = environment(folder)
+    launch.container = box.address()
+    let begun = sys.monotonicMillis()
+    let exit = process.run(view launch)
+    if !exit.started {
+        var why = text.bytes("Windows did not start the sandbox process (error ")
+        text.addUint(edit why, exit.error as u64)
+        text.add(edit why, "), so nothing was run\n")
+        return outcome("error", take why)
+    }
+    var out = told(read(view launch.stdout), view exit)
+    out.millis = exit.millis
+    return out
+}
+
+func native(asked: view Options, box: view container.Container, program: view List<u8>): Outcome {
+    let place = container.writable(box, "work")
+    if place.isNone() {
+        return outcome("error", text.bytes("the sandbox folder cannot be made\n"))
+    }
+    let work = (take place).unwrap()
+    let trouble = copyGiven(asked, view work)
+    if trouble.length > 0 {
+        return outcome("error", take trouble)
+    }
+    var before = disk.filesUnder(view work)
+    var arguments: List<List<u8>> = list[]
+    for i in 0..asked.arguments.length {
+        arguments.add(text.copy(view asked.arguments[i]))
+    }
+    var launch = process.launch(text.copy(program), take arguments, text.copy(view work))
+    launch.stdin = text.joined(view box.folder, text.bytes("stdin"))
+    let wrote = sys.writeFileAt(view launch.stdin, view asked.input)
+    launch.stdout = text.joined(view box.folder, text.bytes("stdout"))
+    launch.stderr = text.joined(view box.folder, text.bytes("stderr"))
+    launch.millis = asked.millis
+    launch.memory = asked.memory
+    launch.processes = 1
+    // Stopped soon after the limit; what is past it is cut off.
+    launch.output = asked.output
+    launch.filled = text.copy(view work)
+    launch.room = asked.files + LargestFile
+    launch.environment = environment(view work)
+    launch.container = box.address()
+    let exit = process.run(view launch)
+    if !exit.started {
+        var why = text.bytes("Windows did not start the program in a container (error ")
+        text.addUint(edit why, exit.error as u64)
+        text.add(edit why, "), so it was not run\n")
+        return outcome("error", take why)
+    }
+    var out = outcome("ok", list[])
+    out.exit = exit.code as i32 as i64
+    out.millis = exit.millis
+    out.peak = exit.peakMemory
+    // Windows counts the request it refused as well.
+    if out.peak > asked.memory {
+        out.peak = asked.memory
+    }
+    var said = read(view launch.stdout)
+    var errors = read(view launch.stderr)
+    out.truncated = exit.tooMuchOutput || said.length > asked.output || errors.length > asked.output
+    while said.length > asked.output {
+        let gone = said.pop()
+    }
+    while errors.length > asked.output {
+        let gone = errors.pop()
+    }
+    out.output = take said
+    out.errors = withoutPaths(view errors)
+    if exit.timedOut {
+        out.status = text.bytes("timeout")
+        out.exit = -1
+    } else if exit.tooMuchOutput {
+        out.status = text.bytes("output")
+        out.exit = -1
+    } else if exit.code >= 0xC0000000 {
+        // An NTSTATUS error: an access violation, a full stack, a trap, no more memory.
+        out.status = text.bytes("trap")
+        if exit.peakMemory + 16777216 > asked.memory {
+            out.status = text.bytes("memory")
+        }
+    } else if exit.code != 0 && exit.peakMemory + 1048576 > asked.memory {
+        out.status = text.bytes("memory")
+    }
+    let after = disk.filesUnder(view work)
+    var total: u64 = 0
+    for i in 0..after.length {
+        var known = false
+        for k in 0..before.length {
+            if text.same(view before[k], view after[i]) {
+                known = true
+            }
+        }
+        if known || !host.isName(view after[i]) || out.files.length == 256 {
+            continue
+        }
+        let data = read(text.joined(view work, view after[i]))
+        total += data.length
+        if total > asked.files {
+            break
+        }
+        out.files.add(host.Given { name: text.copy(view after[i]), data: take data })
+    }
+    return out
+}
+
+func execute(asked: view Options): Outcome {
+    let isSource = text.endsWith(view asked.program, ".kon")
+    let isModule = text.endsWith(view asked.program, ".wasm")
+    if !sys.existsAt(view asked.program) || sys.isDirectoryAt(view asked.program) {
+        return outcome("error", text.bytes("the program was not found\n"))
+    }
+    if !isSource && !isModule && !text.endsWith(view asked.program, ".exe") {
+        return outcome("error", text.bytes("a program is a .kon, .wasm or .exe file\n"))
+    }
+    let made = container.create()
+    if made.isNone() {
+        return outcome(
+            "error",
+            text.bytes(
+                "Windows did not make an AppContainer, so nothing was run\n"
+            )
+        )
+    }
+    var box = (take made).unwrap()
+    var out = inside(asked, view box, isSource, isModule)
+    if !box.close() {
+        text.add(edit out.errors, "the sandbox folder could not be removed\n")
+    }
+    return out
+}
+
+func inside(asked: view Options, box: view container.Container, isSource: bool, isModule: bool): Outcome {
+    var program = text.copy(view asked.program)
+    let runsNative = asked.native || (!isSource && !isModule)
+    if isSource {
+        var name = text.bytes("module.wasm")
+        if runsNative {
+            name = text.bytes("program.exe")
+        }
+        program = text.joined(view box.folder, view name)
+        let built = compile(asked, view box.folder, view program)
+        if !text.isText(view built.status, "ok") {
+            return built
+        }
+        // Only the program and its input are in the folder while it runs.
+        let extra: List<str> = list["build.out", "build.err", "program.pdb"]
+        for i in 0..extra.length {
+            let gone = sys.removeFileAt(text.joined(view box.folder, text.bytes(extra[i])))
+        }
+    } else if runsNative {
+        program = text.joined(view box.folder, text.bytes("program.exe"))
+        if !sys.writeFileAt(view program, read(view asked.program)) {
+            return outcome("error", text.bytes("the program could not be copied\n"))
+        }
+    }
+    if runsNative {
+        return native(asked, box, view program)
+    }
+    let trouble = copyGiven(asked, text.joined(view box.folder, text.bytes("given")))
+    if trouble.length > 0 {
+        return outcome("error", take trouble)
+    }
+    return interpreted(asked, box, read(view program))
+}
+
+func addText(out: edit List<u8>, name: view str, value: view List<u8>) {
+    text.add(edit out, ",\"")
+    text.add(edit out, name)
+    text.add(edit out, "\":")
+    // JSON holds text: bytes that are not UTF-8 are shown as U+FFFD.
+    var clean: List<u8> = list[]
+    var i: u64 = 0
+    while i < value.length {
+        var size: u64 = 1
+        let b = value[i]
+        if b >= 194 && b < 224 {
+            size = 2
+        } else if b >= 224 && b < 240 {
+            size = 3
+        } else if b >= 240 && b < 245 {
+            size = 4
+        }
+        var good = b < 128
+        if size > 1 && i + size <= value.length {
+            let held = String.fromBytes(text.cut(value, i, i + size))
+            good = held.isSome()
+        }
+        if good {
+            text.addRange(edit clean, value, i, i + size)
+            i += size
+        } else {
+            text.add(edit clean, "�")
+            i += 1
+        }
+    }
+    disk.addQuoted(edit out, view clean)
+}
+
+func options(): Option<Options> {
+    var out = Options {
+        program: list[],
+        native: false,
+        overflow: list[],
+        millis: 5000,
+        fuel: 2000000000,
+        memory: 268435456,
+        output: 1048576,
+        files: 16777216,
+        read: list[],
+        input: list[],
+        out: list[],
+        json: false,
+        arguments: list[],
+        kon: list[]
+    }
+    var at: i32 = 2
+    while at < sys.argumentCount() {
+        var word: List<u8> = list[]
+        if !sys.argument(at, edit word) {
+            return none
+        }
+        at += 1
+        if text.isText(view word, "--") {
+            while at < sys.argumentCount() {
+                var rest: List<u8> = list[]
+                if !sys.argument(at, edit rest) {
+                    return none
+                }
+                out.arguments.add(take rest)
+                at += 1
+            }
+            break
+        }
+        if text.isText(view word, "--native") {
+            out.native = true
+            continue
+        }
+        if text.isText(view word, "--check-overflow") || text.isText(view word, "--no-check-overflow") {
+            out.overflow.add(take word)
+            continue
+        }
+        if text.isText(view word, "--json") {
+            out.json = true
+            continue
+        }
+        if !text.startsWith(view word, "--") {
+            if out.program.length > 0 {
+                return none
+            }
+            out.program = disk.absolute(view word)
+            continue
+        }
+        var value: List<u8> = list[]
+        if !sys.argument(at, edit value) {
+            return none
+        }
+        at += 1
+        if text.isText(view word, "--kon") {
+            out.kon = disk.absolute(view value)
+        } else if text.isText(view word, "--read") {
+            out.read.add(disk.absolute(view value))
+        } else if text.isText(view word, "--out") {
+            out.out = disk.absolute(view value)
+        } else if text.isText(view word, "--stdin") {
+            if !sys.readFileAt(view value, edit out.input) {
+                return none
+            }
+        } else {
+            let given = wire.bits(view value)
+            if given.isNone() || value[0] == 45 || value.length > 12 {
+                return none
+            }
+            let amount = given.unwrap()
+            if text.isText(view word, "--timeout") && amount >= 1 && amount <= 600000 {
+                out.millis = amount
+            } else if text.isText(view word, "--fuel") && amount >= 1 {
+                out.fuel = amount
+            } else if text.isText(view word, "--memory") && amount >= 1048576 && amount <= 4294967296 {
+                out.memory = amount
+            } else if text.isText(view word, "--output") && amount <= 67108864 {
+                out.output = amount
+            } else {
+                return none
+            }
+        }
+    }
+    if out.program.length == 0 {
+        return none
+    }
+    return some(take out)
+}
+
+/// `kon sandbox build FILE.kon --out FILE.wasm`: only checks the source and builds it, for whoever runs the module itself with
+/// vm.kon. What was wrong goes out as text; 0 when the module is there.
+func built(asked: view Options): i32 {
+    if asked.out.length == 0 || !text.endsWith(view asked.program, ".kon") { return usage() }
+    if !sys.existsAt(view asked.program) {
+        complain(text.bytes("the program was not found\n"))
+        return 1
+    }
+    let done = compile(asked, disk.folderOf(view asked.out), view asked.out)
+    if text.isText(view done.status, "ok") { return 0 }
+    complain(view done.errors)
+    return 1
+}
+
+func main(): i32 {
+    unsafe {
+        if kon_cli_stdio_binary() != 0 {
+            return 2
+        }
+    }
+    var command: List<u8> = list[]
+    if !sys.argument(1, edit command) {
+        return usage()
+    }
+    if text.isText(view command, "worker") {
+        return worker()
+    }
+    let builds = text.isText(view command, "build")
+    if !builds && !text.isText(view command, "run") {
+        return usage()
+    }
+    let given = options()
+    if given.isNone() {
+        return usage()
+    }
+    let asked = (take given).unwrap()
+    if builds { return built(view asked) }
+    let out = execute(view asked)
+    if asked.out.length > 0 {
+        let made = sys.makeDirectoryAt(view asked.out)
+        for i in 0..out.files.length {
+            let wrote = sys.writeFileAt(
+                text.joined(view asked.out, view out.files[i].name),
+                view out.files[i].data
+            )
+        }
+    }
+    let fine = text.isText(view out.status, "ok")
+    if asked.json {
+        var line = text.bytes("{{\"status\":\"")
+        text.addBytes(edit line, view out.status)
+        text.add(edit line, "\",\"exitCode\":")
+        if out.exit < 0 && !fine {
+            text.add(edit line, "null")
+        } else {
+            wire.addSigned(edit line, out.exit)
+        }
+        addText(edit line, "stdout", view out.output)
+        addText(edit line, "stderr", view out.errors)
+        text.add(edit line, ",\"durationMs\":")
+        text.addUint(edit line, out.millis as u64)
+        text.add(edit line, ",\"memPeakBytes\":")
+        text.addUint(edit line, out.peak)
+        text.add(edit line, ",\"fuelUsed\":")
+        text.addUint(edit line, out.fuel)
+        if out.truncated {
+            text.add(edit line, ",\"truncated\":true,\"files\":[")
+        } else {
+            text.add(edit line, ",\"truncated\":false,\"files\":[")
+        }
+        for i in 0..out.files.length {
+            if i > 0 {
+                line.add(44)
+            }
+            text.add(edit line, "{{\"name\":")
+            disk.addQuoted(edit line, view out.files[i].name)
+            text.add(edit line, ",\"bytes\":")
+            text.addUint(edit line, out.files[i].data.length)
+            text.add(edit line, "}}")
+        }
+        text.add(edit line, "]}}\n")
+        show(view line)
+        return 0
+    }
+    show(view out.output)
+    complain(view out.errors)
+    if !fine {
+        var line = text.bytes("kon sandbox: ")
+        text.addBytes(edit line, view out.status)
+        line.add(10)
+        complain(view line)
+        // 100 and more: the sandbox's own codes, as it has no exit code of the program to give.
+        return 100
+    }
+    return out.exit as i32
+}

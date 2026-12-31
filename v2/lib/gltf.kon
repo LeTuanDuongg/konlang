@@ -1,0 +1,1140 @@
+// glTF 2.0 and GLB in pure Kon: meshes, PBR metallic-roughness materials with
+// embedded PNG textures, the node tree, skins and keyframe animations.
+//
+// parseGlb reads a binary .glb; parseGltf reads .gltf JSON whose buffers are base64
+// data URIs or bytes the caller loaded (`external`, one entry per buffer; an
+// empty entry stands for a buffer that has a data URI). Every offset, length and
+// index is checked before it is read: a malformed or truncated file returns an
+// error, never a trap. Not read: tangents of morph targets (left out), primitive
+// modes other than triangles (Unsupported), cameras, lights and extensions
+// (ignored). Images other than PNG, and images behind external URIs, are kept as
+// bytes or a URI, not decoded.
+import "json.kon" as json
+import "codec.kon" as codec
+import "image.kon" as img
+import "jpeg.kon" as jpeg
+import "mesh.kon" as ms
+import "math3d.kon" as m
+import "skin.kon" as sk
+import "text.kon" as text
+
+/// Size limits: a file, the elements of one accessor, and the pixels of one image.
+pub const MAX_BYTES: u64 = 536870912
+pub const MAX_ELEMENTS: u64 = 16777216
+/// The most numbers that all accessors of a file may give together; one that no byte of the file stands for counts as 32.
+pub const MAX_NUMBERS: u64 = 134217728
+pub const MAX_PIXELS: u64 = 16777216
+const MAT_CELLS: u64 = 16
+
+pub enum GltfError derive(Copy, Show, Order) {
+    Truncated
+    BadMagic
+    BadVersion
+    BadJson
+    BadChunk
+    BadBuffer
+    BadAccessor
+    BadIndex
+    BadImage
+    Unsupported
+    TooLarge
+}
+
+pub const ALPHA_OPAQUE: u32 = 0
+pub const ALPHA_MASK: u32 = 1
+pub const ALPHA_BLEND: u32 = 2
+
+pub struct Primitive {
+    /// Positions, normals (zero when absent) and the first UV set.
+    pub mesh: ms.Mesh
+    pub tangents: List<m.Vec4>
+    pub colors: List<m.Vec4>
+    /// JOINTS_0 and WEIGHTS_0 together; empty when the primitive is not skinned.
+    pub skin: List<sk.SkinWeights>
+    pub material: i64
+    pub targets: List<Target>
+}
+
+/// A morph target: the vertices it moves, how far, and what it adds to their normals; those it leaves alone are not here.
+pub struct Target {
+    pub vertices: List<u32>
+    pub ways: List<m.Vec3>
+    pub leans: List<m.Vec3>
+}
+
+pub struct MeshData {
+    pub name: String
+    pub primitives: List<Primitive>
+    /// What the morph targets are called; empty when the file does not say it.
+    pub targetNames: List<String>
+}
+
+/// How much of each morph target of a node's mesh is seen, `width` numbers a key.
+pub struct WeightTrack {
+    pub node: u32
+    pub width: u64
+    pub interp: u32
+    pub times: List<f64>
+    pub values: List<f64>
+}
+
+/// Texture fields name an image index (the texture's source), or -1.
+pub struct Material derive(Copy) {
+    pub baseColor: m.Vec4
+    pub metallic: f64
+    pub roughness: f64
+    pub emissive: m.Vec3
+    pub baseColorTexture: i64
+    pub metallicRoughnessTexture: i64
+    pub normalTexture: i64
+    pub normalScale: f64
+    pub occlusionTexture: i64
+    pub occlusionStrength: f64
+    pub emissiveTexture: i64
+    pub alphaMode: u32
+    pub alphaCutoff: f64
+    pub doubleSided: bool
+}
+
+pub struct Node {
+    pub name: String
+    pub parent: i64
+    pub mesh: i64
+    pub skin: i64
+    pub rest: sk.Trs
+    pub children: List<u64>
+}
+
+pub struct SkinData {
+    pub name: String
+    pub joints: List<u64>
+    pub inverseBind: List<m.Mat4>
+    pub skeleton: i64
+}
+
+/// An animation; its tracks target node indices.
+pub struct Animation {
+    pub name: String
+    pub clip: sk.TrsClip
+    pub weights: List<WeightTrack>
+}
+
+pub struct ImageData {
+    pub mime: String
+    pub uri: String
+    /// The encoded bytes when they were inside the file.
+    pub bytes: List<u8>
+    pub pixels: img.Image
+    pub decoded: bool
+}
+
+pub struct Asset {
+    pub meshes: List<MeshData>
+    pub materials: List<Material>
+    pub nodes: List<Node>
+    pub skins: List<SkinData>
+    pub animations: List<Animation>
+    pub images: List<ImageData>
+    /// The root nodes of the default scene.
+    pub roots: List<u64>
+}
+
+struct Source {
+    buffers: List<List<u8>>
+    // The numbers read so far. Many accessors may show the same bytes, or none.
+    numbers: u64
+}
+
+// ---- Bytes --------------------------------------------------------------------
+
+func u32At(data: view List<u8>, at: u64): u32 {
+    return (data[at] as u32) | ((data[at + 1] as u32) << 8) | ((data[at + 2] as u32) << 16) | ((data[at + 3] as u32) << 24)
+}
+
+func u16At(data: view List<u8>, at: u64): u32 {
+    return (data[at] as u32) | ((data[at + 1] as u32) << 8)
+}
+
+func copyRange(data: view List<u8>, start: u64, count: u64): List<u8> {
+    var out: List<u8> = list[]
+    out.reserve(count)
+    for i in 0..count {
+        out.add(data[start + i])
+    }
+    return take out
+}
+
+// ---- JSON helpers -------------------------------------------------------------
+
+/// A non-negative integer member, or `fallback` when absent; -2 when present but not an index.
+func indexOr(doc: view json.Document, node: u64, key: view str, fallback: i64): i64 {
+    let v = doc.get(node, key)
+    if v == 0 {
+        return fallback
+    }
+    if !doc.isNumber(v) {
+        return -2
+    }
+    let n = doc.numberOr(v, -1.0)
+    if !json.exactInteger(n, 0, 4294967295) {
+        return -2
+    }
+    return n as i64
+}
+
+func numberAt(doc: view json.Document, array: u64, i: u64, fallback: f64): f64 {
+    let v = doc.item(array, i)
+    if v == 0 || !doc.isNumber(v) {
+        return fallback
+    }
+    return doc.numberOr(v, fallback)
+}
+
+func textOf(doc: view json.Document, node: u64, key: view str): String {
+    let v = doc.get(node, key)
+    if v == 0 || !doc.isText(v) {
+        return text.empty()
+    }
+    return doc.textOr(v, "")
+}
+
+func arrayCount(doc: view json.Document, root: u64, key: view str): u64 {
+    let v = doc.get(root, key)
+    if v == 0 || !doc.isArray(v) {
+        return 0
+    }
+    return doc.count(v)
+}
+
+func arrayItem(doc: view json.Document, root: u64, key: view str, i: u64): u64 {
+    return doc.item(doc.get(root, key), i)
+}
+
+// ---- Buffers ------------------------------------------------------------------
+
+/// The bytes of a base64 data URI (`data:...;base64,...`), or an error.
+func dataUri(uri: view String): Result<List<u8>, GltfError> {
+    let n = uri.byteLength
+    var comma: u64 = 0
+    while comma < n && uri.byte(comma) != 44 { comma += 1 }
+    if comma == n || n < 5 { return err(GltfError.BadBuffer) }
+    // ";base64" must end the header.
+    var base64 = false
+    if comma >= 7 {
+        base64 = uri.byte(comma - 7) == 59 && uri.byte(comma - 6) == 98 && uri.byte(comma - 5) == 97 && uri.byte(comma - 4) == 115 && uri.byte(comma - 3) == 101 && uri.byte(comma - 2) == 54 && uri.byte(comma - 1) == 52
+    }
+    if !base64 { return err(GltfError.Unsupported) }
+    match codec.base64Decode(uri.sliceBytes(comma + 1, n)) {
+        ok(bytes) => { return ok(take bytes) }
+        err(_) => { return err(GltfError.BadBuffer) }
+    }
+}
+
+func startsWithData(uri: view String): bool {
+    return uri.byteLength >= 5 && uri.byte(0) == 100 && uri.byte(1) == 97 && uri.byte(2) == 116 && uri.byte(3) == 97 && uri.byte(4) == 58
+}
+
+func loadBuffers(doc: view json.Document, glbBin: view List<u8>, hasBin: bool, external: view List<List<u8>>, src: edit Source): Result<u64, GltfError> {
+    let root = doc.root()
+    let count = arrayCount(doc, root, "buffers")
+    for i in 0..count {
+        let b = arrayItem(doc, root, "buffers", i)
+        let length = indexOr(doc, b, "byteLength", -2)
+        if length < 0 || (length as u64) > MAX_BYTES {
+            return err(GltfError.BadBuffer)
+        }
+        let uri = textOf(doc, b, "uri")
+        if uri.byteLength == 0 {
+            if i != 0 || !hasBin || glbBin.length < (length as u64) {
+                return err(GltfError.BadBuffer)
+            }
+            src.buffers.add(copyRange(glbBin, 0, length as u64))
+        } else if startsWithData(view uri) {
+            let bytes = try dataUri(view uri)
+            if bytes.length < (length as u64) {
+                return err(GltfError.BadBuffer)
+            }
+            src.buffers.add(take bytes)
+        } else {
+            if i >= external.length || external[i].length < (length as u64) {
+                return err(GltfError.BadBuffer)
+            }
+            src.buffers.add(copyRange(view external[i], 0, length as u64))
+        }
+    }
+    return ok(count)
+}
+
+/// Start and length of a buffer view, checked against its buffer.
+struct Span derive(Copy) {
+    buffer: u64
+    start: u64
+    length: u64
+    stride: u64
+}
+
+func viewSpan(doc: view json.Document, src: view Source, index: i64): Result<Span, GltfError> {
+    let root = doc.root()
+    if index < 0 || (index as u64) >= arrayCount(doc, root, "bufferViews") {
+        return err(GltfError.BadIndex)
+    }
+    let v = arrayItem(doc, root, "bufferViews", index as u64)
+    let buffer = indexOr(doc, v, "buffer", -2)
+    let offset = indexOr(doc, v, "byteOffset", 0)
+    let length = indexOr(doc, v, "byteLength", -2)
+    let stride = indexOr(doc, v, "byteStride", 0)
+    if buffer < 0 || offset < 0 || length < 0 || stride < 0 || (buffer as u64) >= src.buffers.length {
+        return err(GltfError.BadIndex)
+    }
+    if (offset as u64) > MAX_BYTES || (length as u64) > MAX_BYTES || stride > 252 {
+        return err(GltfError.BadBuffer)
+    }
+    if (offset as u64) + (length as u64) > src.buffers[buffer as u64].length {
+        return err(GltfError.BadBuffer)
+    }
+    return ok(Span { buffer: buffer as u64, start: offset as u64, length: length as u64, stride: stride as u64 })
+}
+
+// ---- Accessors ----------------------------------------------------------------
+
+func componentSize(kind: i64): u64 {
+    if kind == 5120 || kind == 5121 {
+        return 1
+    }
+    if kind == 5122 || kind == 5123 {
+        return 2
+    }
+    if kind == 5125 || kind == 5126 {
+        return 4
+    }
+    return 0
+}
+
+func typeWidth(t: view String): u64 {
+    if text.isText(t, "SCALAR") {
+        return 1
+    }
+    if text.isText(t, "VEC2") {
+        return 2
+    }
+    if text.isText(t, "VEC3") {
+        return 3
+    }
+    if text.isText(t, "VEC4") {
+        return 4
+    }
+    if text.isText(t, "MAT4") {
+        return 16
+    }
+    return 0
+}
+
+func readComponent(data: view List<u8>, at: u64, kind: i64, normalized: bool): f64 {
+    match kind {
+        5120 => {
+            let v = data[at] as i8 as f64
+            return if normalized { m.maxF(v / 127.0, -1.0) } else { v }
+        }
+        5121 => {
+            let v = data[at] as f64
+            return if normalized { v / 255.0 } else { v }
+        }
+        5122 => {
+            let v = u16At(data, at) as i16 as f64
+            return if normalized { m.maxF(v / 32767.0, -1.0) } else { v }
+        }
+        5123 => {
+            let v = u16At(data, at) as f64
+            return if normalized { v / 65535.0 } else { v }
+        }
+        5126 => { return f32.fromBits(u32At(data, at)) as f64 }
+        _ => { return u32At(data, at) as f64 }
+    }
+}
+
+/// Reads accessor `index` as numbers (`width` a element; 0 accepts any) into `out`; returns the element count.
+func readFloats(doc: view json.Document, src: edit Source, index: i64, width: u64, out: edit List<f64>): Result<u64, GltfError> {
+    out.clear()
+    let root = doc.root()
+    if index < 0 || (index as u64) >= arrayCount(doc, root, "accessors") {
+        return err(GltfError.BadIndex)
+    }
+    let a = arrayItem(doc, root, "accessors", index as u64)
+    let kind = indexOr(doc, a, "componentType", -2)
+    let count = indexOr(doc, a, "count", -2)
+    let typeName = textOf(doc, a, "type")
+    let comps = typeWidth(view typeName)
+    let size = componentSize(kind)
+    if count < 0 || comps == 0 || size == 0 || (width != 0 && comps != width) {
+        return err(GltfError.BadAccessor)
+    }
+    let n = count as u64
+    if n > MAX_ELEMENTS {
+        return err(GltfError.TooLarge)
+    }
+    let normalized = doc.boolOr(doc.get(a, "normalized"), false)
+    let bv = indexOr(doc, a, "bufferView", -1)
+    let cost = if bv == -1 { n * comps * 32 } else { n * comps }
+    if cost > MAX_NUMBERS - src.numbers { return err(GltfError.TooLarge) }
+    src.numbers += cost
+    if bv == -1 {
+        // No buffer view: all zeros.
+        for i in 0..n * comps {
+            out.add(0.0)
+        }
+        try overlay(doc, edit src, a, n, comps, kind, normalized, edit out)
+        return ok(n)
+    }
+    let span = try viewSpan(doc, src, bv)
+    let offset = indexOr(doc, a, "byteOffset", 0)
+    if offset < 0 || (offset as u64) > span.length {
+        return err(GltfError.BadAccessor)
+    }
+    let element = comps * size
+    var stride = span.stride
+    if stride == 0 {
+        stride = element
+    }
+    if stride < element {
+        return err(GltfError.BadAccessor)
+    }
+    if n > 0 {
+        let need = (offset as u64) + stride * (n - 1) + element
+        if need > span.length {
+            return err(GltfError.BadAccessor)
+        }
+    }
+    let data = view src.buffers[span.buffer]
+    out.reserve(n * comps)
+    for e in 0..n {
+        let base = span.start + (offset as u64) + e * stride
+        for c in 0..comps {
+            out.add(readComponent(data, base + c * size, kind, normalized))
+        }
+    }
+    try overlay(doc, edit src, a, n, comps, kind, normalized, edit out)
+    return ok(n)
+}
+
+/// The elements a sparse accessor gives anew, laid over the `n` it has: their numbers rise, and none lies outside.
+func overlay(doc: view json.Document, src: edit Source, a: u64, n: u64, comps: u64, kind: i64, normalized: bool, out: edit List<f64>): Result<bool, GltfError> {
+    let sparse = doc.get(a, "sparse")
+    if sparse == 0 { return ok(false) }
+    let count = indexOr(doc, sparse, "count", -2)
+    if count < 0 || (count as u64) > n { return err(GltfError.BadAccessor) }
+    let many = count as u64
+    if many == 0 { return ok(false) }
+    if many * comps > MAX_NUMBERS - src.numbers { return err(GltfError.TooLarge) }
+    src.numbers += many * comps
+    let where_ = doc.get(sparse, "indices")
+    let what = doc.get(sparse, "values")
+    let indexKind = indexOr(doc, where_, "componentType", -2)
+    if indexKind != 5121 && indexKind != 5123 && indexKind != 5125 { return err(GltfError.BadAccessor) }
+    let indexSize = componentSize(indexKind)
+    let size = componentSize(kind)
+    let indexSpan = try viewSpan(doc, src, indexOr(doc, where_, "bufferView", -1))
+    let valueSpan = try viewSpan(doc, src, indexOr(doc, what, "bufferView", -1))
+    let indexAt = indexOr(doc, where_, "byteOffset", 0)
+    let valueAt = indexOr(doc, what, "byteOffset", 0)
+    if indexAt < 0 || valueAt < 0 || (indexAt as u64) > indexSpan.length || (valueAt as u64) > valueSpan.length { return err(GltfError.BadAccessor) }
+    if many * indexSize > indexSpan.length - (indexAt as u64) || many * comps * size > valueSpan.length - (valueAt as u64) { return err(GltfError.BadAccessor) }
+    var before: i64 = -1
+    for i in 0..many {
+        let k = readComponent(view src.buffers[indexSpan.buffer], indexSpan.start + (indexAt as u64) + i * indexSize, indexKind, false) as i64
+        if k <= before || k as u64 >= n { return err(GltfError.BadIndex) }
+        before = k
+        for c in 0..comps {
+            out[(k as u64) * comps + c] = readComponent(view src.buffers[valueSpan.buffer], valueSpan.start + (valueAt as u64) + (i * comps + c) * size, kind, normalized)
+        }
+    }
+    return ok(true)
+}
+
+// ---- Parts --------------------------------------------------------------------
+
+func textureImage(doc: view json.Document, info: u64): i64 {
+    // A textureInfo names a texture; the texture's source names the image.
+    if info == 0 {
+        return -1
+    }
+    let t = indexOr(doc, info, "index", -1)
+    let root = doc.root()
+    if t < 0 || (t as u64) >= arrayCount(doc, root, "textures") {
+        return -1
+    }
+    return indexOr(doc, arrayItem(doc, root, "textures", t as u64), "source", -1)
+}
+
+func readMaterial(doc: view json.Document, mat: u64, images: u64): Result<Material, GltfError> {
+    let pbr = doc.get(mat, "pbrMetallicRoughness")
+    var base = m.vec4(1.0, 1.0, 1.0, 1.0)
+    let factor = doc.get(pbr, "baseColorFactor")
+    if factor != 0 {
+        if doc.count(factor) != 4 {
+            return err(GltfError.BadJson)
+        }
+        base = m.vec4(numberAt(doc, factor, 0, 1.0), numberAt(doc, factor, 1, 1.0), numberAt(doc, factor, 2, 1.0), numberAt(doc, factor, 3, 1.0))
+    }
+    var emissive = m.vec3(0.0, 0.0, 0.0)
+    let e = doc.get(mat, "emissiveFactor")
+    if e != 0 {
+        emissive = m.vec3(numberAt(doc, e, 0, 0.0), numberAt(doc, e, 1, 0.0), numberAt(doc, e, 2, 0.0))
+    }
+    let mode = textOf(doc, mat, "alphaMode")
+    var alpha = ALPHA_OPAQUE
+    if text.isText(mode, "MASK") {
+        alpha = ALPHA_MASK
+    } else if text.isText(mode, "BLEND") {
+        alpha = ALPHA_BLEND
+    }
+    let normal = doc.get(mat, "normalTexture")
+    let occlusion = doc.get(mat, "occlusionTexture")
+    var out = Material {
+        baseColor: base,
+        metallic: doc.numberOr(doc.get(pbr, "metallicFactor"), 1.0),
+        roughness: doc.numberOr(doc.get(pbr, "roughnessFactor"), 1.0),
+        emissive: emissive,
+        baseColorTexture: textureImage(doc, doc.get(pbr, "baseColorTexture")),
+        metallicRoughnessTexture: textureImage(doc, doc.get(pbr, "metallicRoughnessTexture")),
+        normalTexture: textureImage(doc, normal),
+        normalScale: doc.numberOr(doc.get(normal, "scale"), 1.0),
+        occlusionTexture: textureImage(doc, occlusion),
+        occlusionStrength: doc.numberOr(doc.get(occlusion, "strength"), 1.0),
+        emissiveTexture: textureImage(doc, doc.get(mat, "emissiveTexture")),
+        alphaMode: alpha,
+        alphaCutoff: doc.numberOr(doc.get(mat, "alphaCutoff"), 0.5),
+        doubleSided: doc.boolOr(doc.get(mat, "doubleSided"), false)
+    }
+    if out.baseColorTexture >= (images as i64) || out.metallicRoughnessTexture >= (images as i64) || out.normalTexture >= (images as i64) || out.occlusionTexture >= (images as i64) || out.emissiveTexture >= (images as i64) {
+        return err(GltfError.BadIndex)
+    }
+    return ok(out)
+}
+
+func readPrimitive(doc: view json.Document, src: edit Source, p: u64, materials: u64): Result<Primitive, GltfError> {
+    let mode = indexOr(doc, p, "mode", 4)
+    if mode != 4 {
+        return err(GltfError.Unsupported)
+    }
+    let attrs = doc.get(p, "attributes")
+    let posIndex = indexOr(doc, attrs, "POSITION", -1)
+    if posIndex < 0 {
+        return err(GltfError.BadAccessor)
+    }
+    var nums: List<f64> = list[]
+    let count = try readFloats(doc, edit src, posIndex, 3, edit nums)
+    var mesh = ms.Mesh { vertices: list[], indices: list[] }
+    mesh.vertices.reserve(count)
+    for i in 0..count {
+        mesh.vertices.add(ms.Vertex { x: nums[i * 3], y: nums[i * 3 + 1], z: nums[i * 3 + 2], nx: 0.0, ny: 0.0, nz: 0.0, u: 0.0, v: 0.0 })
+    }
+    let normal = indexOr(doc, attrs, "NORMAL", -1)
+    if normal >= 0 {
+        if try readFloats(doc, edit src, normal, 3, edit nums) != count {
+            return err(GltfError.BadAccessor)
+        }
+        for i in 0..count {
+            var v = mesh.vertices[i]
+            v.nx = nums[i * 3]
+            v.ny = nums[i * 3 + 1]
+            v.nz = nums[i * 3 + 2]
+            mesh.vertices[i] = v
+        }
+    }
+    let uv = indexOr(doc, attrs, "TEXCOORD_0", -1)
+    if uv >= 0 {
+        if try readFloats(doc, edit src, uv, 2, edit nums) != count {
+            return err(GltfError.BadAccessor)
+        }
+        for i in 0..count {
+            var v = mesh.vertices[i]
+            v.u = nums[i * 2]
+            v.v = nums[i * 2 + 1]
+            mesh.vertices[i] = v
+        }
+    }
+    var tangents: List<m.Vec4> = list[]
+    let tangent = indexOr(doc, attrs, "TANGENT", -1)
+    if tangent >= 0 {
+        if try readFloats(doc, edit src, tangent, 4, edit nums) != count {
+            return err(GltfError.BadAccessor)
+        }
+        for i in 0..count {
+            tangents.add(m.vec4(nums[i * 4], nums[i * 4 + 1], nums[i * 4 + 2], nums[i * 4 + 3]))
+        }
+    }
+    var colors: List<m.Vec4> = list[]
+    let color = indexOr(doc, attrs, "COLOR_0", -1)
+    if color >= 0 {
+        let n = try readFloats(doc, edit src, color, 0, edit nums)
+        if n != count || (nums.length != count * 3 && nums.length != count * 4) {
+            return err(GltfError.BadAccessor)
+        }
+        let width = nums.length / m.maxF(count as f64, 1.0) as u64
+        for i in 0..count {
+            var a = 1.0
+            if width == 4 {
+                a = nums[i * 4 + 3]
+            }
+            colors.add(m.vec4(nums[i * width], nums[i * width + 1], nums[i * width + 2], a))
+        }
+    }
+    var skin: List<sk.SkinWeights> = list[]
+    let joints = indexOr(doc, attrs, "JOINTS_0", -1)
+    let weights = indexOr(doc, attrs, "WEIGHTS_0", -1)
+    if joints >= 0 || weights >= 0 {
+        if joints < 0 || weights < 0 {
+            return err(GltfError.BadAccessor)
+        }
+        var w: List<f64> = list[]
+        if try readFloats(doc, edit src, joints, 4, edit nums) != count || try readFloats(doc, edit src, weights, 4, edit w) != count {
+            return err(GltfError.BadAccessor)
+        }
+        for i in 0..count {
+            skin.add(sk.SkinWeights {
+                    j0: nums[i * 4] as u32,
+                    j1: nums[i * 4 + 1] as u32,
+                    j2: nums[i * 4 + 2] as u32,
+                    j3: nums[i * 4 + 3] as u32,
+                    w0: w[i * 4],
+                    w1: w[i * 4 + 1],
+                    w2: w[i * 4 + 2],
+                    w3: w[i * 4 + 3]
+            })
+        }
+    }
+    let indices = indexOr(doc, p, "indices", -1)
+    if indices >= 0 {
+        let n = try readFloats(doc, edit src, indices, 1, edit nums)
+        if n % 3 != 0 {
+            return err(GltfError.BadAccessor)
+        }
+        mesh.indices.reserve(n)
+        for i in 0..n {
+            let k = nums[i]
+            if k < 0.0 || k >= (count as f64) {
+                return err(GltfError.BadIndex)
+            }
+            mesh.indices.add(k as u32)
+        }
+    } else {
+        if count % 3 != 0 {
+            return err(GltfError.BadAccessor)
+        }
+        for i in 0..count {
+            mesh.indices.add(i as u32)
+        }
+    }
+    let material = indexOr(doc, p, "material", -1)
+    if material < -1 || material >= (materials as i64) {
+        return err(GltfError.BadIndex)
+    }
+    var targets: List<Target> = list[]
+    let shapes = doc.get(p, "targets")
+    for i in 0..doc.count(shapes) { targets.add(try readTarget(doc, edit src, doc.item(shapes, i), count)) }
+    return ok(Primitive { mesh: take mesh, tangents: take tangents, colors: take colors, skin: take skin, material: material, targets: take targets })
+}
+
+func readTarget(doc: view json.Document, src: edit Source, t: u64, count: u64): Result<Target, GltfError> {
+    var out = Target { vertices: list[], ways: list[], leans: list[] }
+    var ways: List<f64> = list[]
+    var leans: List<f64> = list[]
+    let place = indexOr(doc, t, "POSITION", -1)
+    let normal = indexOr(doc, t, "NORMAL", -1)
+    if place >= 0 && try readFloats(doc, edit src, place, 3, edit ways) != count { return err(GltfError.BadAccessor) }
+    if normal >= 0 && try readFloats(doc, edit src, normal, 3, edit leans) != count { return err(GltfError.BadAccessor) }
+    for i in 0..count {
+        let way = if place >= 0 { m.vec3(ways[i * 3], ways[i * 3 + 1], ways[i * 3 + 2]) } else { m.vec3(0.0, 0.0, 0.0) }
+        let lean = if normal >= 0 { m.vec3(leans[i * 3], leans[i * 3 + 1], leans[i * 3 + 2]) } else { m.vec3(0.0, 0.0, 0.0) }
+        if way.dot(way) == 0.0 && lean.dot(lean) == 0.0 { continue }
+        out.vertices.add(i as u32)
+        out.ways.add(way)
+        out.leans.add(lean)
+    }
+    return ok(take out)
+}
+
+/// The translation, rotation and scale of a column-major matrix without shear.
+pub func decompose(mat: view List<f64>): sk.Trs {
+    let sx = m.vec3(mat[0], mat[1], mat[2]).length()
+    let sy = m.vec3(mat[4], mat[5], mat[6]).length()
+    let sz = m.vec3(mat[8], mat[9], mat[10]).length()
+    var ix = 0.0
+    var iy = 0.0
+    var iz = 0.0
+    if sx > 1e-12 {
+        ix = 1.0 / sx
+    }
+    if sy > 1e-12 {
+        iy = 1.0 / sy
+    }
+    if sz > 1e-12 {
+        iz = 1.0 / sz
+    }
+    // Rotation matrix entries r[row][col].
+    let r00 = mat[0] * ix
+    let r10 = mat[1] * ix
+    let r20 = mat[2] * ix
+    let r01 = mat[4] * iy
+    let r11 = mat[5] * iy
+    let r21 = mat[6] * iy
+    let r02 = mat[8] * iz
+    let r12 = mat[9] * iz
+    let r22 = mat[10] * iz
+    let trace = r00 + r11 + r22
+    var q = m.quatIdentity()
+    if trace > 0.0 {
+        let s = m.sqrtF(trace + 1.0) * 2.0
+        q = m.Quat { x: (r21 - r12) / s, y: (r02 - r20) / s, z: (r10 - r01) / s, w: 0.25 * s }
+    } else if r00 > r11 && r00 > r22 {
+        let s = m.sqrtF(1.0 + r00 - r11 - r22) * 2.0
+        q = m.Quat { x: 0.25 * s, y: (r01 + r10) / s, z: (r02 + r20) / s, w: (r21 - r12) / s }
+    } else if r11 > r22 {
+        let s = m.sqrtF(1.0 + r11 - r00 - r22) * 2.0
+        q = m.Quat { x: (r01 + r10) / s, y: 0.25 * s, z: (r12 + r21) / s, w: (r02 - r20) / s }
+    } else {
+        let s = m.sqrtF(1.0 + r22 - r00 - r11) * 2.0
+        q = m.Quat { x: (r02 + r20) / s, y: (r12 + r21) / s, z: 0.25 * s, w: (r10 - r01) / s }
+    }
+    return sk.trs(m.vec3(mat[12], mat[13], mat[14]), q.normalized(), m.vec3(sx, sy, sz))
+}
+
+func readNode(doc: view json.Document, n: u64, meshes: u64, skins: u64, nodes: u64): Result<Node, GltfError> {
+    var rest = sk.trsIdentity()
+    let matrix = doc.get(n, "matrix")
+    if matrix != 0 {
+        if doc.count(matrix) != 16 {
+            return err(GltfError.BadJson)
+        }
+        var mat: List<f64> = list[]
+        for i in 0..MAT_CELLS {
+            mat.add(numberAt(doc, matrix, i, 0.0))
+        }
+        rest = decompose(view mat)
+    }
+    let t = doc.get(n, "translation")
+    if t != 0 {
+        if doc.count(t) != 3 {
+            return err(GltfError.BadJson)
+        }
+        rest.pos = m.vec3(numberAt(doc, t, 0, 0.0), numberAt(doc, t, 1, 0.0), numberAt(doc, t, 2, 0.0))
+    }
+    let r = doc.get(n, "rotation")
+    if r != 0 {
+        if doc.count(r) != 4 {
+            return err(GltfError.BadJson)
+        }
+        let raw = m.Quat { x: numberAt(doc, r, 0, 0.0), y: numberAt(doc, r, 1, 0.0), z: numberAt(doc, r, 2, 0.0), w: numberAt(doc, r, 3, 1.0) }
+        rest.rot = raw.normalized()
+    }
+    let s = doc.get(n, "scale")
+    if s != 0 {
+        if doc.count(s) != 3 {
+            return err(GltfError.BadJson)
+        }
+        rest.scale = m.vec3(numberAt(doc, s, 0, 1.0), numberAt(doc, s, 1, 1.0), numberAt(doc, s, 2, 1.0))
+    }
+    let mesh = indexOr(doc, n, "mesh", -1)
+    let skin = indexOr(doc, n, "skin", -1)
+    if mesh < -1 || mesh >= (meshes as i64) || skin < -1 || skin >= (skins as i64) {
+        return err(GltfError.BadIndex)
+    }
+    var children: List<u64> = list[]
+    let c = doc.get(n, "children")
+    let cCount = doc.count(c)
+    for i in 0..cCount {
+        let child = doc.item(c, i)
+        let k = doc.numberOr(child, -1.0)
+        if !json.exactInteger(k, 0, (nodes as i64) - 1) {
+            return err(GltfError.BadIndex)
+        }
+        children.add(k as u64)
+    }
+    return ok(Node { name: textOf(doc, n, "name"), parent: -1, mesh: mesh, skin: skin, rest: rest, children: take children })
+}
+
+func readSkin(doc: view json.Document, src: edit Source, s: u64, nodes: u64): Result<SkinData, GltfError> {
+    var joints: List<u64> = list[]
+    let js = doc.get(s, "joints")
+    let count = doc.count(js)
+    if count == 0 {
+        return err(GltfError.BadJson)
+    }
+    for i in 0..count {
+        let k = doc.numberOr(doc.item(js, i), -1.0)
+        if !json.exactInteger(k, 0, (nodes as i64) - 1) {
+            return err(GltfError.BadIndex)
+        }
+        joints.add(k as u64)
+    }
+    var inverse: List<m.Mat4> = list[]
+    let ib = indexOr(doc, s, "inverseBindMatrices", -1)
+    if ib >= 0 {
+        var nums: List<f64> = list[]
+        if try readFloats(doc, edit src, ib, 16, edit nums) != count {
+            return err(GltfError.BadAccessor)
+        }
+        for i in 0..count {
+            var cells: [f64; 16] = [0.0; 16]
+            for k in 0..MAT_CELLS {
+                cells[k] = nums[i * 16 + k]
+            }
+            inverse.add(m.Mat4 { m: cells })
+        }
+    } else {
+        for i in 0..count {
+            inverse.add(m.mat4Identity())
+        }
+    }
+    let skeleton = indexOr(doc, s, "skeleton", -1)
+    if skeleton < -1 || skeleton >= (nodes as i64) {
+        return err(GltfError.BadIndex)
+    }
+    return ok(SkinData { name: textOf(doc, s, "name"), joints: take joints, inverseBind: take inverse, skeleton: skeleton })
+}
+
+func readAnimation(doc: view json.Document, src: edit Source, a: u64, nodes: u64): Result<Animation, GltfError> {
+    var clip = sk.TrsClip { duration: 0.0, tracks: list[], events: list[] }
+    var weights: List<WeightTrack> = list[]
+    let channels = doc.get(a, "channels")
+    let samplers = doc.get(a, "samplers")
+    let samplerCount = doc.count(samplers)
+    let channelsCount = doc.count(channels)
+    for i in 0..channelsCount {
+        let ch = doc.item(channels, i)
+        let sampler = indexOr(doc, ch, "sampler", -2)
+        let target = doc.get(ch, "target")
+        let node = indexOr(doc, target, "node", -1)
+        let pathName = textOf(doc, target, "path")
+        if sampler < 0 || (sampler as u64) >= samplerCount || node < -1 || node >= (nodes as i64) {
+            return err(GltfError.BadIndex)
+        }
+        var path: u32 = 99
+        if text.isText(pathName, "translation") {
+            path = sk.PATH_TRANSLATION
+        } else if text.isText(pathName, "rotation") {
+            path = sk.PATH_ROTATION
+        } else if text.isText(pathName, "scale") {
+            path = sk.PATH_SCALE
+        } else if !text.isText(pathName, "weights") {
+            return err(GltfError.BadJson)
+        }
+        if node >= 0 {
+            let smp = doc.item(samplers, sampler as u64)
+            let mode = textOf(doc, smp, "interpolation")
+            var interp = sk.INTERP_LINEAR
+            if text.isText(mode, "STEP") {
+                interp = sk.INTERP_STEP
+            } else if text.isText(mode, "CUBICSPLINE") {
+                interp = sk.INTERP_CUBIC
+            } else if mode.byteLength != 0 && !text.isText(mode, "LINEAR") {
+                return err(GltfError.BadJson)
+            }
+            var times: List<f64> = list[]
+            let keys = try readFloats(doc, edit src, indexOr(doc, smp, "input", -2), 1, edit times)
+            if keys == 0 {
+                return err(GltfError.BadAccessor)
+            }
+            for k in 1..keys {
+                if !(times[k] >= times[k - 1]) {
+                    return err(GltfError.BadAccessor)
+                }
+            }
+            if !(times[0] >= 0.0) {
+                return err(GltfError.BadAccessor)
+            }
+            var width: u64 = 3
+            if path == sk.PATH_ROTATION {
+                width = 4
+            } else if path == 99 {
+                width = 1
+            }
+            var values: List<f64> = list[]
+            let n = try readFloats(doc, edit src, indexOr(doc, smp, "output", -2), width, edit values)
+            var want = keys
+            if interp == sk.INTERP_CUBIC {
+                want = keys * 3
+            }
+            if path == 99 {
+                if n % want != 0 { return err(GltfError.BadAccessor) }
+                clip.duration = m.maxF(clip.duration, times[keys - 1])
+                weights.add(WeightTrack { node: node as u32, width: n / want, interp: interp, times: take times, values: take values })
+                continue
+            }
+            if n != want {
+                return err(GltfError.BadAccessor)
+            }
+            clip.duration = m.maxF(clip.duration, times[keys - 1])
+            clip.tracks.add(sk.TrsTrack { target: node as u32, path: path, interp: interp, times: take times, values: take values })
+        }
+    }
+    return ok(Animation { name: textOf(doc, a, "name"), clip: take clip, weights: take weights })
+}
+
+func readImage(doc: view json.Document, src: view Source, im: u64): Result<ImageData, GltfError> {
+    var out = ImageData { mime: textOf(doc, im, "mimeType"), uri: textOf(doc, im, "uri"), bytes: list[], pixels: img.imageNew(0, 0), decoded: false }
+    let bv = indexOr(doc, im, "bufferView", -1)
+    if bv >= 0 {
+        let span = try viewSpan(doc, src, bv)
+        out.bytes = copyRange(view src.buffers[span.buffer], span.start, span.length)
+    } else if startsWithData(view out.uri) {
+        out.bytes = try dataUri(view out.uri)
+        out.uri = text.empty()
+    } else if bv < -1 {
+        return err(GltfError.BadIndex)
+    }
+    // Decode PNG and JPEG by their signatures, whatever the declared type. A JPEG that cannot be decoded stays undecoded,
+    // for the caller to report; a PNG that cannot is an error, as before.
+    let isJpeg = out.bytes.length >= 3 && out.bytes[0] == 255 && out.bytes[1] == 216 && out.bytes[2] == 255
+    if isJpeg {
+        let decoded = jpeg.jpegDecode(view out.bytes, MAX_PIXELS)
+        if decoded.isOk() {
+            out.pixels = (take decoded).unwrap()
+            out.decoded = true
+        }
+    }
+    let png = out.bytes.length >= 8 && out.bytes[0] == 137 && out.bytes[1] == 80 && out.bytes[2] == 78 && out.bytes[3] == 71
+    if png {
+        let decoded = img.pngDecode(view out.bytes, MAX_PIXELS)
+        match take decoded {
+            ok(pixels) => {
+                out.pixels = take pixels
+                out.decoded = true
+            }
+            err(e) => {
+                return err(GltfError.BadImage)
+            }
+        }
+    }
+    return ok(take out)
+}
+
+// ---- Entry points -------------------------------------------------------------
+
+func parseDocument(doc: view json.Document, glbBin: view List<u8>, hasBin: bool, external: view List<List<u8>>): Result<Asset, GltfError> {
+    if !doc.isValid() || !doc.isObject(doc.root()) {
+        return err(GltfError.BadJson)
+    }
+    let root = doc.root()
+    let assetInfo = doc.get(root, "asset")
+    let version = textOf(doc, assetInfo, "version")
+    if version.byteLength < 2 || version.byte(0) != 50 || version.byte(1) != 46 {
+        return err(GltfError.BadVersion)
+    }
+    var src = Source { buffers: list[], numbers: 0 }
+    let _buffers = try loadBuffers(doc, glbBin, hasBin, external, edit src)
+    var asset = Asset { meshes: list[], materials: list[], nodes: list[], skins: list[], animations: list[], images: list[], roots: list[] }
+    let imageCount = arrayCount(doc, root, "images")
+    for i in 0..imageCount {
+        asset.images.add(try readImage(doc, src, arrayItem(doc, root, "images", i)))
+    }
+    let materialCount = arrayCount(doc, root, "materials")
+    for i in 0..materialCount {
+        asset.materials.add(try readMaterial(doc, arrayItem(doc, root, "materials", i), imageCount))
+    }
+    let meshCount = arrayCount(doc, root, "meshes")
+    for i in 0..meshCount {
+        let mesh = arrayItem(doc, root, "meshes", i)
+        var data = MeshData { name: textOf(doc, mesh, "name"), primitives: list[], targetNames: list[] }
+        let called = doc.get(doc.get(mesh, "extras"), "targetNames")
+        for k in 0..doc.count(called) { data.targetNames.add(doc.textOr(doc.item(called, k), "")) }
+        let prims = doc.get(mesh, "primitives")
+        if doc.count(prims) == 0 {
+            return err(GltfError.BadJson)
+        }
+        let primsCount = doc.count(prims)
+        for k in 0..primsCount {
+            data.primitives.add(try readPrimitive(doc, edit src, doc.item(prims, k), materialCount))
+        }
+        asset.meshes.add(take data)
+    }
+    let nodeCount = arrayCount(doc, root, "nodes")
+    let skinCount = arrayCount(doc, root, "skins")
+    for i in 0..nodeCount {
+        asset.nodes.add(try readNode(doc, arrayItem(doc, root, "nodes", i), meshCount, skinCount, nodeCount))
+    }
+    // Parents: every node has at most one, and no node is its own ancestor.
+    for i in 0..nodeCount {
+        for k in 0..asset.nodes[i].children.length {
+            let c = asset.nodes[i].children[k]
+            if asset.nodes[c].parent != -1 || c == i {
+                return err(GltfError.BadIndex)
+            }
+            var child = asset.nodes.remove(c)
+            child.parent = i as i64
+            asset.nodes.insert(c, take child)
+        }
+    }
+    for i in 0..nodeCount {
+        var up = asset.nodes[i].parent
+        var steps: u64 = 0
+        while up >= 0 {
+            steps += 1
+            if steps > nodeCount {
+                return err(GltfError.BadIndex)
+            }
+            up = asset.nodes[up as u64].parent
+        }
+    }
+    for i in 0..skinCount {
+        asset.skins.add(try readSkin(doc, edit src, arrayItem(doc, root, "skins", i), nodeCount))
+    }
+    let animationCount = arrayCount(doc, root, "animations")
+    for i in 0..animationCount {
+        asset.animations.add(try readAnimation(doc, edit src, arrayItem(doc, root, "animations", i), nodeCount))
+    }
+    let sceneCount = arrayCount(doc, root, "scenes")
+    if sceneCount > 0 {
+        let pick = indexOr(doc, root, "scene", 0)
+        if pick < 0 || (pick as u64) >= sceneCount {
+            return err(GltfError.BadIndex)
+        }
+        let list_ = doc.get(arrayItem(doc, root, "scenes", pick as u64), "nodes")
+        let listCount = doc.count(list_)
+        for i in 0..listCount {
+            let k = doc.numberOr(doc.item(list_, i), -1.0)
+            if !json.exactInteger(k, 0, (nodeCount as i64) - 1) {
+                return err(GltfError.BadIndex)
+            }
+            asset.roots.add(k as u64)
+        }
+    } else {
+        for i in 0..nodeCount {
+            if asset.nodes[i].parent == -1 {
+                asset.roots.add(i)
+            }
+        }
+    }
+    return ok(take asset)
+}
+
+func parseJson(bytes: view List<u8>): Result<json.Document, GltfError> {
+    let maybe = text.fromBytes(bytes)
+    match take maybe {
+        some(source) => {
+            let doc = json.parse(view source)
+            if !doc.isValid() {
+                return err(GltfError.BadJson)
+            }
+            return ok(take doc)
+        }
+        none => {
+            return err(GltfError.BadJson)
+        }
+    }
+}
+
+/// Reads a .gltf file's JSON. `external` holds the bytes of buffers that are neither data URIs
+/// nor the GLB chunk, by buffer index (pass an empty list when every buffer is a data URI).
+pub func parseGltf(source: view List<u8>, external: view List<List<u8>>): Result<Asset, GltfError> {
+    if source.length > MAX_BYTES {
+        return err(GltfError.TooLarge)
+    }
+    let doc = try parseJson(source)
+    let none_: List<u8> = list[]
+    return parseDocument(view doc, view none_, false, external)
+}
+
+/// Reads a binary .glb: a 12-byte header, a JSON chunk and an optional BIN chunk.
+/// ```kon
+/// import "gltf.kon" as gltf
+/// func main(): i32 {
+///     var bytes: List<u8> = list[103, 108, 84, 70, 2, 0, 0, 0, 12, 0, 0, 0]
+///     let result = gltf.parseGlb(view bytes)
+///     match result {
+///         ok(asset) => { return 1 }
+///         err(e) => {
+///             if e != gltf.GltfError.Truncated { return 2 }
+///         }
+///     }
+///     return 0
+/// }
+/// ```
+pub func parseGlb(data: view List<u8>): Result<Asset, GltfError> {
+    if data.length < 20 {
+        return err(GltfError.Truncated)
+    }
+    if u32At(data, 0) != 1179937895 {
+        return err(GltfError.BadMagic)
+    }
+    if u32At(data, 4) != 2 {
+        return err(GltfError.BadVersion)
+    }
+    let total = u32At(data, 8) as u64
+    if total > MAX_BYTES {
+        return err(GltfError.TooLarge)
+    }
+    if total > data.length || total < 20 {
+        return err(GltfError.Truncated)
+    }
+    let jsonLength = u32At(data, 12) as u64
+    if u32At(data, 16) != 1313821514 {
+        return err(GltfError.BadChunk)
+    }
+    if jsonLength == 0 || 20 + jsonLength > total {
+        return err(GltfError.Truncated)
+    }
+    let jsonBytes = copyRange(data, 20, jsonLength)
+    let doc = try parseJson(view jsonBytes)
+    var bin: List<u8> = list[]
+    var hasBin = false
+    let next = 20 + jsonLength
+    if next + 8 <= total {
+        let binLength = u32At(data, next) as u64
+        let kind = u32At(data, next + 4)
+        if next + 8 + binLength > total {
+            return err(GltfError.Truncated)
+        }
+        if kind == 5130562 {
+            bin = copyRange(data, next + 8, binLength)
+            hasBin = true
+        }
+    } else if next != total {
+        return err(GltfError.Truncated)
+    }
+    let none_: List<List<u8>> = list[]
+    return parseDocument(view doc, view bin, hasBin, view none_)
+}
+
+// ---- Skins and clips ------------------------------------------------------------
+
+/// The skeleton of a skin: its joints in order, parents as joint indices, rest poses from the nodes.
+/// Joints whose parent is not a joint of the skin become roots.
+pub func skinSkeleton(asset: view Asset, skin: u64): sk.Skeleton {
+    var out = sk.Skeleton { parents: list[], rest: list[] }
+    let joints = view asset.skins[skin].joints
+    for node in joints {
+        var parent: i64 = -1
+        let up = asset.nodes[node].parent
+        if up >= 0 {
+            for k in 0..joints.length {
+                if joints[k] == (up as u64) {
+                    parent = k as i64
+                }
+            }
+        }
+        out.parents.add(parent)
+        out.rest.add(asset.nodes[node].rest)
+    }
+    return take out
+}
+
+/// An animation's tracks for one skin, retargeted from node indices to joint indices.
+pub func skinClip(asset: view Asset, animation: u64, skin: u64): sk.TrsClip {
+    let source = view asset.animations[animation].clip
+    var out = sk.TrsClip { duration: source.duration, tracks: list[], events: list[] }
+    let joints = view asset.skins[skin].joints
+    for t in 0..source.tracks.length {
+        let node = source.tracks[t].target as u64
+        for k in 0..joints.length {
+            if joints[k] == node {
+                var times: List<f64> = list[]
+                var values: List<f64> = list[]
+                times.addAll(source.tracks[t].times.slice(0, source.tracks[t].times.length))
+                values.addAll(source.tracks[t].values.slice(0, source.tracks[t].values.length))
+                out.tracks.add(sk.TrsTrack { target: k as u32, path: source.tracks[t].path, interp: source.tracks[t].interp, times: take times, values: take values })
+            }
+        }
+    }
+    return take out
+}

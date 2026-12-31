@@ -1,0 +1,2608 @@
+// X5.4 `@multi` (spec 26.59, docs/v3/language/MULTI.md): the proof that a loop's bodies give the same results. multi_stub_v2.kon
+// declared them; this file reads the typed IR of the one-element function and of the 8-lane function, and the SPIR-V
+// words of the shader, turns each into terms over the same unknown inputs, and has z3 look for inputs where they part.
+//
+// The three are read by two evaluators that share nothing but the table of terms:
+//   - typed IR (`run`, `eval`), with a rule for each lane builtin of std/simd;
+//   - SPIR-V (`shade`), instruction by instruction, as the driver gets it.
+// Loops have constant rounds and are run; an `if` on an unknown runs both sides and joins them. What has no rule is
+// refused. Two equal terms are the same number in the table, so z3 is asked only about results that differ in form.
+//
+// Integers wrap, as in Kon. In a build that checks for overflow the loop stops instead where a number does not fit, and lanes
+// and shaders wrap: there every sum of a body without `@wraps` is proved to fit too. Floats are z3's Float32: IEEE, rounded to nearest, with one NaN. A GPU may round division
+// and `sqrt` otherwise and may flush tiny numbers to 0, so for floats the proof says the shader asks for the same
+// operations, and the tolerance of `@multi("...")` is checked while running (v2/lib/multi.kon).
+import "../ir/model_v2.kon" as ir
+import "attributes_v2.kon" as decl_attrs
+import "smt_v2.kon" as smt
+import "spirv_ir_v2.kon" as spirv_ir
+
+pub struct Refusal {
+    // The span, 0 when nothing is refused, and what to say.
+    span: u64
+    words: List<u8>
+}
+
+// ---------- terms ----------
+pub const BOOL: u32 = 1
+const BYTE: u32 = 8
+pub const WORD: u32 = 32
+pub const LONG: u32 = 64
+pub const FLOAT: u32 = 33
+pub const DOUBLE: u32 = 65
+
+pub const CONST: u32 = 1
+pub const INPUT: u32 = 2
+pub const NOT: u32 = 3
+pub const FLIP: u32 = 4
+pub const FNEG: u32 = 5
+pub const FABS: u32 = 6
+pub const SQRT: u32 = 7
+pub const SIGNED_TO_F: u32 = 8
+pub const UNSIGNED_TO_F: u32 = 9
+pub const F_TO_SIGNED: u32 = 10
+pub const F_TO_UNSIGNED: u32 = 11
+pub const ZERO_EXTEND: u32 = 12
+pub const SIGN_EXTEND: u32 = 13
+pub const CUT: u32 = 14
+pub const F_BITS: u32 = 15
+pub const BITS_F: u32 = 16
+// SPIR-V's own conversions, which say nothing about numbers out of range.
+pub const RAW_SIGNED: u32 = 17
+pub const RAW_UNSIGNED: u32 = 18
+pub const IS_NAN: u32 = 19
+// f32 to f64 and back.
+pub const F_WIDEN: u32 = 47
+pub const F_NARROW: u32 = 48
+// Of 64-bit numbers without a sign, by a constant.
+pub const DIVIDE: u32 = 29
+// A list or a slice of one, for schedule_v2.kon: `value` its number, a its first element there, b how many it has.
+pub const LIST: u32 = 60
+pub const ADD: u32 = 20
+pub const SUB: u32 = 21
+pub const MUL: u32 = 22
+pub const AND: u32 = 23
+pub const OR: u32 = 24
+pub const XOR: u32 = 25
+pub const SHL: u32 = 26
+pub const LSHR: u32 = 27
+pub const ASHR: u32 = 28
+pub const EQ: u32 = 30
+pub const ULT: u32 = 31
+pub const ULE: u32 = 32
+pub const SLT: u32 = 33
+pub const SLE: u32 = 34
+pub const FADD: u32 = 40
+pub const FSUB: u32 = 41
+pub const FMUL: u32 = 42
+pub const FDIV: u32 = 43
+pub const FEQ: u32 = 44
+pub const FLT: u32 = 45
+pub const FLE: u32 = 46
+pub const CHOOSE: u32 = 50
+
+pub struct Term implements Copy {
+    op: u32
+    ty: u32
+    a: u64
+    b: u64
+    c: u64
+    // A constant's bits, or an input's number.
+    value: u64
+}
+
+// Inputs: 1 the shader's index, 2 the length of a list (any of them: the index is below each), else
+// 16 + parameter * 16 + lane.
+pub const INDEX: u64 = 1
+pub const LENGTH: u64 = 2
+
+// ---------- a nest with loops that are not run (schedule_v2.kon) ----------
+
+// A loop on an unknown: its variable's term and the terms of its bounds. A row of parallelRows has low = its size and high =
+// how many elements there are: the row is there when `var * low < high`.
+pub struct Unknown implements Copy {
+    name: u64
+    var_: u64
+    low: u64
+    high: u64
+    rows: bool
+    // The loop it stands in, 0 for none.
+    up: u64
+}
+// Elements of list `list` at `index`, `index` + 1 ..., in the loop `at` (0 for none).
+pub struct Reach implements Copy {
+    list: u64
+    index: u64
+    count: u64
+    at: u64
+}
+// A store: where it stands (loops of `loops`, from the outside in), what it writes, what was read for it, and what the
+// loops of the plain nest are there.
+pub struct Store {
+    path: List<u64>
+    to: Reach
+    values: List<u64>
+    reads: List<Reach>
+    rounds: List<u64>
+}
+// Something that has to hold where it stands: `small` below `large`, or not above it.
+pub struct Need {
+    path: List<u64>
+    small: u64
+    large: u64
+    equal: bool
+}
+pub struct Nest {
+    on: bool
+    // The names of the plain nest's loops; and, when that nest is read for one round, the terms to give them.
+    names: List<u64>
+    given: List<u64>
+    loops: List<Unknown>
+    path: List<u64>
+    reads: List<Reach>
+    stores: List<Store>
+    needs: List<Need>
+    // The elements read so far, by list, place and number type: each is one unknown.
+    elements: List<Reach>
+    // How deep in `if`s on unknowns.
+    inside: u64
+    // Per local: how many loops were around it when it was bound, and when that was.
+    level: List<u64>
+    bound: List<u64>
+    clock: u64
+    // The functions whose loops are the nest's; loops elsewhere are run.
+    open_in: List<u64>
+    // The question whether the sizes fit (a declaration): the answer to go on with, and the terms that are all false when
+    // it is yes, each to be read only when those before it are.
+    asks: u64
+    answer: bool
+    guards: List<u64>
+    // The plain nest (a declaration), and what it was called with.
+    plain: u64
+    handed: List<u64>
+}
+
+pub struct Work {
+    nest: Nest
+    terms: List<Term>
+    table: List<u64>
+    // Typed IR: the numbers of every local, and where each begins (from 1).
+    cells: List<u64>
+    base: List<u64>
+    // The function being read: its result so far, and the term that says whether it returned.
+    result: List<u64>
+    returned: u64
+    depth: u64
+    steps: u64
+    refused: u64
+    words: List<u8>
+    fits: Fits
+}
+// `--check-overflow`: what has to hold so that no `+`, `-` or `*` stops the plain loop.
+pub struct Fits {
+    // Whether the build checks, whether the numbers read now are asked about, and whether the function they are in may wrap.
+    checks: bool
+    on: bool
+    wraps: bool
+    // The declarations with `@wraps`.
+    marked: List<u64>
+    // What is known where the reading is: the conditions around it, and that no function around it returned.
+    way: u64
+    // Terms that are true when a number fits, and where each was calculated.
+    holds: List<u64>
+    spans: List<u64>
+}
+
+pub func no_nest(): Nest {
+    return Nest { on: false, names: list[], given: list[], loops: list[], path: list[], reads: list[], stores: list[], needs: list[], elements: list[], inside: 0, level: list[], bound: list[], clock: 0, open_in: list[], asks: 0, answer: true, guards: list[], plain: 0, handed: list[] }
+}
+
+pub func new_work(m: view ir.Module): Work {
+    var w = Work { nest: no_nest(), terms: list[], table: list[], cells: list[], base: list[], result: list[], returned: 0, depth: 0, steps: 0, refused: 0, words: list[],
+        fits: Fits { checks: false, on: false, wraps: false, marked: list[], way: 0, holds: list[], spans: list[] } }
+    for k in 0..1024 { w.table.add(0) }
+    for k in 0..m.locals.length { w.base.add(0) }
+    w.returned = constant(edit w, BOOL, 0)
+    w.fits.way = constant(edit w, BOOL, 1)
+    return take w
+}
+// The work of a build that checks for overflow.
+pub func strict(w: edit Work, attributes: view List<decl_attrs.Attribute>) {
+    w.fits.checks = true
+    for i in 0..attributes.length { if decl_attrs.named(view attributes[i].name, "wraps") { w.fits.marked.add(attributes[i].declaration) } }
+}
+
+pub func refuse(w: edit Work, span: u64, words: view str) {
+    if w.refused != 0 { return }
+    w.refused = span
+    if span == 0 { w.refused = 1 }
+    w.words.addAll(words)
+}
+
+@wraps
+func mix(t: Term): u64 {
+    var h = (t.op as u64) * 11400714819323198485 ^ (t.ty as u64)
+    h = (h ^ t.a) * 1099511628211
+    h = (h ^ t.b) * 1099511628211
+    h = (h ^ t.c) * 1099511628211
+    h = (h ^ t.value) * 11400714819323198485
+    return h ^ h >> 31
+}
+
+pub func intern(w: edit Work, t: Term): u64 {
+    if (w.terms.length + 1) * 2 > w.table.length {
+        let size = w.table.length * 2
+        var table: List<u64> = list[]
+        for i in 0..size { table.add(0) }
+        for i in 0..w.terms.length {
+            var at = mix(w.terms[i]) % size
+            while table[at] != 0 { at = (at + 1) % size }
+            table[at] = i + 1
+        }
+        w.table = take table
+    }
+    var at = mix(t) % w.table.length
+    while w.table[at] != 0 {
+        let known = w.terms[w.table[at] - 1]
+        if known.op == t.op && known.ty == t.ty && known.a == t.a && known.b == t.b && known.c == t.c && known.value == t.value { return w.table[at] }
+        at = (at + 1) % w.table.length
+    }
+    w.terms.add(t)
+    w.table[at] = w.terms.length
+    return w.terms.length
+}
+
+func masked(ty: u32, value: u64): u64 {
+    if ty == BOOL { return value & 1 }
+    if ty == BYTE { return value & 255 }
+    if ty == WORD || ty == FLOAT { return value & 4294967295 }
+    return value
+}
+pub func constant(w: edit Work, ty: u32, value: u64): u64 {
+    return intern(edit w, Term { op: CONST, ty: ty, a: 0, b: 0, c: 0, value: masked(ty, value) })
+}
+pub func input(w: edit Work, ty: u32, number_: u64): u64 { return intern(edit w, Term { op: INPUT, ty: ty, a: 0, b: 0, c: 0, value: number_ }) }
+pub func is_constant(w: view Work, id: u64): bool { return id != 0 && w.terms[id - 1].op == CONST }
+pub func value_of(w: view Work, id: u64): u64 { return w.terms[id - 1].value }
+func truth(on: bool): u64 {
+    if on { return 1 }
+    return 0
+}
+func as_signed(ty: u32, value: u64): i64 {
+    if ty == WORD { return (value as u32) as i32 as i64 }
+    return value as i64
+}
+// The number under conversions that keep it.
+func bare_number(w: view Work, id: u64): u64 {
+    var at = id
+    while w.terms[at - 1].op == ZERO_EXTEND { at = w.terms[at - 1].a }
+    return at
+}
+
+pub func unary(w: edit Work, op: u32, ty: u32, a: u64): u64 {
+    if a == 0 { return 0 }
+    let from = w.terms[a - 1]
+    if from.ty == ty && (op == ZERO_EXTEND || op == SIGN_EXTEND || op == CUT) { return a }
+    if from.op == CONST {
+        let v = from.value
+        if op == NOT { return constant(edit w, BOOL, 1 - v) }
+        if op == FLIP { return constant(edit w, ty, v ^ 18446744073709551615) }
+        if op == ZERO_EXTEND || op == CUT { return constant(edit w, ty, v) }
+        if op == SIGN_EXTEND { return constant(edit w, ty, as_signed(from.ty, v) as u64) }
+        if op == BITS_F { return constant(edit w, FLOAT, v) }
+        if op == SIGNED_TO_F { return constant(edit w, FLOAT, ((as_signed(from.ty, v) as f32).bits()) as u64) }
+        if op == UNSIGNED_TO_F { return constant(edit w, FLOAT, ((v as f32).bits()) as u64) }
+        if op == FNEG && ty == DOUBLE { return constant(edit w, DOUBLE, v ^ 9223372036854775808) }
+        if op == FNEG { return constant(edit w, FLOAT, v ^ 2147483648) }
+        if op == F_WIDEN { return constant(edit w, DOUBLE, (f32.fromBits(v as u32) as f64).bits()) }
+        if op == F_NARROW { return constant(edit w, FLOAT, ((f64.fromBits(v) as f32).bits()) as u64) }
+    }
+    if op == NOT && from.op == NOT { return from.a }
+    return intern(edit w, Term { op: op, ty: ty, a: a, b: 0, c: 0, value: 0 })
+}
+
+// Whether swapping the two sides changes nothing (every NaN is the same one).
+func commutes(op: u32): bool {
+    return op == ADD || op == MUL || op == AND || op == OR || op == XOR || op == EQ || op == FADD || op == FMUL || op == FEQ
+}
+// Whether a term is a choice between constants only, as a lane mask is.
+func constants_only(w: view Work, id: u64, depth: u64): bool {
+    let t = w.terms[id - 1]
+    if t.op == CONST { return true }
+    if t.op != CHOOSE || depth > 12 { return false }
+    return constants_only(w, t.b, depth + 1) && constants_only(w, t.c, depth + 1)
+}
+
+@wraps
+pub func pair(w: edit Work, op: u32, first: u64, second: u64): u64 {
+    if first == 0 || second == 0 { return 0 }
+    var a = first
+    var b = second
+    // One order for both, with a constant last.
+    if commutes(op) && !is_constant(view w, b) && (is_constant(view w, a) || a > b) {
+        a = second
+        b = first
+    }
+    let x = w.terms[a - 1]
+    let y = w.terms[b - 1]
+    var ty = x.ty
+    if op >= EQ && op <= SLE || op >= FEQ && op <= FLE { ty = BOOL }
+    if x.op == CONST && y.op == CONST && x.ty != FLOAT && x.ty != DOUBLE {
+        let p = x.value
+        let q = y.value
+        let wide = x.ty as u64
+        if op == ADD { return constant(edit w, ty, p + q) }
+        if op == SUB { return constant(edit w, ty, p - q) }
+        if op == MUL { return constant(edit w, ty, p * q) }
+        if op == DIVIDE && q != 0 { return constant(edit w, ty, p / q) }
+        if op == AND { return constant(edit w, ty, p & q) }
+        if op == OR { return constant(edit w, ty, p | q) }
+        if op == XOR { return constant(edit w, ty, p ^ q) }
+        if op == SHL && q < wide { return constant(edit w, ty, p << q) }
+        if op == LSHR && q < wide { return constant(edit w, ty, p >> q) }
+        if op == EQ { return constant(edit w, BOOL, truth(p == q)) }
+        if op == ULT { return constant(edit w, BOOL, truth(p < q)) }
+        if op == ULE { return constant(edit w, BOOL, truth(p <= q)) }
+        if op == SLT { return constant(edit w, BOOL, truth(as_signed(x.ty, p) < as_signed(x.ty, q))) }
+        if op == SLE { return constant(edit w, BOOL, truth(as_signed(x.ty, p) <= as_signed(x.ty, q))) }
+    }
+    if ty == BOOL && (op == AND || op == OR) {
+        if a == b { return a }
+        if x.op == CONST || y.op == CONST {
+            var fixed = a
+            var other = b
+            if y.op == CONST {
+                fixed = b
+                other = a
+            }
+            let on = value_of(view w, fixed) == 1
+            if on == (op == AND) { return other }
+            return fixed
+        }
+    }
+    if ty == LONG && y.op == CONST {
+        if y.value == 0 && (op == ADD || op == SUB) || y.value == 1 && (op == MUL || op == DIVIDE) { return a }
+        if y.value == 0 && op == MUL { return b }
+    }
+    // What was added is taken away again.
+    if op == SUB && ty == LONG && x.op == ADD && x.b == b { return x.a }
+    if op == SUB && ty == LONG && x.op == ADD && x.a == b { return x.b }
+    if op == AND && y.op == CONST && y.value == masked(ty, 18446744073709551615) { return a }
+    // Times -1 is the sign turned.
+    if op == FMUL && ty == FLOAT && y.op == CONST && y.value == 3212836864 { return unary(edit w, FNEG, FLOAT, a) }
+    // On a choice between constants the operator goes inside, so that a mask becomes the conditions it was made from.
+    if x.ty != FLOAT && x.op == CHOOSE && constants_only(view w, a, 0) && constants_only(view w, b, 0) {
+        let yes = pair(edit w, op, x.b, b)
+        let no = pair(edit w, op, x.c, b)
+        return choose(edit w, x.a, yes, no)
+    }
+    if y.ty != FLOAT && y.op == CHOOSE && constants_only(view w, a, 0) && constants_only(view w, b, 0) {
+        let yes = pair(edit w, op, a, y.b)
+        let no = pair(edit w, op, a, y.c)
+        return choose(edit w, y.a, yes, no)
+    }
+    if op == EQ && a == b { return constant(edit w, BOOL, 1) }
+    // The shader's index is below the length of every list: `<name>Best` calls it only then.
+    if op == ULT {
+        let i = bare_number(view w, a)
+        let n = bare_number(view w, b)
+        if w.terms[i - 1].op == INPUT && value_of(view w, i) == INDEX && w.terms[n - 1].op == INPUT && value_of(view w, n) == LENGTH { return constant(edit w, BOOL, 1) }
+    }
+    return intern(edit w, Term { op: op, ty: ty, a: a, b: b, c: 0, value: 0 })
+}
+
+// `condition ? a : b`, with each side as it is when the condition is known.
+pub func choose(w: edit Work, condition: u64, a: u64, b: u64): u64 {
+    if condition == 0 || a == 0 || b == 0 { return 0 }
+    if a == b { return a }
+    if is_constant(view w, condition) {
+        if value_of(view w, condition) == 1 { return a }
+        return b
+    }
+    let c = w.terms[condition - 1]
+    if c.op == NOT { return choose(edit w, c.a, b, a) }
+    // Two conditions are asked one after the other, the one that was there first outside.
+    if c.op == AND && c.ty == BOOL && w.terms[a - 1].ty != BOOL {
+        let inner = choose(edit w, c.b, a, b)
+        return choose(edit w, c.a, inner, b)
+    }
+    if c.op == OR && c.ty == BOOL && w.terms[a - 1].ty != BOOL {
+        let inner = choose(edit w, c.b, a, b)
+        return choose(edit w, c.a, a, inner)
+    }
+    if c.op == CHOOSE {
+        let first = choose(edit w, c.b, a, b)
+        let second = choose(edit w, c.c, a, b)
+        return choose(edit w, c.a, first, second)
+    }
+    let yes = given_that(edit w, a, condition, 1)
+    let no = given_that(edit w, b, condition, 0)
+    return select(edit w, condition, yes, no)
+}
+func select(w: edit Work, condition: u64, a: u64, b: u64): u64 {
+    if a == b { return a }
+    if is_constant(view w, condition) {
+        if value_of(view w, condition) == 1 { return a }
+        return b
+    }
+    let ty = w.terms[a - 1].ty
+    if w.terms[condition - 1].op == NOT { return select(edit w, w.terms[condition - 1].a, b, a) }
+    if ty == BOOL && is_constant(view w, a) && is_constant(view w, b) {
+        if value_of(view w, a) == 1 { return condition }
+        return unary(edit w, NOT, BOOL, condition)
+    }
+    return intern(edit w, Term { op: CHOOSE, ty: ty, a: condition, b: a, c: b, value: 0 })
+}
+
+// Term `id` where `condition` is known to be `value`. A term is made after its parts, so one that is older than the
+// condition does not have it inside.
+func given_that(w: edit Work, id: u64, condition: u64, value: u64): u64 {
+    if id < condition { return id }
+    var known: List<u64> = list[]
+    for i in condition..id + 1 { known.add(0) }
+    return given_part(edit w, id, condition, value, edit known)
+}
+func given_part(w: edit Work, id: u64, condition: u64, value: u64, known: edit List<u64>): u64 {
+    if id < condition { return id }
+    if id == condition { return constant(edit w, BOOL, value) }
+    if known[id - condition] != 0 { return known[id - condition] }
+    let t = w.terms[id - 1]
+    var out = id
+    if t.op != CONST && t.op != INPUT {
+        let a = given_part(edit w, t.a, condition, value, edit known)
+        var b = t.b
+        var c = t.c
+        if b != 0 { b = given_part(edit w, b, condition, value, edit known) }
+        if c != 0 { c = given_part(edit w, c, condition, value, edit known) }
+        if a != t.a || b != t.b || c != t.c {
+            if t.op == CHOOSE { out = select(edit w, a, b, c) } else if t.b != 0 { out = pair(edit w, t.op, a, b) } else { out = unary(edit w, t.op, t.ty, a) }
+        }
+    }
+    known[id - condition] = out
+    return out
+}
+
+// ---------- typed IR ----------
+pub func bare(m: view ir.Module, given: u64): u64 {
+    var ty = given
+    while ty != 0 && (m.types[ty - 1].kind == ir.TypeKind.View || m.types[ty - 1].kind == ir.TypeKind.Edit) { ty = m.types[ty - 1].element }
+    return ty
+}
+func bytes_value(m: view ir.Module, start: u64, count: u64): u64 {
+    var out: u64 = 0
+    var i = count
+    while i > 0 {
+        i -= 1
+        out = out << 8 | (m.bytes[start + i] as u64)
+    }
+    return out
+}
+func array_count(m: view ir.Module, ty: u64): u64 {
+    let c = m.constants[m.types[ty - 1].length - 1]
+    return bytes_value(m, c.bytes.start, c.bytes.count)
+}
+pub func is_list(kind: ir.TypeKind): bool { return kind == ir.TypeKind.List || kind == ir.TypeKind.ViewSlice || kind == ir.TypeKind.EditSlice }
+// The numbers in a value of this type, or 0 for one that is not made of numbers.
+pub func leaves(m: view ir.Module, given: u64, depth: u64): u64 {
+    let ty = bare(m, given)
+    if ty == 0 || depth > 16 { return 0 }
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Integer || t.kind == ir.TypeKind.Bool || t.kind == ir.TypeKind.Float { return 1 }
+    if is_list(t.kind) { return 1 }
+    if t.kind == ir.TypeKind.Array { return array_count(m, ty) * leaves(m, t.element, depth + 1) }
+    if t.kind != ir.TypeKind.Struct { return 0 }
+    var count: u64 = 0
+    for i in 0..t.fields.count {
+        let part = leaves(m, m.fields[t.fields.start + i].ty, depth + 1)
+        if part == 0 { return 0 }
+        count += part
+    }
+    return count
+}
+func field_offset(m: view ir.Module, owner: u64, field: u64): u64 {
+    let t = m.types[owner - 1]
+    var count: u64 = 0
+    for i in 0..t.fields.count {
+        if t.fields.start + i + 1 == field { return count }
+        count += leaves(m, m.fields[t.fields.start + i].ty, 0)
+    }
+    return count
+}
+// The term type of a number's type, or 0.
+pub func scalar(m: view ir.Module, given: u64): u32 {
+    let ty = bare(m, given)
+    if ty == 0 { return 0 }
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Bool { return BOOL }
+    if t.kind == ir.TypeKind.Float && t.bits == 32 { return FLOAT }
+    if t.kind == ir.TypeKind.Float { return DOUBLE }
+    if t.kind == ir.TypeKind.Integer && t.bits == 8 && !t.signed { return BYTE }
+    if t.kind == ir.TypeKind.Integer && (t.bits == 32 || t.bits == 64) { return t.bits }
+    return 0
+}
+pub func signed(m: view ir.Module, given: u64): bool { return m.types[bare(m, given) - 1].signed }
+
+pub func text_is(m: view ir.Module, name: u64, word: str): bool {
+    if name == 0 { return false }
+    let r = m.names[name - 1]
+    if r.count != word.byteLength { return false }
+    for i in 0..r.count { if m.bytes[r.start + i] != word.byte(i) { return false } }
+    return true
+}
+pub func name_of(m: view ir.Module, declaration: u64): u64 {
+    let symbol = m.declarations[declaration - 1].symbol
+    if symbol == 0 { return 0 }
+    return m.symbols[symbol - 1].name
+}
+pub func called(m: view ir.Module, declaration: u64, word: str): bool { return text_is(m, name_of(m, declaration), word) }
+pub func function_of(m: view ir.Module, declaration: u64): u64 {
+    for i in 0..m.functions.length { if m.functions[i].declaration == declaration && m.functions[i].body != 0 { return i + 1 } }
+    return 0
+}
+
+pub func none_(): List<u64> {
+    let out: List<u64> = list[]
+    return take out
+}
+pub func single(id: u64): List<u64> {
+    let out: List<u64> = list[id]
+    return take out
+}
+
+pub func no_rule(): str { return "@multi: the proof has no rule for this; the bodies do arithmetic on f32, i32 and u32, compare, choose, and call functions that do" }
+
+// Where a local's numbers are, made on first use.
+func room(m: view ir.Module, w: edit Work, local: u64): u64 {
+    if w.base[local - 1] != 0 { return w.base[local - 1] - 1 }
+    let count = leaves(m, m.locals[local - 1].ty, 0)
+    if count == 0 || w.cells.length + count > 1000000 {
+        refuse(edit w, m.locals[local - 1].span, no_rule())
+        return 0
+    }
+    let at = w.cells.length
+    for i in 0..count { w.cells.add(0) }
+    w.base[local - 1] = at + 1
+    return at
+}
+
+// The last step of a place that is an element of a list, or 0: how many steps come before it.
+func element_step(m: view ir.Module, id: u64): u64 {
+    let p = m.places[id - 1]
+    if p.projections.count == 0 || m.projections[p.projections.start + p.projections.count - 1].kind != ir.ProjectionKind.Index { return 0 }
+    var ty = bare(m, m.locals[p.root - 1].ty)
+    for i in 0..p.projections.count - 1 {
+        let step = m.projections[p.projections.start + i]
+        // The list a slice is a part of: still the slice.
+        if step.kind == ir.ProjectionKind.Dereference || m.types[ty - 1].kind == ir.TypeKind.EditSlice { continue }
+        ty = bare(m, step.ty)
+    }
+    if !is_list(m.types[ty - 1].kind) { return 0 }
+    return p.projections.count
+}
+
+func place(m: view ir.Module, w: edit Work, id: u64, span: u64): u64 {
+    if element_step(m, id) != 0 {
+        refuse(edit w, span, no_rule())
+        return 0
+    }
+    return steps_of(m, edit w, id, span, m.places[id - 1].projections.count)
+}
+// The first cell of a place after its first `count` steps.
+func steps_of(m: view ir.Module, w: edit Work, id: u64, span: u64, count: u64): u64 {
+    let p = m.places[id - 1]
+    var at = room(m, edit w, p.root)
+    var ty = bare(m, m.locals[p.root - 1].ty)
+    for i in 0..count {
+        if w.refused != 0 { return 0 }
+        let step = m.projections[p.projections.start + i]
+        if step.kind == ir.ProjectionKind.Dereference || m.types[ty - 1].kind == ir.TypeKind.EditSlice { continue }
+        if step.kind == ir.ProjectionKind.Field {
+            at += field_offset(m, ty, step.field)
+            ty = bare(m, m.fields[step.field - 1].ty)
+            continue
+        }
+        if m.types[ty - 1].kind != ir.TypeKind.Array || step.index_node == 0 {
+            refuse(edit w, span, no_rule())
+            return 0
+        }
+        let index = eval(m, edit w, step.index_node)
+        let element = bare(m, m.types[ty - 1].element)
+        if index.length != 1 || !is_constant(view w, index[0]) || value_of(view w, index[0]) >= array_count(m, ty) {
+            refuse(edit w, span, "@multi: an array in a body is read at an index known while compiling")
+            return 0
+        }
+        at += value_of(view w, index[0]) * leaves(m, element, 0)
+        ty = element
+    }
+    return at
+}
+
+func literal(m: view ir.Module, w: edit Work, n: ir.Node): List<u64> {
+    let c = m.constants[n.a - 1]
+    let ty = scalar(m, n.ty)
+    if ty != 0 { return single(constant(edit w, ty, bytes_value(m, c.bytes.start, c.bytes.count))) }
+    let own = bare(m, n.ty)
+    var out: List<u64> = list[]
+    if m.types[own - 1].kind == ir.TypeKind.Array {
+        let element = scalar(m, m.types[own - 1].element)
+        let count = array_count(m, own)
+        if element != 0 && count != 0 && c.bytes.count % count == 0 {
+            let size = c.bytes.count / count
+            for i in 0..count { out.add(constant(edit w, element, bytes_value(m, c.bytes.start + i * size, size))) }
+            return take out
+        }
+    }
+    refuse(edit w, n.span, no_rule())
+    return take out
+}
+
+func cast(w: edit Work, from: u32, from_signed: bool, to: u32, to_signed: bool, a: u64): u64 {
+    if from == to { return a }
+    if from == DOUBLE && to == FLOAT && is_constant(view w, a) {
+        let number_ = f64.fromBits(value_of(view w, a))
+        return constant(edit w, FLOAT, ((number_ as f32).bits()) as u64)
+    }
+    if from == FLOAT && to == DOUBLE { return unary(edit w, F_WIDEN, DOUBLE, a) }
+    if from == DOUBLE && to == FLOAT { return unary(edit w, F_NARROW, FLOAT, a) }
+    if from == DOUBLE || to == DOUBLE || from == BOOL || to == BOOL { return 0 }
+    if to == BYTE && from != FLOAT { return unary(edit w, CUT, BYTE, a) }
+    if from == BYTE && to == WORD { return unary(edit w, ZERO_EXTEND, WORD, a) }
+    if (from == BYTE && to == FLOAT) || (to == BYTE && from == FLOAT) { return 0 }
+    if to == FLOAT {
+        if from_signed { return unary(edit w, SIGNED_TO_F, FLOAT, a) }
+        return unary(edit w, UNSIGNED_TO_F, FLOAT, a)
+    }
+    if from == FLOAT {
+        if to_signed { return unary(edit w, F_TO_SIGNED, to, a) }
+        return unary(edit w, F_TO_UNSIGNED, to, a)
+    }
+    if to == WORD { return unary(edit w, CUT, WORD, a) }
+    if from_signed { return unary(edit w, SIGN_EXTEND, LONG, a) }
+    return unary(edit w, ZERO_EXTEND, LONG, a)
+}
+
+// Kon's operator on two numbers of term type `ty`, or 0 when there is no rule.
+func operate(w: edit Work, op: ir.Operator, ty: u32, sign: bool, a: u64, b: u64): u64 {
+    let float = ty == FLOAT || ty == DOUBLE
+    if op == ir.Operator.Equal {
+        if float { return pair(edit w, FEQ, a, b) }
+        return pair(edit w, EQ, a, b)
+    }
+    if op == ir.Operator.NotEqual {
+        let same = operate(edit w, ir.Operator.Equal, ty, sign, a, b)
+        return unary(edit w, NOT, BOOL, same)
+    }
+    if op == ir.Operator.Greater { return operate(edit w, ir.Operator.Less, ty, sign, b, a) }
+    if op == ir.Operator.GreaterEqual { return operate(edit w, ir.Operator.LessEqual, ty, sign, b, a) }
+    if op == ir.Operator.LogicalAnd { return pair(edit w, AND, a, b) }
+    if op == ir.Operator.LogicalOr { return pair(edit w, OR, a, b) }
+    if op == ir.Operator.Less {
+        if float { return pair(edit w, FLT, a, b) }
+        if sign { return pair(edit w, SLT, a, b) }
+        return pair(edit w, ULT, a, b)
+    }
+    if op == ir.Operator.LessEqual {
+        if float { return pair(edit w, FLE, a, b) }
+        if sign { return pair(edit w, SLE, a, b) }
+        return pair(edit w, ULE, a, b)
+    }
+    if float {
+        if op == ir.Operator.Add { return pair(edit w, FADD, a, b) }
+        if op == ir.Operator.Subtract { return pair(edit w, FSUB, a, b) }
+        if op == ir.Operator.Multiply { return pair(edit w, FMUL, a, b) }
+        if op == ir.Operator.Divide { return pair(edit w, FDIV, a, b) }
+        return 0
+    }
+    if op == ir.Operator.Divide && ty == LONG && !sign && b != 0 && is_constant(view w, b) && value_of(view w, b) != 0 { return pair(edit w, DIVIDE, a, b) }
+    if op == ir.Operator.Add { return pair(edit w, ADD, a, b) }
+    if op == ir.Operator.Subtract { return pair(edit w, SUB, a, b) }
+    if op == ir.Operator.Multiply { return pair(edit w, MUL, a, b) }
+    if op == ir.Operator.BitAnd { return pair(edit w, AND, a, b) }
+    if op == ir.Operator.BitOr { return pair(edit w, OR, a, b) }
+    if op == ir.Operator.BitXor { return pair(edit w, XOR, a, b) }
+    if op == ir.Operator.ShiftLeft { return shift(edit w, SHL, ty, a, b) }
+    if op == ir.Operator.ShiftRight {
+        if sign { return shift(edit w, ASHR, ty, a, b) }
+        return shift(edit w, LSHR, ty, a, b)
+    }
+    return 0
+}
+// The count is taken modulo the width.
+func shift(w: edit Work, op: u32, ty: u32, a: u64, count: u64): u64 {
+    if count == 0 { return 0 }
+    var by = count
+    let own = w.terms[count - 1].ty
+    if own != ty {
+        if ty < own { by = unary(edit w, CUT, ty, by) } else { by = unary(edit w, ZERO_EXTEND, ty, by) }
+    }
+    let last = constant(edit w, ty, (ty as u64) - 1)
+    by = pair(edit w, AND, by, last)
+    return pair(edit w, op, a, by)
+}
+
+// `operate` for an operator the program wrote: `+`, `-` and `*` of whole numbers have to fit where the build checks them.
+func written(w: edit Work, op: ir.Operator, ty: u32, sign: bool, a: u64, b: u64, span: u64): u64 {
+    let made = operate(edit w, op, ty, sign, a, b)
+    if !w.fits.on || w.fits.wraps || made == 0 || ty != WORD && ty != LONG && ty != BYTE { return made }
+    // A nest's 64-bit numbers are never lanes: its indices, which `@schedule` proves to fit, and single numbers, which the
+    // scheduled nest calculates one at a time and with the checks.
+    if ty == LONG && w.nest.given.length != 0 { return made }
+    var step = ADD
+    if op == ir.Operator.Subtract { step = SUB } else if op == ir.Operator.Multiply { step = MUL } else if op != ir.Operator.Add { return made }
+    var holds = constant(edit w, BOOL, 0)
+    if ty == WORD || ty == BYTE {
+        // It fits when 64 bits give the same number.
+        var widen = ZERO_EXTEND
+        if sign { widen = SIGN_EXTEND }
+        let long_a = unary(edit w, widen, LONG, a)
+        let long_b = unary(edit w, widen, LONG, b)
+        let exact = pair(edit w, step, long_a, long_b)
+        let same = unary(edit w, widen, LONG, made)
+        holds = pair(edit w, EQ, exact, same)
+    } else if !sign && step == ADD { holds = pair(edit w, ULE, a, made) } else if !sign && step == SUB { holds = pair(edit w, ULE, b, a) }
+    // Nothing is asked where the program does not come.
+    let left = unary(edit w, NOT, BOOL, w.returned)
+    let here = pair(edit w, AND, w.fits.way, left)
+    let away = unary(edit w, NOT, BOOL, here)
+    let asked = pair(edit w, OR, away, holds)
+    if is_constant(view w, asked) && value_of(view w, asked) == 1 { return made }
+    for i in 0..w.fits.holds.length { if w.fits.holds[i] == asked { return made } }
+    w.fits.holds.add(asked)
+    w.fits.spans.add(span)
+    return made
+}
+
+func compound(op: ir.Operator): ir.Operator {
+    if op == ir.Operator.AddAssign { return ir.Operator.Add }
+    if op == ir.Operator.SubtractAssign { return ir.Operator.Subtract }
+    if op == ir.Operator.MultiplyAssign { return ir.Operator.Multiply }
+    if op == ir.Operator.DivideAssign { return ir.Operator.Divide }
+    if op == ir.Operator.AndAssign { return ir.Operator.BitAnd }
+    if op == ir.Operator.OrAssign { return ir.Operator.BitOr }
+    if op == ir.Operator.XorAssign { return ir.Operator.BitXor }
+    if op == ir.Operator.ShiftLeftAssign { return ir.Operator.ShiftLeft }
+    if op == ir.Operator.ShiftRightAssign { return ir.Operator.ShiftRight }
+    return ir.Operator.Invalid
+}
+
+pub func one(m: view ir.Module, w: edit Work, id: u64): u64 {
+    let given = eval(m, edit w, id)
+    if given.length == 1 { return given[0] }
+    refuse(edit w, m.nodes[id - 1].span, no_rule())
+    return 0
+}
+
+func ruled(m: view ir.Module, w: edit Work, n: ir.Node, id: u64): List<u64> {
+    if id == 0 { refuse(edit w, n.span, no_rule()) }
+    return single(id)
+}
+
+pub func eval(m: view ir.Module, w: edit Work, id: u64): List<u64> {
+    if w.refused != 0 || id == 0 { return none_() }
+    let n = m.nodes[id - 1]
+    let k = n.kind
+    if k == ir.NodeKind.Literal { return literal(m, edit w, n) }
+    if k == ir.NodeKind.Read || k == ir.NodeKind.LoanIntent || k == ir.NodeKind.TransferIntent {
+        if k == ir.NodeKind.LoanIntent && n.op == ir.Operator.Edit {
+            // A list or a slice that is lent stands for itself.
+            if !w.nest.on || !is_list(m.types[bare(m, n.ty) - 1].kind) {
+                refuse(edit w, n.span, no_rule())
+                return none_()
+            }
+        }
+        if w.nest.on && element_step(m, n.a) != 0 {
+            let found = element_of(m, edit w, n.a, n.span)
+            if w.refused != 0 { return none_() }
+            return element_reads(edit w, found, scalar(m, n.ty), 1, n.span)
+        }
+        let at = place(m, edit w, n.a, n.span)
+        let count = leaves(m, n.ty, 0)
+        if count == 0 { refuse(edit w, n.span, no_rule()) }
+        if w.refused != 0 { return none_() }
+        var out: List<u64> = list[]
+        for i in 0..count { out.add(w.cells[at + i]) }
+        return take out
+    }
+    if k == ir.NodeKind.Dereference { return eval(m, edit w, n.a) }
+    if k == ir.NodeKind.Binary {
+        let a = one(m, edit w, n.a)
+        let way = w.fits.way
+        if w.fits.on && w.refused == 0 && (n.op == ir.Operator.LogicalAnd || n.op == ir.Operator.LogicalOr) {
+            // The right side is read only when the left one does not decide.
+            var on = a
+            if n.op == ir.Operator.LogicalOr { on = unary(edit w, NOT, BOOL, a) }
+            w.fits.way = pair(edit w, AND, way, on)
+        }
+        let b = one(m, edit w, n.b)
+        w.fits.way = way
+        if w.refused != 0 { return none_() }
+        let own = m.nodes[n.a - 1].ty
+        let made = written(edit w, n.op, scalar(m, own), signed(m, own), a, b, n.span)
+        return ruled(m, edit w, n, made)
+    }
+    if k == ir.NodeKind.Unary {
+        let a = one(m, edit w, n.a)
+        if w.refused != 0 { return none_() }
+        let ty = scalar(m, n.ty)
+        var made: u64 = 0
+        if n.op == ir.Operator.Not { made = unary(edit w, NOT, BOOL, a) }
+        if n.op == ir.Operator.BitNot && ty != 0 { made = unary(edit w, FLIP, ty, a) }
+        if n.op == ir.Operator.Negate && ty == FLOAT { made = unary(edit w, FNEG, FLOAT, a) }
+        if n.op == ir.Operator.Negate && (ty == WORD || ty == LONG) {
+            let zero = constant(edit w, ty, 0)
+            made = written(edit w, ir.Operator.Subtract, ty, signed(m, n.ty), zero, a, n.span)
+        }
+        if n.op == ir.Operator.Negate && ty == DOUBLE { made = unary(edit w, FNEG, DOUBLE, a) }
+        return ruled(m, edit w, n, made)
+    }
+    if k == ir.NodeKind.Cast {
+        let a = one(m, edit w, n.a)
+        if w.refused != 0 { return none_() }
+        let from = m.nodes[n.a - 1].ty
+        if scalar(m, from) == 0 || scalar(m, n.ty) == 0 { return ruled(m, edit w, n, 0) }
+        let made = cast(edit w, scalar(m, from), signed(m, from), scalar(m, n.ty), signed(m, n.ty), a)
+        return ruled(m, edit w, n, made)
+    }
+    if k == ir.NodeKind.Construct {
+        if w.nest.on && n.a != 0 && n.operands.count == 3 && is_list(m.types[bare(m, n.ty) - 1].kind) && called(m, n.a, "slice") {
+            var parts: List<u64> = list[]
+            for i in 0..n.operands.count { parts.add(m.node_inputs[n.operands.start + i]) }
+            let made = list_call(m, edit w, n, view parts)
+            if made.length == 0 { refuse(edit w, n.span, no_rule()) }
+            return take made
+        }
+        // An array's or a struct's numbers in order.
+        var out: List<u64> = list[]
+        for i in 0..n.operands.count {
+            let part = eval(m, edit w, m.node_inputs[n.operands.start + i])
+            for j in 0..part.length { out.add(part[j]) }
+        }
+        if w.refused == 0 && (n.b != 0 || out.length != leaves(m, n.ty, 0)) { refuse(edit w, n.span, no_rule()) }
+        return take out
+    }
+    if k == ir.NodeKind.Extract || k == ir.NodeKind.IndexValue {
+        let whole = eval(m, edit w, n.a)
+        let count = leaves(m, n.ty, 0)
+        var at: u64 = 0
+        if k == ir.NodeKind.Extract { at = field_offset(m, bare(m, m.nodes[n.a - 1].ty), n.b) } else {
+            let index = one(m, edit w, n.b)
+            if w.refused != 0 { return none_() }
+            if !is_constant(view w, index) {
+                refuse(edit w, n.span, "@multi: an array in a body is read at an index known while compiling")
+                return none_()
+            }
+            at = value_of(view w, index) * count
+        }
+        if w.refused != 0 { return none_() }
+        if count == 0 || at + count > whole.length {
+            refuse(edit w, n.span, no_rule())
+            return none_()
+        }
+        var out: List<u64> = list[]
+        for i in 0..count { out.add(whole[at + i]) }
+        return take out
+    }
+    if k == ir.NodeKind.Call { return call(m, edit w, n) }
+    if k == ir.NodeKind.Block {
+        for i in 0..n.operands.count {
+            let child = m.node_inputs[n.operands.start + i]
+            if i + 1 == n.operands.count && n.ty != 1 { return eval(m, edit w, child) }
+            run(m, edit w, child)
+        }
+        return none_()
+    }
+    // `match value { $held => ... }`: the frontend's way to give a value a name.
+    if k == ir.NodeKind.Match && n.arms.count == 1 {
+        let arm = m.arms[n.arms.start]
+        let p = m.patterns[arm.pattern - 1]
+        if arm.guard == 0 && p.kind == ir.PatternKind.Binding && p.a != 0 {
+            let given = eval(m, edit w, n.a)
+            keep(m, edit w, p.a, view given, n.span)
+            return eval(m, edit w, arm.body)
+        }
+    }
+    refuse(edit w, n.span, no_rule())
+    return none_()
+}
+
+pub func keep(m: view ir.Module, w: edit Work, local: u64, given: view List<u64>, span: u64) {
+    if w.refused != 0 { return }
+    if given.length == 0 || given.length != leaves(m, m.locals[local - 1].ty, 0) ||
+        m.types[m.locals[local - 1].ty - 1].kind == ir.TypeKind.Edit && !(w.nest.on && is_list(m.types[bare(m, m.locals[local - 1].ty) - 1].kind)) {
+        refuse(edit w, span, no_rule())
+        return
+    }
+    let at = room(m, edit w, local)
+    if w.refused != 0 { return }
+    for i in 0..given.length { w.cells[at + i] = given[i] }
+    if w.nest.on {
+        w.nest.clock += 1
+        w.nest.level[local - 1] = w.nest.path.length
+        w.nest.bound[local - 1] = w.nest.clock
+    }
+}
+
+// ---------- lists ----------
+
+// The element a place names: the list's term and the index there.
+struct Element implements Copy {
+    list: u64
+    index: u64
+}
+func element_of(m: view ir.Module, w: edit Work, id: u64, span: u64): Element {
+    let p = m.places[id - 1]
+    let cell = steps_of(m, edit w, id, span, p.projections.count - 1)
+    let nothing = Element { list: 0, index: 0 }
+    if w.refused != 0 { return nothing }
+    let index = one(m, edit w, m.projections[p.projections.start + p.projections.count - 1].index_node)
+    let list = w.cells[cell]
+    if w.refused != 0 || list == 0 || w.terms[list - 1].op != LIST || w.terms[index - 1].ty != LONG {
+        refuse(edit w, span, no_rule())
+        return nothing
+    }
+    return Element { list: list, index: index }
+}
+func require(w: edit Work, small: u64, large: u64, equal: bool) { w.nest.needs.add(Need { path: w.nest.path.clone(), small: small, large: large, equal: equal }) }
+
+// The innermost loop around what is being read, 0 for none.
+func around(w: view Work): u64 {
+    if w.nest.path.length == 0 { return 0 }
+    return w.nest.path[w.nest.path.length - 1]
+}
+
+// `count` elements from there on; they have to be in the list.
+func element_reach(w: edit Work, e: Element, count: u64): Reach {
+    let list = w.terms[e.list - 1]
+    let more = constant(edit w, LONG, count - 1)
+    let last = pair(edit w, ADD, e.index, more)
+    require(edit w, last, list.b, false)
+    let place_ = pair(edit w, ADD, list.a, e.index)
+    return Reach { list: list.value, index: ordered(edit w, place_), count: count, at: around(view w) }
+}
+func element_reads(w: edit Work, e: Element, ty: u32, count: u64, span: u64): List<u64> {
+    let r = element_reach(edit w, e, count)
+    w.nest.reads.add(r)
+    var out: List<u64> = list[]
+    if ty == 0 { refuse(edit w, span, no_rule()) }
+    for i in 0..count {
+        let more = constant(edit w, LONG, i)
+        let sum = pair(edit w, ADD, r.index, more)
+        let at = ordered(edit w, sum)
+        var known = w.nest.elements.length
+        for k in 0..w.nest.elements.length { if w.nest.elements[k].list == r.list && w.nest.elements[k].index == at { known = k } }
+        if known == w.nest.elements.length { w.nest.elements.add(Reach { list: r.list, index: at, count: 1, at: 0 }) }
+        out.add(input(edit w, ty, 100000 + known))
+    }
+    return take out
+}
+func element_store(m: view ir.Module, w: edit Work, e: Element, values: view List<u64>, span: u64) {
+    // Only in every round, and never in an `if` on an unknown.
+    if w.nest.inside != 0 || !is_constant(view w, w.returned) || value_of(view w, w.returned) != 0 {
+        refuse(edit w, span, no_rule())
+        return
+    }
+    let to = element_reach(edit w, e, values.length)
+    var rounds: List<u64> = list[]
+    for i in 0..w.nest.names.length {
+        // The local of that name that was bound last.
+        var latest: u64 = 0
+        var term: u64 = 0
+        for l in 0..m.locals.length {
+            if w.base[l] == 0 || w.nest.bound[l] <= latest || !same_name(m, m.locals[l].name, w.nest.names[i]) { continue }
+            latest = w.nest.bound[l]
+            term = w.cells[w.base[l] - 1]
+        }
+        rounds.add(term)
+    }
+    var reads: List<Reach> = list[]
+    for i in 0..w.nest.reads.length { reads.add(w.nest.reads[i]) }
+    w.nest.reads.clear()
+    // What it is made of was read since the store before it, in the same round: no other store comes between.
+    var used: List<bool> = list[]
+    for i in 0..w.terms.length { used.add(false) }
+    for i in 0..values.length { mark(view w, edit used, values[i]) }
+    for i in 0..used.length {
+        let t = w.terms[i]
+        if !used[i] || t.op != INPUT || t.value < 100000 { continue }
+        let element = w.nest.elements[t.value - 100000]
+        var fresh = false
+        for k in 0..reads.length {
+            if reads[k].at != to.at || reads[k].list != element.list { continue }
+            for l in 0..reads[k].count {
+                let more = constant(edit w, LONG, l)
+                let sum = pair(edit w, ADD, reads[k].index, more)
+                if ordered(edit w, sum) == element.index { fresh = true }
+            }
+        }
+        if !fresh {
+            refuse(edit w, span, "@schedule: a round reads the elements it needs itself, before its store")
+            return
+        }
+    }
+    w.nest.stores.add(Store { path: w.nest.path.clone(), to: to, values: values.clone(), reads: take reads, rounds: take rounds })
+}
+pub func same_name(m: view ir.Module, a: u64, b: u64): bool {
+    if a == 0 || b == 0 { return false }
+    let x = m.names[a - 1]
+    let y = m.names[b - 1]
+    if x.count != y.count { return false }
+    for i in 0..x.count { if m.bytes[x.start + i] != m.bytes[y.start + i] { return false } }
+    return true
+}
+
+// A sum of products of 64-bit numbers in one form: products by their factors, in one order.
+struct Product {
+    factors: List<u64>
+    count: u64
+}
+pub func ordered(w: edit Work, id: u64): u64 {
+    var products: List<Product> = list[]
+    products_of(edit w, id, 1, edit products)
+    var out: u64 = 0
+    var done: List<bool> = list[]
+    for i in 0..products.length { done.add(products[i].count == 0) }
+    for round in 0..products.length {
+        var next = products.length
+        for i in 0..products.length { if !done[i] && (next == products.length || before(view products[i].factors, view products[next].factors)) { next = i } }
+        if next == products.length { break }
+        done[next] = true
+        var product = constant(edit w, LONG, products[next].count)
+        for f in 0..products[next].factors.length {
+            let factor = products[next].factors[f]
+            product = pair(edit w, MUL, product, factor)
+        }
+        if out == 0 { out = product } else { out = pair(edit w, ADD, out, product) }
+    }
+    if out == 0 { return constant(edit w, LONG, 0) }
+    return out
+}
+func before(a: view List<u64>, b: view List<u64>): bool {
+    if a.length != b.length { return a.length > b.length }
+    for i in 0..a.length { if a[i] != b[i] { return a[i] < b[i] } }
+    return false
+}
+func same_factors(a: view List<u64>, b: view List<u64>): bool {
+    if a.length != b.length { return false }
+    for i in 0..a.length { if a[i] != b[i] { return false } }
+    return true
+}
+@wraps
+func products_of(w: edit Work, id: u64, sign: u64, out: edit List<Product>) {
+    let t = w.terms[id - 1]
+    if t.op == ADD || t.op == SUB {
+        products_of(edit w, t.a, sign, edit out)
+        var other = sign
+        if t.op == SUB { other = 0 - sign }
+        products_of(edit w, t.b, other, edit out)
+        return
+    }
+    var found: List<Product> = list[]
+    if t.op == MUL {
+        var left: List<Product> = list[]
+        var right: List<Product> = list[]
+        products_of(edit w, t.a, sign, edit left)
+        products_of(edit w, t.b, 1, edit right)
+        for i in 0..left.length {
+            for k in 0..right.length {
+                var factors = left[i].factors.clone()
+                for f in 0..right[k].factors.length {
+                    var at = factors.length
+                    while at > 0 && factors[at - 1] > right[k].factors[f] { at -= 1 }
+                    factors.insert(at, right[k].factors[f])
+                }
+                found.add(Product { factors: take factors, count: left[i].count * right[k].count })
+            }
+        }
+    } else if t.op == CONST { found.add(Product { factors: list[], count: t.value * sign }) }
+    else { found.add(Product { factors: list[id], count: sign }) }
+    for i in 0..found.length {
+        var known = false
+        for k in 0..out.length {
+            if same_factors(view out[k].factors, view found[i].factors) {
+                out[k].count = out[k].count + found[i].count
+                known = true
+            }
+        }
+        if !known { out.add(Product { factors: found[i].factors.clone(), count: found[i].count }) }
+    }
+}
+
+// The raw ABI stores a double in two u32 words. Only reassemble a pair
+// when both halves demonstrably belong to the same f64, low word first.
+func split_double(w: edit Work, value: u64, out: edit List<u64>) {
+    let bits = unary(edit w, F_BITS, LONG, value)
+    let count = constant(edit w, LONG, 32)
+    let high = pair(edit w, LSHR, bits, count)
+    out.add(unary(edit w, CUT, WORD, bits))
+    out.add(unary(edit w, CUT, WORD, high))
+}
+func joined_double(w: view Work, data: view List<u64>, i: u64): u64 {
+    if i + 1 >= data.length || data[i] == 0 || data[i + 1] == 0 { return 0 }
+    let lo = w.terms[data[i] - 1]
+    let hi = w.terms[data[i + 1] - 1]
+    if lo.op != CUT || hi.op != CUT || lo.ty != WORD || hi.ty != WORD { return 0 }
+    let bits = w.terms[lo.a - 1]
+    let upper = w.terms[hi.a - 1]
+    if bits.op != F_BITS || bits.ty != LONG || upper.op != LSHR || upper.a != lo.a { return 0 }
+    if !is_constant(w, upper.b) || value_of(w, upper.b) != 32 { return 0 }
+    return bits.a
+}
+
+// The builtins of lists and slices; empty when this is none of them.
+func list_call(m: view ir.Module, w: edit Work, n: ir.Node, inputs: view List<u64>): List<u64> {
+    var given: List<List<u64>> = list[]
+    for i in 0..inputs.length {
+        if m.nodes[inputs[i] - 1].kind == ir.NodeKind.FunctionValue {
+            given.add(none_())
+            continue
+        }
+        given.add(eval(m, edit w, inputs[i]))
+    }
+    if w.refused != 0 { return none_() }
+    if given[0].length != 1 || w.terms[given[0][0] - 1].op != LIST { return none_() }
+    let list = given[0][0]
+    let held = w.terms[list - 1]
+    if called(m, n.a, "length") { return single(held.b) }
+    // The place in the slice; element_reach adds where the slice begins.
+    if called(m, n.a, "$edit_slice_index") || called(m, n.a, "$view_slice_index") { return given[1].clone() }
+    if called(m, n.a, "slice") || called(m, n.a, "editSlice") || called(m, n.a, "edit_slice") {
+        let from_ = given[1][0]
+        let to = given[2][0]
+        require(edit w, from_, to, true)
+        require(edit w, to, held.b, true)
+        let first = pair(edit w, ADD, held.a, from_)
+        let count = pair(edit w, SUB, to, from_)
+        return single(intern(edit w, Term { op: LIST, ty: 0, a: first, b: count, c: 0, value: held.value }))
+    }
+    let slice = bare(m, m.nodes[inputs[0] - 1].ty)
+    let element = scalar(m, m.types[slice - 1].element)
+    if called(m, n.a, "$simd_load8") || called(m, n.a, "$simd_load4") {
+        let shape = bare(m, n.ty)
+        if element == DOUBLE {
+            let doubles = element_reads(edit w, Element { list: list, index: given[1][0] }, DOUBLE, array_count(m, shape) / 2, n.span)
+            var words: List<u64> = list[]
+            for x in doubles { split_double(edit w, x, edit words) }
+            return words
+        }
+        if element != scalar(m, m.types[shape - 1].element) { return none_() }
+        return element_reads(edit w, Element { list: list, index: given[1][0] }, scalar(m, m.types[shape - 1].element), array_count(m, shape), n.span)
+    }
+    if called(m, n.a, "$simd_store") {
+        if element == DOUBLE {
+            var doubles: List<u64> = list[]
+            for i in 0..(given[2].length / 2) {
+                let x = joined_double(view w, view given[2], i * 2)
+                if x == 0 { return none_() }
+                doubles.add(x)
+            }
+            element_store(m, edit w, Element { list: list, index: given[1][0] }, view doubles, n.span)
+            return single(list)
+        }
+        if element != FLOAT && element != WORD { return none_() }
+        element_store(m, edit w, Element { list: list, index: given[1][0] }, view given[2], n.span)
+        return single(list)
+    }
+    if called(m, n.a, "$parallel_rows") && w.nest.inside == 0 {
+        // Any row, by its number: a row has `size` elements, the last one what is left.
+        let size = given[1][0]
+        let zero = constant(edit w, LONG, 0)
+        require(edit w, zero, size, false)
+        let number_ = 1000 + w.nest.loops.length
+        let up = around(view w)
+        let row = input(edit w, LONG, number_)
+        w.nest.loops.add(Unknown { name: 0, var_: row, low: size, high: held.b, rows: true, up: up })
+        w.nest.path.add(w.nest.loops.length)
+        let start = pair(edit w, MUL, row, size)
+        let first = pair(edit w, ADD, held.a, start)
+        let left = pair(edit w, SUB, held.b, start)
+        let short = pair(edit w, ULT, left, size)
+        let count = choose(edit w, short, left, size)
+        var arguments: List<List<u64>> = list[]
+        arguments.add(single(intern(edit w, Term { op: LIST, ty: 0, a: first, b: count, c: 0, value: held.value })))
+        arguments.add(single(row))
+        if given.length == 5 { arguments.add(given[4].clone()) }
+        let body = function_of(m, m.nodes[inputs[3] - 1].a)
+        if body == 0 {
+            refuse(edit w, n.span, no_rule())
+            return none_()
+        }
+        w.nest.loops[w.nest.loops.length - 1].name = m.locals[m.functions[body - 1].locals.start + 1].name
+        w.nest.inside += returning(view w)
+        let ignored = inline(m, edit w, body, view arguments)
+        w.nest.inside -= returning(view w)
+        let gone = w.nest.path.pop()
+        return single(list)
+    }
+    return none_()
+}
+
+// 1 when the function being read may have returned before: what it calls then runs only sometimes.
+func returning(w: view Work): u64 {
+    if is_constant(w, w.returned) { return 0 }
+    return 1
+}
+
+// `name__fits`: `if ... { return false }` one after another, then `return true`.
+func guards(m: view ir.Module, w: edit Work, f: u64, given: view List<List<u64>>) {
+    let function = m.functions[f - 1]
+    for i in 0..function.locals.count { w.base[function.locals.start + i] = 0 }
+    for i in 0..given.length { keep(m, edit w, function.locals.start + i + 1, view given[i], m.nodes[function.body - 1].span) }
+    let block = m.nodes[function.body - 1]
+    for i in 0..block.operands.count {
+        if w.refused != 0 { return }
+        let n = m.nodes[m.node_inputs[block.operands.start + i] - 1]
+        if n.kind == ir.NodeKind.Bind {
+            run(m, edit w, m.node_inputs[block.operands.start + i])
+            continue
+        }
+        if n.kind == ir.NodeKind.If && n.c == 0 && gives(m, edit w, n.b, 0) {
+            let condition = one(m, edit w, n.a)
+            if w.refused == 0 { w.nest.guards.add(condition) }
+            continue
+        }
+        if i + 1 == block.operands.count && gives(m, edit w, m.node_inputs[block.operands.start + i], 1) { return }
+        refuse(edit w, n.span, "@schedule: this is not a question about sizes")
+    }
+}
+// Whether a statement is `return false` (0) or `return true` (1), in a block or not.
+func gives(m: view ir.Module, w: edit Work, id: u64, value: u64): bool {
+    let n = m.nodes[id - 1]
+    if n.kind == ir.NodeKind.Block { return n.operands.count == 1 && gives(m, edit w, m.node_inputs[n.operands.start], value) }
+    if n.kind != ir.NodeKind.Return || n.a == 0 || m.nodes[n.a - 1].kind != ir.NodeKind.Literal { return false }
+    let said = one(m, edit w, n.a)
+    return is_constant(view w, said) && value_of(view w, said) == value
+}
+
+// Whether a loop of the nest is not run but read once for any round: those of the plain nest, and those made of them.
+func is_open(m: view ir.Module, w: view Work, local: u64): bool {
+    if !w.nest.on { return false }
+    var own = false
+    for i in 0..w.nest.open_in.length {
+        let r = m.functions[w.nest.open_in[i] - 1].locals
+        if local > r.start && local <= r.start + r.count { own = true }
+    }
+    if !own { return false }
+    let name = m.locals[local - 1].name
+    for i in 0..w.nest.names.length { if same_name(m, name, w.nest.names[i]) { return true } }
+    let r = m.names[name - 1]
+    for i in 1..r.count { if m.bytes[r.start + i - 1] == 95 && m.bytes[r.start + i] == 95 { return true } }
+    return false
+}
+func open_loop(m: view ir.Module, w: edit Work, n: ir.Node, low: u64, high: u64) {
+    if w.nest.inside != 0 || !is_constant(view w, w.returned) || w.terms[low - 1].ty != LONG || signed(m, m.locals[n.a - 1].ty) {
+        refuse(edit w, n.span, "@schedule: the loops of the nest count in u64: `for i in 0 as u64..4`, or up to a u64")
+        return
+    }
+    // One round of the plain nest: the loop's variable is what it is asked to be.
+    if w.nest.given.length != 0 {
+        for i in 0..w.nest.names.length {
+            if !same_name(m, m.locals[n.a - 1].name, w.nest.names[i]) { continue }
+            let round = single(w.nest.given[i])
+            keep(m, edit w, n.a, view round, n.span)
+            run(m, edit w, n.c)
+            return
+        }
+    }
+    let number_ = 1000 + w.nest.loops.length
+    let up = around(view w)
+    let var_ = input(edit w, LONG, number_)
+    w.nest.loops.add(Unknown { name: m.locals[n.a - 1].name, var_: var_, low: low, high: high, rows: false, up: up })
+    w.nest.path.add(w.nest.loops.length)
+    let counter = single(var_)
+    keep(m, edit w, n.a, view counter, n.span)
+    run(m, edit w, n.c)
+    let gone = w.nest.path.pop()
+}
+
+func call(m: view ir.Module, w: edit Work, n: ir.Node): List<u64> {
+    if n.call_target != ir.CallTargetKind.Declaration {
+        refuse(edit w, n.span, no_rule())
+        return none_()
+    }
+    var inputs: List<u64> = list[]
+    if n.c != 0 { inputs.add(n.c) }
+    for i in 0..n.operands.count { inputs.add(m.node_inputs[n.operands.start + i]) }
+    let d = m.declarations[n.a - 1]
+    if w.nest.on && d.kind == ir.DeclKind.Builtin && inputs.length > 0 && is_list(m.types[bare(m, m.nodes[inputs[0] - 1].ty) - 1].kind) {
+        let made = list_call(m, edit w, n, view inputs)
+        if made.length == 0 { refuse(edit w, n.span, no_rule()) }
+        return take made
+    }
+    if d.kind == ir.DeclKind.Builtin || d.kind == ir.DeclKind.Foreign {
+        var given: List<List<u64>> = list[]
+        for i in 0..inputs.length { given.add(eval(m, edit w, inputs[i])) }
+        if w.refused != 0 { return none_() }
+        if d.kind == ir.DeclKind.Foreign {
+            // C's sqrtf is the correctly rounded root.
+            if called(m, n.a, "sqrtf") && given.length == 1 { return single(unary(edit w, SQRT, FLOAT, given[0][0])) }
+            if called(m, n.a, "sqrt") && given.length == 1 { return single(unary(edit w, SQRT, DOUBLE, given[0][0])) }
+            refuse(edit w, n.span, no_rule())
+            return none_()
+        }
+        let made = lanes(m, edit w, n, view inputs, view given)
+        if made.length == 0 { refuse(edit w, n.span, no_rule()) }
+        return take made
+    }
+    let f = function_of(m, n.a)
+    if f == 0 || w.depth > 24 || inputs.length > m.functions[f - 1].locals.count {
+        refuse(edit w, n.span, no_rule())
+        return none_()
+    }
+    var given: List<List<u64>> = list[]
+    for i in 0..inputs.length { given.add(eval(m, edit w, inputs[i])) }
+    if w.refused != 0 { return none_() }
+    if w.nest.on && n.a == w.nest.asks {
+        w.nest.guards.clear()
+        guards(m, edit w, f, view given)
+        let said = truth(w.nest.answer)
+        return single(constant(edit w, BOOL, said))
+    }
+    if w.nest.on && n.a == w.nest.plain && !w.nest.answer {
+        if w.nest.path.length != 0 || w.nest.inside != 0 || w.nest.handed.length != 0 { refuse(edit w, n.span, no_rule()) }
+        for i in 0..given.length { w.nest.handed.add(given[i][0]) }
+        return none_()
+    }
+    let more = returning(view w)
+    w.nest.inside += more
+    let out = inline(m, edit w, f, view given)
+    w.nest.inside -= more
+    return take out
+}
+
+// Function `f` with these arguments: its result's numbers.
+pub func inline(m: view ir.Module, w: edit Work, f: u64, given: view List<List<u64>>): List<u64> {
+    let function = m.functions[f - 1]
+    // Its locals are its own in every call.
+    var before: List<u64> = list[]
+    for i in 0..function.locals.count {
+        before.add(w.base[function.locals.start + i])
+        w.base[function.locals.start + i] = 0
+    }
+    for i in 0..given.length { keep(m, edit w, function.locals.start + i + 1, view given[i], m.declarations[function.declaration - 1].span) }
+    let outer = w.result.clone()
+    let left = w.returned
+    let way = w.fits.way
+    let wraps = w.fits.wraps
+    if w.fits.on {
+        let still = unary(edit w, NOT, BOOL, left)
+        w.fits.way = pair(edit w, AND, way, still)
+        w.fits.wraps = false
+        for i in 0..w.fits.marked.length { if w.fits.marked[i] == function.declaration { w.fits.wraps = true } }
+    }
+    w.result = list[]
+    w.returned = constant(edit w, BOOL, 0)
+    w.depth += 1
+    run(m, edit w, function.body)
+    w.depth -= 1
+    let out = w.result.clone()
+    if w.refused == 0 && m.signatures[m.declarations[function.declaration - 1].signature - 1].result != 1 && (!is_constant(view w, w.returned) || value_of(view w, w.returned) != 1) { refuse(edit w, m.declarations[function.declaration - 1].span, no_rule()) }
+    w.result = take outer
+    w.returned = left
+    w.fits.way = way
+    w.fits.wraps = wraps
+    for i in 0..function.locals.count { w.base[function.locals.start + i] = before[i] }
+    return take out
+}
+
+// The lane builtins of std/simd, number by number.
+func lanes(m: view ir.Module, w: edit Work, n: ir.Node, inputs: view List<u64>, given: view List<List<u64>>): List<u64> {
+    var out: List<u64> = list[]
+    let own = bare(m, m.nodes[inputs[0] - 1].ty)
+    if called(m, n.a, "float_bits") && given[0].length == 1 {
+        let width = if scalar(m, own) == DOUBLE { LONG } else { WORD }
+        return single(unary(edit w, F_BITS, width, given[0][0]))
+    }
+    if m.types[own - 1].kind != ir.TypeKind.Array { return take out }
+    let element = m.types[own - 1].element
+    let ty = scalar(m, element)
+    let sign = signed(m, element)
+    let count = given[0].length
+    var double_op: u32 = 0
+    if called(m, n.a, "$simd_add_f64") { double_op = FADD }
+    if called(m, n.a, "$simd_sub_f64") { double_op = FSUB }
+    if called(m, n.a, "$simd_mul_f64") { double_op = FMUL }
+    if called(m, n.a, "$simd_div_f64") { double_op = FDIV }
+    if double_op != 0 {
+        for i in 0..(count / 2) {
+            let a = joined_double(view w, view given[0], i * 2)
+            let b = joined_double(view w, view given[1], i * 2)
+            if a == 0 || b == 0 { return none_() }
+            let value = pair(edit w, double_op, a, b)
+            split_double(edit w, value, edit out)
+        }
+        return out
+    }
+    let ones = constant(edit w, WORD, 4294967295)
+    let zero = constant(edit w, WORD, 0)
+    for i in 0..count {
+        let a = given[0][i]
+        var b: u64 = 0
+        if given.length > 1 {
+            // A shift has one count for all lanes.
+            if given[1].length == count { b = given[1][i] } else if given[1].length == 1 { b = given[1][0] } else { return list[] }
+        }
+        var made: u64 = 0
+        if called(m, n.a, "$simd_add") { made = operate(edit w, ir.Operator.Add, ty, sign, a, b) }
+        else if called(m, n.a, "$simd_sub") { made = operate(edit w, ir.Operator.Subtract, ty, sign, a, b) }
+        else if called(m, n.a, "$simd_mul") { made = operate(edit w, ir.Operator.Multiply, ty, sign, a, b) }
+        else if called(m, n.a, "$simd_div") { made = operate(edit w, ir.Operator.Divide, ty, sign, a, b) }
+        else if called(m, n.a, "$simd_and") { made = operate(edit w, ir.Operator.BitAnd, ty, sign, a, b) }
+        else if called(m, n.a, "$simd_or") { made = operate(edit w, ir.Operator.BitOr, ty, sign, a, b) }
+        else if called(m, n.a, "$simd_xor") { made = operate(edit w, ir.Operator.BitXor, ty, sign, a, b) }
+        else if called(m, n.a, "$simd_shl") { made = operate(edit w, ir.Operator.ShiftLeft, ty, sign, a, b) }
+        else if called(m, n.a, "$simd_shr") { made = operate(edit w, ir.Operator.ShiftRight, ty, sign, a, b) }
+        else if called(m, n.a, "$simd_min") {
+            let less = operate(edit w, ir.Operator.Less, ty, sign, a, b)
+            made = choose(edit w, less, a, b)
+        } else if called(m, n.a, "$simd_max") {
+            let more = operate(edit w, ir.Operator.Greater, ty, sign, a, b)
+            made = choose(edit w, more, a, b)
+        } else if called(m, n.a, "$simd_abs") {
+            if ty == FLOAT { made = unary(edit w, FABS, FLOAT, a) } else {
+                let less = pair(edit w, SLT, a, zero)
+                let turned = pair(edit w, SUB, zero, a)
+                made = choose(edit w, less, turned, a)
+            }
+        } else if called(m, n.a, "$simd_sqrt") { made = unary(edit w, SQRT, FLOAT, a) }
+        else if called(m, n.a, "$simd_to_f32") { made = cast(edit w, ty, sign, FLOAT, true, a) }
+        else if called(m, n.a, "$simd_to_i32") { made = cast(edit w, ty, sign, WORD, true, a) }
+        else if called(m, n.a, "$simd_bits") { made = unary(edit w, F_BITS, WORD, a) }
+        else if called(m, n.a, "$simd_from_bits") { made = unary(edit w, BITS_F, FLOAT, a) }
+        else if called(m, n.a, "$simd_select") && given.length == 3 {
+            // A lane that is not zero takes the first.
+            let none_set = pair(edit w, EQ, a, zero)
+            made = choose(edit w, none_set, given[2][i], given[1][i])
+        } else {
+            var op = ir.Operator.Invalid
+            if called(m, n.a, "$simd_lt") { op = ir.Operator.Less }
+            if called(m, n.a, "$simd_le") { op = ir.Operator.LessEqual }
+            if called(m, n.a, "$simd_gt") { op = ir.Operator.Greater }
+            if called(m, n.a, "$simd_ge") { op = ir.Operator.GreaterEqual }
+            if called(m, n.a, "$simd_eq") { op = ir.Operator.Equal }
+            if called(m, n.a, "$simd_ne") { op = ir.Operator.NotEqual }
+            if op == ir.Operator.Invalid { return list[] }
+            let holds = operate(edit w, op, ty, sign, a, b)
+            made = choose(edit w, holds, ones, zero)
+        }
+        if made == 0 { return list[] }
+        out.add(made)
+    }
+    return take out
+}
+
+pub func run(m: view ir.Module, w: edit Work, id: u64) {
+    if w.refused != 0 || id == 0 { return }
+    // After a return that is certain nothing runs.
+    if is_constant(view w, w.returned) && value_of(view w, w.returned) == 1 { return }
+    w.steps += 1
+    if w.steps > 400000 {
+        refuse(edit w, m.nodes[id - 1].span, "@multi: this loop is too long to be proved")
+        return
+    }
+    let n = m.nodes[id - 1]
+    let k = n.kind
+    if k == ir.NodeKind.Unsafe {
+        run(m, edit w, n.a)
+        return
+    }
+    if k == ir.NodeKind.Block {
+        for i in 0..n.operands.count { run(m, edit w, m.node_inputs[n.operands.start + i]) }
+        return
+    }
+    if k == ir.NodeKind.Bind {
+        let given = eval(m, edit w, n.b)
+        // A round of a loop binds its names anew.
+        keep(m, edit w, n.a, view given, n.span)
+        return
+    }
+    if k == ir.NodeKind.Assign {
+        let given = eval(m, edit w, n.b)
+        if w.nest.on && w.refused == 0 && element_step(m, n.a) != 0 {
+            let found = element_of(m, edit w, n.a, n.span)
+            if w.refused != 0 { return }
+            var value = given.clone()
+            if n.op != ir.Operator.Assign {
+                let own = m.places[n.a - 1].ty
+                let before = element_reads(edit w, found, scalar(m, own), 1, n.span)
+                if w.refused != 0 { return }
+                let made = written(edit w, compound(n.op), scalar(m, own), signed(m, own), before[0], given[0], n.span)
+                if made == 0 { refuse(edit w, n.span, no_rule()) }
+                value = single(made)
+            }
+            if w.refused == 0 { element_store(m, edit w, found, view value, n.span) }
+            return
+        }
+        let at = place(m, edit w, n.a, n.span)
+        if w.refused != 0 { return }
+        if w.nest.on && w.nest.level[m.places[n.a - 1].root - 1] != w.nest.path.length {
+            refuse(edit w, n.span, "@schedule: a round changes only names of its own")
+            return
+        }
+        if n.op != ir.Operator.Assign {
+            let own = m.places[n.a - 1].ty
+            let op = compound(n.op)
+            if given.length != 1 || op == ir.Operator.Invalid {
+                refuse(edit w, n.span, no_rule())
+                return
+            }
+            let before = w.cells[at]
+            let made = written(edit w, op, scalar(m, own), signed(m, own), before, given[0], n.span)
+            if made == 0 { refuse(edit w, n.span, no_rule()) }
+            w.cells[at] = made
+            return
+        }
+        for i in 0..given.length { w.cells[at + i] = given[i] }
+        return
+    }
+    if k == ir.NodeKind.Return {
+        let given = eval(m, edit w, n.a)
+        if w.refused != 0 { return }
+        if w.result.length == 0 { w.result = given.clone() } else {
+            var joined: List<u64> = list[]
+            for i in 0..given.length {
+                let before = w.result[i]
+                joined.add(choose(edit w, w.returned, before, given[i]))
+            }
+            w.result = take joined
+        }
+        w.returned = constant(edit w, BOOL, 1)
+        return
+    }
+    if k == ir.NodeKind.If {
+        let condition = one(m, edit w, n.a)
+        if w.refused != 0 { return }
+        if is_constant(view w, condition) {
+            if value_of(view w, condition) == 1 { run(m, edit w, n.b) } else { run(m, edit w, n.c) }
+            return
+        }
+        let cells = w.cells.clone()
+        let result = w.result.clone()
+        let returned = w.returned
+        let way = w.fits.way
+        w.nest.inside += 1
+        if w.fits.on { w.fits.way = pair(edit w, AND, way, condition) }
+        run(m, edit w, n.b)
+        let yes_cells = w.cells.clone()
+        let yes_result = w.result.clone()
+        let yes_returned = w.returned
+        // What the first side made room for stays; its values there are not seen by the other.
+        for i in 0..cells.length { w.cells[i] = cells[i] }
+        w.result = result.clone()
+        w.returned = returned
+        if w.fits.on {
+            let turned = unary(edit w, NOT, BOOL, condition)
+            w.fits.way = pair(edit w, AND, way, turned)
+        }
+        run(m, edit w, n.c)
+        w.fits.way = way
+        w.nest.inside -= 1
+        if w.refused != 0 { return }
+        for i in 0..yes_cells.length {
+            let other = w.cells[i]
+            if yes_cells[i] == other { continue }
+            if yes_cells[i] == 0 || other == 0 { w.cells[i] = yes_cells[i] + other } else { w.cells[i] = choose(edit w, condition, yes_cells[i], other) }
+        }
+        if w.result.length == 0 { w.result = yes_result.clone() } else if yes_result.length != 0 {
+            for i in 0..yes_result.length {
+                let other = w.result[i]
+                w.result[i] = choose(edit w, condition, yes_result[i], other)
+            }
+        }
+        let other = w.returned
+        w.returned = choose(edit w, condition, yes_returned, other)
+        return
+    }
+    if k == ir.NodeKind.For {
+        let source = m.nodes[n.b - 1]
+        if source.kind != ir.NodeKind.Construct || source.operands.count != 2 || !called(m, source.a, "range") {
+            refuse(edit w, n.span, "@multi: a loop in a body counts a range of constants")
+            return
+        }
+        let low = one(m, edit w, m.node_inputs[source.operands.start])
+        let high = one(m, edit w, m.node_inputs[source.operands.start + 1])
+        if w.refused != 0 { return }
+        if is_open(m, view w, n.a) {
+            open_loop(m, edit w, n, low, high)
+            return
+        }
+        if !is_constant(view w, low) || !is_constant(view w, high) {
+            refuse(edit w, n.span, "@multi: a loop in a body counts a range of constants")
+            return
+        }
+        let ty = w.terms[low - 1].ty
+        var at = as_signed(ty, value_of(view w, low))
+        let end = as_signed(ty, value_of(view w, high))
+        while at < end && w.refused == 0 {
+            let counter = single(constant(edit w, ty, at as u64))
+            keep(m, edit w, n.a, view counter, n.span)
+            run(m, edit w, n.c)
+            at += 1
+        }
+        return
+    }
+    if k == ir.NodeKind.Call || k == ir.NodeKind.Match {
+        let ignored = eval(m, edit w, id)
+        return
+    }
+    refuse(edit w, n.span, "@multi: the proof has no rule for this statement")
+}
+
+// ---------- SPIR-V ----------
+
+// A pointer: into `cells` (buffer 0), or to an element of a storage buffer (from 1), where `at` is the index's term.
+struct Pointer implements Copy {
+    buffer: u64
+    at: u64
+}
+struct Shade {
+    words: List<u32>
+    // Per id: its instruction's word, its numbers, and its pointer.
+    where_: List<u64>
+    values: List<List<u64>>
+    pointers: List<Pointer>
+    known: List<bool>
+    // Per storage buffer, by binding: its variable.
+    buffers: List<u32>
+    // The kinds of the shader's buffers: single numbers of one type (their count) or a list, and their inputs.
+    singles: List<u64>
+    inputs: List<u64>
+    types: List<u32>
+    // What was stored to the result, and whether anything was.
+    stored: u64
+    result: List<u64>
+    returned: u64
+    // Two sides that met: the condition and the blocks they came from.
+    joined: u64
+    from_yes: u32
+    from_no: u32
+    depth: u64
+}
+
+func no_shader_rule(): str { return "@multi: the proof has no rule for an instruction of this shader" }
+
+func word(s: view Shade, at: u64): u32 { return s.words[at] }
+func opcode(s: view Shade, id: u32): u32 { return s.words[s.where_[id as u64]] & 65535 }
+func operand(s: view Shade, id: u32, k: u64): u32 { return s.words[s.where_[id as u64] + k] }
+
+func has_result(op: u32): bool {
+    if op == 12 || op == 54 || op == 55 || op == 57 || op == 59 || op == 61 || op == 65 || op == 68 { return true }
+    return op >= 41 && op <= 46 || op >= 80 && op <= 82 || op >= 109 && op <= 200 || op == 245 || op == 77 || op == 79
+}
+func shade_leaves(s: view Shade, ty: u32): u64 {
+    let op = opcode(s, ty)
+    if op == 20 || op == 21 || op == 22 { return 1 }
+    if op == 23 { return operand(s, ty, 3) as u64 }
+    if op == 28 { return shade_leaves(s, operand(s, ty, 2)) * (operand(s, operand(s, ty, 3), 3) as u64) }
+    if op == 30 {
+        var count: u64 = 0
+        for k in 2..((word(s, s.where_[ty as u64]) >> 16) as u64) { count += shade_leaves(s, operand(s, ty, k)) }
+        return count
+    }
+    return 0
+}
+func shade_scalar(s: view Shade, ty: u32): u32 {
+    let op = opcode(s, ty)
+    if op == 20 { return BOOL }
+    if op == 21 { return operand(s, ty, 2) }
+    if op == 22 && operand(s, ty, 2) == 32 { return FLOAT }
+    return 0
+}
+// The type of member `index` of a type, and the numbers before it.
+func member(s: view Shade, ty: u32, index: u64): Pointer {
+    let op = opcode(s, ty)
+    if op == 30 {
+        var before: u64 = 0
+        for k in 0..index { before += shade_leaves(s, operand(s, ty, k + 2)) }
+        return Pointer { buffer: operand(s, ty, index + 2) as u64, at: before }
+    }
+    let inner = operand(s, ty, 2)
+    return Pointer { buffer: inner as u64, at: index * shade_leaves(s, inner) }
+}
+
+func shade_value(s: view Shade, w: edit Work, id: u32): List<u64> {
+    if s.known[id as u64] { return s.values[id as u64].clone() }
+    // A constant of the module.
+    let op = opcode(s, id)
+    let ty = operand(s, id, 1)
+    if op == 41 { return single(constant(edit w, BOOL, 1)) }
+    if op == 42 { return single(constant(edit w, BOOL, 0)) }
+    if op == 43 {
+        var bits = operand(s, id, 3) as u64
+        if (word(s, s.where_[id as u64]) >> 16) == 5 { bits = bits | (operand(s, id, 4) as u64) << 32 }
+        return single(constant(edit w, shade_scalar(s, ty), bits))
+    }
+    if op == 44 {
+        var out: List<u64> = list[]
+        for k in 3..((word(s, s.where_[id as u64]) >> 16) as u64) {
+            let part = shade_value(s, edit w, operand(s, id, k))
+            for i in 0..part.length { out.add(part[i]) }
+        }
+        return take out
+    }
+    if op == 46 { return nulls(s, edit w, ty) }
+    return none_()
+}
+func nulls(s: view Shade, w: edit Work, ty: u32): List<u64> {
+    var out: List<u64> = list[]
+    let op = opcode(s, ty)
+    if op == 28 || op == 23 {
+        let count = shade_leaves(s, ty) / shade_leaves(s, operand(s, ty, 2))
+        for i in 0..count {
+            let part = nulls(s, edit w, operand(s, ty, 2))
+            for j in 0..part.length { out.add(part[j]) }
+        }
+        return take out
+    }
+    if op == 30 {
+        for k in 2..((word(s, s.where_[ty as u64]) >> 16) as u64) {
+            let part = nulls(s, edit w, operand(s, ty, k))
+            for j in 0..part.length { out.add(part[j]) }
+        }
+        return take out
+    }
+    out.add(constant(edit w, shade_scalar(s, ty), 0))
+    return take out
+}
+
+func shade_one(s: view Shade, w: edit Work, id: u32): u64 {
+    let given = shade_value(s, edit w, id)
+    if given.length == 1 { return given[0] }
+    refuse(edit w, 1, no_shader_rule())
+    return 0
+}
+
+// The index is the shader's own: the element each invocation reads and writes.
+func own_index(w: view Work, at: u64): bool {
+    let id = bare_number(w, at)
+    return w.terms[id - 1].op == INPUT && w.terms[id - 1].value == INDEX
+}
+
+func shade_load(s: view Shade, w: edit Work, p: Pointer, count: u64): List<u64> {
+    var out: List<u64> = list[]
+    if p.buffer == 0 {
+        for i in 0..count { out.add(w.cells[p.at + i]) }
+        return take out
+    }
+    let b = p.buffer - 1
+    if count == 1 && b < s.inputs.length {
+        if s.singles[b] == 0 && own_index(view w, p.at) { return single(input(edit w, s.types[b], s.inputs[b])) }
+        if s.singles[b] != 0 && is_constant(view w, p.at) && value_of(view w, p.at) < s.singles[b] {
+            // `inputs` holds the first of them; the others follow in `result`'s order of the parameters.
+            let which = s.result[s.inputs[b] + value_of(view w, p.at)]
+            return single(input(edit w, s.types[b], which))
+        }
+    }
+    refuse(edit w, 1, no_shader_rule())
+    return take out
+}
+
+func set_value(s: edit Shade, id: u32, given: List<u64>) {
+    s.values[id as u64] = take given
+    s.known[id as u64] = true
+}
+
+func shade_function(s: edit Shade, w: edit Work, id: u32, given: view List<List<u64>>): List<u64> {
+    s.depth += 1
+    if s.depth > 32 { refuse(edit w, 1, no_shader_rule()) }
+    var at = s.where_[id as u64] + ((s.words[s.where_[id as u64]] >> 16) as u64)
+    var k: u64 = 0
+    while (s.words[at] & 65535) == 55 {
+        let parameter = s.words[at + 2]
+        if k < given.length { set_value(edit s, parameter, given[k].clone()) }
+        k += 1
+        at += (s.words[at] >> 16) as u64
+    }
+    let result = take_result(edit w)
+    let returned = s.returned
+    s.returned = constant(edit w, BOOL, 0)
+    if w.refused == 0 { shade_block(edit s, edit w, s.words[at + 1], 0) }
+    let out = w.result.clone()
+    w.result = result.clone()
+    s.returned = returned
+    s.depth -= 1
+    return take out
+}
+func take_result(w: edit Work): List<u64> {
+    let out = w.result.clone()
+    w.result = list[]
+    return take out
+}
+
+// Runs from block `label` until block `stop` begins, or a return.
+func shade_block(s: edit Shade, w: edit Work, label: u32, stop: u32) {
+    var current = label
+    var before: u32 = 0
+    while w.refused == 0 {
+        if current == stop && stop != 0 {
+            s.from_yes = before
+            return
+        }
+        w.steps += 1
+        if w.steps > 400000 {
+            refuse(edit w, 1, "@multi: this loop is too long to be proved")
+            return
+        }
+        var at = s.where_[current as u64] + 2
+        var merge: u32 = 0
+        var next: u32 = 0
+        while next == 0 {
+            if w.refused != 0 { return }
+            let head = s.words[at]
+            let op = head & 65535
+            let length = (head >> 16) as u64
+            if op == 253 || op == 254 {
+                if op == 254 {
+                    let given = shade_value(view s, edit w, s.words[at + 1])
+                    if w.result.length == 0 { w.result = given.clone() } else {
+                        for i in 0..given.length {
+                            let earlier = w.result[i]
+                            w.result[i] = choose(edit w, s.returned, earlier, given[i])
+                        }
+                    }
+                }
+                s.returned = constant(edit w, BOOL, 1)
+                return
+            }
+            if op == 255 || op == 252 { return }
+            if op == 247 { merge = s.words[at + 1] }
+            if op == 249 { next = s.words[at + 1] }
+            if op == 250 {
+                let condition = shade_one(view s, edit w, s.words[at + 1])
+                if w.refused != 0 { return }
+                let yes = s.words[at + 2]
+                let no = s.words[at + 3]
+                if is_constant(view w, condition) {
+                    if value_of(view w, condition) == 1 { next = yes } else { next = no }
+                } else {
+                    if merge == 0 {
+                        refuse(edit w, 1, no_shader_rule())
+                        return
+                    }
+                    both(edit s, edit w, condition, yes, no, merge, current)
+                    if w.refused != 0 { return }
+                    if is_constant(view w, s.returned) && value_of(view w, s.returned) == 1 { return }
+                    next = merge
+                    current = 0
+                }
+            }
+            if next == 0 {
+                instruction(edit s, edit w, at, op, length, before)
+                at += length
+            }
+        }
+        if current != 0 { s.joined = 0 }
+        before = current
+        current = next
+    }
+}
+
+// The two sides of a selection on an unknown, joined where they meet.
+func both(s: edit Shade, w: edit Work, condition: u64, yes: u32, no: u32, merge: u32, from_: u32) {
+    let cells = w.cells.clone()
+    let result = w.result.clone()
+    let returned = s.returned
+    let stored = s.stored
+    s.from_yes = from_
+    if yes != merge { shade_block(edit s, edit w, yes, merge) }
+    let from_yes = s.from_yes
+    let yes_cells = w.cells.clone()
+    let yes_result = w.result.clone()
+    let yes_returned = s.returned
+    let yes_stored = s.stored
+    for i in 0..cells.length { w.cells[i] = cells[i] }
+    w.result = result.clone()
+    s.returned = returned
+    s.stored = stored
+    s.from_yes = from_
+    if no != merge { shade_block(edit s, edit w, no, merge) }
+    if w.refused != 0 { return }
+    s.from_no = s.from_yes
+    s.from_yes = from_yes
+    s.joined = condition
+    for i in 0..yes_cells.length {
+        let other = w.cells[i]
+        if yes_cells[i] == other { continue }
+        if yes_cells[i] == 0 || other == 0 { w.cells[i] = yes_cells[i] + other } else { w.cells[i] = choose(edit w, condition, yes_cells[i], other) }
+    }
+    if w.result.length == 0 { w.result = yes_result.clone() } else if yes_result.length != 0 {
+        for i in 0..yes_result.length {
+            let other = w.result[i]
+            w.result[i] = choose(edit w, condition, yes_result[i], other)
+        }
+    }
+    let other = s.returned
+    s.returned = choose(edit w, condition, yes_returned, other)
+    if yes_stored != s.stored { refuse(edit w, 1, no_shader_rule()) }
+}
+
+func instruction(s: edit Shade, w: edit Work, at: u64, op: u32, length: u64, before: u32) {
+    if op == 246 || op == 247 || op == 248 || op == 8 { return }
+    if op == 62 {
+        let p = s.pointers[s.words[at + 1] as u64]
+        let given = shade_value(view s, edit w, s.words[at + 2])
+        if w.refused != 0 { return }
+        if p.buffer == 0 {
+            for i in 0..given.length { w.cells[p.at + i] = given[i] }
+            return
+        }
+        // Only the result, only at the shader's own index, once.
+        if p.buffer != s.inputs.length + 1 || !own_index(view w, p.at) || given.length != 1 || s.stored != 0 {
+            refuse(edit w, 1, no_shader_rule())
+            return
+        }
+        s.stored = given[0]
+        return
+    }
+    if !has_result(op) {
+        refuse(edit w, 1, no_shader_rule())
+        return
+    }
+    let ty = s.words[at + 1]
+    let id = s.words[at + 2]
+    if op == 59 {
+        let start = w.cells.length
+        let zero = nulls(view s, edit w, operand(view s, ty, 3))
+        for i in 0..zero.length { w.cells.add(zero[i]) }
+        s.pointers[id as u64] = Pointer { buffer: 0, at: start }
+        return
+    }
+    if op == 61 {
+        let p = s.pointers[s.words[at + 3] as u64]
+        let given = shade_load(view s, edit w, p, shade_leaves(view s, ty))
+        set_value(edit s, id, take given)
+        return
+    }
+    if op == 65 {
+        var p = s.pointers[s.words[at + 3] as u64]
+        var inner = operand(view s, operand(view s, s.words[at + 3], 1), 3)
+        for k in 4..length {
+            let index = shade_one(view s, edit w, s.words[at + k])
+            if w.refused != 0 { return }
+            if opcode(view s, inner) == 29 {
+                p.at = index
+                inner = operand(view s, inner, 2)
+                continue
+            }
+            if !is_constant(view w, index) {
+                refuse(edit w, 1, no_shader_rule())
+                return
+            }
+            let part = member(view s, inner, value_of(view w, index))
+            if p.buffer == 0 { p.at += part.at }
+            inner = part.buffer as u32
+        }
+        s.pointers[id as u64] = p
+        return
+    }
+    if op == 68 {
+        let b = s.pointers[s.words[at + 3] as u64].buffer
+        var count = input(edit w, WORD, LENGTH)
+        if b != 0 && b <= s.singles.length && s.singles[b - 1] != 0 { count = constant(edit w, WORD, s.singles[b - 1]) }
+        set_value(edit s, id, single(count))
+        return
+    }
+    if op == 57 {
+        var given: List<List<u64>> = list[]
+        for k in 4..length { given.add(shade_value(view s, edit w, s.words[at + k])) }
+        let made = shade_function(edit s, edit w, s.words[at + 3], view given)
+        set_value(edit s, id, take made)
+        return
+    }
+    if op == 80 {
+        var out: List<u64> = list[]
+        for k in 3..length {
+            let part = shade_value(view s, edit w, s.words[at + k])
+            for i in 0..part.length { out.add(part[i]) }
+        }
+        set_value(edit s, id, take out)
+        return
+    }
+    if op == 81 {
+        let whole = shade_value(view s, edit w, s.words[at + 3])
+        var inner = operand(view s, s.words[at + 3], 1)
+        var start: u64 = 0
+        for k in 4..length {
+            let part = member(view s, inner, s.words[at + k] as u64)
+            start += part.at
+            inner = part.buffer as u32
+        }
+        var out: List<u64> = list[]
+        for i in 0..shade_leaves(view s, ty) { out.add(whole[start + i]) }
+        set_value(edit s, id, take out)
+        return
+    }
+    if op == 245 {
+        var out: List<u64> = list[]
+        var yes: List<u64> = list[]
+        var no: List<u64> = list[]
+        for k in 0..(length - 3) / 2 {
+            let from_ = s.words[at + 4 + k * 2]
+            if s.joined == 0 && from_ == before { out = shade_value(view s, edit w, s.words[at + 3 + k * 2]) }
+            if s.joined != 0 && from_ == s.from_yes { yes = shade_value(view s, edit w, s.words[at + 3 + k * 2]) }
+            if s.joined != 0 && from_ == s.from_no { no = shade_value(view s, edit w, s.words[at + 3 + k * 2]) }
+        }
+        if s.joined != 0 && yes.length == no.length { for i in 0..yes.length { out.add(choose(edit w, s.joined, yes[i], no[i])) } }
+        if out.length != shade_leaves(view s, ty) { refuse(edit w, 1, no_shader_rule()) }
+        set_value(edit s, id, take out)
+        return
+    }
+    let kind = shade_scalar(view s, ty)
+    if op == 12 {
+        let which = s.words[at + 4]
+        var a = shade_one(view s, edit w, s.words[at + 5])
+        var made: u64 = 0
+        // As gpu/shader.kon says them in Kon; the sign of a zero and a NaN are the device's own.
+        if which == 31 { made = unary(edit w, SQRT, FLOAT, a) }
+        if which == 4 {
+            let zero = constant(edit w, FLOAT, 0)
+            let below = pair(edit w, FLT, a, zero)
+            let turned = pair(edit w, FSUB, zero, a)
+            made = choose(edit w, below, turned, a)
+        }
+        if which == 37 || which == 40 {
+            let b = shade_one(view s, edit w, s.words[at + 6])
+            made = least(edit w, which == 37, a, b)
+        }
+        if which == 43 {
+            let low = shade_one(view s, edit w, s.words[at + 6])
+            let high = shade_one(view s, edit w, s.words[at + 7])
+            a = least(edit w, false, a, low)
+            made = least(edit w, true, a, high)
+        }
+        if made == 0 { refuse(edit w, 1, no_shader_rule()) }
+        set_value(edit s, id, single(made))
+        return
+    }
+    let a = shade_one(view s, edit w, s.words[at + 3])
+    var b: u64 = 0
+    if length > 4 { b = shade_one(view s, edit w, s.words[at + 4]) }
+    if w.refused != 0 { return }
+    let of = w.terms[a - 1].ty
+    var made: u64 = 0
+    if op == 109 { made = unary(edit w, RAW_UNSIGNED, kind, a) }
+    if op == 110 { made = unary(edit w, RAW_SIGNED, kind, a) }
+    if op == 111 { made = unary(edit w, SIGNED_TO_F, FLOAT, a) }
+    if op == 112 { made = unary(edit w, UNSIGNED_TO_F, FLOAT, a) }
+    if op == 113 { if kind == WORD { made = unary(edit w, CUT, kind, a) } else { made = unary(edit w, ZERO_EXTEND, kind, a) } }
+    if op == 114 { if kind == WORD { made = unary(edit w, CUT, kind, a) } else { made = unary(edit w, SIGN_EXTEND, kind, a) } }
+    if op == 124 {
+        if of == kind { made = a }
+        if of == FLOAT && kind == WORD { made = unary(edit w, F_BITS, WORD, a) }
+        if of == WORD && kind == FLOAT { made = unary(edit w, BITS_F, FLOAT, a) }
+    }
+    if op == 126 {
+        let zero = constant(edit w, kind, 0)
+        made = pair(edit w, SUB, zero, a)
+    }
+    if op == 127 { made = unary(edit w, FNEG, FLOAT, a) }
+    if op == 128 { made = pair(edit w, ADD, a, b) }
+    if op == 129 { made = pair(edit w, FADD, a, b) }
+    if op == 130 { made = pair(edit w, SUB, a, b) }
+    if op == 131 { made = pair(edit w, FSUB, a, b) }
+    if op == 132 { made = pair(edit w, MUL, a, b) }
+    if op == 133 { made = pair(edit w, FMUL, a, b) }
+    if op == 136 { made = pair(edit w, FDIV, a, b) }
+    if op == 156 { made = unary(edit w, IS_NAN, BOOL, a) }
+    if op == 164 || op == 170 { made = pair(edit w, EQ, a, b) }
+    if op == 165 || op == 171 {
+        let same = pair(edit w, EQ, a, b)
+        made = unary(edit w, NOT, BOOL, same)
+    }
+    if op == 166 || op == 197 { made = pair(edit w, OR, a, b) }
+    if op == 167 || op == 199 { made = pair(edit w, AND, a, b) }
+    if op == 168 { made = unary(edit w, NOT, BOOL, a) }
+    if op == 169 {
+        let c = shade_one(view s, edit w, s.words[at + 5])
+        made = choose(edit w, a, b, c)
+    }
+    if op == 172 { made = pair(edit w, ULT, b, a) }
+    if op == 173 { made = pair(edit w, SLT, b, a) }
+    if op == 174 { made = pair(edit w, ULE, b, a) }
+    if op == 175 { made = pair(edit w, SLE, b, a) }
+    if op == 176 { made = pair(edit w, ULT, a, b) }
+    if op == 177 { made = pair(edit w, SLT, a, b) }
+    if op == 178 { made = pair(edit w, ULE, a, b) }
+    if op == 179 { made = pair(edit w, SLE, a, b) }
+    if op == 180 { made = pair(edit w, FEQ, a, b) }
+    if op == 183 {
+        let same = pair(edit w, FEQ, a, b)
+        made = unary(edit w, NOT, BOOL, same)
+    }
+    if op == 184 { made = pair(edit w, FLT, a, b) }
+    if op == 186 { made = pair(edit w, FLT, b, a) }
+    if op == 188 { made = pair(edit w, FLE, a, b) }
+    if op == 190 { made = pair(edit w, FLE, b, a) }
+    // A count of the width or more has no meaning in SPIR-V; the lowering masks it, and so does `shift`.
+    if op == 194 { made = shift(edit w, LSHR, of, a, b) }
+    if op == 195 { made = shift(edit w, ASHR, of, a, b) }
+    if op == 196 { made = shift(edit w, SHL, of, a, b) }
+    if op == 198 { made = pair(edit w, XOR, a, b) }
+    if op == 200 { made = unary(edit w, FLIP, kind, a) }
+    if made == 0 { refuse(edit w, 1, no_shader_rule()) }
+    set_value(edit s, id, single(made))
+}
+
+// FMin and FMax: the second when it is less (greater), else the first.
+func least(w: edit Work, smaller: bool, a: u64, b: u64): u64 {
+    var other = pair(edit w, FLT, a, b)
+    if smaller { other = pair(edit w, FLT, b, a) }
+    return choose(edit w, other, b, a)
+}
+
+// ---------- z3 ----------
+pub func number(out: edit String, value: u64) {
+    let digits = "{value}"
+    out.append(digits.sliceBytes(0, digits.byteLength))
+}
+func hex(out: edit String, value: u64, digits: u64) {
+    var i = digits
+    while i > 0 {
+        i -= 1
+        let d = value >> (i * 4) & 15
+        let all = "0123456789abcdef"
+        out.append(all.sliceBytes(d, d + 1))
+    }
+}
+pub func name(out: edit String, id: u64) {
+    out.append("t")
+    number(edit out, id)
+}
+func sort_of(ty: u32): str {
+    if ty == BOOL { return "Bool" }
+    if ty == FLOAT { return "Float32" }
+    if ty == DOUBLE { return "Float64" }
+    if ty == BYTE { return "(_ BitVec 8)" }
+    if ty == LONG { return "(_ BitVec 64)" }
+    return "(_ BitVec 32)"
+}
+func define(w: view Work, out: edit String, id: u64) {
+    let t = w.terms[id - 1]
+    if t.op == INPUT {
+        out.append("(declare-const ")
+        name(edit out, id)
+        out.append(" ")
+        out.append(sort_of(t.ty))
+        out.append(")\n")
+        return
+    }
+    if t.op == F_BITS {
+        // A pair of raw words must round-trip even when its double is a NaN.
+        out.append("(declare-const ")
+        name(edit out, id)
+        if t.ty == LONG { out.append(" (_ BitVec 64))\n(assert (= ((_ to_fp 11 53) ") }
+        else { out.append(" (_ BitVec 32))\n(assert (= ((_ to_fp 8 24) ") }
+        name(edit out, id)
+        out.append(") ")
+        name(edit out, t.a)
+        out.append("))\n")
+        if t.ty == LONG { return }
+        out.append("(assert (=> (fp.isNaN ")
+        name(edit out, t.a)
+        out.append(") (= ")
+        name(edit out, id)
+        out.append(" #xffc00000)))\n")
+        return
+    }
+    out.append("(define-fun ")
+    name(edit out, id)
+    out.append(" () ")
+    out.append(sort_of(t.ty))
+    out.append(" ")
+    if t.op == CONST {
+        if t.ty == BOOL { if t.value == 1 { out.append("true") } else { out.append("false") } }
+        else if t.ty == FLOAT || t.ty == DOUBLE {
+            if t.ty == FLOAT { out.append("((_ to_fp 8 24) #x") } else { out.append("((_ to_fp 11 53) #x") }
+            var digits: u64 = 8
+            if t.ty == DOUBLE { digits = 16 }
+            hex(edit out, t.value, digits)
+            out.append(")")
+        } else {
+            out.append("#x")
+            hex(edit out, t.value, t.ty as u64 / 4)
+        }
+        out.append(")\n")
+        return
+    }
+    if t.op == F_TO_SIGNED || t.op == F_TO_UNSIGNED {
+        // Kon's `as`: toward zero, the ends of the range for what is outside, 0 for NaN.
+        var low = "(fp.lt X ((_ to_fp 8 24) #xcf000000)) #x80000000"
+        var high = "(fp.geq X ((_ to_fp 8 24) #x4f000000)) #x7fffffff"
+        var cut = "((_ fp.to_sbv 32) RTZ X)"
+        if t.op == F_TO_UNSIGNED {
+            low = "(fp.lt X ((_ to_fp 8 24) #x00000000)) #x00000000"
+            high = "(fp.geq X ((_ to_fp 8 24) #x4f800000)) #xffffffff"
+            cut = "((_ fp.to_ubv 32) RTZ X)"
+        }
+        out.append("(ite (fp.isNaN ")
+        name(edit out, t.a)
+        out.append(") #x00000000 (ite ")
+        with_name(edit out, low, t.a)
+        out.append(" (ite ")
+        with_name(edit out, high, t.a)
+        out.append(" ")
+        with_name(edit out, cut, t.a)
+        out.append("))))\n")
+        return
+    }
+    var head = ""
+    if t.op == NOT { head = "not" }
+    if t.op == FLIP { head = "bvnot" }
+    if t.op == FNEG { head = "fp.neg" }
+    if t.op == FABS { head = "fp.abs" }
+    if t.op == SQRT { head = "fp.sqrt RNE" }
+    if t.op == SIGNED_TO_F { head = "(_ to_fp 8 24) RNE" }
+    if t.op == UNSIGNED_TO_F { head = "(_ to_fp_unsigned 8 24) RNE" }
+    if t.op == RAW_SIGNED { head = "(_ fp.to_sbv 32) RTZ" }
+    if t.op == RAW_UNSIGNED { head = "(_ fp.to_ubv 32) RTZ" }
+    if t.op == IS_NAN { head = "fp.isNaN" }
+    if t.op == F_WIDEN { head = "(_ to_fp 11 53) RNE" }
+    if t.op == F_NARROW { head = "(_ to_fp 8 24) RNE" }
+    if t.op == DIVIDE { head = "bvudiv" }
+    if t.op == ZERO_EXTEND {
+        head = "(_ zero_extend 32)"
+        if w.terms[t.a - 1].ty == BYTE { head = if t.ty == WORD { "(_ zero_extend 24)" } else { "(_ zero_extend 56)" } }
+    }
+    if t.op == SIGN_EXTEND { head = "(_ sign_extend 32)" }
+    if t.op == CUT { head = if t.ty == BYTE { "(_ extract 7 0)" } else { "(_ extract 31 0)" } }
+    if t.op == BITS_F { head = "(_ to_fp 8 24)" }
+    if t.op == ADD { head = "bvadd" }
+    if t.op == SUB { head = "bvsub" }
+    if t.op == MUL { head = "bvmul" }
+    if t.op == AND { if t.ty == BOOL { head = "and" } else { head = "bvand" } }
+    if t.op == OR { if t.ty == BOOL { head = "or" } else { head = "bvor" } }
+    if t.op == XOR { if t.ty == BOOL { head = "xor" } else { head = "bvxor" } }
+    if t.op == SHL { head = "bvshl" }
+    if t.op == LSHR { head = "bvlshr" }
+    if t.op == ASHR { head = "bvashr" }
+    if t.op == EQ { head = "=" }
+    if t.op == ULT { head = "bvult" }
+    if t.op == ULE { head = "bvule" }
+    if t.op == SLT { head = "bvslt" }
+    if t.op == SLE { head = "bvsle" }
+    if t.op == FADD { head = "fp.add RNE" }
+    if t.op == FSUB { head = "fp.sub RNE" }
+    if t.op == FMUL { head = "fp.mul RNE" }
+    if t.op == FDIV { head = "fp.div RNE" }
+    if t.op == FEQ { head = "fp.eq" }
+    if t.op == FLT { head = "fp.lt" }
+    if t.op == FLE { head = "fp.leq" }
+    if t.op == CHOOSE { head = "ite" }
+    out.append("(")
+    out.append(head)
+    out.append(" ")
+    name(edit out, t.a)
+    if t.b != 0 {
+        out.append(" ")
+        name(edit out, t.b)
+    }
+    if t.c != 0 {
+        out.append(" ")
+        name(edit out, t.c)
+    }
+    out.append("))\n")
+}
+func with_name(out: edit String, form: str, id: u64) {
+    for i in 0..form.byteLength {
+        if form.byte(i) == 88 { name(edit out, id) } else { out.append(form.sliceBytes(i, i + 1)) }
+    }
+}
+pub func mark(w: view Work, needed: edit List<bool>, from_: u64) {
+    var stack: List<u64> = list[from_]
+    while stack.length > 0 {
+        let id = stack.pop().unwrap()
+        if id == 0 || needed[id - 1] { continue }
+        needed[id - 1] = true
+        let t = w.terms[id - 1]
+        if t.op == CONST || t.op == INPUT { continue }
+        stack.add(t.a)
+        stack.add(t.b)
+        stack.add(t.c)
+    }
+}
+
+// Work for one question, in z3's units.
+pub const WORK: u64 = 10000000
+
+pub struct Pair implements Copy {
+    a: u64
+    b: u64
+}
+
+// Smt.Unsat when every pair is equal for all inputs; else the answer to the first that is not shown.
+pub func decided(w: view Work, pairs: view List<Pair>): u64 {
+    var open: List<Pair> = list[]
+    for i in 0..pairs.length { if pairs[i].a != pairs[i].b { open.add(pairs[i]) } }
+    if open.length == 0 { return smt.Unsat }
+    var needed: List<bool> = list[]
+    for i in 0..w.terms.length { needed.add(false) }
+    for i in 0..open.length {
+        mark(w, edit needed, open[i].a)
+        mark(w, edit needed, open[i].b)
+    }
+    var query = String("")
+    for i in 0..w.terms.length { if needed[i] { define(w, edit query, i + 1) } }
+    for i in 0..open.length {
+        query.append("(push)\n(echo \"Q")
+        number(edit query, i)
+        query.append("\")\n(assert (not (= ")
+        name(edit query, open[i].a)
+        query.append(" ")
+        name(edit query, open[i].b)
+        query.append(")))\n(check-sat)\n(pop)\n")
+    }
+    let z3 = smt.z3_path()
+    let file = smt.fresh_file("kon-multi")
+    let ran = smt.run(view z3, view file, view query, WORK)
+    if !ran.started { return NOT_STARTED }
+    let said = smt.answers(view ran.output, open.length)
+    var worst = smt.Unsat
+    for i in 0..said.length {
+        if said[i] == smt.Sat { return smt.Sat }
+        if said[i] != smt.Unsat { worst = said[i] }
+    }
+    return worst
+}
+pub const NOT_STARTED: u64 = 9
+
+// ---------- the proof ----------
+
+// The declaration in the attribute's own file named as `declaration` with `tail` after it, or 0.
+pub func beside(m: view ir.Module, declaration: u64, tail: str): u64 {
+    let own = m.declarations[declaration - 1]
+    let base = m.names[name_of(m, declaration) - 1]
+    let source = m.spans[own.span - 1].source
+    for i in 0..m.declarations.length {
+        let d = m.declarations[i]
+        if d.symbol == 0 || d.span == 0 || d.kind != ir.DeclKind.Function || m.spans[d.span - 1].source != source { continue }
+        let r = m.names[m.symbols[d.symbol - 1].name - 1]
+        if r.count != base.count + tail.byteLength { continue }
+        var same = true
+        for k in 0..base.count { if m.bytes[r.start + k] != m.bytes[base.start + k] { same = false } }
+        for k in 0..tail.byteLength { if same && m.bytes[r.start + base.count + k] != tail.byte(k) { same = false } }
+        if same { return i + 1 }
+    }
+    return 0
+}
+
+func parameter_type(m: view ir.Module, f: u64, i: u64): u64 { return bare(m, m.locals[m.functions[f - 1].locals.start + i].ty) }
+
+func say(w: edit Work, span: u64, answer: u64, what: str) {
+    if answer == smt.Unsat { return }
+    refuse(edit w, span, "@multi: ")
+    var rest = " is not proved to give the loop's results: z3 did not decide within its work"
+    if answer == smt.Sat { rest = " gives another result than the loop for some input (found by z3)" }
+    if answer == NOT_STARTED { rest = " needs z3 to be proved equal to the loop, and z3 was not found; put it on the PATH or name it in `KON_Z3`" }
+    for i in 0..what.byteLength { w.words.add(what.byte(i)) }
+    for i in 0..rest.byteLength { w.words.add(rest.byte(i)) }
+}
+
+// Every number that was asked about fits, or the first that may not is refused.
+pub func fit(w: edit Work) {
+    if w.refused != 0 || w.fits.holds.length == 0 { return }
+    let yes = constant(edit w, BOOL, 1)
+    var all: List<Pair> = list[]
+    for i in 0..w.fits.holds.length { all.add(Pair { a: w.fits.holds[i], b: yes }) }
+    let answer = decided(view w, view all)
+    if answer == smt.Unsat { return }
+    for i in 0..all.length {
+        let one_: List<Pair> = list[all[i]]
+        if answer != NOT_STARTED && decided(view w, view one_) != answer { continue }
+        refuse(edit w, w.fits.spans[i], "@multi: a build that checks for overflow stops the loop where a number does not fit, but its lanes and a GPU wrap, and ")
+        var rest = "z3 did not decide within its work whether every number here fits"
+        if answer == smt.Sat { rest = "one here does not fit for some input (found by z3)" }
+        if answer == NOT_STARTED { rest = "z3, which has to show that every number here fits, was not found on the PATH or in `KON_Z3`" }
+        for k in 0..rest.byteLength { w.words.add(rest.byte(k)) }
+        let mend = "; put `@wraps` before the function if it is meant to wrap"
+        for k in 0..mend.byteLength { w.words.add(mend.byte(k)) }
+        return
+    }
+}
+
+// Proves the bodies of every `@multi` function and puts each shader's SPIR-V into its `<name>__spirv`. `overflow`: the build
+// checks for it.
+pub func prove(m: edit ir.Module, attributes: view List<decl_attrs.Attribute>, overflow: bool): Refusal {
+    for i in 0..attributes.length {
+        if !decl_attrs.named(view attributes[i].name, "multi") { continue }
+        let declaration = attributes[i].declaration
+        let span = m.declarations[declaration - 1].span
+        var w = new_work(view m)
+        if overflow { strict(edit w, attributes) }
+        let shader = beside(m, declaration, "__shader")
+        var text: List<u8> = list[]
+        checked(m, attributes, edit w, declaration, span, shader, edit text)
+        if w.refused != 0 { return Refusal { span: w.refused, words: w.words.clone() } }
+        let holder = beside(m, declaration, "__spirv")
+        if shader != 0 { embed(edit m, holder, view text) }
+    }
+    return Refusal { span: 0, words: list[] }
+}
+
+func checked(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, w: edit Work, declaration: u64, span: u64, shader: u64, text: edit List<u8>) {
+    let one_ = beside(m, declaration, "__one")
+    var lanes_ = beside(m, declaration, "Simd")
+    var what = "its SIMD body"
+    var place_ = span
+    if lanes_ == 0 { lanes_ = beside(m, declaration, "__lanes") } else {
+        what = "this SIMD body"
+        place_ = m.declarations[lanes_ - 1].span
+    }
+    if one_ == 0 || lanes_ == 0 || function_of(m, one_) == 0 || function_of(m, lanes_) == 0 {
+        refuse(edit w, span, "@multi: the bodies of this function are not known here")
+        return
+    }
+    let f = function_of(m, one_)
+    let g = function_of(m, lanes_)
+    let count = m.signatures[m.declarations[one_ - 1].signature - 1].parameters.count
+    if m.signatures[m.declarations[lanes_ - 1].signature - 1].parameters.count != count {
+        refuse(edit w, place_, "@multi: a SIMD body has the loop's parameters without the first: 8 lanes for each list, single numbers as they are")
+        return
+    }
+    // Eight elements at once.
+    var wide: List<List<u64>> = list[]
+    for p in 0..count {
+        let ty = scalar(m, parameter_type(m, f, p))
+        let size = leaves(m, parameter_type(m, g, p), 0)
+        var numbers: List<u64> = list[]
+        for lane in 0..size { numbers.add(input(edit w, ty, 16 + p * 16 + lane)) }
+        if size != 1 && size != 8 || leaf_type(m, parameter_type(m, g, p)) != ty || leaf_signed(m, parameter_type(m, g, p)) != signed(m, parameter_type(m, f, p)) {
+            refuse(edit w, place_, "@multi: a SIMD body has the loop's parameters without the first: 8 lanes for each list, single numbers as they are")
+            return
+        }
+        wide.add(take numbers)
+    }
+    w.fits.on = w.fits.checks
+    let together = inline(m, edit w, g, view wide)
+    w.fits.on = false
+    if w.refused != 0 { return }
+    if together.length != 8 {
+        refuse(edit w, place_, "@multi: a SIMD body returns 8 lanes")
+        return
+    }
+    // And each alone.
+    var pairs: List<Pair> = list[]
+    var first: u64 = 0
+    for lane in 0 as u64..8 as u64 {
+        var own: List<List<u64>> = list[]
+        for p in 0..count { if wide[p].length == 1 { own.add(single(wide[p][0])) } else { own.add(single(wide[p][lane])) } }
+        // The lanes are alike: the first stands for every element.
+        w.fits.on = w.fits.checks && lane == 0
+        let alone = inline(m, edit w, f, view own)
+        w.fits.on = false
+        if w.refused != 0 { return }
+        if alone.length != 1 || w.terms[alone[0] - 1].ty != w.terms[together[lane] - 1].ty {
+            refuse(edit w, place_, "@multi: a SIMD body returns 8 lanes of the list's type")
+            return
+        }
+        if lane == 0 { first = alone[0] }
+        pairs.add(Pair { a: alone[0], b: together[lane] })
+    }
+    let answer = decided(view w, view pairs)
+    say(edit w, place_, answer, what)
+    fit(edit w)
+    if shader == 0 || w.refused != 0 { return }
+
+    // The shader, from its SPIR-V.
+    let lowered = spirv_ir.lower(m, attributes, shader)
+    if lowered.refusal.isSome() {
+        let r = (take lowered.refusal).unwrap()
+        refuse(edit w, span, "@multi: on the GPU: ")
+        for k in 0..r.reason.byteLength { w.words.add(r.reason.byte(k)) }
+        return
+    }
+    let stored = shaded(m, edit w, view lowered.words, f, count, view wide)
+    if w.refused != 0 {
+        w.refused = span
+        return
+    }
+    let last: List<Pair> = list[Pair { a: first, b: stored }]
+    let said = decided(view w, view last)
+    say(edit w, span, said, "its GPU body")
+    for k in 0..lowered.words.length {
+        for b in 0 as u32..4 as u32 {
+            let byte = lowered.words[k] >> (b * 8) & 255
+            text.add(digit(byte >> 4))
+            text.add(digit(byte & 15))
+        }
+    }
+}
+func digit(d: u32): u8 {
+    if d < 10 { return (48 + d) as u8 }
+    return (87 + d) as u8
+}
+func leaf_type(m: view ir.Module, given: u64): u32 {
+    let ty = bare(m, given)
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Array { return leaf_type(m, t.element) }
+    if t.kind == ir.TypeKind.Struct && t.fields.count > 0 { return leaf_type(m, m.fields[t.fields.start].ty) }
+    return scalar(m, ty)
+}
+func leaf_signed(m: view ir.Module, given: u64): bool {
+    let ty = bare(m, given)
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Array { return leaf_signed(m, t.element) }
+    if t.kind == ir.TypeKind.Struct && t.fields.count > 0 { return leaf_signed(m, m.fields[t.fields.start].ty) }
+    return t.signed
+}
+
+// Runs the module's entry point for one element; the term it stores, over the inputs of lane 0.
+func shaded(m: view ir.Module, w: edit Work, words: view List<u32>, f: u64, count: u64, wide: view List<List<u64>>): u64 {
+    var s = Shade { words: words.clone(), where_: list[], values: list[], pointers: list[], known: list[], buffers: list[], singles: list[], inputs: list[], types: list[],
+        stored: 0, result: list[], returned: constant(edit w, BOOL, 0), joined: 0, from_yes: 0, from_no: 0, depth: 0 }
+    for i in 0..words[3] as u64 {
+        s.where_.add(0)
+        s.values.add(none_())
+        s.pointers.add(Pointer { buffer: 0, at: 0 })
+        s.known.add(false)
+    }
+    // The buffers in the order multi_stub_v2.kon gives them: the single numbers by type (f32, i32, u32), then the lists.
+    for kind in 0..3 {
+        var many: u64 = 0
+        let start = s.result.length
+        for p in 0..count {
+            let ty = parameter_type(m, f, p)
+            if wide[p].length != 1 { continue }
+            let own = scalar(m, ty)
+            if kind == 0 && own == FLOAT || kind == 1 && own == WORD && signed(m, ty) || kind == 2 && own == WORD && !signed(m, ty) {
+                s.result.add(16 + p * 16)
+                many += 1
+            }
+        }
+        if many == 0 { continue }
+        s.singles.add(many)
+        s.inputs.add(start)
+        if kind == 0 { s.types.add(FLOAT) } else { s.types.add(WORD) }
+    }
+    for p in 0..count {
+        if wide[p].length == 1 { continue }
+        s.singles.add(0)
+        s.inputs.add(16 + p * 16)
+        s.types.add(scalar(m, parameter_type(m, f, p)))
+    }
+    var entry: u32 = 0
+    var at: u64 = 5
+    while at < words.length {
+        let head = words[at]
+        let op = head & 65535
+        let length = (head >> 16) as u64
+        if length == 0 { break }
+        if op == 15 { entry = words[at + 2] }
+        if has_result(op) { s.where_[words[at + 2] as u64] = at }
+        else if op == 11 || op >= 19 && op <= 33 || op == 248 { s.where_[words[at + 1] as u64] = at }
+        // Decorations: BuiltIn 11 is the index, Binding 33 a buffer.
+        if op == 71 && words[at + 2] == 33 { s.pointers[words[at + 1] as u64] = Pointer { buffer: words[at + 3] as u64 + 1, at: 0 } }
+        if op == 59 && (words[at + 3] == 6 || words[at + 3] == 1) {
+            let start = w.cells.length
+            var given: List<u64> = list[]
+            if words[at + 3] == 1 {
+                // The global index: only its x is used.
+                given.add(input(edit w, WORD, INDEX))
+                for k in 0..2 { given.add(constant(edit w, WORD, 0)) }
+            } else if length > 4 { given = shade_value(view s, edit w, words[at + 4]) }
+            for k in 0..given.length { w.cells.add(given[k]) }
+            s.pointers[words[at + 2] as u64] = Pointer { buffer: 0, at: start }
+        }
+        at += length
+    }
+    let nothing: List<List<u64>> = list[]
+    let ignored = shade_function(edit s, edit w, entry, view nothing)
+    if w.refused == 0 && s.stored == 0 { refuse(edit w, 1, "@multi: its GPU body stores nothing") }
+    return s.stored
+}
+
+// Puts `text` in the place of the literal `declaration` returns.
+func embed(m: edit ir.Module, declaration: u64, text: view List<u8>) {
+    let f = function_of(m, declaration)
+    if f == 0 { return }
+    let start = m.bytes.length
+    for i in 0..text.length { m.bytes.add(text[i]) }
+    let scope = m.functions[f - 1].scope
+    for i in 0..m.nodes.length {
+        let n = m.nodes[i]
+        if n.kind != ir.NodeKind.Literal || n.scope == 0 || m.scopes[n.scope - 1].function != f { continue }
+        var c = m.constants[n.a - 1]
+        c.bytes = ir.Range { start: start, count: text.length }
+        m.constants.add(c)
+        m.nodes[i].a = m.constants.length
+        return
+    }
+}

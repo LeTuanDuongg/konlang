@@ -1,0 +1,371 @@
+// Deterministic reactors with logical time (extra roadmap X3.8, docs/v3/language/REACTORS.md): parts that react to
+// events, joined by connections, with the same result on one thread or on many.
+//
+//     enum Signal { ... }
+//     struct Sensor implements reactor.Reactor<Signal> {
+//         func react(edit self, now: reactor.Tag, inputs: view reactor.Inputs<Signal>, out: edit reactor.Out<Signal>) {
+//             out.send(0, Signal.Speed(12.5))              // on output 0, at this same logical moment
+//             out.schedule(10, 0, Signal.Brake)            // to its own input 0, 10 later
+//         }
+//     }
+//     var net = reactor.network<Signal>(cells.length)
+//     let joined = net.connect(0, 0, 1, 3)                 // output 0 of reactor 0 to input 3 of reactor 1
+//     let put = net.input(0, 0, Signal.Brake, 5)           // from outside, at time 5
+//     reactor.run(edit net, edit cells, 1000)              // every event up to time 1000
+//
+// Time is a number that only events move. A moment is a time and a step (`Tag`): steps order what happens at one time.
+// At each moment a reactor runs at most once, after all reactors that send to it at that moment, and it sees all of
+// their values together. So what it computes depends only on the events, never on which thread was faster.
+//
+// On many threads (the program writes the body, since threads start only from code that is not generic):
+//
+//     func work(cell: edit reactor.Cell<Node, Signal>, net: view reactor.Network<Signal>) { reactor.react(edit cell, net) }
+//     while reactor.begin(edit net, edit cells, 1000) {
+//         parallelFor(edit cells, cores, work, view net)
+//     }
+//
+// `react` is `@deterministic`: a reactor that reads the clock, or anything else from outside, is refused by the compiler.
+
+pub struct Tag implements Copy {
+    pub time: u64
+    pub step: u64
+}
+
+// What travels between reactors. An output can go to several inputs, so a value can be copied: `return self` for a
+// `Copy` type.
+pub interface Value {
+    func duplicate(view self): Self
+}
+
+pub struct Arrival<E> where E: Value {
+    pub port: u64
+    pub value: E
+}
+
+// What arrived at one moment.
+pub opaque struct Inputs<E> where E: Value {
+    items: List<Arrival<E>>
+
+    pub func count(view self): u64 { return self.items.length }
+    // In an order that is the same in every run.
+    pub func item(view self, index: u64): view Arrival<E> from self { return view self.items[index] }
+    // The value on `port`, the last one when there are several.
+    pub func on(view self, port: u64): Option<view E> from self {
+        var i = self.items.length
+        while i > 0 {
+            i -= 1
+            if self.items[i].port == port { return some(view self.items[i].value) }
+        }
+        return none
+    }
+}
+
+struct Later<E> where E: Value {
+    delay: u64
+    port: u64
+    value: E
+}
+
+pub opaque struct Out<E> where E: Value {
+    sent: List<Arrival<E>>
+    later: List<Later<E>>
+
+    // To every input that is connected to this reactor's output `port`.
+    pub func send(edit self, port: u64, value: E) { self.sent.add(Arrival<E> { port: port, value: take value }) }
+    // To this reactor's own input `port`, `delay` later; with 0, at the next step of this time.
+    pub func schedule(edit self, delay: u64, port: u64, value: E) { self.later.add(Later<E> { delay: delay, port: port, value: take value }) }
+}
+
+pub interface Reactor<E> {
+    // Reacts to what arrived at `now`.
+    func react(edit self, now: Tag, inputs: view Inputs<E>, out: edit Out<E>)
+}
+
+// A reactor with what goes in and out of it.
+pub opaque struct Cell<R, E> where R: Reactor<E>, E: Value {
+    reactor: R
+    inputs: Inputs<E>
+    out: Out<E>
+    awake: bool
+    // It has reacted, and what it sent waits to be handed on.
+    ran: bool
+    reactions: u64
+
+    pub func reactor(view self): view R from self { return view self.reactor }
+    // How often it has reacted.
+    pub func reactions(view self): u64 { return self.reactions }
+}
+
+pub func cells<R, E>(var reactors: List<R>): List<Cell<R, E>> where R: Reactor<E>, E: Value {
+    var turned: List<R> = list[]
+    while some(reactor) = reactors.pop() { turned.add(take reactor) }
+    var out: List<Cell<R, E>> = list[]
+    out.reserve(turned.length)
+    while some(reactor) = turned.pop() {
+        out.add(Cell<R, E> {
+            reactor: take reactor, inputs: Inputs<E> { items: list[] }, out: Out<E> { sent: list[], later: list[] },
+            awake: false, ran: false, reactions: 0
+        })
+    }
+    return take out
+}
+
+struct Wire implements Copy {
+    output: u64
+    to: u64
+    input: u64
+    // None: at the same moment. some(0): at the next step.
+    delay: Option<u64>
+}
+
+struct Event implements Copy {
+    time: u64
+    step: u64
+    // The order in which events were made, for those of one moment.
+    number: u64
+    to: u64
+    port: u64
+    // Where its value is.
+    at: u64
+}
+
+pub opaque struct Network<E> where E: Value {
+    // Of each reactor, by where they start.
+    wires: List<List<Wire>>
+    // A reactor's place in the order of one moment: above all that send to it.
+    levels: List<u64>
+    // A heap: the earliest event first.
+    events: List<Event>
+    // A place holds one value, or none and is free. An empty list keeps its room, so nothing is allocated again.
+    values: List<List<E>>
+    free: List<u64>
+    made: u64
+    now: Tag
+    started: bool
+    longest: u64
+
+    pub func now(view self): Tag { return self.now }
+
+    // Joins output `output` of reactor `from` to input `input` of reactor `to`, which gets the value at the same moment.
+    // False, and nothing is joined, for an unknown reactor, for an input that has a connection already, for a circle of
+    // such connections (each would have to wait for the other: put a delay in it), and once the network runs.
+    pub func connect(edit self, from: u64, output: u64, to: u64, input: u64): bool {
+        return self.join(from, output, to, input, none)
+    }
+
+    // The same, with the value arriving `delay` later; with 0, at the next step of the same time.
+    pub func connectAfter(edit self, from: u64, output: u64, to: u64, input: u64, delay: u64): bool {
+        return self.join(from, output, to, input, some(delay))
+    }
+
+    // An event from outside. False when its time has begun already: the past does not change.
+    pub func input(edit self, to: u64, port: u64, value: E, time: u64): bool {
+        if to >= self.wires.length || self.started && time <= self.now.time { return false }
+        self.push(time, 0, to, port, take value)
+        return true
+    }
+
+    // Events not handled yet.
+    pub func waiting(view self): u64 { return self.events.length }
+
+    // The run stopped because one time had more than a million steps: reactors that answer each other without a delay.
+    pub func stuck(view self): bool { return self.now.step >= self.longest }
+
+    func join(edit self, from: u64, output: u64, to: u64, input: u64, delay: Option<u64>): bool {
+        let count = self.wires.length
+        if self.started || from >= count || to >= count { return false }
+        for wires in self.wires {
+            for wire in wires { if wire.to == to && wire.input == input { return false } }
+        }
+        if delay.isNone() && self.reaches(to, from) { return false }
+        self.wires[from].add(Wire { output: output, to: to, input: input, delay: delay })
+        if delay.isNone() { self.raise(from) }
+        return true
+    }
+
+    func reaches(view self, from: u64, wanted: u64): bool {
+        var open: List<u64> = list[from]
+        var seen = List<bool>.filled(self.wires.length, false)
+        while some(at) = open.pop() {
+            if at == wanted { return true }
+            if seen[at] { continue }
+            seen[at] = true
+            for wire in self.wires[at] { if wire.delay.isNone() { open.add(wire.to) } }
+        }
+        return false
+    }
+
+    // Lifts what comes after `from` above it. There is no circle, so it ends.
+    func raise(edit self, from: u64) {
+        var open: List<u64> = list[from]
+        while some(at) = open.pop() {
+            for wire in self.wires[at] {
+                if wire.delay.isNone() && self.levels[wire.to] <= self.levels[at] {
+                    self.levels[wire.to] = self.levels[at] + 1
+                    open.add(wire.to)
+                }
+            }
+        }
+    }
+
+    func push(edit self, time: u64, step: u64, to: u64, port: u64, value: E) {
+        var place = self.values.length
+        match self.free.pop() {
+            some(empty) => {
+                place = empty
+                self.values[empty].add(take value)
+            }
+            none => { self.values.add(list[take value]) }
+        }
+        self.events.add(Event { time: time, step: step, number: self.made, to: to, port: port, at: place })
+        self.made += 1
+        var at = self.events.length - 1
+        while at > 0 {
+            let above = (at - 1) / 2
+            if !self.before(at, above) { return }
+            self.swap(at, above)
+            at = above
+        }
+    }
+
+    func pop(edit self): Option<Event> {
+        if self.events.length == 0 { return none }
+        self.swap(0, self.events.length - 1)
+        let first = self.events.pop()
+        var at: u64 = 0
+        while true {
+            var least = at
+            for child in at * 2 + 1..at * 2 + 3 {
+                if child < self.events.length && self.before(child, least) { least = child }
+            }
+            if least == at { break }
+            self.swap(at, least)
+            at = least
+        }
+        return first
+    }
+
+    // The value of an event that is over.
+    func collect(edit self, place: u64): E {
+        self.free.add(place)
+        return (self.values[place].pop()).unwrap()
+    }
+
+    func before(view self, a: u64, b: u64): bool {
+        let left = view self.events[a]
+        let right = view self.events[b]
+        if left.time != right.time { return left.time < right.time }
+        if left.step != right.step { return left.step < right.step }
+        return left.number < right.number
+    }
+
+    func swap(edit self, a: u64, b: u64) {
+        let kept = self.events[a]
+        self.events[a] = self.events[b]
+        self.events[b] = kept
+    }
+}
+
+// A network for `count` reactors, not joined yet.
+pub func network<E>(count: u64): Network<E> where E: Value {
+    var wires: List<List<Wire>> = list[]
+    var levels: List<u64> = list[]
+    for i in 0..count {
+        wires.add(list[])
+        levels.add(0)
+    }
+    return Network<E> { wires: take wires, levels: take levels, events: list[], values: list[], free: list[], made: 0, now: Tag { time: 0, step: 0 }, started: false, longest: 1000000 }
+}
+
+// Hands on what the last reactors sent, and wakes those that run next, all of which may run at once. False when no event
+// is left up to time `until`.
+@deterministic
+pub func begin<R, E>(net: edit Network<E>, cells: edit List<Cell<R, E>>, until: u64): bool where R: Reactor<E>, E: Value {
+    if cells.length != net.wires.length { return false }
+    finish(edit net, edit cells)
+    if net.stuck() { return false }
+    while true {
+        // The lowest level of this moment that has something to react to.
+        var lowest: Option<u64> = none
+        for i in 0..cells.length {
+            let level = net.levels[i]
+            if cells[i].inputs.items.length > 0 {
+                let best = lowest ?: level
+                lowest = some(if level < best { level } else { best })
+            }
+        }
+        if some(level) = lowest {
+            for i in 0..cells.length { cells[i].awake = net.levels[i] == level && cells[i].inputs.items.length > 0 }
+            return true
+        }
+        // This moment is over.
+        if net.events.length == 0 || net.events[0].time > until { return false }
+        net.now = Tag { time: net.events[0].time, step: net.events[0].step }
+        net.started = true
+        while net.events.length > 0 && net.events[0].time == net.now.time && net.events[0].step == net.now.step {
+            let event = (net.pop()).unwrap()
+            let value = net.collect(event.at)
+            cells[event.to].inputs.items.add(Arrival<E> { port: event.port, value: take value })
+        }
+    }
+    return false
+}
+
+// Runs one reactor, if it is awake; once, however often it is called. For `parallelFor`.
+@deterministic
+pub func react<R, E>(cell: edit Cell<R, E>, net: view Network<E>) where R: Reactor<E>, E: Value {
+    if !cell.awake || cell.ran { return }
+    cell.ran = true
+    cell.reactions += 1
+    cell.reactor.react(net.now, view cell.inputs, edit cell.out)
+}
+
+// Hands on what the reactors sent, in the order of the reactors, whatever thread ran them.
+func finish<R, E>(net: edit Network<E>, cells: edit List<Cell<R, E>>) where R: Reactor<E>, E: Value {
+    let now = net.now
+    for i in 0..cells.length {
+        if !cells[i].ran { continue }
+        cells[i].awake = false
+        cells[i].ran = false
+        cells[i].inputs.items.clear()
+        for k in 0..cells[i].out.sent.length {
+            let port = cells[i].out.sent[k].port
+            for w in 0..net.wires[i].length {
+                let wire = net.wires[i][w]
+                if wire.output != port { continue }
+                let copy = cells[i].out.sent[k].value.duplicate()
+                match wire.delay {
+                    some(delay) => { later(edit net, now, delay, wire.to, wire.input, take copy) }
+                    none => { cells[wire.to].inputs.items.add(Arrival<E> { port: wire.input, value: take copy }) }
+                }
+            }
+        }
+        for k in 0..cells[i].out.later.length {
+            let delay = cells[i].out.later[k].delay
+            let port = cells[i].out.later[k].port
+            let copy = cells[i].out.later[k].value.duplicate()
+            later(edit net, now, delay, i, port, take copy)
+        }
+        cells[i].out.sent.clear()
+        cells[i].out.later.clear()
+    }
+}
+
+func later<E>(net: edit Network<E>, now: Tag, delay: u64, to: u64, port: u64, value: E) where E: Value {
+    if delay == 0 {
+        net.push(now.time, now.step + 1, to, port, take value)
+        return
+    }
+    // A time past the largest one never comes. Added up it would wrap round into the past, which is over (attack round
+    // 5, finding 19).
+    if delay > 18446744073709551615 - now.time { return }
+    net.push(now.time + delay, 0, to, port, take value)
+}
+
+// Every event up to time `until`, on this thread.
+@deterministic
+pub func run<R, E>(net: edit Network<E>, cells: edit List<Cell<R, E>>, until: u64) where R: Reactor<E>, E: Value {
+    while begin(edit net, edit cells, until) {
+        for edit cell in cells { react(edit cell, view net) }
+    }
+}

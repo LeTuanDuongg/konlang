@@ -1,0 +1,788 @@
+// KonRender-AAA M4: geometry and texture streaming for the hybrid renderer.
+//
+// Level of detail. lod_chains() simplifies meshes into LOD chains (lod.kon's quadric edge collapse: 1/2, 1/4, 1/8 of
+// the triangles) on four worker threads of a TaskScope, one batch of meshes per worker; nothing on a worker touches
+// the GPU or calls C. The renderer draws, and the TLAS instances (rt_hybrid.kon) trace, the level each item picks
+// every frame from its projected size on screen.
+//
+// Textures. Every texture's full mip chain (RGBA8, 512^2 down to 1^2) lives in CPU memory (made on workers, standing
+// in for files read in the background). On the GPU a texture holds one slot from a fixed pool: a slot of class c is a
+// (512 >> c)^2 image with the matching tail of the mip chain, so its level 0 is the texture's level c. The pool's
+// size is the VRAM cap (decided once; nothing is allocated while streaming). Each frame stream():
+//   - downgrades textures that want less than they hold (a GPU copy of the coarser levels into a smaller slot);
+//   - upgrades the most wanted textures one class at a time while the frame's upload budget (4 MiB) lasts: the
+//     new finest level comes through a staging buffer, the coarser ones are copied from the old slot; a full class
+//     evicts its least wanted holder first (moving it one class down);
+//   - records all of this into the frame's command buffer before the render graph, with the barriers it needs.
+// A draw samples its texture at max(screen level, finest resident level) relative to its slot (DrawTex.tex.y), so a
+// texture still streaming in shows a coarser level, never garbage. Nothing allocates per frame.
+import "../../gpu/vk_compute.kon" as vk
+import "../../gpu/vk_raytrace.kon" as rt
+import "../../gpu/shader.kon" as s
+import "../../gpu/c_layout.kon" as c
+import "rhi.kon" as rhi
+import "mesh.kon" as mh
+import "lod.kon" as ld
+import "graph.kon" as g
+import "math.kon" as mt
+import "renderer.kon" as rn
+import "rt_hybrid.kon" as hy
+
+extern "C" func vkCmdCopyImage(buffer: u64, source: u64, source_layout: u32, target: u64, target_layout: u32, count: u32, regions: *u8)
+extern "C" func vkCmdCopyBufferToImage(buffer: u64, source: u64, target: u64, layout: u32, count: u32, regions: *u8)
+
+pub const TEX_SIZE: u32 = 512
+pub const TEX_LEVELS: u32 = 10
+pub const CLASSES: u32 = 4
+pub const BUDGET: u64 = 4194304
+
+// ---------- level of detail on workers ----------
+
+pub struct LodBatch {
+    pub ids: List<u64>
+    pub meshes: List<mh.Mesh>
+    pub levels: u32
+    // `levels` per mesh, in mesh order: levels 1 .. levels (level 0 is the mesh itself).
+    pub out: List<ld.Lod>
+}
+
+func run_batch(b: LodBatch): LodBatch {
+    var owned = take b
+    for i in 0..owned.meshes.length {
+        let full = (owned.meshes[i].indices.length / 3) as u64
+        for k in 1..((owned.levels + 1) as u64) {
+            let target = full >> k
+            owned.out.add(ld.simplify(view owned.meshes[i].vertices, view owned.meshes[i].indices, target))
+        }
+    }
+    return take owned
+}
+
+// The LOD levels 1..levels of every mesh in `meshes`: result[m * levels + k - 1] is mesh m's level k. Four workers
+// of a TaskScope share the meshes (`threads` false: all on this thread, for comparison).
+pub func lod_chains(meshes: List<mh.Mesh>, levels: u32, threads: bool): List<ld.Lod> {
+    var batches: List<LodBatch> = list[]
+    for k in 0..(4 as u64) { batches.add(LodBatch { ids: list[], meshes: list[], levels: levels, out: list[] }) }
+    var all = take meshes
+    let count = all.length
+    var i = count
+    while i > 0 {
+        i -= 1
+        let m = all.pop()
+        if some(mesh) = take m {
+            batches[i % 4].ids.add(i)
+            batches[i % 4].meshes.add(take mesh)
+        }
+    }
+    var results: List<LodBatch> = list[]
+    if !threads {
+        while batches.length > 0 {
+            let b = batches.pop()
+            if some(batch) = take b { results.add(run_batch(take batch)) }
+        }
+    } else {
+        var done: List<LodBatch> = list[]
+        var body = capture(edit done, edit batches) func(scope: view TaskScope) {
+            let b3 = (batches.pop()).unwrap()
+            let b2 = (batches.pop()).unwrap()
+            let b1 = (batches.pop()).unwrap()
+            let b0 = (batches.pop()).unwrap()
+            let w0 = capture(take b0) func(): Box<LodBatch> => Box(run_batch(take b0))
+            let w1 = capture(take b1) func(): Box<LodBatch> => Box(run_batch(take b1))
+            let w2 = capture(take b2) func(): Box<LodBatch> => Box(run_batch(take b2))
+            let w3 = capture(take b3) func(): Box<LodBatch> => Box(run_batch(take b3))
+            let s0 = scopeSpawn(scope, take w0)
+            let s1 = scopeSpawn(scope, take w1)
+            let s2 = scopeSpawn(scope, take w2)
+            let s3 = scopeSpawn(scope, take w3)
+            if some(t) = take s0 { if some(d) = taskJoin(take t) { done.add(unbox(take d)) } }
+            if some(t) = take s1 { if some(d) = taskJoin(take t) { done.add(unbox(take d)) } }
+            if some(t) = take s2 { if some(d) = taskJoin(take t) { done.add(unbox(take d)) } }
+            if some(t) = take s3 { if some(d) = taskJoin(take t) { done.add(unbox(take d)) } }
+        }
+        let ran = scopedTasks(edit body)
+        results = take done
+    }
+    var slots: List<ld.Lod> = list[]
+    let per = levels as u64
+    for k in 0..(count * per) { slots.add(ld.Lod { vertices: list[], indices: list[], error: 0.0 }) }
+    while results.length > 0 {
+        let popped = results.pop()
+        if some(batch) = take popped {
+            var b = take batch
+            var j = b.ids.length
+            while j > 0 {
+                j -= 1
+                var k = per
+                while k > 0 {
+                    k -= 1
+                    let l = b.out.pop()
+                    if some(one) = take l { slots[b.ids[j] * per + k] = take one }
+                }
+            }
+        }
+    }
+    return take slots
+}
+
+// The LOD level for an object of world radius `radius` at distance `dist` with a projection scale `focal` (pixels
+// per unit at distance 1): 0 when it spans more than 240 pixels, then one level per halving, at most `last`.
+pub func lod_for(radius: f32, dist: f32, focal: f32, last: u32): u32 {
+    var pixels = (2.0 as f32) * radius * focal / dist
+    var level: u32 = 0
+    while pixels < (240.0 as f32) && level < last {
+        pixels = pixels * (2.0 as f32)
+        level += 1
+    }
+    return level
+}
+
+// The finest mip level an object spanning `pixels` pixels on screen needs when `texels` texels of the texture cross it.
+pub func mip_for(pixels: f32, texels: f32): u32 {
+    var t = texels
+    var level: u32 = 0
+    while t > pixels * (1.5 as f32) && level < TEX_LEVELS - 1 {
+        t = t * (0.5 as f32)
+        level += 1
+    }
+    return level
+}
+
+// ---------- textures ----------
+
+pub struct Slot {
+    pub img: rhi.Img
+    pub set: rhi.Set
+    pub class: u32
+    // The texture holding it, or -1.
+    pub owner: i64
+    pub bytes: u64
+}
+
+pub struct Texture {
+    pub slot: u64
+    pub class: u32
+    pub want: u32
+    // Larger is more wanted (screen size); recomputed by the caller each frame.
+    pub priority: f32
+}
+
+pub struct Streamer {
+    pub slots: List<Slot>
+    pub textures: List<Texture>
+    // Each texture's whole chain, RGBA8, level after level.
+    pub source: List<u8>
+    pub chain_bytes: u64
+    pub level_offset: List<u64>
+    pub staging: rhi.Buf
+    pub sampler: u64
+    pub cap_bytes: u64
+    pub budget: u64
+    // This frame and in all.
+    pub uploaded: u64
+    pub copied: u64
+    pub uploads: u64
+    pub upgrades: u64
+    pub downgrades: u64
+    pub evictions: u64
+    pub peak_upload: u64
+    pub order: List<u64>
+    pub regions: c.Layout
+    pub failure: u32
+}
+
+// Texture t's chain: a procedural pattern (bands, checks, rings or noise in its own hues), box-filtered level by
+// level. Pure Kon integer and float arithmetic, so it runs on workers.
+func pattern(t: u64, x: u32, y: u32): u32 {
+    let kind = t % 4
+    var v: u32 = 0
+    if kind == 0 { v = ((x / 32 + y / 32) % 2) * 160 + 60 }
+    if kind == 1 { v = ((x + y * 3) / 24 % 2) * 150 + 70 }
+    if kind == 2 {
+        let dx = (x as i64) - 256
+        let dy = (y as i64) - 256
+        let r = ((dx * dx + dy * dy) as u64) / 1600
+        v = ((r % 2) as u32) * 140 + 80
+    }
+    if kind == 3 {
+        v = (speckle(x / 8, y / 8, t as u32) >> 24) % 160 + 70
+    }
+    return v
+}
+
+@wraps
+func speckle(x: u32, y: u32, t: u32): u32 {
+    let h = x * 374761393 + y * 668265263 + t * 2246822519
+    return (h ^ (h >> 13)) * 1274126177
+}
+
+pub struct Chains {
+    pub first: u64
+    pub count: u64
+    pub bytes: List<u8>
+}
+
+func make_chains(c0: Chains): Chains {
+    var ch = take c0
+    let size = TEX_SIZE as u64
+    for t in ch.first..(ch.first + ch.count) {
+        let hue = t * 37
+        let r = (hue % 7) as u32
+        let g = ((hue / 7) % 5) as u32
+        let b = ((hue / 35) % 3) as u32
+        let base = ch.bytes.length
+        for y in 0..size {
+            for x in 0..size {
+                let v = pattern(t, x as u32, y as u32)
+                ch.bytes.add(((v * (5 + r)) / 11) as u8)
+                ch.bytes.add(((v * (4 + g)) / 8) as u8)
+                ch.bytes.add(((v * (3 + b)) / 5) as u8)
+                ch.bytes.add(255)
+            }
+        }
+        add_levels(edit ch.bytes, base, size)
+    }
+    return take ch
+}
+
+// The box-filtered mip levels below the size x size RGBA8 one that starts at byte `base`, added after it.
+pub func add_levels(bytes: edit List<u8>, base: u64, size: u64) {
+    var prev_at = base
+    var prev = size
+    while prev > 1 {
+        let now = prev / 2
+        let at = bytes.length
+        for y in 0..now {
+            for x in 0..now {
+                for k in 0..(4 as u64) {
+                    let a = bytes[prev_at + ((y * 2) * prev + x * 2) * 4 + k] as u32
+                    let b2 = bytes[prev_at + ((y * 2) * prev + x * 2 + 1) * 4 + k] as u32
+                    let c2 = bytes[prev_at + ((y * 2 + 1) * prev + x * 2) * 4 + k] as u32
+                    let d = bytes[prev_at + ((y * 2 + 1) * prev + x * 2 + 1) * 4 + k] as u32
+                    bytes.add(((a + b2 + c2 + d + 2) / 4) as u8)
+                }
+            }
+        }
+        prev_at = at
+        prev = now
+    }
+}
+
+// The streamer for `count` textures with a pool of `pool[c]` slots of class c (0: 512^2 ... 3: 64^2); every texture
+// starts in a class-3 slot, uploaded here. The chains are made by four workers.
+pub func streamer(gpu: view vk.Gpu, count: u64, pool: view List<u32>): Streamer {
+    // The chains, on four workers.
+    let quarter = (count + 3) / 4
+    var inputs: List<Chains> = list[]
+    for q in 0..(4 as u64) {
+        let first = quarter * q
+        inputs.add(Chains { first: first, count: min64(quarter, sub0(count, first)), bytes: list[] })
+    }
+    var parts: List<Chains> = list[]
+    var body = capture(edit parts, edit inputs) func(scope: view TaskScope) {
+        let c3 = (inputs.pop()).unwrap()
+        let c2 = (inputs.pop()).unwrap()
+        let c1 = (inputs.pop()).unwrap()
+        let c0 = (inputs.pop()).unwrap()
+        let w0 = capture(take c0) func(): Box<Chains> => Box(make_chains(take c0))
+        let w1 = capture(take c1) func(): Box<Chains> => Box(make_chains(take c1))
+        let w2 = capture(take c2) func(): Box<Chains> => Box(make_chains(take c2))
+        let w3 = capture(take c3) func(): Box<Chains> => Box(make_chains(take c3))
+        let s0 = scopeSpawn(scope, take w0)
+        let s1 = scopeSpawn(scope, take w1)
+        let s2 = scopeSpawn(scope, take w2)
+        let s3 = scopeSpawn(scope, take w3)
+        if some(t) = take s0 { if some(d) = taskJoin(take t) { parts.add(unbox(take d)) } }
+        if some(t) = take s1 { if some(d) = taskJoin(take t) { parts.add(unbox(take d)) } }
+        if some(t) = take s2 { if some(d) = taskJoin(take t) { parts.add(unbox(take d)) } }
+        if some(t) = take s3 { if some(d) = taskJoin(take t) { parts.add(unbox(take d)) } }
+    }
+    let ran = scopedTasks(edit body)
+    var source: List<u8> = list[]
+    var total: u64 = 0
+    for q in 0..parts.length { total += parts[q].bytes.length }
+    source.reserve(total)
+    for q in 0..parts.length { for k in 0..parts[q].bytes.length { source.add(parts[q].bytes[k]) } }
+    if !ran { source.clear() }
+    return streamer_over(view gpu, take source, count, pool)
+}
+
+// The streamer for `count` textures whose mip chains (RGBA8, each level after level) the caller made: `source`, one after another.
+pub func streamer_over(gpu: view vk.Gpu, source: List<u8>, count: u64, pool: view List<u32>): Streamer {
+    var st = Streamer { slots: list[], textures: list[], source: take source, chain_bytes: 0, level_offset: list[], staging: rhi.buf(view gpu, BUDGET + 65536, 1),
+        sampler: rhi.sampler_mode(view gpu, true, true, 0), cap_bytes: 0, budget: BUDGET, uploaded: 0, copied: 0, uploads: 0, upgrades: 0, downgrades: 0,
+        evictions: 0, peak_upload: 0, order: list[], regions: c.layout(), failure: 0 }
+    var offset: u64 = 0
+    for k in 0..(TEX_LEVELS as u64) {
+        st.level_offset.add(offset)
+        let side = rhi.extent(TEX_SIZE, k as u32) as u64
+        offset += side * side * 4
+    }
+    st.chain_bytes = offset
+    if st.source.length != count * st.chain_bytes {
+        st.failure = 1
+        return st
+    }
+    // The pool.
+    for cl in 0..(CLASSES as u64) {
+        for n in 0..(pool[cl] as u64) {
+            let side = rhi.extent(TEX_SIZE, cl as u32)
+            let img = rhi.image(view gpu, side, side, rhi.FORMAT_RGBA8, 1 | 2 | 4, TEX_LEVELS - (cl as u32))
+            var slots: List<rhi.Slot> = list[rhi.texture_slot(0, img.all, st.sampler)]
+            let set = rhi.set(view gpu, view slots, rhi.STAGE_GRAPHICS)
+            let bytes = rhi.image_bytes(view img)
+            if img.image == 0 || set.set == 0 { st.failure = 2 }
+            st.cap_bytes += bytes
+            st.slots.add(Slot { img: take img, set: take set, class: cl as u32, owner: 0 - 1, bytes: bytes })
+        }
+    }
+    for t in 0..count {
+        st.textures.add(Texture { slot: 0, class: CLASSES - 1, want: CLASSES - 1, priority: 0.0 as f32 })
+        st.order.add(t)
+    }
+    st.regions.bytes.reserve(4096)
+    // Every texture into a class-3 slot, uploaded at once.
+    let k = rhi.cmds(view gpu)
+    var sc = rhi.scratch()
+    var status = rhi.begin(edit sc, view k)
+    for t in 0..count {
+        let free = free_slot(view st, CLASSES - 1)
+        if free < 0 {
+            st.failure = 3
+            break
+        }
+        st.slots[free as u64].owner = t as i64
+        st.textures[t].slot = free as u64
+        let at = (t * st.chain_bytes + st.level_offset[(CLASSES - 1) as u64]) as u64
+        let bytes = st.chain_bytes - st.level_offset[(CLASSES - 1) as u64]
+        var address: u64 = 0
+        unsafe { address = st.source.data() as u64 + at }
+        rhi.write_raw(view st.staging, 0, address, bytes)
+        rhi.record_upload(edit sc, k.buffer, st.staging.buffer.buffer, edit st.slots[free as u64].img)
+        if status == 0 { status = rhi.submit_wait(edit sc, view gpu, view k) }
+        if t + 1 < count && status == 0 { status = rhi.begin(edit sc, view k) }
+    }
+    if status != 0 { st.failure = 4 }
+    rhi.free_cmds(view gpu, view k)
+    return st
+}
+
+func min64(a: u64, b: u64): u64 {
+    if a < b { return a }
+    return b
+}
+
+func sub0(a: u64, b: u64): u64 {
+    if a > b { return a - b }
+    return 0
+}
+
+func free_slot(st: view Streamer, class: u32): i64 {
+    for i in 0..st.slots.length { if st.slots[i].class == class && st.slots[i].owner < 0 { return i as i64 } }
+    return 0 - 1
+}
+
+// The descriptor set and the slot-relative mip level a draw of texture t (1-based; 0 none) at screen level `level`
+// should use.
+pub func set_of(st: view Streamer, t: u32): u64 { return st.slots[st.textures[(t - 1) as u64].slot].set.set }
+
+pub func level_for(st: view Streamer, t: u32, level: u32): f32 {
+    let held = st.textures[(t - 1) as u64].class
+    if level <= held { return 0.0 as f32 }
+    return (level - held) as f32
+}
+
+// Copies the levels of slot `from` that slot `to` holds too (the levels of the coarser of the two classes and below)
+// into `to`, both in transfer layouts.
+func copy_levels(st: edit Streamer, cmd: u64, from: u64, to: u64) {
+    let fc = st.slots[from].class
+    let tc = st.slots[to].class
+    var first = fc
+    if tc > first { first = tc }
+    st.regions.bytes.clear()
+    var count: u32 = 0
+    var level = first
+    while level < TEX_LEVELS {
+        let side = rhi.extent(TEX_SIZE, level)
+        c.put32(edit st.regions, 1)
+        c.put32(edit st.regions, level - fc)
+        c.put32(edit st.regions, 0)
+        c.put32(edit st.regions, 1)
+        for i in 0..(3 as u64) { c.put32(edit st.regions, 0) }
+        c.put32(edit st.regions, 1)
+        c.put32(edit st.regions, level - tc)
+        c.put32(edit st.regions, 0)
+        c.put32(edit st.regions, 1)
+        for i in 0..(3 as u64) { c.put32(edit st.regions, 0) }
+        c.put32(edit st.regions, side)
+        c.put32(edit st.regions, side)
+        c.put32(edit st.regions, 1)
+        st.copied += (side as u64) * (side as u64) * 4
+        count += 1
+        level += 1
+    }
+    unsafe { vkCmdCopyImage(cmd, st.slots[from].img.image, rhi.LAYOUT_TRANSFER_SRC, st.slots[to].img.image, rhi.LAYOUT_TRANSFER_DST, count, st.regions.bytes.data()) }
+}
+
+// Moves texture t into free slot `to` (one class finer or coarser): the shared levels copied, a finer level uploaded
+// from the staging buffer at `staging_at`.
+func relocate(st: edit Streamer, sc: edit rhi.Scratch, cmd: u64, t: u64, to: u64, staging_at: u64) {
+    let from = st.textures[t].slot
+    let fresh = st.slots[to].class < st.slots[from].class
+    rhi.image_barrier(edit sc, cmd, edit st.slots[from].img, rhi.LAYOUT_TRANSFER_SRC, rhi.PS_FRAGMENT | rhi.PS_TRANSFER, rhi.A_TRANSFER_WRITE, rhi.PS_TRANSFER,
+        rhi.A_TRANSFER_READ)
+    rhi.image_barrier(edit sc, cmd, edit st.slots[to].img, rhi.LAYOUT_TRANSFER_DST, rhi.PS_FRAGMENT | rhi.PS_TRANSFER, rhi.A_TRANSFER_READ, rhi.PS_TRANSFER,
+        rhi.A_TRANSFER_WRITE)
+    copy_levels(edit st, cmd, from, to)
+    if fresh {
+        // The new finest level from staging.
+        let level = st.slots[to].class
+        let side = rhi.extent(TEX_SIZE, level)
+        let bytes = (side as u64) * (side as u64) * 4
+        var address: u64 = 0
+        unsafe { address = st.source.data() as u64 + t * st.chain_bytes + st.level_offset[level as u64] }
+        rhi.write_raw(view st.staging, staging_at, address, bytes)
+        st.regions.bytes.clear()
+        c.put64(edit st.regions, staging_at)
+        c.put32(edit st.regions, 0)
+        c.put32(edit st.regions, 0)
+        c.put32(edit st.regions, 1)
+        c.put32(edit st.regions, 0)
+        c.put32(edit st.regions, 0)
+        c.put32(edit st.regions, 1)
+        for i in 0..(3 as u64) { c.put32(edit st.regions, 0) }
+        c.put32(edit st.regions, side)
+        c.put32(edit st.regions, side)
+        c.put32(edit st.regions, 1)
+        unsafe { vkCmdCopyBufferToImage(cmd, st.staging.buffer.buffer, st.slots[to].img.image, rhi.LAYOUT_TRANSFER_DST, 1, st.regions.bytes.data()) }
+        st.uploaded += bytes
+        st.uploads += 1
+    }
+    rhi.image_barrier(edit sc, cmd, edit st.slots[to].img, rhi.LAYOUT_SHADER_READ, rhi.PS_TRANSFER, rhi.A_TRANSFER_WRITE, rhi.PS_FRAGMENT, rhi.A_SHADER_READ)
+    rhi.image_barrier(edit sc, cmd, edit st.slots[from].img, rhi.LAYOUT_SHADER_READ, rhi.PS_TRANSFER, rhi.A_TRANSFER_READ, rhi.PS_FRAGMENT, rhi.A_SHADER_READ)
+    st.slots[from].owner = 0 - 1
+    st.slots[to].owner = t as i64
+    st.textures[t].slot = to
+    st.textures[t].class = st.slots[to].class
+}
+
+// One frame of streaming, recorded into `cmd` (before the render graph); the caller has set every texture's want
+// and priority. Allocates nothing.
+pub func stream(st: edit Streamer, sc: edit rhi.Scratch, cmd: u64) {
+    st.uploaded = 0
+    let n = st.textures.length
+    // Most wanted first (insertion sort of the reused order list; it stays nearly sorted from frame to frame).
+    for i in 1..n {
+        let v = st.order[i]
+        var j = i
+        while j > 0 && st.textures[st.order[j - 1]].priority < st.textures[v].priority {
+            st.order[j] = st.order[j - 1]
+            j -= 1
+        }
+        st.order[j] = v
+    }
+    // Downgrades free finer slots (no upload).
+    var k = n
+    while k > 0 {
+        k -= 1
+        let t = st.order[k]
+        let held = st.textures[t].class
+        if st.textures[t].want > held && held + 1 < CLASSES {
+            let to = free_slot(view st, held + 1)
+            if to >= 0 {
+                relocate(edit st, edit sc, cmd, t, to as u64, 0)
+                st.downgrades += 1
+            }
+        }
+    }
+    // Upgrades within the budget, most wanted first.
+    var staging_at: u64 = 0
+    for i in 0..n {
+        let t = st.order[i]
+        let held = st.textures[t].class
+        if st.textures[t].want >= held { continue }
+        let finer = held - 1
+        let side = rhi.extent(TEX_SIZE, finer) as u64
+        let bytes = side * side * 4
+        if st.uploaded + bytes > st.budget { continue }
+        var to = free_slot(view st, finer)
+        if to < 0 {
+            // Evict the least wanted holder of that class if it is wanted less than this texture.
+            var victim: i64 = 0 - 1
+            var q = n
+            while q > i + 1 && victim < 0 {
+                q -= 1
+                let u = st.order[q]
+                if st.textures[u].class == finer { victim = u as i64 }
+            }
+            if victim >= 0 {
+                let coarser = free_slot(view st, finer + 1)
+                if coarser >= 0 {
+                    relocate(edit st, edit sc, cmd, victim as u64, coarser as u64, 0)
+                    st.evictions += 1
+                    to = free_slot(view st, finer)
+                }
+            }
+        }
+        if to < 0 { continue }
+        relocate(edit st, edit sc, cmd, t, to as u64, staging_at)
+        staging_at += bytes
+        st.upgrades += 1
+    }
+    if st.uploaded > st.peak_upload { st.peak_upload = st.uploaded }
+}
+
+// Resident bytes of the textures (the slots in use) and the pool's size (the cap).
+pub func resident_bytes(st: view Streamer): u64 {
+    var total: u64 = 0
+    for i in 0..st.slots.length { if st.slots[i].owner >= 0 { total += st.slots[i].bytes } }
+    return total
+}
+
+pub func free_streamer(gpu: view vk.Gpu, st: view Streamer) {
+    for i in 0..st.slots.length {
+        rhi.free_img(view gpu, view st.slots[i].img)
+        rhi.free_set(view gpu, view st.slots[i].set)
+    }
+    rhi.free_buf(view gpu, view st.staging)
+    rhi.free_sampler(view gpu, st.sampler)
+}
+
+// ---------- the streaming test scene ----------
+
+pub struct Field {
+    pub scene: rn.Scene
+    pub textures: u64
+    pub unique: u64
+    pub lod_ms: f64
+    pub lod_triangles: u64
+}
+
+// A hash of a cell on the rock, another for each variant.
+@wraps
+func bump(x: u32, y: u32, z: u32, variant: u32): u32 {
+    let h = x * 73856093 ^ y * 19349663 ^ z * 83492791 ^ variant * 2654435761
+    return (h ^ (h >> 13)) * 1274126177
+}
+
+// Where object `i` stands in its cell of the grid, and how large it is.
+@wraps
+func scatter(i: u32): u32 {
+    let h = i * 2654435761
+    return (h ^ (h >> 15)) * 2246822519
+}
+
+// A displaced sphere: `kind` 0 smooth, 1 a lumpy rock (hashed bumps), 2 a squashed pebble, 3 a tall egg.
+func shape(kind: u64, variant: u64): mh.Mesh {
+    var m = mh.mesh()
+    mh.sphere(edit m, s.vec3(0.0 as f32, 0.0 as f32, 0.0 as f32), 1.0 as f32, 32, 48)
+    let count = m.vertices.length / 6
+    for i in 0..count {
+        let x = m.vertices[i * 6]
+        let y = m.vertices[i * 6 + 1]
+        let z = m.vertices[i * 6 + 2]
+        var r = 1.0 as f32
+        if kind == 1 {
+            let h = bump((x * (5.0 as f32) + (8.0 as f32)) as u32, (y * (5.0 as f32) + (8.0 as f32)) as u32, (z * (5.0 as f32) + (8.0 as f32)) as u32, variant as u32)
+            r = (0.85 as f32) + (((h >> 24) % 64) as f32) / (320.0 as f32)
+        }
+        var sy = 1.0 as f32
+        if kind == 2 { sy = 0.55 as f32 }
+        if kind == 3 { sy = 1.6 as f32 }
+        m.vertices[i * 6] = x * r
+        m.vertices[i * 6 + 1] = y * r * sy
+        m.vertices[i * 6 + 2] = z * r
+    }
+    // Normals from the displaced faces.
+    var normals: List<f32> = list[]
+    for i in 0..(count * 3) { normals.add(0.0 as f32) }
+    var t: u64 = 0
+    while t * 3 < m.indices.length {
+        let a = (m.indices[t * 3] as u64) * 6
+        let b = (m.indices[t * 3 + 1] as u64) * 6
+        let c2 = (m.indices[t * 3 + 2] as u64) * 6
+        let e1 = s.vec3(m.vertices[b] - m.vertices[a], m.vertices[b + 1] - m.vertices[a + 1], m.vertices[b + 2] - m.vertices[a + 2])
+        let e2 = s.vec3(m.vertices[c2] - m.vertices[a], m.vertices[c2 + 1] - m.vertices[a + 1], m.vertices[c2 + 2] - m.vertices[a + 2])
+        let n = s.vec3(e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x)
+        let corners: List<u64> = list[a / 6, b / 6, c2 / 6]
+        for k in 0..(3 as u64) {
+            normals[corners[k] * 3] = normals[corners[k] * 3] + n.x
+            normals[corners[k] * 3 + 1] = normals[corners[k] * 3 + 1] + n.y
+            normals[corners[k] * 3 + 2] = normals[corners[k] * 3 + 2] + n.z
+        }
+        t += 1
+    }
+    for i in 0..count {
+        let n = s.normalize3(s.vec3(normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2]))
+        m.vertices[i * 6 + 3] = n.x
+        m.vertices[i * 6 + 4] = n.y
+        m.vertices[i * 6 + 5] = n.z
+    }
+    return take m
+}
+
+// The flying test: a 200 x 200 ground and `objects` objects (16 unique shapes, each with LOD levels 1 - 3 made on
+// worker threads, `threads` false: on this thread) on a jittered grid, each with its own streamed texture.
+pub func field(objects: u64, threads: bool): Field {
+    var sc = rn.empty_scene()
+    let zero = s.vec3(0.0 as f32, 0.0 as f32, 0.0 as f32)
+    mh.box(edit sc.mesh, s.vec3(-100.0 as f32, -0.2 as f32, -100.0 as f32), s.vec3(100.0 as f32, 0.0 as f32, 100.0 as f32))
+    rn.add_item(edit sc, 0, rn.material(s.vec3(0.36 as f32, 0.37 as f32, 0.33 as f32), 0.0 as f32, 0.9 as f32, zero, 0.0 as f32))
+    // 16 unique shapes and their LOD chains.
+    var shapes: List<mh.Mesh> = list[]
+    for u in 0..(16 as u64) { shapes.add(shape(u % 4, u / 4)) }
+    var copies: List<mh.Mesh> = list[]
+    for u in 0..shapes.length {
+        var m = mh.mesh()
+        for k in 0..shapes[u].vertices.length { m.vertices.add(shapes[u].vertices[k]) }
+        for k in 0..shapes[u].indices.length { m.indices.add(shapes[u].indices[k]) }
+        copies.add(take m)
+    }
+    var clock: List<i64> = list[0, 0]
+    let started = rhi.now_ns_in(edit clock)
+    let chains = lod_chains(take copies, 3, threads)
+    let ended = rhi.now_ns_in(edit clock)
+    var lod_tris: u64 = 0
+    // Merge: per shape, its four levels as index ranges of the merged mesh.
+    var shape_lod: List<u32> = list[]
+    for u in 0..shapes.length {
+        shape_lod.add((sc.lod_ranges.length / 2) as u32)
+        append(edit sc, view shapes[u].vertices, view shapes[u].indices)
+        for k in 0..(3 as u64) {
+            let l = chains[u * 3 + k]
+            lod_tris += (l.indices.length / 3) as u64
+            append(edit sc, view l.vertices, view l.indices)
+        }
+    }
+    // Objects on a jittered grid.
+    let side = isqrt(objects)
+    for i in 0..objects {
+        let gx = (i % side) as f32
+        let gz = (i / side) as f32
+        let h = scatter(i as u32)
+        let jx = (((h >> 8) % 1000) as f32) / (1000.0 as f32) - (0.5 as f32)
+        let jz = (((h >> 18) % 1000) as f32) / (1000.0 as f32) - (0.5 as f32)
+        let spacing = 180.0 as f32 / (side as f32)
+        let x = (gx + (0.5 as f32) + jx * (0.6 as f32)) * spacing - (90.0 as f32)
+        let z = (gz + (0.5 as f32) + jz * (0.6 as f32)) * spacing - (90.0 as f32)
+        let scale = (1.2 as f32) + (((h >> 4) % 100) as f32) / (40.0 as f32)
+        let u = i % 16
+        let base = shape_lod[u]
+        var d = rn.material(s.vec3(1.0 as f32, 1.0 as f32, 1.0 as f32), ((i % 5) / 4) as f32, (0.35 as f32) + ((i % 3) as f32) * (0.25 as f32), zero, 0.0 as f32)
+        d.model = mt.mul(mt.translate(s.vec3(x, scale, z)), mt.scale(s.vec3(scale, scale, scale)))
+        d.prev_model = d.model
+        let first = sc.lod_ranges[(base * 2) as u64]
+        let count = sc.lod_ranges[(base * 2 + 1) as u64]
+        var it = rn.item(first, count, d)
+        it.texture = (i + 1) as u32
+        it.tiling = 0.2 as f32
+        it.lod_base = base + 1
+        it.lods = 4
+        it.radius = scale * (1.6 as f32)
+        sc.items.add(it)
+    }
+    for i in 0..sc.items.length { sc.items[i].draw.params.w = (i + 1) as f32 }
+    return Field { scene: take sc, textures: objects, unique: 16, lod_ms: ((ended - started) as f64) / 1000000.0, lod_triangles: lod_tris }
+}
+
+func isqrt(n: u64): u64 {
+    var r: u64 = 1
+    while (r + 1) * (r + 1) <= n { r += 1 }
+    return r
+}
+
+// Appends a mesh (six floats per vertex) to the scene's merged mesh and records its index range.
+func append(sc: edit rn.Scene, vertices: view List<f32>, indices: view List<u32>) {
+    let base = (sc.mesh.vertices.length / 6) as u32
+    let first = sc.mesh.indices.length as u32
+    for k in 0..vertices.length { sc.mesh.vertices.add(vertices[k]) }
+    for k in 0..indices.length { sc.mesh.indices.add(indices[k] + base) }
+    sc.lod_ranges.add(first)
+    sc.lod_ranges.add(indices.length as u32)
+}
+
+// ---------- per frame ----------
+
+// Each LOD item picks its level, and each texture its wanted class and priority, from the camera of this frame
+// (after rn.update). The finest mip level each textured item needs goes into tex_level until bind() turns it into the
+// level to sample. Allocates nothing.
+pub func select(r: edit rn.Renderer, st: edit Streamer) {
+    let eye = s.xyz(r.camera[0].eye)
+    // Pixels per unit at distance 1 for the 60-degree vertical field of view.
+    let focal = (r.out_height as f32) * (0.866 as f32)
+    for t in 0..st.textures.length {
+        st.textures[t].want = CLASSES - 1
+        st.textures[t].priority = 0.0 as f32
+    }
+    for i in 0..r.scene.items.length {
+        let it = r.scene.items[i]
+        if it.lod_base == 0 && it.texture == 0 { continue }
+        let m = it.draw.model
+        let d = s.sub3(s.vec3(m.c3.x, m.c3.y, m.c3.z), eye)
+        let dist = s.max(s.length3(d), 0.5 as f32)
+        if it.lod_base > 0 {
+            let level = lod_for(it.radius, dist, focal, it.lods - 1)
+            let at = ((it.lod_base - 1 + level) * 2) as u64
+            r.scene.items[i].lod = level
+            r.scene.items[i].first = r.scene.lod_ranges[at]
+            r.scene.items[i].count = r.scene.lod_ranges[at + 1]
+        }
+        if it.texture > 0 {
+            let pixels = (2.0 as f32) * it.radius * focal / dist
+            // Object-space diameter 3.2 (unit shapes stretched up to 1.6) times the tiling, in texels.
+            let mip = mip_for(pixels, (3.2 as f32) * it.tiling * (TEX_SIZE as f32))
+            r.scene.items[i].tex_level = mip as f32
+            let t = (it.texture - 1) as u64
+            var class = mip
+            if class > CLASSES - 1 { class = CLASSES - 1 }
+            if class < st.textures[t].want { st.textures[t].want = class }
+            if pixels > st.textures[t].priority { st.textures[t].priority = pixels }
+        }
+    }
+}
+
+// After stream(): each textured item's sampling level relative to its texture's slot, and the slot's set.
+pub func bind(r: edit rn.Renderer, st: view Streamer) {
+    for i in 0..r.scene.items.length {
+        let t = r.scene.items[i].texture
+        if t == 0 { continue }
+        let mip = r.scene.items[i].tex_level as u32
+        r.scene.items[i].tex_level = level_for(st, t, mip)
+        r.tex_sets[(t - 1) as u64] = set_of(st, t)
+    }
+}
+
+// One frame of the streaming renderer at `time`, the camera placed by the caller: update, LOD and texture selection,
+// the streaming copies and uploads, the TLAS, the passes. 0 on success.
+pub func frame(dev: view rt.RtDevice, r: edit rn.Renderer, h: edit hy.Hybrid, st: edit Streamer, time: f32, readback: view rhi.Buf, copy: bool): i32 {
+    rn.update(edit r, time)
+    select(edit r, edit st)
+    hy.write_instances(edit h, view r)
+    var status = rhi.begin(edit r.graph.scratch, view r.cmds)
+    if status != 0 { return status }
+    stream(edit st, edit r.graph.scratch, r.cmds.buffer)
+    bind(edit r, view st)
+    rt.record_build(view dev, edit h.tlas, r.cmds.buffer)
+    rn.record(edit r)
+    if copy {
+        let k = g.physical(view r.graph, r.r_out) - 1
+        rhi.record_readback(r.cmds.buffer, view r.graph.images[k], 0, readback.buffer.buffer)
+    }
+    rn.finish(edit r)
+    status = rhi.submit_wait(edit r.graph.scratch, view dev.gpu, view r.cmds)
+    if status != 0 { return status }
+    let timed = rhi.collect(view dev.gpu, edit r.graph.timer, (r.graph.passes.length as u32) + 1)
+    rn.advance(edit r, timed)
+    return 0
+}
+
+// The flight over the field at `time` seconds: a figure eight at 6 - 12 m, looking ahead and down.
+pub func fly(r: edit rn.Renderer, time: f32) {
+    let a = time * (0.12 as f32)
+    let eye = s.vec3(mt.sin(a) * (75.0 as f32), (8.0 as f32) + mt.sin(time * (0.31 as f32)) * (3.0 as f32), mt.sin(a * (2.0 as f32)) * (55.0 as f32))
+    let ahead = s.vec3(mt.cos(a) * (75.0 as f32), 0.0 as f32, mt.cos(a * (2.0 as f32)) * (110.0 as f32))
+    let dir = s.normalize3(ahead)
+    r.free_cam = true
+    r.cam_eye = eye
+    r.cam_target = s.add3(eye, s.vec3(dir.x * (10.0 as f32), 0.0 as f32 - (2.5 as f32), dir.z * (10.0 as f32)))
+}

@@ -1,0 +1,922 @@
+// Which register each value is in (docs/v3/research/KON_OPTIMIZER.md, "The register allocator"). The second half: spill_v2.kon
+// has seen to it that no more values are in registers at once than there are.
+//
+// A value's time is exact, with holes: the stretches of positions from where it is made, or where a block it is needed in
+// begins, to its last use there. Each register has one bit per position. Values a move would join (a phi and what it
+// brings, a result and the operand it replaces) are tried as one unit first.
+import "fast_dev_v2.kon" as fd
+import "spill_v2.kon" as spill
+import "ssa_lanes_v2.kon" as lanes
+import "ssa_v2.kon" as s
+
+// Where everything of the function is: positions are even, two per instruction, and a block's phis are at its first one.
+pub struct Layout {
+    order: List<u64>
+    position: List<u64>
+    opens: List<u64>
+    closes: List<u64>
+}
+pub struct Allotted {
+    // 0 to 15 a general register, 16 to 31 an xmm one, 32 nowhere, 64 and more a place of 8 or 16 bytes in the frame.
+    place: List<u64>
+    used: List<bool>
+    // The first and last position each value is needed at.
+    start: List<u64>
+    end: List<u64>
+    pushed: List<u64>
+    saved: List<u64>
+    frame: u64
+    // Uses, by how often they run, of values that were to have a register and found none.
+    lost: u64
+    moves: u64
+    saves: List<Save>
+}
+// Value `value` is over call `call` in a register calls destroy: it is stored before and loaded after.
+pub struct Save implements Copy {
+    value: u64
+    call: u64
+}
+struct Wish implements Copy {
+    // A value whose register is wanted, or 0 and a register.
+    value: u64
+    reg: u64
+    weight: u64
+    // Wanted, or better avoided.
+    against: bool
+    next: u64
+}
+struct Pair implements Copy {
+    a: u64
+    b: u64
+    next: u64
+}
+struct Round implements Copy {
+    at: u64
+    weight: u64
+}
+// A shift by `value`, which rcx is needed for at `at`.
+struct Shift implements Copy {
+    at: u64
+    value: u64
+}
+struct State {
+    place: List<u64>
+    used: List<bool>
+    weight: List<u64>
+    // Stretches: of value v seg_count[v] from seg_first[v] on; units have theirs in the same lists.
+    lo: List<u64>
+    hi: List<u64>
+    first: List<u64>
+    count: List<u64>
+    // Units: the value that stands for each, and the next member.
+    boss: List<u64>
+    member: List<u64>
+    tail: List<u64>
+    unit_first: List<u64>
+    unit_count: List<u64>
+    unit_weight: List<u64>
+    // The unit has a number and the same number widened, which are in its register at once (`widened`).
+    twins: List<bool>
+    wishes: List<Wish>
+    wish: List<u64>
+    // Values a move would join, in lists from the most often run (`level` 127) to the least.
+    pairs: List<Pair>
+    level: List<u64>
+    words: u64
+    // Per register and position: taken by a value, and destroyed by the instruction there, unless that is a call.
+    busy: List<u64>
+    lost_at: List<u64>
+    // The calls in order: where each destroys, which it is, and what a store and a load at every call before it cost.
+    calls: List<u64>
+    call_of: List<u64>
+    price: List<u64>
+    on: List<List<u64>>
+    touched: List<bool>
+    // Where `sha256rnds2` stands, whose third operand is in xmm0, and how often it runs.
+    rounds: List<Round>
+    failed: List<u64>
+    // The shifts by a value, in order. What they shift by may stay in rcx (`outlives`): 0 no (KON_RA_OFF=counts), 1 yes, 2 anything
+    // may (a planted fault).
+    shifts: List<Shift>
+    counting: u64
+    // Values whose lowest byte is read in a loop (`lowest_byte`).
+    bytes: List<u64>
+    lost: u64
+    // Whether a value may be stored around a call at all (KON_RA_OFF=saves).
+    saving: bool
+    // Whether a widened number may share a register with the narrow one: 0 no (KON_RA_OFF=widened), 1 yes, 2 also a shortened one (a planted fault).
+    widening: u64
+}
+func nowhere(): u64 { return 32 }
+func in_frame(place: u64): bool { return place >= 64 }
+
+// ---------- bits ----------
+
+func low_mask(from_: u64): u64 { return 18446744073709551615 << from_ }
+func high_mask(to: u64): u64 { return 18446744073709551615 >> (63 - to) }
+func any_bit(bits: view List<u64>, base: u64, from_: u64, to: u64): bool {
+    let x = from_ >> 6
+    let y = to >> 6
+    if x == y { return bits[base + x] & low_mask(from_ & 63) & high_mask(to & 63) != 0 }
+    if bits[base + x] & low_mask(from_ & 63) != 0 || bits[base + y] & high_mask(to & 63) != 0 { return true }
+    for i in base + x + 1..base + y { if bits[i] != 0 { return true } }
+    return false
+}
+func set_bits(bits: edit List<u64>, base: u64, from_: u64, to: u64, on: bool) {
+    let x = from_ >> 6
+    let y = to >> 6
+    for i in x..y + 1 {
+        var mask: u64 = 18446744073709551615
+        if i == x { mask = mask & low_mask(from_ & 63) }
+        if i == y { mask = mask & high_mask(to & 63) }
+        if on { bits[base + i] = bits[base + i] | mask } else { bits[base + i] = bits[base + i] & (18446744073709551615 ^ mask) }
+    }
+}
+
+// ---------- when each value is needed ----------
+
+struct Stretch implements Copy {
+    value: u64
+    lo: u64
+    hi: u64
+}
+func stretches(g: view s.Graph, z: edit State, part: view List<bool>, at: view Layout) {
+    let live = spill.lives(g, part)
+    let count = g.ins.length
+    var found: List<Stretch> = list[]
+    var out = spill.zeros(count)
+    var last = spill.zeros(count)
+    var from_ = spill.zeros(count)
+    var mark = spill.zeros(count)
+    var here: List<u64> = list[]
+    var uses: List<spill.Use> = list[]
+    for i in 0..at.order.length {
+        let b = at.order[i]
+        let stamp = i + 1
+        for way in 0..(2 as u64) {
+            var to = g.blocks[b].yes
+            if way == 1 { to = g.blocks[b].no }
+            if to == s.none_() { continue }
+            for e in live.first[to]..live.first[to + 1] { out[live.vals[e]] = stamp }
+            for k in 0..g.blocks[to].items.length {
+                let item = g.ins[g.blocks[to].items[k]]
+                if item.op != s.Phi { break }
+                for j in 0..item.count / 2 {
+                    if g.args[item.first + j * 2] != b { continue }
+                    let v = g.args[item.first + j * 2 + 1]
+                    out[v] = stamp
+                    z.used[v] = true
+                }
+            }
+        }
+        here.clear()
+        for e in live.first[b]..live.first[b + 1] {
+            let v = live.vals[e]
+            here.add(v)
+            mark[v] = stamp
+            from_[v] = at.opens[b]
+            last[v] = at.opens[b]
+        }
+        if b == 0 {
+            for j in 0..g.params.length {
+                let v = g.params[j]
+                if mark[v] == stamp { continue }
+                here.add(v)
+                mark[v] = stamp
+                from_[v] = at.opens[b]
+                last[v] = at.opens[b]
+            }
+        }
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            if part[id] { continue }
+            let item = g.ins[id]
+            uses.clear()
+            spill.each_use(g, part, id, edit uses)
+            for j in 0..uses.length {
+                last[uses[j].value] = at.position[id]
+                z.used[uses[j].value] = true
+            }
+            var made = id
+            if spill.stores_it(item) { made = item.b } else if !s.has_value(item.op) { continue }
+            if mark[made] != stamp {
+                here.add(made)
+                mark[made] = stamp
+                from_[made] = at.position[id]
+                last[made] = at.position[id]
+            }
+            // A store writes its place whether or not it is read from here on.
+            if spill.stores_it(item) { last[made] = at.position[id] + 2 }
+        }
+        for j in 0..here.length {
+            let v = here[j]
+            var hi = last[v]
+            if out[v] == stamp { hi = at.closes[b] }
+            if hi <= from_[v] { continue }
+            found.add(Stretch { value: v, lo: from_[v] + 2, hi: hi })
+        }
+    }
+    for i in 0..found.length { z.count[found[i].value] = z.count[found[i].value] + 1 }
+    var sum: u64 = 0
+    for v in 0..count {
+        z.first[v] = sum
+        sum += z.count[v]
+        z.count[v] = 0
+    }
+    z.lo = spill.zeros(sum)
+    z.hi = spill.zeros(sum)
+    for i in 0..found.length {
+        let f = found[i]
+        let n = z.count[f.value]
+        let q = z.first[f.value] + n
+        // One block after the other: one stretch.
+        if n > 0 && z.hi[q - 1] + 4 >= f.lo { z.hi[q - 1] = f.hi } else {
+            z.lo[q] = f.lo
+            z.hi[q] = f.hi
+            z.count[f.value] = n + 1
+        }
+    }
+}
+
+// ---------- units ----------
+
+func boss_of(z: view State, v: u64): u64 {
+    var at = v
+    while z.boss[at] != at { at = z.boss[at] }
+    return at
+}
+func meet(z: view State, a: u64, a_count: u64, b: u64, b_count: u64): bool {
+    var i: u64 = 0
+    var j: u64 = 0
+    while i < a_count && j < b_count {
+        if z.hi[a + i] < z.lo[b + j] { i += 1 }
+        else if z.hi[b + j] < z.lo[a + i] { j += 1 }
+        else { return true }
+    }
+    return false
+}
+func join(g: view s.Graph, z: edit State, framed: view List<bool>, x: u64, y: u64): bool {
+    if framed[x] || framed[y] || s.is_float(g.ins[x].ty) != s.is_float(g.ins[y].ty) { return false }
+    let a = boss_of(view z, x)
+    let b = boss_of(view z, y)
+    if a == b { return true }
+    let n = z.unit_count[a]
+    let m = z.unit_count[b]
+    if n == 0 || m == 0 || n + m > 400 || meet(view z, z.unit_first[a], n, z.unit_first[b], m) { return false }
+    // Both lists in one, in order.
+    let start = z.lo.length
+    var i: u64 = 0
+    var j: u64 = 0
+    while i < n || j < m {
+        var from_ = z.unit_first[b] + j
+        if j == m || i < n && z.lo[z.unit_first[a] + i] < z.lo[from_] {
+            from_ = z.unit_first[a] + i
+            i += 1
+        } else { j += 1 }
+        let lo = z.lo[from_]
+        let hi = z.hi[from_]
+        z.lo.add(lo)
+        z.hi.add(hi)
+    }
+    z.unit_first[a] = start
+    z.unit_count[a] = n + m
+    z.unit_weight[a] = z.unit_weight[a] + z.unit_weight[b]
+    z.boss[b] = a
+    if z.twins[b] { z.twins[a] = true }
+    z.member[z.tail[a]] = b
+    z.tail[a] = z.tail[b]
+    return true
+}
+// A number and the same number widened share a register also while both are needed: what the wide one has in its lowest bytes is
+// the narrow one, and no value of the graph ever changes.
+func widened(g: view s.Graph, z: edit State, part: view List<bool>, framed: view List<bool>) {
+    for id in 1..g.ins.length {
+        let item = g.ins[id]
+        if item.op != s.Zext && (item.op != s.Trunc || z.widening != 2) || part[id] || framed[id] || !placed(g, item.a) || part[item.a] || framed[item.a] { continue }
+        // A byte may be widened in several places; all of them are the same number.
+        let a = boss_of(view z, item.a)
+        if boss_of(view z, id) != id || a == id || z.count[id] == 0 || z.count[item.a] == 0 || !meet(view z, z.first[item.a], z.count[item.a], z.first[id], z.count[id]) { continue }
+        merge(edit z, a, id)
+        z.member[z.tail[a]] = id
+        z.tail[a] = z.tail[id]
+        z.unit_weight[a] = z.unit_weight[a] + z.unit_weight[id]
+        z.twins[a] = true
+    }
+}
+func want(z: edit State, value: u64, other: u64, reg: u64, weight: u64, against: bool) {
+    z.wishes.add(Wish { value: other, reg: reg, weight: weight, against: against, next: z.wish[value] })
+    z.wish[value] = z.wishes.length - 1
+}
+func placed(g: view s.Graph, id: u64): bool { return s.has_value(g.ins[id].op) || g.ins[id].op == s.Param }
+// Float and lane operations that need a move more when the result has the register of their second operand.
+func keeps_order(item: s.Ins): bool {
+    if item.op == s.Sub || item.op == s.Fsub || item.op == s.Fdiv { return true }
+    if item.op != s.Lanes { return false }
+    let kind = item.imm & 255
+    let detail = item.imm >> 8
+    if kind == lanes.Sha || kind == lanes.Both { return true }
+    // Two lanes of the first, then two of the second; or in turns, 0 4 1 5 and 2 6 3 7.
+    if kind == lanes.Pick { return detail & 36 == 0 && detail >> 6 & 36 == 36 || detail == 2656 || detail == 3826 }
+    // A comparison, and all the emitter does not turn round.
+    return kind == lanes.Ask || (kind == lanes.Single || kind == lanes.Packed) && !lanes.turns(kind, detail)
+}
+// `movzx`, which costs no time from a register whose number ends in 0 to 3 (al, bl, cl, dl, r8b to r11b) to another one, but
+// a cycle from the others and to the same register (measured on Arrow Lake, all pairs).
+func costs_a_cycle(r: u64): bool { return r < 16 && r & 7 >= 4 }
+func lowest_byte(g: view s.Graph, item: s.Ins): bool {
+    if item.op == s.Trunc { return item.ty <= 2 }
+    return item.op == s.And && s.size_of(item.ty) >= 4 && g.ins[item.b].op == s.Number && g.ins[item.b].imm == 255
+}
+// Which values should share a register, from the most often run to the least.
+func gather(g: view s.Graph, z: edit State, part: view List<bool>, framed: view List<bool>, freq: view List<u64>) {
+    var level = spill.zeros(128)
+    var pairs: List<Pair> = list[Pair { a: 0, b: 0, next: 0 }]
+    var uses: List<spill.Use> = list[]
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        let f = freq[b]
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            let item = g.ins[id]
+            if part[id] { continue }
+            if item.op == s.Phi {
+                if !z.used[id] { continue }
+                z.weight[id] = z.weight[id] + f
+                for j in 0..item.count / 2 {
+                    let v = g.args[item.first + j * 2 + 1]
+                    let p = freq[g.args[item.first + j * 2]]
+                    if !placed(g, v) { continue }
+                    z.weight[v] = z.weight[v] + p
+                    note(edit level, edit pairs, id, v, p, 1)
+                }
+                continue
+            }
+            uses.clear()
+            spill.each_use(g, part, id, edit uses)
+            for j in 0..uses.length { z.weight[uses[j].value] = z.weight[uses[j].value] + f }
+            if s.has_value(item.op) && !spill.stores_it(item) { z.weight[id] = z.weight[id] + f }
+            if item.op == s.Call {
+                for j in 0..item.count {
+                    if j >= 4 { break }
+                    let v = g.args[item.first + j]
+                    if !placed(g, v) { continue }
+                    if s.is_float(g.ins[v].ty) { want(edit z, v, 0, 16 + j, f, false) } else { want(edit z, v, 0, fd.argument_register(j), f, false) }
+                }
+            }
+            if item.op == s.Lanes && item.imm == (lanes.Sha | 203 << 8) && placed(g, item.c) { want(edit z, item.c, 0, 16, f * 2, false) }
+            if item.op == s.Return {
+                var integers: u64 = 0
+                var floats: u64 = 0
+                for j in 0..item.count {
+                    let v = g.args[item.first + j]
+                    var reg = nowhere()
+                    if s.is_float(g.ins[v].ty) {
+                        if floats < 2 { reg = 16 + floats }
+                        floats += 1
+                    } else {
+                        reg = fd.returned(integers)
+                        integers += 1
+                    }
+                    if reg != nowhere() && placed(g, v) { want(edit z, v, 0, reg, f, false) }
+                }
+            }
+            if item.op == s.Result {
+                let call = g.ins[item.a]
+                var integers: u64 = 0
+                var floats: u64 = 0
+                for j in 0..item.imm { if s.is_float(g.returns[call.c + 1 + j]) { floats += 1 } else { integers += 1 } }
+                if s.is_float(item.ty) { if floats < 2 { want(edit z, id, 0, 16 + floats, f, false) } } else { want(edit z, id, 0, fd.returned(integers), f, false) }
+            }
+            // `mul` makes the low half as well, in rax.
+            if item.op == s.Mul && item.ty == 5 && k > 0 {
+                let high = g.ins[g.blocks[b].items[k - 1]]
+                if high.op == s.Mulh && high.imm < 2 && (high.a == item.a && high.b == item.b || high.a == item.b && high.b == item.a) {
+                    want(edit z, id, 0, 0, f, false)
+                    // Nor is it made in the register of a factor, which cannot be rax.
+                    continue
+                }
+            }
+            if s.takes_ax_dx(item.op) {
+                if item.op == s.Udiv || item.op == s.Sdiv || item.op == s.Mulh && item.imm == 2 { want(edit z, id, 0, 0, f, false) } else { want(edit z, id, 0, 2, f, false) }
+                if placed(g, item.a) { want(edit z, item.a, 0, 0, f, false) }
+            }
+            if item.op >= s.Shl && item.op <= s.Ashr && placed(g, item.b) {
+                var by = item.b
+                if part[by] { by = g.ins[by].a }
+                if placed(g, by) { want(edit z, by, 0, 1, f, false) }
+                // It cannot be made where the count has to be.
+                want(edit z, id, 0, 1, f, true)
+            }
+            let two = item.op >= s.Add && item.op <= s.Ashr || item.op >= s.Fadd && item.op <= s.Fabs || item.op == s.Bits || item.op == s.Swap || item.op == s.Lanes || item.op == s.Offset || item.op == s.Zext || item.op == s.Trunc
+            if item.op == s.Select {
+                // `maxsd` and `minsd` (`larger` in regalloc_v2.kon) work in the register of the first one, and the second has to be
+                // another one: which of them comes last says what two zeros and what is no number give.
+                let ask = g.ins[item.a]
+                if ask.op == s.Fcompare && ask.imm == 7 && part[item.a] && (item.b == ask.a && item.c == ask.b || item.b == ask.b && item.c == ask.a) {
+                    if placed(g, item.b) && !part[item.b] { note(edit level, edit pairs, id, item.b, f, 1) }
+                    if placed(g, item.c) && !part[item.c] { want(edit z, id, item.c, 0, f, true) }
+                    continue
+                }
+                // Either of the two saves the move.
+                if placed(g, item.b) && !part[item.b] { note(edit level, edit pairs, id, item.b, f, 0) }
+                if placed(g, item.c) && !part[item.c] { note(edit level, edit pairs, id, item.c, f, 0) }
+                continue
+            }
+            if !two || item.op == s.Fsqrt { continue }
+            if lowest_byte(g, item) && placed(g, item.a) && !part[item.a] {
+                want(edit z, id, item.a, 0, f, true)
+                for reg in 5..(16 as u64) { if costs_a_cycle(reg) { want(edit z, item.a, 0, reg, f, true) } }
+                if f >= 8 * 65536 { z.bytes.add(item.a) }
+                continue
+            }
+            // `rol` turns the register its value is in.
+            if (item.op == s.Or || item.op == s.Add || item.op == s.Xor) && part[item.a] && part[item.b] && g.ins[item.a].op >= s.Shl && g.ins[item.a].op <= s.Lshr && placed(g, g.ins[item.a].a) { note(edit level, edit pairs, id, g.ins[item.a].a, f, 1) }
+            let turned = item.op == s.Offset || item.op == s.Bits || item.op == s.Swap || item.op == s.Zext || item.op == s.Trunc || !placed(g, item.b) || part[item.b] || item.a == item.b || keeps_order(item) || item.op > s.Xor && item.op != s.Fadd && item.op != s.Fmul && item.op != s.Lanes
+            var only: u64 = 0
+            if turned { only = 1 }
+            if placed(g, item.a) && !part[item.a] { note(edit level, edit pairs, id, item.a, f, only) }
+            if item.op == s.Offset || item.op == s.Bits || item.op == s.Swap || item.op == s.Zext || item.op == s.Trunc || !placed(g, item.b) || part[item.b] || item.a == item.b { continue }
+            if keeps_order(item) { want(edit z, id, item.b, 0, f, true) }
+            else if item.op <= s.Xor || item.op == s.Fadd || item.op == s.Fmul || item.op == s.Lanes { note(edit level, edit pairs, id, item.b, f, 0) }
+        }
+    }
+    for i in 0..g.params.length {
+        if i >= 4 { break }
+        let v = g.params[i]
+        if s.is_float(g.ins[v].ty) { want(edit z, v, 0, 16 + i, 65536, false) } else { want(edit z, v, 0, fd.argument_register(i), 65536, false) }
+        z.weight[v] = z.weight[v] + 65536
+    }
+    for v in 0..g.ins.length {
+        z.unit_first[v] = z.first[v]
+        z.unit_count[v] = z.count[v]
+        z.unit_weight[v] = z.weight[v]
+    }
+    z.pairs = take pairs
+    z.level = take level
+    if z.widening != 0 { widened(g, edit z, part, framed) }
+    for i in 0..(128 as u64) {
+        var q = z.level[127 - i]
+        while q != 0 {
+            let p = z.pairs[q]
+            q = p.next
+            let one = join(g, edit z, framed, p.a, p.b)
+            // Also when they are one unit: it may be taken apart.
+            want(edit z, p.a, p.b, 0, (1 as u64) << (63 - i / 2), false)
+            want(edit z, p.b, p.a, 0, (1 as u64) << (63 - i / 2), false)
+        }
+    }
+}
+// `only`: 1 when no other pair would save the same move; those go first among the ones run as often.
+func note(level: edit List<u64>, pairs: edit List<Pair>, a: u64, b: u64, f: u64, only: u64) {
+    var k: u64 = 0
+    var left = f
+    while left > 1 {
+        left = left >> 1
+        k += 1
+    }
+    k = k * 2 + only
+    pairs.add(Pair { a: a, b: b, next: level[k] })
+    level[k] = pairs.length - 1
+}
+
+// ---------- places in the frame ----------
+
+// The times of units `x` and `y` in one list. Two names of one value may overlap; others were asked first.
+func merge(z: edit State, x: u64, y: u64) {
+    let a = boss_of(view z, x)
+    let b = boss_of(view z, y)
+    if a == b { return }
+    let n = z.unit_count[a]
+    let m = z.unit_count[b]
+    let start = z.lo.length
+    var i: u64 = 0
+    var j: u64 = 0
+    while i < n || j < m {
+        var from_ = z.unit_first[b] + j
+        if j == m || i < n && z.lo[z.unit_first[a] + i] < z.lo[from_] {
+            from_ = z.unit_first[a] + i
+            i += 1
+        } else { j += 1 }
+        let lo = z.lo[from_]
+        let hi = z.hi[from_]
+        if z.lo.length > start && lo <= z.hi[z.hi.length - 1] {
+            if hi > z.hi[z.hi.length - 1] { z.hi[z.hi.length - 1] = hi }
+        } else {
+            z.lo.add(lo)
+            z.hi.add(hi)
+        }
+    }
+    z.unit_first[a] = start
+    z.unit_count[a] = z.lo.length - start
+    z.boss[b] = a
+}
+// The values that are in the frame, those of `framed` and those that found no register: the names of one value have one
+// place, and a phi has the place of what it brings where their times allow it, so that going round moves nothing.
+func share(g: view s.Graph, z: edit State, framed: view List<bool>, home: view List<u64>, out: edit Allotted) {
+    var there = spill.falses(g.ins.length)
+    for i in 1..g.ins.length { if framed[i] && (z.count[i] > 0 || z.used[i]) { there[i] = true } }
+    for i in 0..z.failed.length {
+        let v = z.failed[i]
+        there[v] = true
+        z.boss[v] = v
+        if home[v] != 0 && there[home[v]] { merge(edit z, home[v], v) }
+    }
+    for i in 0..(128 as u64) {
+        var q = z.level[127 - i]
+        while q != 0 {
+            let p = z.pairs[q]
+            q = p.next
+            if !there[p.a] || !there[p.b] || g.ins[p.a].op != s.Phi || s.size_of(g.ins[p.a].ty) == 16 || s.size_of(g.ins[p.b].ty) == 16 { continue }
+            let a = boss_of(view z, p.a)
+            let b = boss_of(view z, p.b)
+            if a != b && !meet(view z, z.unit_first[a], z.unit_count[a], z.unit_first[b], z.unit_count[b]) { merge(edit z, a, b) }
+        }
+    }
+    for i in 1..g.ins.length {
+        if !there[i] { continue }
+        let boss = boss_of(view z, i)
+        if !in_frame(z.place[boss]) { new_place(g, edit z, edit out, boss) }
+        z.place[i] = z.place[boss]
+    }
+}
+
+// ---------- registers ----------
+
+func fits(z: view State, bits: view List<u64>, r: u64, first: u64, count: u64): bool {
+    for i in first..first + count { if any_bit(bits, r * z.words, z.lo[i], z.hi[i]) { return false } }
+    return true
+}
+// Whether no instruction in a unit's time destroys register `r`, calls aside. A shift leaves in rcx what it shifts by.
+func outlives(z: view State, unit: u64, r: u64): bool {
+    if fits(z, view z.lost_at, r, z.unit_first[unit], z.unit_count[unit]) { return true }
+    if r != 1 || z.counting == 0 { return false }
+    for i in z.unit_first[unit]..z.unit_first[unit] + z.unit_count[unit] {
+        var lo: u64 = 0
+        var hi = z.shifts.length
+        while lo < hi {
+            let middle = (lo + hi) / 2
+            if z.shifts[middle].at < z.lo[i] { lo = middle + 1 } else { hi = middle }
+        }
+        while lo < z.shifts.length && z.shifts[lo].at <= z.hi[i] {
+            if boss_of(z, z.shifts[lo].value) != unit && z.counting != 2 { return false }
+            lo += 1
+        }
+    }
+    return true
+}
+func usable(r: u64): bool { return r != 4 && r != 10 && r != 11 && r != 20 && r != 21 }
+func kept(r: u64): bool { return r == 3 || r >= 5 && r <= 7 || r >= 12 && r <= 15 || r >= 22 }
+// What a store before a call and a load after it count as, in runs of the call's block. They are two instructions, but how often
+// a block runs is a guess, and one that is wrong here costs more than one that is right brings: eight times as much.
+const SaveCost: u64 = 16
+// The first call at position `p` or later.
+func call_from(z: view State, p: u64): u64 {
+    var lo: u64 = 0
+    var hi = z.calls.length
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if z.calls[middle] < p { lo = middle + 1 } else { hi = middle }
+    }
+    return lo
+}
+// What it costs a unit to be in a register calls destroy: a store before and a load after each call in its time. 0 without one.
+func over_calls(z: view State, unit: u64): u64 {
+    if z.calls.length == 0 { return 0 }
+    var sum: u64 = 0
+    for i in z.unit_first[unit]..z.unit_first[unit] + z.unit_count[unit] { sum += z.price[call_from(z, z.hi[i] + 1)] - z.price[call_from(z, z.lo[i])] }
+    // Two values at once would have to be stored and loaded.
+    if sum != 0 && z.twins[unit] { return s.none_() >> 8 }
+    return sum
+}
+// Whether a unit can be in register `r` as it is, whatever else is there: nothing in its time destroys it.
+func lasts(z: view State, unit: u64, r: u64): bool {
+    return outlives(z, unit, r) && (kept(r) || over_calls(z, unit) == 0)
+}
+func take_register(z: edit State, unit: u64, r: u64) {
+    for i in z.unit_first[unit]..z.unit_first[unit] + z.unit_count[unit] {
+        let lo = z.lo[i]
+        let hi = z.hi[i]
+        set_bits(edit z.busy, r * z.words, lo, hi, true)
+    }
+    z.on[r].add(unit)
+    z.touched[r] = true
+    var v = unit
+    while v != 0 {
+        z.place[v] = r
+        v = z.member[v]
+    }
+}
+func leave_register(z: edit State, unit: u64) {
+    let r = z.place[unit]
+    for i in z.unit_first[unit]..z.unit_first[unit] + z.unit_count[unit] {
+        let lo = z.lo[i]
+        let hi = z.hi[i]
+        set_bits(edit z.busy, r * z.words, lo, hi, false)
+    }
+    var n: u64 = 0
+    for i in 0..z.on[r].length {
+        let other = z.on[r][i]
+        if other == unit { continue }
+        z.on[r][n] = other
+        n += 1
+    }
+    while z.on[r].length > n { let gone = z.on[r].pop() }
+    var v = unit
+    while v != 0 {
+        z.place[v] = nowhere()
+        v = z.member[v]
+    }
+}
+// What it costs that a unit is in xmm0 where `sha256rnds2` wants it for another: two moves each time.
+func in_the_way(z: view State, unit: u64): u64 {
+    var sum: u64 = 1
+    for i in 0..z.rounds.length {
+        let round = z.rounds[i]
+        for k in z.unit_first[unit]..z.unit_first[unit] + z.unit_count[unit] {
+            if z.lo[k] <= round.at && z.hi[k] >= round.at {
+                sum += round.weight * 2
+                break
+            }
+        }
+    }
+    return sum
+}
+// The best register for a unit, or nowhere.
+func best(g: view s.Graph, z: view State, unit: u64): u64 {
+    var base: u64 = 0
+    if s.is_float(g.ins[unit].ty) { base = 16 }
+    var score = spill.zeros(16)
+    let middle: u64 = 1152921504606846976
+    for r in 0..(16 as u64) { score[r] = middle }
+    var v = unit
+    while v != 0 {
+        var q = z.wish[v]
+        while q != 0 {
+            let w = z.wishes[q]
+            q = w.next
+            var r = w.reg
+            if w.value != 0 { r = z.place[w.value] }
+            if r >= 32 || r < base || r >= base + 16 { continue }
+            if w.against { score[r - base] = score[r - base] - w.weight } else { score[r - base] = score[r - base] + w.weight }
+        }
+        v = z.member[v]
+    }
+    var found = nowhere()
+    var most: u64 = 0
+    let paid = over_calls(z, unit)
+    for k in 0..(16 as u64) {
+        // The kept ones last, from the one an address needs no more bytes for.
+        let r = base + k
+        if !usable(r) { continue }
+        var worth = score[k] * 4
+        if kept(r) {
+            if !z.touched[r] { worth = worth - 65536 * 4 } else { worth = worth - 1 }
+        } else if paid != 0 {
+            if paid >= z.unit_weight[unit] || !z.saving { continue }
+            worth = worth - paid * 4
+        }
+        if r == 16 && z.rounds.length > 0 { worth = worth - in_the_way(z, unit) * 4 }
+        if worth <= most || !fits(z, view z.busy, r, z.unit_first[unit], z.unit_count[unit]) || !outlives(z, unit, r) { continue }
+        found = r
+        most = worth
+    }
+    return found
+}
+// How much a unit's wishes are for register `r`.
+func liking(z: view State, unit: u64, r: u64): i64 {
+    var sum: i64 = 0
+    var v = unit
+    while v != 0 {
+        var q = z.wish[v]
+        while q != 0 {
+            let w = z.wishes[q]
+            q = w.next
+            var reg = w.reg
+            if w.value != 0 {
+                if boss_of(z, w.value) == unit { continue }
+                reg = z.place[w.value]
+            }
+            if reg != r { continue }
+            if w.against { sum -= w.weight as i64 } else { sum += w.weight as i64 }
+        }
+        v = z.member[v]
+    }
+    return sum
+}
+// Registers are given in the order values begin, so one that lasts through a loop has long taken what the loop would need
+// more: a value whose lowest byte is read in a loop changes places with those in a better register that mind it less.
+func trade(z: edit State) {
+    for k in 0..z.bytes.length {
+        let unit = boss_of(view z, z.bytes[k])
+        let from_ = z.place[unit]
+        if !costs_a_cycle(from_) { continue }
+        let now = liking(view z, unit, from_)
+        var most: i64 = 0
+        var chosen = nowhere()
+        for q in 0..(16 as u64) {
+            if !usable(q) || costs_a_cycle(q) || !z.touched[q] || !lasts(view z, unit, q) { continue }
+            var gain = liking(view z, unit, q) - now
+            for i in 0..z.on[q].length {
+                if gain <= most { break }
+                let other = z.on[q][i]
+                if !meet(view z, z.unit_first[unit], z.unit_count[unit], z.unit_first[other], z.unit_count[other]) { continue }
+                gain += liking(view z, other, from_) - liking(view z, other, q)
+                if !lasts(view z, other, from_) { gain = 0 }
+                for j in 0..z.on[from_].length {
+                    let third = z.on[from_][j]
+                    if third != unit && gain > most && meet(view z, z.unit_first[other], z.unit_count[other], z.unit_first[third], z.unit_count[third]) { gain = 0 }
+                }
+            }
+            if gain > most {
+                most = gain
+                chosen = q
+            }
+        }
+        if chosen == nowhere() { continue }
+        var gone: List<u64> = list[]
+        for i in 0..z.on[chosen].length {
+            let other = z.on[chosen][i]
+            if meet(view z, z.unit_first[unit], z.unit_count[unit], z.unit_first[other], z.unit_count[other]) { gone.add(other) }
+        }
+        leave_register(edit z, unit)
+        for i in 0..gone.length { leave_register(edit z, gone[i]) }
+        take_register(edit z, unit, chosen)
+        for i in 0..gone.length { take_register(edit z, gone[i], from_) }
+    }
+}
+// Takes a unit apart into its values.
+func dissolve(z: edit State, unit: u64, work: edit List<u64>) {
+    var v = unit
+    var parts: List<u64> = list[]
+    while v != 0 {
+        parts.add(v)
+        v = z.member[v]
+    }
+    for i in 0..parts.length {
+        let m = parts[i]
+        z.boss[m] = m
+        z.twins[m] = false
+        z.member[m] = 0
+        z.tail[m] = m
+        z.unit_first[m] = z.first[m]
+        z.unit_count[m] = z.count[m]
+        z.unit_weight[m] = z.weight[m]
+    }
+    // The heaviest is placed first (`work` gives back the last).
+    for i in 1..parts.length {
+        var k = i
+        while k > 0 && z.weight[parts[k - 1]] > z.weight[parts[k]] {
+            let t = parts[k - 1]
+            parts[k - 1] = parts[k]
+            parts[k] = t
+            k -= 1
+        }
+    }
+    for i in 0..parts.length { if z.count[parts[i]] > 0 { work.add(parts[i]) } }
+}
+func give(g: view s.Graph, z: edit State, start: u64) {
+    var work: List<u64> = list[start]
+    while work.length > 0 {
+        let unit = work.pop().unwrap()
+        if z.unit_count[unit] == 0 { continue }
+        let r = best(g, view z, unit)
+        if r != nowhere() {
+            take_register(edit z, unit, r)
+            continue
+        }
+        if z.member[unit] != 0 {
+            dissolve(edit z, unit, edit work)
+            continue
+        }
+        // The register whose values in the way matter least, if they matter less.
+        var least = z.unit_weight[unit]
+        var chosen = nowhere()
+        var base: u64 = 0
+        if s.is_float(g.ins[unit].ty) { base = 16 }
+        let paid = over_calls(view z, unit)
+        for q in base..base + 16 {
+            if !usable(q) || !outlives(view z, unit, q) { continue }
+            var sum: u64 = 0
+            if !kept(q) && paid != 0 {
+                if !z.saving { continue }
+                sum = paid
+            }
+            for i in 0..z.on[q].length {
+                let other = z.on[q][i]
+                if sum >= least { break }
+                if meet(view z, z.unit_first[unit], z.unit_count[unit], z.unit_first[other], z.unit_count[other]) { sum += z.unit_weight[other] }
+            }
+            if sum < least {
+                least = sum
+                chosen = q
+            }
+        }
+        if chosen == nowhere() {
+            z.failed.add(unit)
+            z.lost += z.unit_weight[unit]
+            continue
+        }
+        var gone: List<u64> = list[]
+        for i in 0..z.on[chosen].length {
+            let other = z.on[chosen][i]
+            if meet(view z, z.unit_first[unit], z.unit_count[unit], z.unit_first[other], z.unit_count[other]) { gone.add(other) }
+        }
+        for i in 0..gone.length { leave_register(edit z, gone[i]) }
+        take_register(edit z, unit, chosen)
+        for i in 0..gone.length { if z.member[gone[i]] != 0 { dissolve(edit z, gone[i], edit work) } else { work.add(gone[i]) } }
+    }
+}
+
+// ---------- the whole function ----------
+
+// `framed` values are in the frame; `home` is a value's name there, whose place a value without a register takes.
+// `in_order` (KON_RA_OFF=trade): registers stay as they were given.
+pub func run(g: view s.Graph, part: view List<bool>, framed: view List<bool>, home: view List<u64>, freq: view List<u64>, at: view Layout, in_order: bool, saving: bool, widening: u64, counting: u64): Allotted {
+    let count = g.ins.length
+    let last = at.closes[at.order[at.order.length - 1]] + 4
+    let words = last / 64 + 1
+    var z = State { place: list[], used: spill.falses(count), weight: spill.zeros(count), lo: list[], hi: list[], first: spill.zeros(count), count: spill.zeros(count), boss: list[],
+        member: spill.zeros(count), tail: list[], unit_first: spill.zeros(count), unit_count: spill.zeros(count), unit_weight: spill.zeros(count), twins: spill.falses(count),
+        wishes: list[Wish { value: 0, reg: 0, weight: 0, against: false, next: 0 }], wish: spill.zeros(count), pairs: list[], level: list[], words: words, busy: spill.zeros(32 * words), lost_at: spill.zeros(32 * words),
+        calls: list[], call_of: list[], price: list[0], saving: saving, widening: widening, on: list[], touched: spill.falses(32), rounds: list[], failed: list[], shifts: list[], counting: counting, bytes: list[], lost: 0 }
+    for i in 0..count {
+        z.place.add(nowhere())
+        z.boss.add(i)
+        z.tail.add(i)
+    }
+    for r in 0..(32 as u64) { z.on.add(list[]) }
+    // What instructions destroy.
+    for i in 0..at.order.length {
+        let b = at.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let id = g.blocks[b].items[k]
+            let item = g.ins[id]
+            let p = at.position[id] + 1
+            if spill.calls_out(item) {
+                z.calls.add(p)
+                z.call_of.add(id)
+                let before = z.price[z.price.length - 1]
+                z.price.add(before + SaveCost * freq[b])
+            }
+            if s.takes_ax_dx(item.op) || item.op == s.Atomic && item.imm == 6 {
+                set_bits(edit z.lost_at, 0, p, p, true)
+                set_bits(edit z.lost_at, 2 * words, p, p, true)
+            }
+            if item.op >= s.Shl && item.op <= s.Ashr && g.ins[item.b].op != s.Number {
+                set_bits(edit z.lost_at, words, p, p, true)
+                z.shifts.add(Shift { at: p, value: if part[item.b] { g.ins[item.b].a } else { item.b } })
+            }
+            if item.op == s.Lanes && item.imm == (lanes.Sha | 203 << 8) { z.rounds.add(Round { at: p, weight: freq[b] }) }
+        }
+    }
+    stretches(g, edit z, part, at)
+    gather(g, edit z, part, framed, freq)
+    // Units in the order they begin.
+    var bucket = spill.zeros(last + 1)
+    var after = spill.zeros(count)
+    var id = count
+    while id > 1 {
+        id -= 1
+        if framed[id] || z.boss[id] != id || z.unit_count[id] == 0 { continue }
+        let start = z.lo[z.unit_first[id]]
+        after[id] = bucket[start]
+        bucket[start] = id
+    }
+    for p in 0..last + 1 {
+        var unit = bucket[p]
+        while unit != 0 {
+            let next = after[unit]
+            give(g, edit z, unit)
+            unit = next
+        }
+    }
+    if !in_order { trade(edit z) }
+    var out = Allotted { place: list[], used: list[], start: spill.zeros(count), end: spill.zeros(count), pushed: list[], saved: list[], frame: 0, lost: z.lost, moves: 0, saves: list[] }
+    share(g, edit z, framed, home, edit out)
+    for v in 1..count {
+        if z.count[v] == 0 { continue }
+        out.start[v] = z.lo[z.first[v]] - 2
+        out.end[v] = z.hi[z.first[v] + z.count[v] - 1]
+    }
+    let order: [u64; 8] = [3, 6, 7, 14, 15, 12, 13, 5]
+    for i in 0..(8 as u64) { if z.on[order[i]].length > 0 { out.pushed.add(order[i]) } }
+    for i in 22..(32 as u64) { if z.on[i].length > 0 { out.saved.add(i - 16) } }
+    if saving && z.calls.length > 0 {
+        for v in 1..count {
+            if z.place[v] >= 32 || kept(z.place[v]) { continue }
+            for i in z.first[v]..z.first[v] + z.count[v] {
+                for k in call_from(view z, z.lo[i])..call_from(view z, z.hi[i] + 1) { out.saves.add(Save { value: v, call: z.call_of[k] }) }
+            }
+        }
+    }
+    out.place = take z.place
+    out.used = take z.used
+    return take out
+}
+func new_place(g: view s.Graph, z: edit State, out: edit Allotted, id: u64) {
+    let size = s.size_of(g.ins[id].ty)
+    if size == 16 { out.frame = (out.frame + 15) / 16 * 16 }
+    z.place[id] = 64 + out.frame
+    out.frame += 8
+    if size == 16 { out.frame += 8 }
+}

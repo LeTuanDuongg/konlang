@@ -1,0 +1,3249 @@
+// Offline JSON-RPC transport. Compiler queries share the native frontend.
+import "data_v2.kon" as data
+import "cli_host_v2.kon" as host
+import "../lib/json.kon" as json
+import "parser.kon" as parser
+import "lexer.kon" as lexer
+import "syntax.kon" as syntax
+import "tokens.kon" as tokens
+import "../dist/fmt.kon" as formatter
+import "source_ir_v2.kon" as frontend
+import "source_passes_v2.kon" as source_passes
+import "source_graph_v2.kon" as graph
+import "lsp_session_v2.kon" as warm
+import "lsp_fixes_v2.kon" as quick
+import "every_mistake_v2.kon" as every_mistake
+import "mistakes_v2.kon" as mistakes
+import "const_terms_v2.kon" as terms
+import "semantic_index_v2.kon" as symbols
+import "platform_v2.kon" as platform
+import "overflow_words_v2.kon" as overflow_words
+import "lsp_uri_v2.kon" as urls
+import "source_hash_v2.kon" as hash
+import "../ir/model_v2.kon" as ir
+import "../ownership/own_v2.kon" as own
+import "../ownership/own_ir_v2.kon" as ownership
+import "../diagnostics/generated/catalog.kon" as catalog
+import "diag_format_v2.kon" as diagfmt
+import "own_words_v2.kon" as own_words
+
+extern "C" func kon_cli_stdio_binary(): i32
+extern "C" func kon_cli_stdin_byte(): i32
+extern "C" func kon_bootstrap_host(): i32
+
+struct Document {
+    uri: String
+    // The canonical path of a local file, or empty.
+    path: String
+    text: String
+    version: i64
+    limited: bool
+}
+// An open document that is the root of a program, and that program kept warm between requests (lsp_session_v2). `broken`
+// holds why it cannot be checked now: its graph does not load, or a module does not parse.
+struct Program {
+    uri: String
+    session: List<warm.Session>
+    broken: List<graph.Failure>
+    // The last check: `ready` while it is of the current text.
+    ready: bool
+    analysis: frontend.Analysis
+    outcome: own.Outcome
+    // The names of unit `focus` at its text `text`, made when something asks; `named` while that is the current text.
+    named: bool
+    names: frontend.Analysis
+    // The same for its generic bodies as written, or nothing.
+    generic: frontend.Analysis
+    focus: u64
+    text: String
+    // `failed`: the frontend stopped at `failure` instead.
+    failed: bool
+    failure: frontend.Diagnostic
+    // By unit: its text came from an open document; the file's stamp when it was read.
+    overlaid: List<bool>
+    stamps: List<String>
+    used: bool
+    // The checks of the whole program (warm.deep), of the current text while `deepened`.
+    deepened: bool
+    deep: frontend.Analysis
+    findings: List<warm.Finding>
+    // Every mistake of a small program whose check stopped (mistakes_v2.kon): what the frontend said, and the ownership
+    // findings of what is left when those are taken out.
+    others: List<frontend.Diagnostic>
+    rests: List<every_mistake.Rest>
+}
+struct Server {
+    documents: List<Document>
+    published: List<Published>
+    programs: List<Program>
+    strictTaint: bool
+    // Where `kon sense` leaves what it found in a running game (target/kon-sense/findings.json); empty until the editor says.
+    sensed: String
+}
+enum Query implements Copy { Hover
+    Definition
+    References
+    Rename
+    Completion
+    Signature
+    SemanticTokens }
+struct Change { document:Document
+    edits:List<Edit> }
+// A name to write anew. In a struct pattern `P { x }` one word is a field and a name (spec 26.101), and a rename takes them apart:
+// `both` is 1 when the name gets the new word (`x: new`) and 2 when the field does (`new: x`). `lead` is what `edit ` takes before it.
+struct Edit implements Copy { start:u64
+    end:u64
+    both:u64
+    lead:u64 }
+struct Context { units:graph.Graph
+    analysis:frontend.Analysis
+    source:u64
+    sources:List<Document> }
+struct Published { uri:String
+    version:i64 }
+struct Report { document:Document
+    diagnostics:u64 }
+struct NameRange implements Copy { start: u64
+    end: u64
+    found: bool }
+struct Resolution implements Copy { source:u64
+    site: NameRange
+    definition: NameRange
+    ty: u64 }
+
+func readByte(): i32 { unsafe { return kon_cli_stdin_byte() } }
+func same(value: view String, expected: view str): bool {
+    if value.byteLength != expected.byteLength { return false }
+    for i in 0..value.byteLength { if value.byte(i) != expected.byte(i) { return false } }
+    return true
+}
+func spells(text: view String, token: tokens.Token, word: str): bool {
+    if token.end-token.start != word.byteLength { return false }
+    for i in 0..word.byteLength { if text.byte(token.start+i) != word.byte(i) { return false } }
+    return true
+}
+func lengthHeader(line: ViewSlice<u8>): Result<Option<u64>, i32> {
+    let key = "content-length:"
+    var matches = line.length >= key.byteLength
+    for i in 0..key.byteLength {
+        if i < line.length {
+            var byte = line[i]
+            if byte >= 65 && byte <= 90 { byte += 32 }
+            if byte != key.byte(i) { matches = false }
+        }
+    }
+    if !matches { return ok(none) }
+    var at = key.byteLength
+    while at < line.length && (line[at] == 32 || line[at] == 9) { at += 1 }
+    var length: u64 = 0
+    var digits: u64 = 0
+    while at < line.length && line[at] >= 48 && line[at] <= 57 {
+        let digit = (line[at] - 48) as u64
+        // Bound framing work before arithmetic or allocation, including overflow.
+        if length > (67108864 - digit) / 10 { return err(2) }
+        length = length * 10 + digit
+        digits += 1
+        at += 1
+    }
+    while at < line.length && (line[at] == 32 || line[at] == 9) { at += 1 }
+    if digits == 0 || at != line.length { return err(2) }
+    return ok(some(length))
+}
+func readFrame(): Result<Option<String>, i32> {
+    var length: Option<u64> = none
+    var total: u64 = 0
+    while true {
+        var line: List<u8> = list[]
+        while true {
+            let byte = readByte()
+            if byte == -1 && total == 0 { return ok(none) }
+            if byte < 0 || total >= 8192 { return err(2) }
+            total += 1
+            if byte == 13 {
+                if total >= 8192 { return err(2) }
+                if readByte() != 10 { return err(2) }
+                total += 1
+                break
+            }
+            if byte == 10 { return err(2) }
+            line.add(byte as u8)
+        }
+        if line.length == 0 { break }
+        let parsed = lengthHeader(line.slice(0, line.length))
+        if parsed.isErr() { return err(2) }
+        let value = (take parsed).unwrap()
+        if value.isSome() {
+            if length.isSome() { return err(2) }
+            length = take value
+        }
+    }
+    if length.isNone() { return err(2) }
+    let size = length.unwrap()
+    var bytes: List<u8> = list[]
+    for i in 0..size {
+        let byte = readByte()
+        if byte < 0 { return err(2) }
+        bytes.add(byte as u8)
+    }
+    let text = String.fromBytes(take bytes)
+    if text.isNone() { return err(2) }
+    return ok(take text)
+}
+func textField(doc: edit json.Document, object: u64, key: str, text: view str) {
+    let value = doc.newText(text)
+    doc.set(object, key, value)
+}
+func numberField(doc: edit json.Document, object: u64, key: str, number: i64) {
+    let value = doc.newNumber(number as f64)
+    doc.set(object, key, value)
+}
+func position(doc: edit json.Document, source: view String, offset: u64): u64 {
+    var line: i64 = 0
+    var character: i64 = 0
+    var at: u64 = 0
+    while at < offset && at < source.byteLength {
+        let byte = source.byte(at)
+        if byte == 10 || byte == 13 {
+            line += 1
+            character = 0
+            at += 1
+            if byte == 13 && at < source.byteLength && source.byte(at) == 10 { at += 1 }
+        } else if byte >= 240 {
+            character += 2
+            at += 4
+        } else {
+            character += 1
+            if byte >= 224 { at += 3 }
+            else if byte >= 192 { at += 2 }
+            else { at += 1 }
+        }
+    }
+    let point = doc.newObject()
+    numberField(edit doc, point, "line", line)
+    numberField(edit doc, point, "character", character)
+    return point
+}
+func sourceBytes(source: view String): List<u8> {
+    let copy = String(source.sliceBytes(0, source.byteLength))
+    unsafe { return List.fromRawParts((take copy).intoRawParts()) }
+}
+func boundedJson(source: view String): bool {
+    var quoted = false
+    var escaped = false
+    var depth: u64 = 0
+    var work: u64 = 1
+    for i in 0..source.byteLength {
+        let byte = source.byte(i)
+        if quoted {
+            if escaped { escaped = false }
+            else if byte == 92 { escaped = true }
+            else if byte == 34 { quoted = false }
+        } else if byte == 34 {
+            quoted = true
+        } else {
+            if byte == 91 || byte == 123 {
+                if depth >= 256 { return false }
+                depth += 1
+            } else if byte == 93 || byte == 125 {
+                if depth > 0 { depth -= 1 }
+            }
+            if byte == 44 || byte == 58 || byte == 91 || byte == 123 {
+                // Envelope work is bounded before the JSON tree allocates nodes.
+                if work >= 262144 { return false }
+                work += 1
+            }
+        }
+    }
+    return true
+}
+func diagnostic(output: edit json.Document, document: view Document, start: u64, end: u64, code: str, message: view str): u64 {
+    let value = output.newObject()
+    let range = output.newObject()
+    let first = position(edit output, view document.text, start)
+    let last = position(edit output, view document.text, end)
+    output.set(range, "start", first)
+    output.set(range, "end", last)
+    output.set(value, "range", range)
+    numberField(edit output, value, "severity", 1)
+    textField(edit output, value, "code", code)
+    textField(edit output, value, "source", "kon")
+    let copy = String(message)
+    let text = output.newTextOf(view copy)
+    output.set(value, "message", text)
+    return value
+}
+// Two programs that share a broken module both find its problem: it is said once.
+func addDiagnostic(output: edit json.Document, list: u64, value: u64) {
+    let held = output.count(list)
+    for i in 0..held {
+        let other = output.item(list, i)
+        if samePlace(view output, other, value) && output.textOr(output.get(other, "code"), "") == output.textOr(output.get(value, "code"), "") &&
+            output.textOr(output.get(other, "message"), "") == output.textOr(output.get(value, "message"), "") { return }
+    }
+    output.push(list, value)
+}
+func samePlace(output: view json.Document, one: u64, two: u64): bool {
+    let ends: List<str> = list["start", "end"]
+    let parts: List<str> = list["line", "character"]
+    for i in 0..ends.length {
+        let first = output.get(output.get(one, "range"), ends[i])
+        let second = output.get(output.get(two, "range"), ends[i])
+        for j in 0..parts.length { if output.intOr(output.get(first, parts[j]), 0) != output.intOr(output.get(second, parts[j]), 0) { return false } }
+    }
+    return true
+}
+func catalogDiagnostic(output: edit json.Document, document: view Document, start: u64, end: u64, code: str): u64 {
+    let entry = String(catalog.entryJson(code))
+    let parsed = json.parse(view entry)
+    let message = parsed.textOr(parsed.get(parsed.root(), "summary"), "Compiler rejected this operation")
+    return diagnostic(edit output, document, start, end, code, message.sliceBytes(0, message.byteLength))
+}
+func related(output: edit json.Document, document: view Document, value: u64, start: u64, end: u64, label: str) { relatedText(edit output, document, value, start, end, label) }
+func relatedText(output: edit json.Document, document: view Document, value: u64, start: u64, end: u64, label: view str) {
+    var information = output.get(value, "relatedInformation")
+    if !output.exists(information) { information = output.newArray() }
+    let item = output.newObject()
+    let location = output.newObject()
+    let range = output.newObject()
+    let first = position(edit output, view document.text, start)
+    let last = position(edit output, view document.text, end)
+    output.set(range, "start", first)
+    output.set(range, "end", last)
+    output.set(location, "range", range)
+    let uri = output.newTextOf(view document.uri)
+    output.set(location, "uri", uri)
+    output.set(item, "location", location)
+    textField(edit output, item, "message", label)
+    output.push(information, item)
+    output.set(value, "relatedInformation", information)
+}
+func profile(): frontend.Profile {
+    var triple: str = "x86_64-unknown-linux-gnu"
+    unsafe { if kon_bootstrap_host() == 1 { triple = "x86_64-w64-windows-gnu" } }
+    var bytes: List<u8> = list[]
+    for i in 0..triple.byteLength { bytes.add(triple.byte(i)) }
+    return frontend.Profile{triple:triple,pointer_bits:64,little_endian:true,
+        layout_hash:hash.digest(bytes.slice(0,bytes.length)),spec_hash:ir.Fingerprint{a:5,b:6,c:7,d:8},rules:false,overflow:overflow_words.asked()}
+}
+/// The code of an error the front end found, here and in kon mcp.
+pub func frontendCode(kind: frontend.Error): str {
+    match kind {
+        frontend.Error.Syntax => { return "K2-SYN-003" }
+        frontend.Error.StatementSeparator => { return "K2-SYN-001" }
+        frontend.Error.StatementBoundary => { return "K2-SYN-002" }
+        frontend.Error.Name => { return "K2-TYPE-002" }
+        frontend.Error.Type => { return "K2-TYPE-002" }
+        frontend.Error.Borrow => { return "K2-BORROW-002" }
+        frontend.Error.Inference => { return "K2-TYPE-001" }
+        frontend.Error.Interface => { return "K2-IFACE-001" }
+        frontend.Error.Number => { return "K2-CONST-001" }
+        frontend.Error.Duplicate => { return "K2-ALIAS-002" }
+        frontend.Error.ControlFlow => { return "K2-DEFER-001" }
+        frontend.Error.Limit => { return "K2-CONST-001" }
+        frontend.Error.AliasCycle => { return "K2-ALIAS-001" }
+        frontend.Error.AliasDuplicate => { return "K2-ALIAS-002" }
+        frontend.Error.AliasArity => { return "K2-GEN-001" }
+        frontend.Error.AliasParameter => { return "K2-GEN-001" }
+        frontend.Error.ConstCycle => { return "K2-CONST-001" }
+        frontend.Error.ConstForbidden => { return "K2-CONST-001" }
+        frontend.Error.DivideByZero => { return "K2-CONST-001" }
+        frontend.Error.DivisionOverflow => { return "K2-CONST-001" }
+        frontend.Error.Overflow => { return "K2-CONST-001" }
+        frontend.Error.Ffi => { return "K2-FFI-001" }
+        frontend.Error.Unsafe => { return "K2-UNSAFE-001" }
+        frontend.Error.Match => { return "K2-MATCH-001" }
+        frontend.Error.MatchUnreachable => { return "K2-MATCH-002" }
+        frontend.Error.MatchBareVariant => { return "K2-MATCH-003" }
+        frontend.Error.Text => { return "K2-TEXT-001" }
+        frontend.Error.AwaitOutsideAsync => { return "K2-ASYNC-001" }
+        frontend.Error.AsyncPending => { return "K2-ASYNC-002" }
+        frontend.Error.Attribute => { return "K2-ATTR-001" }
+        frontend.Error.PackedBorrow => { return "K2-ATTR-002" }
+        frontend.Error.SnapshotField => { return "K2-ATTR-003" }
+        frontend.Error.OverloadAmbiguous => { return "K2-OVERLOAD-001" }
+        frontend.Error.OverloadNone => { return "K2-OVERLOAD-002" }
+        frontend.Error.Context => { return "K2-CONTEXT-001" }
+        frontend.Error.Comptime => { return "K2-COMPTIME-001" }
+        frontend.Error.ContractMisuse => { return "K2-CONTRACT-001" }
+        frontend.Error.ContractCopy => { return "K2-CONTRACT-002" }
+        frontend.Error.RangeValue => { return "K2-RANGE-001" }
+        frontend.Error.RangeDeclaration => { return "K2-RANGE-002" }
+        frontend.Error.ComptimeMetadata => { return "K2-COMPTIME-002" }
+        frontend.Error.ComptimeAttribute => { return "K2-COMPTIME-003" }
+        frontend.Error.Region => { return "K2-REGION-001" }
+        frontend.Error.ComptimeReject => { return "K2-COMPTIME-004" }
+        frontend.Error.FlatField => { return "K2-FLAT-001" }
+        frontend.Error.Law => { return "K2-LAW-001" }
+        frontend.Error.Rule => { return "K2-RULE-001" }
+        frontend.Error.Ghost => { return "K2-GHOST-001" }
+        frontend.Error.Measure => { return "K2-TERM-001" }
+        frontend.Error.Schedule => { return "K2-SCHEDULE-001" }
+        frontend.Error.Multi => { return "K2-MULTI-001" }
+        frontend.Error.Diff => { return "K2-ATTR-004" }
+        frontend.Error.ParallelPure => { return "K2-PARALLEL-001" }
+        frontend.Error.Optional => { return "K2-OPTION-001" }
+        frontend.Error.Transaction => { return "K2-TX-001" }
+        frontend.Error.Handle => { return "K2-HANDLE-001" }
+        frontend.Error.Preview => { return "K2-PREVIEW-001" }
+        frontend.Error.DataFile => { return "K2-DATA-001" }
+        frontend.Error.DataOutside => { return "K2-DATA-002" }
+        frontend.Error.Saved => { return "K2-SAVED-001" }
+        frontend.Error.Actor => { return "K2-ACTOR-001" }
+        frontend.Error.Builder => { return "K2-BUILDER-001" }
+        frontend.Error.Macro => { return "K2-MACRO-001" }
+        frontend.Error.Unit => { return "K2-UNIT-001" }
+        frontend.Error.Each => { return "K2-EACH-001" }
+        frontend.Error.Any => { return "K2-ANY-001" }
+        frontend.Error.Pattern => { return "K2-PAT-001" }
+        frontend.Error.Update => { return "K2-UPDATE-001" }
+        frontend.Error.Loop => { return "K2-LOOP-001" }
+        frontend.Error.Format => { return "K2-FORMAT-001" }
+        frontend.Error.Spread => { return "K2-SPREAD-001" }
+        frontend.Error.Bodies => { return "K2-IFACE-002" }
+        frontend.Error.Short => { return "K2-SHORT-001" }
+        frontend.Error.MacroHidden => { return "K2-MACRO-002" }
+        frontend.Error.Unreachable => { return "K2-FLOW-001" }
+        frontend.Error.Dropped => { return "K2-USE-002" }
+        frontend.Error.Unawaited => { return "K2-USE-003" }
+        _ => { return "K2-FRONTEND-001" }
+    }
+}
+func copyText(text:view String):String { return String(text.sliceBytes(0,text.byteLength)) }
+func copyDocument(document:view Document):Document {
+    return Document{uri:copyText(view document.uri),path:copyText(view document.path),text:copyText(view document.text),version:document.version,limited:document.limited}
+}
+func canonicalPath(uri:view String):String {
+    let decoded=urls.path(uri)
+    if decoded.isNone() { return String("") }
+    let local=(take decoded).unwrap()
+    let canonical=graph.unit_path(local.sliceBytes(0,local.byteLength))
+    if canonical.isSome() { return (take canonical).unwrap() }
+    return take local
+}
+func byteString(bytes:view List<u8>):String {
+    var copy:List<u8> =list[]
+    copy.addAll(bytes.slice(0, bytes.length))
+    return String.fromBytes(take copy).unwrap()
+}
+func samePath(left:view String, right:view String):bool {
+    var a:u64=0
+    var b:u64=0
+    if left.byteLength>=4 && left.byte(0)==92 && left.byte(1)==92 && left.byte(2)==63 && left.byte(3)==92 { a=4 }
+    if right.byteLength>=4 && right.byte(0)==92 && right.byte(1)==92 && right.byte(2)==63 && right.byte(3)==92 { b=4 }
+    if left.byteLength-a!=right.byteLength-b { return false }
+    var windows=false
+    unsafe { windows=kon_bootstrap_host()==1 }
+    while a<left.byteLength {
+        var x=left.byte(a)
+        var y=right.byte(b)
+        if windows {
+            if x==92 { x=47 }
+            if y==92 { y=47 }
+            if x>=65 && x<=90 { x+=32 }
+            if y>=65 && y<=90 { y+=32 }
+        }
+        if x!=y { return false }
+        a+=1
+        b+=1
+    }
+    return true
+}
+func pathDocument(path:view String, documents:view List<Document>):u64 {
+    for i in 0..documents.length {
+        let decoded=urls.path(view documents[i].uri)
+        if decoded.isNone() { continue }
+        let local=(take decoded).unwrap()
+        if samePath(path,view local) { return i+1 }
+        let normalized=platform.canonical(local.sliceBytes(0,local.byteLength))
+        if normalized.isSome() {
+            let canonical=(take normalized).unwrap()
+            if samePath(path,view canonical) { return i+1 }
+        }
+    }
+    return 0
+}
+func loadGraph(documents:view List<Document>, document:view Document):Result<graph.Graph,graph.Failure> {
+    let decoded=urls.path(view document.uri)
+    if decoded.isNone() { return err(graph.Failure{kind:graph.Error.Path,path:list[]}) }
+    let path=(take decoded).unwrap()
+    var overlays:List<graph.Overlay> =list[]
+    for i in 0..documents.length {
+        let name=urls.path(view documents[i].uri)
+        if name.isSome() { overlays.add(graph.Overlay{path:(take name).unwrap(),bytes:sourceBytes(view documents[i].text)}) }
+    }
+    let loaded=graph.from_overlays(path.sliceBytes(0,path.byteLength),view overlays)
+    if loaded.isErr() { return err((take loaded).unwrapError()) }
+    let units=(take loaded).unwrap()
+    for i in 0..units.units.length {
+        let name=byteString(view units.units[i].path)
+        let open=pathDocument(view name,documents)
+        if open!=0 && documents[open-1].limited {
+            return err(graph.Failure{kind:graph.Error.Limit,path:sourceBytes(view name)})
+        }
+    }
+    return ok(take units)
+}
+func sourceDocument(units:view graph.Graph, source:u64, documents:view List<Document>):Document {
+    let unit=view units.units[source-1]
+    let path=byteString(view unit.path)
+    let open=pathDocument(view path,documents)
+    if open!=0 { return copyDocument(view documents[open-1]) }
+    var bytes:List<u8> =list[]
+    for i in unit.start..unit.end { bytes.add(units.bytes[i]) }
+    return Document{uri:urls.uri(view path),path:String(""),text:String.fromBytes(take bytes).unwrap(),version:-1,limited:false}
+}
+// A module of a published Kon's library has no file to open: its definitions have no place an editor could go to.
+func packedUnit(units:view graph.Graph, source:u64):bool {
+    let path=byteString(view units.units[source-1].path)
+    return graph.is_packed(path.sliceBytes(0,path.byteLength))
+}
+func dataUnit(units:view graph.Graph, source:u64):bool {
+    let path=byteString(view units.units[source-1].path)
+    return data.is_data(path.sliceBytes(0,path.byteLength))
+}
+func packedDocument(document:view Document):bool {
+    let decoded=urls.path(view document.uri)
+    if decoded.isNone() { return false }
+    let path=(take decoded).unwrap()
+    return data.is_data(path.sliceBytes(0,path.byteLength)) || graph.is_packed(path.sliceBytes(0,path.byteLength))
+}
+// The place in a data file of a name in the module made from it (spec 26.112): the file's own line and column.
+func dataLocation(output:edit json.Document, units:view graph.Graph, source:u64, start:u64, end:u64):u64 {
+    let unit=view units.units[source-1]
+    let path=byteString(view unit.path)
+    var line:u64=1
+    var column:u64=1
+    data.place(units.bytes.slice(unit.start,unit.end),start,edit line,edit column)
+    let value=output.newObject()
+    let uri=urls.uri(view path)
+    let named=output.newTextOf(view uri)
+    output.set(value,"uri",named)
+    let range=output.newObject()
+    let first=output.newObject()
+    numberField(edit output,first,"line",(line-1) as i64)
+    numberField(edit output,first,"character",(column-1) as i64)
+    let last=output.newObject()
+    numberField(edit output,last,"line",(line-1) as i64)
+    numberField(edit output,last,"character",(column-1+end-start) as i64)
+    output.set(range,"start",first)
+    output.set(range,"end",last)
+    output.set(value,"range",range)
+    return value
+}
+func sourceId(units:view graph.Graph, document:view Document):u64 {
+    let decoded=urls.path(view document.uri)
+    if decoded.isNone() { return 0 }
+    var path=(take decoded).unwrap()
+    let canonical=platform.canonical(path.sliceBytes(0,path.byteLength))
+    if canonical.isSome() { path=(take canonical).unwrap() }
+    for i in 0..units.units.length {
+        let name=byteString(view units.units[i].path)
+        if samePath(view path,view name) { return i+1 }
+    }
+    return 0
+}
+func context(documents:view List<Document>, document:view Document):Result<Context,i32> {
+    let loaded=loadGraph(documents,document)
+    if loaded.isErr() { return err(1) }
+    var units=(take loaded).unwrap()
+    // An open importer supplies the reverse dependency context for a query in its dependency.
+    for i in 0..documents.length {
+        if documents[i].uri==document.uri || documents[i].limited { continue }
+        let loaded=loadGraph(documents,view documents[i])
+        if loaded.isErr() { continue }
+        let candidate=(take loaded).unwrap()
+        if candidate.units.length>units.units.length && sourceId(view candidate,document)!=0 { units=take candidate }
+    }
+    let source=sourceId(view units,document)
+    if source==0 { return err(1) }
+    let path=byteString(view units.units[0].path)
+    let produced=source_passes.analyze(path.sliceBytes(0,path.byteLength),profile(),view units)
+    if produced.isErr() { return err(2) }
+    var sources:List<Document> =list[]
+    for i in 0..units.units.length { sources.add(sourceDocument(view units,i+1,documents)) }
+    return ok(Context{units:take units,analysis:(take produced).unwrap(),source:source,sources:take sources})
+}
+func sourceRange(output:edit json.Document, document:view Document, start:u64, end:u64):u64 {
+    // A JSON node has one parent; each response field needs its own range node.
+    let range=output.newObject()
+    let first=position(edit output,view document.text,start)
+    let last=position(edit output,view document.text,end)
+    output.set(range,"start",first)
+    output.set(range,"end",last)
+    return range
+}
+func location(output:edit json.Document, document:view Document, start:u64, end:u64):u64 {
+    let value=output.newObject()
+    let uri=output.newTextOf(view document.uri)
+    output.set(value,"uri",uri)
+    let range=sourceRange(edit output,document,start,end)
+    output.set(value,"range",range)
+    return value
+}
+func failedDocument(path:view List<u8>, fallback:view Document, documents:view List<Document>):Document {
+    if path.length==0 { return copyDocument(fallback) }
+    let name=byteString(path)
+    let open=pathDocument(view name,documents)
+    if open!=0 { return copyDocument(view documents[open-1]) }
+    var text=String("")
+    let loaded=platform.readFileBounded(name.sliceBytes(0,name.byteLength),8388608)
+    if loaded.isOk() {
+        let decoded=String.fromBytes((take loaded).unwrap())
+        if decoded.isSome() { text=(take decoded).unwrap() }
+    }
+    return Document{uri:urls.uri(view name),path:String(""),text:take text,version:-1,limited:false}
+}
+func report(output:edit json.Document, reports:edit List<Report>, document:view Document):u64 {
+    for i in 0..reports.length { if reports[i].document.uri==document.uri { return i } }
+    let diagnostics=output.newArray()
+    reports.add(Report{document:copyDocument(document),diagnostics:diagnostics})
+    return reports.length-1
+}
+func spanDiagnostic(output:edit json.Document, reports:edit List<Report>, documents:view List<Document>, units:view graph.Graph, module:view ir.Module, span:u64, code:str):u64 {
+    var range=ir.Span{source:1,start:0,end:0}
+    if span!=0 && span<=module.spans.length { range=module.spans[span-1] }
+    let document=sourceDocument(units,range.source,documents)
+    let at=report(edit output,edit reports,view document)
+    let value=catalogDiagnostic(edit output,view document,range.start,range.end,code)
+    addDiagnostic(edit output,reports[at].diagnostics,value)
+    return value
+}
+func reportLoad(output:edit json.Document, reports:edit List<Report>, target:view Document, kind:graph.Error) {
+    let at=report(edit output,edit reports,target)
+    var start:u64=0
+    var end:u64=0
+    var code:str="K2-FRONTEND-001"
+    var message:str="Cannot load source or import"
+    match kind {
+        graph.Error.Syntax(a,b)=>{ start=a
+            end=b
+            code="K2-SYN-003"
+            message="Invalid syntax" }
+        graph.Error.StatementSeparator(a,b)=>{ start=a
+            end=b
+            code="K2-SYN-001"
+            message="Semicolons are not statement separators" }
+        graph.Error.StatementBoundary(a,b)=>{ start=a
+            end=b
+            code="K2-SYN-002"
+            message="Expected a newline between statements" }
+        graph.Error.Missing(a,b)=>{ start=a
+            end=b
+            message="Cannot find this file to import" }
+        graph.Error.Data(at,why)=>{ start=at
+            end=at+1
+            code="K2-DATA-001"
+            message=data.words(why) }
+        graph.Error.Outside(a,b)=>{ start=a
+            end=b
+            code="K2-DATA-002"
+            message="data: this file is not in the project" }
+        graph.Error.Limit=>{ message="Compiler resource limit" }
+        graph.Error.Cycle=>{ message="Import cycle" }
+        graph.Error.Duplicate=>{ message="Duplicate source overlay identity" }
+        graph.Error.Library=>{ message="The standard library beside this compiler, std/std.konlib, is missing, damaged or of another version; install Kon again" }
+        graph.Error.Path=>{ message="Only local file URIs are supported by the offline server" }
+        _=>{}
+    }
+    let value=diagnostic(edit output,target,start,end,code,message)
+    addDiagnostic(edit output,reports[at].diagnostics,value)
+}
+// What is wrong with the text of an open document that no program holds now is said from that text alone: a program
+// stops loading at its first broken module.
+func reportTexts(output:edit json.Document, reports:edit List<Report>, server:view Server) {
+    for i in 0..server.documents.length {
+        let document=view server.documents[i]
+        if document.limited { continue }
+        var held=false
+        for p in 0..server.programs.length {
+            let program=view server.programs[p]
+            if program.used && program.broken.length==0 && unitOf(program,document)!=0 { held=true }
+        }
+        if held { continue }
+        // Its program has said it, and in more words.
+        var said=false
+        for one in reports { if one.document.uri==document.uri && output.count(one.diagnostics)>0 { said=true } }
+        if said { continue }
+        let bytes=sourceBytes(view document.text)
+        let error=graph.text_error(bytes.slice(0,bytes.length))
+        if error.isSome() { reportLoad(edit output,edit reports,document,error.unwrap()) }
+    }
+}
+func ends(name:view String, tail:str):bool {
+    if name.byteLength<tail.byteLength { return false }
+    for i in 0..tail.byteLength { if name.byte(name.byteLength-tail.byteLength+i)!=tail.byte(i) { return false } }
+    return true
+}
+// What `kon sense` found in the running game, at the line that names it. A line that has been changed since is left alone:
+// only the next run can say whether it is mended.
+func reportSensed(output:edit json.Document, reports:edit List<Report>, server:view Server) {
+    if server.sensed.byteLength==0 { return }
+    let read=host.read_bytes_view(server.sensed.sliceBytes(0,server.sensed.byteLength))
+    if read.isErr() { return }
+    let decoded=String.fromBytes((take read).unwrap())
+    if decoded.isNone() { return }
+    let words=(take decoded).unwrap()
+    let all=json.parse(view words)
+    if !all.isValid() { return }
+    let root=all.textOr(all.get(all.root(),"root"),"")
+    let list_=all.get(all.root(),"findings")
+    for i in 0..all.count(list_) {
+        let one=all.item(list_,i)
+        let path=all.textOr(all.get(one,"path"),"")
+        let line=all.intOr(all.get(one,"line"),0)
+        if path.byteLength==0 || line<1 { continue }
+        let place="{root}/{path}"
+        let open=pathDocument(place,view server.documents)
+        // Only what is open: an editor shows the rest when it is.
+        if open==0 { continue }
+        let document=view server.documents[open-1]
+        var start:u64=0
+        var at:i64=1
+        while at<line && start<document.text.byteLength {
+            if document.text.byte(start)==10 { at+=1 }
+            start+=1
+        }
+        var end=start
+        while end<document.text.byteLength && document.text.byte(end)!=10 && document.text.byte(end)!=13 { end+=1 }
+        if at!=line || String(document.text.sliceBytes(start,end))!=all.textOr(all.get(one,"text"),"") { continue }
+        let first=start+(all.intOr(all.get(one,"column"),1)-1) as u64
+        let code=all.textOr(all.get(one,"code"),"")
+        let said=all.textOr(all.get(one,"words"),"")
+        let kind=all.textOr(all.get(one,"kind"),"")
+        let into=report(edit output,edit reports,document)
+        let from=if first<end { first } else { start }
+        // A fault like an error, what has changed like a warning, a fact fainter.
+        let severity:i64=if kind=="fault" { 1 } else if kind=="changed" { 2 } else { 3 }
+        let value=diagnostic(edit output,document,from,end,"",said.sliceBytes(0,said.byteLength))
+        let mark=output.newTextOf(view code)
+        output.set(value,"code",mark)
+        numberField(edit output,value,"severity",severity)
+        textField(edit output,value,"source","kon sense")
+        addDiagnostic(edit output,reports[into].diagnostics,value)
+    }
+}
+// What the frontend said of one mistake.
+func reportFailure(output:edit json.Document, reports:edit List<Report>, documents:view List<Document>, document:view Document, error:view frontend.Diagnostic) {
+    let target=failedDocument(view error.path,document,documents)
+    let at=report(edit output,edit reports,view target)
+    var start=error.start
+    var end=error.end
+    if error.kind==frontend.Error.Text {
+        let bytes=sourceBytes(view target.text)
+        let tree=parser.parse_program(bytes.slice(0,bytes.length))
+        for i in 0..tree.nodes.length {
+            let node=tree.nodes[i]
+            if node.kind==syntax.Kind.Member && node.start==start && node.end==end {
+                let member=tree.tokens[node.b-1]
+                start=member.start
+                end=member.end
+                break
+            }
+        }
+    }
+    var value:u64=0
+    if error.kind==frontend.Error.Name || error.detail.length>0 {
+        var detail=byteString(view error.detail)
+        if detail.byteLength==0 {
+            let bytes=sourceBytes(view target.text)
+            let words=mistakes.unknown(bytes.slice(0,bytes.length),error.start,error.end)
+            detail=if words.length>0 { byteString(view words) } else { String("this name is not defined here") }
+        }
+        if error.fix.length>0 {
+            let fix=byteString(view error.fix)
+            detail.append("; ")
+            detail.append(fix.sliceBytes(0,fix.byteLength))
+        }
+        value=diagnostic(edit output,view target,start,end,frontendCode(error.kind),detail.sliceBytes(0,detail.byteLength))
+    } else { value=catalogDiagnostic(edit output,view target,start,end,frontendCode(error.kind)) }
+    for i in 0..error.related.length {
+        let location=error.related[i]
+        if location.start!=error.start || location.end!=error.end {
+            related(edit output,view target,value,location.start,location.end,diagfmt.relatedLabelForCode(frontendCode(error.kind)))
+        }
+    }
+    addDiagnostic(edit output,reports[at].diagnostics,value)
+}
+// What the ownership check found, but for what `whole` leaves out.
+func reportOwned(output:edit json.Document, reports:edit List<Report>, documents:view List<Document>, units:view graph.Graph, module:view ir.Module, checked:view own.Outcome, whole:view List<bool>) {
+    let reported=own.diagnostics(checked)
+    for i in 0..reported.length {
+        if i<whole.length && !whole[i] { continue }
+        let error=reported[i]
+        let value=spanDiagnostic(edit output,edit reports,documents,units,module,error.span,ownership.code_text(error.code))
+        // What happened to which value, in the program's own names; the catalog's sentence where the spans show none.
+        var label=String(diagfmt.relatedLabelForCode(ownership.code_text(error.code)))
+        if error.span!=0 && error.span<=module.spans.length {
+            let here=sourceDocument(units,module.spans[error.span-1].source,documents)
+            let told=own_words.about(module,error.code,error.span,error.related,here.text.sliceBytes(0,here.text.byteLength))
+            if told.isSome() {
+                let story=(take told).unwrap()
+                let words="{story.message}\nhint: {story.fix}"
+                let text=output.newTextOf(view words)
+                output.set(value,"message",text)
+                if story.related.byteLength>0 { label=story.related.clone() }
+            }
+        }
+        if error.related!=0 && error.related<=module.spans.length {
+            let range=module.spans[error.related-1]
+            let target=sourceDocument(units,range.source,documents)
+            relatedText(edit output,view target,value,range.start,range.end,label.sliceBytes(0,label.byteLength))
+        }
+    }
+}
+func reportProgram(output:edit json.Document, reports:edit List<Report>, documents:view List<Document>, document:view Document, program:view Program) {
+    if program.others.length>0 {
+        for one in program.others { reportFailure(edit output,edit reports,documents,document,one) }
+        for rest in program.rests { reportOwned(edit output,edit reports,documents,view rest.units,view rest.analysis.module,view rest.outcome,view rest.whole) }
+        return
+    }
+    if program.broken.length>0 {
+        let error=view program.broken[0]
+        let target=failedDocument(view error.path,document,documents)
+        reportLoad(edit output,edit reports,view target,error.kind)
+        return
+    }
+    if program.session.length==0 { return }
+    if program.failed {
+        reportFailure(edit output,edit reports,documents,document,view program.failure)
+        return
+    }
+    let units=view program.session[0].graph
+    let module=view program.analysis.module
+    let checked=view program.outcome
+    let all:List<bool> =list[]
+    reportOwned(edit output,edit reports,documents,units,module,checked,view all)
+    let reported=own.diagnostics(checked)
+    for i in 0..checked.limits.length { spanDiagnostic(edit output,edit reports,documents,units,module,checked.limits[i].span,"K2-FRONTEND-001") }
+    var unsupported=false
+    for i in 0..checked.functions.length {
+        let function=checked.functions[i]
+        for j in 0..function.unsupported.length {
+            unsupported=true
+            spanDiagnostic(edit output,edit reports,documents,units,module,function.unsupported[j],"K2-COMPILER-UNSUPPORTED")
+        }
+    }
+    if !(own.certified(checked) && own.execution_complete(checked)) && reported.length==0 && checked.limits.length==0 && !unsupported {
+        spanDiagnostic(edit output,edit reports,documents,units,module,0,"K2-COMPILER-UNSUPPORTED")
+    }
+}
+func reportFindings(output:edit json.Document, reports:edit List<Report>, documents:view List<Document>, program:view Program) {
+    if !program.deepened || !healthy(program) { return }
+    let units=view program.session[0].graph
+    let module=view program.deep.module
+    for i in 0..program.findings.length {
+        let found=view program.findings[i]
+        var range=ir.Span{source:1,start:0,end:0}
+        if found.span!=0 && found.span<=module.spans.length { range=module.spans[found.span-1] }
+        let document=sourceDocument(units,range.source,documents)
+        let at=report(edit output,edit reports,view document)
+        let value=diagnostic(edit output,view document,range.start,range.end,found.code,found.message.sliceBytes(0,found.message.byteLength))
+        addDiagnostic(edit output,reports[at].diagnostics,value)
+        if found.relatedSpan!=0 && found.relatedSpan<=module.spans.length {
+            let place=module.spans[found.relatedSpan-1]
+            let target=sourceDocument(units,place.source,documents)
+            relatedText(edit output,view target,value,place.start,place.end,found.relatedText.sliceBytes(0,found.relatedText.byteLength))
+        }
+    }
+}
+func publish(output:edit json.Document, document:view Document, diagnostics:u64):bool {
+    let root=output.newObject()
+    output.setRoot(root)
+    textField(edit output,root,"jsonrpc","2.0")
+    textField(edit output,root,"method","textDocument/publishDiagnostics")
+    let params=output.newObject()
+    let uri=output.newTextOf(view document.uri)
+    output.set(params,"uri",uri)
+    if document.version!=-1 { numberField(edit output,params,"version",document.version) }
+    output.set(params,"diagnostics",diagnostics)
+    output.set(root,"params",params)
+    return send(view output)
+}
+// ---- warm programs -------------------------------------------------------------------------------------------
+func unitPath(program:view Program, unit:u64):String { return byteString(view program.session[0].graph.units[unit-1].path) }
+// The unit of a program that is the document, from 1, or 0.
+func unitOf(program:view Program, document:view Document):u64 {
+    if program.session.length==0 || document.path.byteLength==0 { return 0 }
+    let units=view program.session[0].graph
+    for i in 0..units.units.length {
+        if units.units[i].path.length!=document.path.byteLength { continue }
+        let name=byteString(view units.units[i].path)
+        if samePath(view name,view document.path) { return i+1 }
+    }
+    return 0
+}
+func openAt(documents:view List<Document>, path:view String):u64 {
+    for i in 0..documents.length {
+        if documents[i].path.byteLength==path.byteLength && documents[i].path.byteLength!=0 && samePath(path,view documents[i].path) { return i+1 }
+    }
+    return 0
+}
+func stampOf(path:view String):String {
+    let stamp=host.file_stamp(path.sliceBytes(0,path.byteLength))
+    if stamp.isNone() { return String("") }
+    return (take stamp).unwrap()
+}
+// What the units of a freshly loaded graph were read from.
+func noteSources(program:edit Program, documents:view List<Document>) {
+    var overlaid:List<bool> =list[]
+    var stamps:List<String> =list[]
+    for i in 0..program.session[0].graph.units.length {
+        let name=unitPath(view program,i+1)
+        let open=openAt(documents,view name)!=0
+        overlaid.add(open)
+        if open { stamps.add(String("")) } else { stamps.add(stampOf(view name)) }
+    }
+    program.overlaid=take overlaid
+    program.stamps=take stamps
+}
+func loadProgram(program:edit Program, documents:view List<Document>, document:view Document) {
+    program.ready=false
+    program.named=false
+    program.broken.clear()
+    let loaded=loadGraph(documents,document)
+    if loaded.isErr() {
+        program.broken.add((take loaded).unwrapError())
+        return
+    }
+    var units=(take loaded).unwrap()
+    let held=program.session.pop()
+    if held.isSome() { program.session.add(warm.reopen((take held).unwrap(),take units)) }
+    else {
+        let root=byteString(view units.units[0].path)
+        program.session.add(warm.open(view root,take units))
+    }
+    // The modules may be numbered anew, so the names held are of no use now.
+    program.focus=0
+    noteSources(edit program,documents)
+}
+// Brings a program's text up to date with the open documents, and with the files when `disk` says they may have
+// changed. Loads the graph again only when a module imports something else or one that did not load may do so now.
+func syncProgram(program:edit Program, documents:view List<Document>, document:view Document, disk:bool) {
+    if program.session.length==0 {
+        loadProgram(edit program,documents,document)
+        return
+    }
+    let wasBroken=program.broken.length>0
+    program.broken.clear()
+    var reload=false
+    for i in 0..program.session[0].graph.units.length {
+        let name=unitPath(view program,i+1)
+        let open=openAt(documents,view name)
+        var text:List<u8> =list[]
+        if open!=0 {
+            if documents[open-1].limited {
+                program.broken.add(graph.Failure{kind:graph.Error.Limit,path:sourceBytes(view name)})
+                program.ready=false
+                program.named=false
+                return
+            }
+            text=sourceBytes(view documents[open-1].text)
+            program.overlaid[i]=true
+        } else {
+            if !program.overlaid[i] && !disk { continue }
+            let stamp=stampOf(view name)
+            if !program.overlaid[i] && stamp==program.stamps[i] { continue }
+            let read=platform.readFileBounded(name.sliceBytes(0,name.byteLength),8388608)
+            if read.isErr() { reload=true
+                continue }
+            text=(take read).unwrap()
+            program.overlaid[i]=false
+            program.stamps[i]=take stamp
+        }
+        let replaced=warm.edit_unit(edit program.session[0],i+1,text.slice(0,text.length))
+        match replaced {
+            graph.Replaced.Same => {}
+            graph.Replaced.Changed => {
+                program.ready=false
+                program.named=false
+            }
+            // Every module is brought up to date, also after one that cannot be: what is checked apart from this
+            // program depends on it (covered).
+            graph.Replaced.Reload => { reload=true }
+            graph.Replaced.Failed(error) => {
+                program.broken.add(graph.Failure{kind:error,path:sourceBytes(view name)})
+                program.ready=false
+                program.named=false
+            }
+        }
+    }
+    if reload || wasBroken && !program.ready && program.session[0].graph.units.length==0 { loadProgram(edit program,documents,document) }
+}
+func noProgram(uri:view String):Program {
+    let empty=frontend.empty_module()
+    return Program{uri:copyText(uri),session:list[],broken:list[],ready:false,analysis:frontend.empty_analysis(),outcome:own.check(view empty),named:false,names:frontend.empty_analysis(),generic:frontend.empty_analysis(),focus:0,text:String(""),
+        failed:false,failure:frontend.Diagnostic{kind:frontend.Error.None,start:0,end:0,related:list[],path:list[],detail:list[],fix:list[],made:0,from:list[]},overlaid:list[],stamps:list[],used:false,deepened:false,deep:frontend.empty_analysis(),findings:list[],others:list[],rests:list[]}
+}
+func checkProgram(program:edit Program) {
+    if program.ready || program.broken.length>0 || program.session.length==0 { return }
+    let session=(program.session.pop()).unwrap()
+    var result=warm.check(take session,profile())
+    program.session.add(take result.session)
+    program.ready=true
+    program.failed=result.failed
+    program.failure=take result.failure
+    program.analysis=take result.analysis
+    program.outcome=take result.outcome
+    program.deepened=false
+    program.findings.clear()
+}
+func overlaysOf(documents:view List<Document>):List<graph.Overlay> {
+    var overlays:List<graph.Overlay> =list[]
+    for i in 0..documents.length {
+        let name=urls.path(view documents[i].uri)
+        if name.isSome() { overlays.add(graph.Overlay{path:(take name).unwrap(),bytes:sourceBytes(view documents[i].text)}) }
+    }
+    return take overlays
+}
+// Looks for the other mistakes of a program whose check stopped at one. A larger program would be slow to type in.
+func findOthers(program:edit Program, documents:view List<Document>, document:view Document) {
+    program.others.clear()
+    program.rests.clear()
+    if program.broken.length==0 && (!program.ready || !program.failed) { return }
+    var size:u64=document.text.byteLength
+    if program.session.length>0 { size=program.session[0].graph.bytes.length }
+    let decoded=urls.path(view document.uri)
+    if size>=200000 || decoded.isNone() { return }
+    for one in documents { if one.limited { return } }
+    let root=(take decoded).unwrap()
+    let every=every_mistake.look(root.sliceBytes(0,root.byteLength),overlaysOf(documents),profile(),200000)
+    program.others=take every.told
+    program.rests=take every.rests
+}
+func deepenProgram(program:edit Program, strictTaint:bool) {
+    if program.deepened || !program.session[0].known || !own.certified(view program.outcome) || !warm.wants_deep(view program.analysis,strictTaint,program.session[0].root.sliceBytes(0,program.session[0].root.byteLength)) { return }
+    let session=(program.session.pop()).unwrap()
+    var result=warm.deep(take session,profile(),strictTaint)
+    program.session.add(take result.session)
+    program.deep=take result.analysis
+    program.findings=take result.findings
+    program.deepened=true
+}
+// Indexes the names of unit `focus` of a program whose check went through. False when its frontend stops.
+func nameProgram(program:edit Program, focus:u64):bool {
+    if program.named && program.focus==focus { return true }
+    let session=(program.session.pop()).unwrap()
+    var result=warm.names(take session,focus,profile())
+    program.session.add(take result.session)
+    if result.failed { return false }
+    program.names=take result.analysis
+    program.generic=take result.generic
+    program.named=true
+    program.focus=focus
+    let unit=view program.session[0].graph.units[focus-1]
+    var bytes:List<u8> =list[]
+    for i in unit.start..unit.end { bytes.add(program.session[0].graph.bytes[i]) }
+    let text=String.fromBytes(take bytes)
+    if text.isSome() { program.text=(take text).unwrap() }
+    return true
+}
+func healthy(program:view Program):bool { return program.session.length>0 && program.broken.length==0 && program.ready && !program.failed }
+// Whether a used program already answers for the document: it holds it, and either its check went through or it accepted
+// this very text before something else in it broke.
+func covered(server:view Server, document:view Document):bool {
+    for i in 0..server.programs.length {
+        let program=view server.programs[i]
+        if !program.used || program.uri==document.uri { continue }
+        let unit=unitOf(program,document)
+        if unit==0 { continue }
+        if healthy(program) || warm.settled(view program.session[0],unit) { return true }
+    }
+    return false
+}
+func programOf(server:view Server, document:view Document):u64 {
+    for i in 0..server.programs.length { if server.programs[i].uri==document.uri { return i+1 } }
+    return 0
+}
+// Checks every program that is needed to answer for all open documents, larger ones first.
+func refresh(server:edit Server, disk:bool) {
+    // A program whose root was closed goes away.
+    var i:u64=0
+    while i<server.programs.length {
+        if locate(view server.documents,view server.programs[i].uri)==0 { let closed=server.programs.remove(i) }
+        else { i+=1 }
+    }
+    for d in 0..server.programs.length {
+        server.programs[d].used=false
+        let at=locate(view server.documents,view server.programs[d].uri)
+        syncProgram(edit server.programs[d],view server.documents,view server.documents[at-1],disk)
+    }
+    for d in 0..server.documents.length {
+        if server.documents[d].limited || programOf(view server,view server.documents[d])!=0 { continue }
+        var held=false
+        for p in 0..server.programs.length { if unitOf(view server.programs[p],view server.documents[d])!=0 { held=true } }
+        if held { continue }
+        var made=noProgram(view server.documents[d].uri)
+        loadProgram(edit made,view server.documents,view server.documents[d])
+        server.programs.add(take made)
+    }
+    var done:List<bool> =list[]
+    for p in 0..server.programs.length { done.add(false) }
+    useLargest(edit server,edit done,disk)
+    // Then a program for each document left out, again larger ones first: one may hold the next.
+    let before=server.programs.length
+    for d in 0..server.documents.length {
+        if server.documents[d].limited || programOf(view server,view server.documents[d])!=0 || covered(view server,view server.documents[d]) { continue }
+        var made=noProgram(view server.documents[d].uri)
+        loadProgram(edit made,view server.documents,view server.documents[d])
+        server.programs.add(take made)
+        done.add(false)
+    }
+    if server.programs.length>before { useLargest(edit server,edit done,disk) }
+}
+// Uses every program not done yet, the one with the most modules first.
+func useLargest(server:edit Server, done:edit List<bool>, disk:bool) {
+    while true {
+        var best:u64=0
+        var size:u64=0
+        for p in 0..server.programs.length {
+            if done[p] { continue }
+            var count:u64=1
+            if server.programs[p].session.length>0 { count+=server.programs[p].session[0].graph.units.length }
+            if best==0 || count>size { best=p+1
+                size=count }
+        }
+        if best==0 { break }
+        done.set(best-1,true)
+        useProgram(edit server,best,disk)
+    }
+}
+func useProgram(server:edit Server, at:u64, disk:bool) {
+    let root=locate(view server.documents,view server.programs[at-1].uri)
+    if covered(view server,view server.documents[root-1]) { return }
+    server.programs[at-1].used=true
+    checkProgram(edit server.programs[at-1])
+    findOthers(edit server.programs[at-1],view server.documents,view server.documents[root-1])
+    // A whole-program pass at each keystroke only where it costs next to nothing.
+    if healthy(view server.programs[at-1]) && (disk || server.programs[at-1].session[0].graph.bytes.length<200000) {
+        let strict=server.strictTaint
+        deepenProgram(edit server.programs[at-1],strict)
+    }
+    // Names to complete from, for when the first thing that happens is a line being typed.
+    if healthy(view server.programs[at-1]) && server.programs[at-1].focus==0 {
+        let unit=unitOf(view server.programs[at-1],view server.documents[root-1])
+        if unit!=0 { nameProgram(edit server.programs[at-1],unit) }
+    }
+}
+// The program to ask about an open document, checked with its names indexed, from 1; 0 when none can be.
+func answering(server:edit Server, document:u64):u64 {
+    var best:u64=0
+    var size:u64=0
+    for p in 0..server.programs.length {
+        let program=view server.programs[p]
+        if unitOf(program,view server.documents[document-1])==0 || program.broken.length>0 || program.ready && program.failed { continue }
+        let count=program.session[0].graph.units.length
+        if count>size { best=p+1
+            size=count }
+    }
+    if best==0 {
+        // Nothing that holds it can be checked: the module on its own, if that can.
+        if server.documents[document-1].limited || programOf(view server,view server.documents[document-1])!=0 { return 0 }
+        var made=noProgram(view server.documents[document-1].uri)
+        loadProgram(edit made,view server.documents,view server.documents[document-1])
+        server.programs.add(take made)
+        best=server.programs.length
+        if unitOf(view server.programs[best-1],view server.documents[document-1])==0 { return 0 }
+    }
+    checkProgram(edit server.programs[best-1])
+    if !healthy(view server.programs[best-1]) { return 0 }
+    let unit=unitOf(view server.programs[best-1],view server.documents[document-1])
+    if !nameProgram(edit server.programs[best-1],unit) { return 0 }
+    return best
+}
+func publishAll(server:edit Server, disk:bool):bool {
+    refresh(edit server,disk)
+    var output=json.document()
+    var reports:List<Report> =list[]
+    for i in 0..server.documents.length {
+        let at=report(edit output,edit reports,view server.documents[i])
+        if server.documents[i].limited {
+            let value=diagnostic(edit output,view server.documents[i],0,0,"K2-FRONTEND-001","Compiler resource limit: open document source budget exhausted")
+            addDiagnostic(edit output,reports[at].diagnostics,value)
+        }
+    }
+    for p in 0..server.programs.length {
+        if !server.programs[p].used { continue }
+        let root=locate(view server.documents,view server.programs[p].uri)
+        reportProgram(edit output,edit reports,view server.documents,view server.documents[root-1],view server.programs[p])
+        reportFindings(edit output,edit reports,view server.documents,view server.programs[p])
+    }
+    reportTexts(edit output,edit reports,view server)
+    reportSensed(edit output,edit reports,view server)
+    for i in 0..server.published.length {
+        var current=false
+        for j in 0..reports.length { if reports[j].document.uri==server.published[i].uri { current=true } }
+        if !current {
+            let closed=Document{uri:copyText(view server.published[i].uri),path:String(""),text:String(""),version:server.published[i].version,limited:false}
+            let empty=output.newArray()
+            if !publish(edit output,view closed,empty) { return false }
+        }
+    }
+    server.published.clear()
+    for i in 0..reports.length {
+        let item=view reports[i]
+        if !publish(edit output,view item.document,item.diagnostics) { return false }
+        server.published.add(Published{uri:copyText(view item.document.uri),version:item.document.version})
+    }
+    return true
+}
+func locate(documents: view List<Document>, uri: view String): u64 {
+    for i in 0..documents.length {
+        if same(view documents[i].uri, uri.sliceBytes(0, uri.byteLength)) { return i + 1 }
+    }
+    return 0
+}
+func byteOffset(source: view String, request: view json.Document, point: u64): Option<u64> {
+    let lineId = request.get(point, "line")
+    let columnId = request.get(point, "character")
+    if !request.isNumber(lineId) || !request.isNumber(columnId) { return none }
+    let line = request.intOr(lineId, -1)
+    let column = request.intOr(columnId, -1)
+    if line < 0 || column < 0 || line > 2147483647 || column > 2147483647 { return none }
+    if request.numberOr(lineId, -1.0) != (line as f64) || request.numberOr(columnId, -1.0) != (column as f64) { return none }
+    var at: u64 = 0
+    var current: i64 = 0
+    while current < line {
+        if at == source.byteLength { return none }
+        let byte = source.byte(at)
+        at += 1
+        if byte == 13 {
+            if at < source.byteLength && source.byte(at) == 10 { at += 1 }
+            current += 1
+        } else if byte == 10 { current += 1 }
+    }
+    var character: i64 = 0
+    while character < column {
+        if at == source.byteLength { return none }
+        let byte = source.byte(at)
+        if byte == 10 || byte == 13 { return none }
+        if byte >= 240 { character += 2
+            at += 4
+        } else {
+            character += 1
+            if byte >= 224 { at += 3 }
+            else if byte >= 192 { at += 2 }
+            else { at += 1 }
+        }
+    }
+    if character != column { return none }
+    return some(at)
+}
+func applyChanges(document: view Document, request: view json.Document, changes: u64, maximum: u64): Result<String, i32> {
+    if !request.isArray(changes) { return err(1) }
+    var text = String(document.text.sliceBytes(0, document.text.byteLength))
+    var limited = document.limited
+    let count = request.count(changes)
+    for i in 0..count {
+        let change = request.item(changes, i)
+        let textId = request.get(change, "text")
+        if !request.isText(textId) { return err(1) }
+        let replacement = request.textOr(textId, "")
+        if replacement.byteLength > maximum { return err(2) }
+        let range = request.get(change, "range")
+        if request.exists(range) {
+            if limited { return err(1) }
+            let start = byteOffset(view text, request, request.get(range, "start"))
+            let end = byteOffset(view text, request, request.get(range, "end"))
+            if start.isNone() || end.isNone() { return err(1) }
+            let first = start.unwrap()
+            let last = end.unwrap()
+            if first > last { return err(1) }
+            let retained = text.byteLength - (last - first)
+            if retained > maximum - replacement.byteLength { return err(2) }
+            var next = String(text.sliceBytes(0, first))
+            next.append(replacement.sliceBytes(0, replacement.byteLength))
+            next.append(text.sliceBytes(last, text.byteLength))
+            text = take next
+        } else {
+            text = take replacement
+            limited = false
+        }
+    }
+    if limited { return err(1) }
+    return ok(take text)
+}
+func notify(server: edit Server, request: view json.Document, method: view String): bool {
+    let params = request.get(request.root(), "params")
+    // Files that are not open changed on disk.
+    if same(method, "workspace/didChangeWatchedFiles") {
+        let changes=request.get(params,"changes")
+        for i in 0..request.count(changes) {
+            let file=urls.path(request.textOr(request.get(request.item(changes,i),"uri"),"")) ?: continue
+            if ends(view file,"findings.json") { server.sensed=take file }
+        }
+        return publishAll(edit server,true)
+    }
+    let document = request.get(params, "textDocument")
+    let uriId = request.get(document, "uri")
+    if !request.isText(uriId) { return true }
+    let uri = request.textOr(uriId, "")
+    let found = locate(view server.documents, view uri)
+    if same(method, "textDocument/didClose") {
+        if found!=0 { let removed=server.documents.remove(found-1) }
+        return publishAll(edit server,true)
+    }
+    if same(method, "textDocument/didSave") { return publishAll(edit server,true) }
+    let versionId = request.get(document, "version")
+    if !request.isNumber(versionId) { return true }
+    let version = request.intOr(versionId, 2147483648)
+    if version < -2147483648 || version > 2147483647 { return true }
+    if found != 0 && version <= server.documents[found - 1].version { return true }
+    var total: u64 = 0
+    for i in 0..server.documents.length {
+        if i + 1 != found { total += server.documents[i].text.byteLength }
+    }
+    var maximum: u64 = 8388608
+    if 268435456 - total < maximum { maximum = 268435456 - total }
+    var text = String("")
+    var limited = false
+    if same(method, "textDocument/didChange") {
+        if found == 0 { return true }
+        let changes = request.get(params, "contentChanges")
+        let changed = applyChanges(view server.documents[found - 1], request, changes, maximum)
+        if changed.isErr() {
+            if (take changed).unwrapError() == 1 { return true }
+            limited = true
+        } else { text = (take changed).unwrap() }
+    } else if same(method, "textDocument/didOpen") {
+        let content = request.get(document, "text")
+        if !request.isText(content) { return true }
+        text = request.textOr(content, "")
+        limited = text.byteLength > maximum
+        if limited { text = String("") }
+    } else { return true
+    }
+    var at = found
+    if found == 0 {
+        if server.documents.length >= 65536 {
+            let refused = Document{uri: take uri, path: String(""), text: String(""), version: version, limited: true}
+            var output=json.document()
+            let empty=output.newArray()
+            let value=diagnostic(edit output,view refused,0,0,"K2-FRONTEND-001","Open document count limit")
+            output.push(empty,value)
+            return publish(edit output,view refused,empty)
+        }
+        let local = canonicalPath(view uri)
+        server.documents.add(Document{uri: take uri, path: take local, text: take text, version: version, limited: limited})
+        at = server.documents.length
+    } else {
+        server.documents[found - 1].text = take text
+        server.documents[found - 1].version = version
+        server.documents[found - 1].limited = limited
+    }
+    return publishAll(edit server,found==0)
+}
+func validId(request: view json.Document, id: u64): bool {
+    if request.isText(id) { return true }
+    if !request.isNumber(id) { return false }
+    let number = request.numberOr(id, 0.0)
+    if number < -2147483648.0 || number > 2147483647.0 { return false }
+    return (request.intOr(id, 2147483648) as f64) == number
+}
+func response(request: view json.Document): json.Document {
+    var output = json.document()
+    let object = output.newObject()
+    output.setRoot(object)
+    textField(edit output, object, "jsonrpc", "2.0")
+    var id: u64 = 0
+    if request.isValid() && request.isObject(request.root()) { id = request.get(request.root(), "id") }
+    var value: u64 = 0
+    if request.isText(id) {
+        let text = request.textOr(id, "")
+        value = output.newTextOf(view text)
+    } else if validId(request, id) {
+        value = output.newNumber(request.numberOr(id, 0.0))
+    } else {
+        value = output.newNull()
+    }
+    output.set(object, "id", value)
+    return take output
+}
+func send(doc: view json.Document): bool {
+    let encoded = doc.toText(false)
+    if encoded.isNone() { return false }
+    let text = (take encoded).unwrap()
+    var header = String("Content-Length: ")
+    let size = host.format_u64(text.byteLength)
+    header.append(size.sliceBytes(0, size.byteLength))
+    header.append("\r\n\r\n")
+    if host.print_text(header.sliceBytes(0, header.byteLength)).isErr() { return false }
+    return host.print_text(text.sliceBytes(0, text.byteLength)).isOk()
+}
+func failure(request: view json.Document, code: i32, message: str): bool {
+    var output = response(request)
+    let error = output.newObject()
+    let number = output.newNumber(code as f64)
+    output.set(error, "code", number)
+    textField(edit output, error, "message", message)
+    output.set(output.root(), "error", error)
+    return send(view output)
+}
+// `kon/stats`: what the last check of each program did, for tests and measurements.
+func stats(server: view Server, request: view json.Document): bool {
+    var output = response(request)
+    let list = output.newArray()
+    for i in 0..server.programs.length {
+        let program = view server.programs[i]
+        if program.session.length == 0 { continue }
+        let item = output.newObject()
+        let uri = output.newTextOf(view program.uri)
+        output.set(item, "root", uri)
+        numberField(edit output, item, "units", program.session[0].graph.units.length as i64)
+        numberField(edit output, item, "lowered", program.session[0].lowered as i64)
+        numberField(edit output, item, "rounds", program.session[0].rounds as i64)
+        let used = output.newBool(program.used)
+        output.set(item, "used", used)
+        // The checked facts it starts from, and whether the program loads and passes the frontend now.
+        let known = output.newBool(program.session[0].known)
+        output.set(item, "known", known)
+        let loads = output.newBool(program.broken.length == 0)
+        output.set(item, "loads", loads)
+        let failed = output.newBool(program.failed)
+        output.set(item, "failed", failed)
+        let times = output.newArray()
+        for j in 0..program.session[0].times.length { let value = output.newNumber(program.session[0].times[j] as f64)
+            output.push(times, value) }
+        output.set(item, "times", times)
+        output.push(list, item)
+    }
+    output.set(output.root(), "result", list)
+    return send(view output)
+}
+func formatting(documents: view List<Document>, request: view json.Document): bool {
+    let params = request.get(request.root(), "params")
+    let target = request.get(params, "textDocument")
+    let uri = request.textOr(request.get(target, "uri"), "")
+    let found = locate(documents, view uri)
+    if found == 0 { return failure(request, -32602, "Document is not open") }
+    let document = view documents[found - 1]
+    if document.limited { return failure(request, -32803, "Compiler resource limit") }
+    let version = request.get(target, "version")
+    if request.exists(version) && request.intOr(version, 2147483648) != document.version {
+        return failure(request, -32801, "Document version has changed")
+    }
+    let bytes = sourceBytes(view document.text)
+    let parsed = parser.parse_program(bytes.slice(0, bytes.length))
+    if parsed.root == 0 { return failure(request, -32803, "Cannot format invalid syntax") }
+    let result = formatter.formatBytes(view bytes)
+    if !result.good { return failure(request, -32803, "Formatter invariants failed") }
+    let encoded = String.fromBytes(take result.output)
+    if encoded.isNone() { return failure(request, -32803, "Formatter produced invalid UTF-8") }
+    let rendered = (take encoded).unwrap()
+    var output = response(request)
+    let edits = output.newArray()
+    if !same(view rendered, document.text.sliceBytes(0, document.text.byteLength)) {
+        let change = output.newObject()
+        let range = output.newObject()
+        let first = position(edit output, view document.text, 0)
+        let last = position(edit output, view document.text, document.text.byteLength)
+        output.set(range, "start", first)
+        output.set(range, "end", last)
+        output.set(change, "range", range)
+        let value = output.newTextOf(view rendered)
+        output.set(change, "newText", value)
+        output.push(edits, change)
+    }
+    output.set(output.root(), "result", edits)
+    return send(view output)
+}
+func contains(range:NameRange, cursor:u64):bool { return range.found && range.start<=cursor && cursor<range.end }
+// Whether another symbol, a field and a local, stands at the same word: 1 when the other one is the field, 2 when it is the local.
+func shared(index:view symbols.Index, site:ir.Span, symbol:u64, field:bool):u64 {
+    for i in 0..index.occurrences.length {
+        let other=index.occurrences[i]
+        if other.symbol==symbol || other.span.source!=site.source || other.span.start!=site.start || other.span.end!=site.end { continue }
+        let kind=index.symbols[other.symbol-1].kind
+        if field && kind==symbols.Kind.Field { return 1 }
+        if !field && kind==symbols.Kind.Local { return 2 }
+    }
+    return 0
+}
+func resolution(analysis:view frontend.Analysis, source:u64, cursor:u64):Resolution {
+    let absent=NameRange{start:0,end:0,found:false}
+    var result=Resolution{source:1,site:absent,definition:absent,ty:0}
+    for i in 0..analysis.index.occurrences.length {
+        let occurrence=analysis.index.occurrences[i]
+        let site=occurrence.span
+        if site.source!=source || cursor<site.start || cursor>=site.end { continue }
+        let symbol=analysis.index.symbols[occurrence.symbol-1]
+        let target=symbol.definition
+        // `P { x }`: the name is meant, not the field that it is called like.
+        if symbol.kind==symbols.Kind.Field && shared(view analysis.index,site,occurrence.symbol,false)!=0 { continue }
+        return Resolution{source:target.source,site:NameRange{start:site.start,end:site.end,found:true},
+            definition:NameRange{start:target.start,end:target.end,found:true},ty:occurrence.ty}
+    }
+    // Literal/builtin hover has a type but no user declaration.
+    for i in 0..analysis.module.nodes.length {
+        let node=analysis.module.nodes[i]
+        if node.span==0 || node.ty==0 { continue }
+        let range=analysis.module.spans[node.span-1]
+        if range.source==source && range.start<=cursor && cursor<range.end {
+            if !result.site.found || range.end-range.start<result.site.end-result.site.start {
+                result.site=NameRange{start:range.start,end:range.end,found:true}
+                result.ty=node.ty
+            }
+        }
+    }
+    return result
+}
+func appendName(out: edit String, module: view ir.Module, name: u64): bool {
+    if name == 0 || name > module.names.length { return false }
+    let range = module.names[name - 1]
+    var bytes: List<u8> = list[]
+    for i in 0..range.count { bytes.add(module.bytes[range.start+i]) }
+    let decoded = String.fromBytes(take bytes)
+    if decoded.isNone() { return false }
+    let text = (take decoded).unwrap()
+    out.append(text.sliceBytes(0,text.byteLength))
+    return true
+}
+func nameIs(module: view ir.Module, name: u64, word: str): bool {
+    if name == 0 || name > module.names.length { return false }
+    let range = module.names[name - 1]
+    if range.count != word.byteLength { return false }
+    for i in 0..range.count { if module.bytes[range.start+i] != word.byte(i) { return false } }
+    return true
+}
+func appendConstant(out: edit String, module: view ir.Module, id: u64): bool {
+    if id == 0 || id > module.constants.length { return false }
+    let constant = module.constants[id - 1]
+    if constant.kind == ir.ConstantKind.Parameter {
+        if constant.parameter == 0 || constant.parameter > module.generic_parameters.length { return false }
+        return appendName(edit out, module, module.generic_parameters[constant.parameter - 1].name)
+    }
+    if constant.kind == ir.ConstantKind.Expression && constant.expression == 0 {
+        // Symbolic (const_terms_v2): `N + 1`, `R * C`.
+        var held: List<u8> = list[]
+        for i in 0..constant.bytes.count { held.add(module.bytes[constant.bytes.start+i]) }
+        let term = terms.decode(view held)
+        var spelled: List<u8> = list[]
+        terms.spell(edit spelled, view term, module, false)
+        let words = String.fromBytes(take spelled)
+        if words.isNone() { return false }
+        let expression = (take words).unwrap()
+        out.append(expression.sliceBytes(0, expression.byteLength))
+        return true
+    }
+    if constant.kind != ir.ConstantKind.Value || constant.bytes.count > 8 { return false }
+    let ty = module.types[constant.ty - 1]
+    if ty.kind != ir.TypeKind.Integer && ty.kind != ir.TypeKind.Bool { return false }
+    var value: u64 = 0
+    for i in 0..constant.bytes.count { value |= (module.bytes[constant.bytes.start+i] as u64) << (i*8) }
+    if ty.kind == ir.TypeKind.Bool {
+        if value == 0 { out.append("false") } else { out.append("true") }
+        return true
+    }
+    if ty.signed && ty.bits != 0 && (value & (1 << ((ty.bits as u64)-1))) != 0 {
+        var mask: u64 = 18446744073709551615
+        if ty.bits < 64 { mask = (1 << (ty.bits as u64)) - 1 }
+        out.append("-")
+        value = (mask ^ value) + 1
+    }
+    let text = host.format_u64(value)
+    out.append(text.sliceBytes(0,text.byteLength))
+    return true
+}
+func appendType(out: edit String, module: view ir.Module, id: u64, depth: u64): bool {
+    if id == 0 || id > module.types.length || depth >= 128 { return false }
+    let ty = module.types[id - 1]
+    if ty.kind == ir.TypeKind.Unit { out.append("unit") }
+    else if ty.kind == ir.TypeKind.Bool { out.append("bool") }
+    else if ty.kind == ir.TypeKind.Integer || ty.kind == ir.TypeKind.Float {
+        if ty.kind == ir.TypeKind.Float { out.append("f") }
+        else if ty.signed { out.append("i") }
+        else { out.append("u") }
+        let bits = host.format_u64(ty.bits as u64)
+        out.append(bits.sliceBytes(0,bits.byteLength))
+    } else if ty.kind == ir.TypeKind.StaticText { out.append("str") }
+    else if ty.kind == ir.TypeKind.String { out.append("String") }
+    else if ty.kind == ir.TypeKind.View || ty.kind == ir.TypeKind.Edit || ty.kind == ir.TypeKind.RawPointer {
+        if ty.kind == ir.TypeKind.View { out.append("view ") }
+        else if ty.kind == ir.TypeKind.Edit { out.append("edit ") }
+        else { out.append("*") }
+        return appendType(edit out, module, ty.element, depth+1)
+    } else if ty.kind == ir.TypeKind.Array {
+        out.append("[")
+        if !appendType(edit out,module,ty.element,depth+1) { return false }
+        out.append("; ")
+        if !appendConstant(edit out,module,ty.length) { return false }
+        out.append("]")
+    } else if ty.kind == ir.TypeKind.TypeParameter {
+        if ty.parameter == 0 || ty.parameter > module.generic_parameters.length { return false }
+        return appendName(edit out,module,module.generic_parameters[ty.parameter - 1].name)
+    } else if ty.kind == ir.TypeKind.List || ty.kind == ir.TypeKind.Box || ty.kind == ir.TypeKind.Shared || ty.kind == ir.TypeKind.Foreign || ir.slice_kind(ty.kind) {
+        if ty.kind == ir.TypeKind.List { out.append("List<") }
+        else if ty.kind == ir.TypeKind.Box { out.append("Box<") }
+        else if ty.kind == ir.TypeKind.Shared { out.append("Shared<") }
+        else if ty.kind == ir.TypeKind.Foreign { out.append("Foreign<") }
+        else if ty.kind == ir.TypeKind.ViewSlice { out.append("ViewSlice<") }
+        else { out.append("EditSlice<") }
+        if !appendType(edit out, module, ty.element, depth+1) { return false }
+        out.append(">")
+    } else if ty.kind == ir.TypeKind.Dyn && ty.symbol != 0 {
+        out.append("dyn ")
+        return appendName(edit out, module, module.symbols[ty.symbol - 1].name)
+    } else if (ty.kind == ir.TypeKind.Function || ty.kind == ir.TypeKind.Closure) && ty.call_signature != 0 {
+        let signature = module.signatures[ty.call_signature - 1]
+        out.append("Func<")
+        for i in 0..signature.parameters.count {
+            if i != 0 { out.append(", ") }
+            let parameter = module.parameters[signature.parameters.start+i]
+            if !appendType(edit out, module, parameter.ty, depth+1) { return false }
+        }
+        if signature.parameters.count != 0 { out.append(", ") }
+        if !appendType(edit out, module, signature.result, depth+1) { return false }
+        out.append(">")
+    } else if ty.kind == ir.TypeKind.Enum && ty.variants.count == 2 && ty.arguments.count == 0 && (ty.symbol == 0 || module.symbols[ty.symbol - 1].source == 0) {
+        // Option and Result are built in: enums without type arguments, told apart by their variants.
+        let first = module.variants[ty.variants.start]
+        let second = module.variants[ty.variants.start+1]
+        var value = first
+        var other = second
+        if nameIs(module, first.name, "none") || nameIs(module, first.name, "err") { value = second
+            other = first }
+        let optional = nameIs(module, value.name, "some") && nameIs(module, other.name, "none")
+        if !optional && !(nameIs(module, value.name, "ok") && nameIs(module, other.name, "err")) { return false }
+        if optional { out.append("Option<") } else { out.append("Result<") }
+        if value.fields.count == 0 { out.append("unit") }
+        else if !appendType(edit out, module, module.fields[value.fields.start].ty, depth+1) { return false }
+        if !optional {
+            out.append(", ")
+            if other.fields.count == 0 { out.append("unit") }
+            else if !appendType(edit out, module, module.fields[other.fields.start].ty, depth+1) { return false }
+        }
+        out.append(">")
+    } else if ty.symbol != 0 {
+        let spelled = module.symbols[ty.symbol - 1].name
+        if nameIs(module, spelled, "$tuple") {
+            out.append("(")
+            for i in 0..ty.arguments.count {
+                if i != 0 { out.append(", ") }
+                if !appendType(edit out, module, module.type_inputs[ty.arguments.start+i], depth+1) { return false }
+            }
+            if ty.arguments.count == 1 { out.append(",") }
+            out.append(")")
+            return true
+        }
+        // A library type the compiler builds ($mutex, $atomic_u64): it has no source spelling here.
+        let letters = module.names[spelled - 1]
+        if letters.count == 0 || module.bytes[letters.start] == 36 { return false }
+        if !appendName(edit out, module, spelled) { return false }
+        if ty.arguments.count != 0 || ty.value_arguments.count != 0 {
+            out.append("<")
+            for i in 0..ty.arguments.count {
+                if i != 0 { out.append(", ") }
+                if !appendType(edit out, module, module.type_inputs[ty.arguments.start+i], depth+1) { return false }
+            }
+            for i in 0..ty.value_arguments.count {
+                if i != 0 || ty.arguments.count != 0 { out.append(", ") }
+                if !appendConstant(edit out,module,module.constant_inputs[ty.value_arguments.start+i]) { return false }
+            }
+            out.append(">")
+        }
+    } else { return false }
+    return true
+}
+func gather(context:view Context, target:view Document, definition:NameRange, changes:edit List<Change>, includeDeclaration:bool) {
+    let index=view context.analysis.index
+    for i in 0..index.occurrences.length {
+        let occurrence=index.occurrences[i]
+        let symbol=index.symbols[occurrence.symbol-1]
+        let declared=symbol.definition
+        if context.sources[declared.source-1].uri!=target.uri || declared.start!=definition.start || declared.end!=definition.end { continue }
+        let site=occurrence.span
+        if !includeDeclaration && site.source==declared.source && site.start==declared.start && site.end==declared.end { continue }
+        let document=view context.sources[site.source-1]
+        var at:u64=0
+        while at<changes.length && changes[at].document.uri!=document.uri { at+=1 }
+        if at==changes.length { changes.add(Change{document:copyDocument(document),edits:list[]}) }
+        var present=false
+        for j in 0..changes[at].edits.length {
+            let prior=changes[at].edits[j]
+            if prior.start==site.start && prior.end==site.end { present=true }
+        }
+        if present { continue }
+        var range=Edit{start:site.start,end:site.end,both:0,lead:0}
+        if symbol.kind==symbols.Kind.Field || symbol.kind==symbols.Kind.Local { range.both=shared(index,site,occurrence.symbol,symbol.kind==symbols.Kind.Local) }
+        if range.both!=0 { range.lead=lent(view changes[at].document.text,site.start) }
+        changes[at].edits.add(range)
+        var j=changes[at].edits.length-1
+        while j>0 && changes[at].edits[j-1].start>range.start {
+            changes[at].edits[j]=changes[at].edits[j-1]
+            j-=1
+        }
+        changes[at].edits[j]=range
+    }
+}
+// How far before `at` the word `edit` begins, 0 without it.
+func lent(text:view String, at:u64):u64 {
+    var start=at
+    while start>0 && (text.byte(start-1)==32 || text.byte(start-1)==9) { start-=1 }
+    if start==at || start<4 { return 0 }
+    if text.byte(start-4)!=101 || text.byte(start-3)!=100 || text.byte(start-2)!=105 || text.byte(start-1)!=116 { return 0 }
+    if start>4 && text.byte(start-5)>=48 && text.byte(start-5)!=123 { return 0 }
+    return at-start+4
+}
+func rewritten(change:view Change, one:Edit, name:view String):String {
+    if one.both==0 { return name.clone() }
+    let source=view change.document.text
+    var text=String("")
+    if one.both==1 { text.append(source.sliceBytes(one.start,one.end)) } else { text.append(name.sliceBytes(0,name.byteLength)) }
+    text.append(": ")
+    text.append(source.sliceBytes(one.start-one.lead,one.start))
+    if one.both==1 { text.append(name.sliceBytes(0,name.byteLength)) } else { text.append(source.sliceBytes(one.start,one.end)) }
+    return take text
+}
+func changedText(change:view Change, name:view String):Result<String,i32> {
+    var text=String("")
+    var cursor:u64=0
+    let source=view change.document.text
+    for i in 0..change.edits.length {
+        let changedRange=change.edits[i]
+        let start=changedRange.start-changedRange.lead
+        if start<cursor || changedRange.end>source.byteLength { return err(1) }
+        let words=rewritten(change,changedRange,name)
+        if text.byteLength+start-cursor+words.byteLength>8388608 { return err(1) }
+        text.append(source.sliceBytes(cursor,start))
+        text.append(words.sliceBytes(0,words.byteLength))
+        cursor=changedRange.end
+    }
+    if text.byteLength+source.byteLength-cursor>8388608 { return err(1) }
+    text.append(source.sliceBytes(cursor,source.byteLength))
+    return ok(take text)
+}
+// Where a word stands after the change; `renamed` says that it is one of those that get the new name.
+func mapped(changes:view List<Change>, uri:view String, range:ir.Span, length:u64, renamed:bool):ir.Span {
+    var result=range
+    var shift:i64=0
+    for i in 0..changes.length {
+        if changes[i].document.uri!=uri { continue }
+        for j in 0..changes[i].edits.length {
+            let changedRange=changes[i].edits[j]
+            let old=changedRange.end-changedRange.start
+            // `x: new` adds the new word and the colon.
+            if changedRange.end<=range.start {
+                if changedRange.both==0 { shift+=(length as i64)-(old as i64) } else { shift+=(length+2) as i64 }
+            } else if changedRange.start==range.start && changedRange.end==range.end {
+                if changedRange.both==0 {
+                    result.end=result.start+length
+                    continue
+                }
+                var first=old
+                var own=length
+                if changedRange.both==2 { first=length }
+                if !renamed { own=old }
+                result.start=changedRange.start-changedRange.lead
+                if renamed==(changedRange.both==1) { result.start+=first+2+changedRange.lead }
+                result.end=result.start+own
+            }
+        }
+    }
+    result.start=((result.start as i64)+shift) as u64
+    result.end=((result.end as i64)+shift) as u64
+    return result
+}
+func preserves(original:view Context, candidate:view Context, changes:view List<Change>, length:u64, owner:view String, renamed:NameRange):bool {
+    for i in 0..original.analysis.index.occurrences.length {
+        let occurrence=original.analysis.index.occurrences[i]
+        let target=original.analysis.index.symbols[occurrence.symbol-1].definition
+        let uri=view original.sources[occurrence.span.source-1].uri
+        let targetUri=view original.sources[target.source-1].uri
+        let own=targetUri==owner && target.start==renamed.start && target.end==renamed.end
+        let site=mapped(changes,uri,occurrence.span,length,own)
+        let definition=mapped(changes,targetUri,target,length,own)
+        var found=false
+        for j in 0..candidate.analysis.index.occurrences.length {
+            let next=candidate.analysis.index.occurrences[j]
+            if candidate.sources[next.span.source-1].uri!=uri || next.span.start!=site.start || next.span.end!=site.end { continue }
+            let declared=candidate.analysis.index.symbols[next.symbol-1].definition
+            if candidate.sources[declared.source-1].uri==targetUri && declared.start==definition.start && declared.end==definition.end { found=true
+                break }
+        }
+        if !found { return false }
+    }
+    return true
+}
+func depends(documents:view List<Document>, root:view Document, target:view Document):Result<bool,i32> {
+    if root.uri==target.uri { return ok(true) }
+    let loaded=loadGraph(documents,root)
+    if loaded.isOk() {
+        let units=(take loaded).unwrap()
+        return ok(sourceId(view units,target)!=0)
+    }
+    // A malformed root with no import tokens cannot reference another module.
+    // An unresolved import graph remains a rename blocker; never assume it is unrelated.
+    let bytes=sourceBytes(view root.text)
+    let lexed=lexer.lex(view bytes)
+    if lexed.errors.length!=0 { return err(1) }
+    for i in 0..lexed.tokens.length { if lexed.tokens[i].kind==tokens.Kind.Import { return err(1) } }
+    return ok(false)
+}
+func validateRename(documents:view List<Document>, changes:view List<Change>, name:view String, owner:view String, renamed:NameRange):bool {
+    var overlays:List<Document> =list[]
+    for i in 0..documents.length { overlays.add(copyDocument(view documents[i])) }
+    for i in 0..changes.length {
+        let change=view changes[i]
+        let changed=changedText(change,name)
+        if changed.isErr() { return false }
+        let text=(take changed).unwrap()
+        let at=locate(view overlays,view change.document.uri)
+        if at!=0 { overlays[at-1].text=take text }
+        else {
+            var document=copyDocument(view change.document)
+            document.text=take text
+            overlays.add(take document)
+        }
+    }
+    // Reparse, resolve and check all affected open roots before returning any edit.
+    for i in 0..documents.length {
+        var affected=false
+        for j in 0..changes.length {
+            let relevant=depends(documents,view documents[i],view changes[j].document)
+            if relevant.isErr() { return false }
+            if relevant.unwrap() { affected=true }
+        }
+        if !affected { continue }
+        let original=context(documents,view documents[i])
+        let candidate=context(view overlays,view overlays[i])
+        if original.isErr() || candidate.isErr() { return false }
+        let before=(take original).unwrap()
+        let after=(take candidate).unwrap()
+        let checked=own.check(view after.analysis.module)
+        if !own.certified_for(view checked,view after.analysis.module) { return false }
+        if !preserves(view before,view after,changes,name.byteLength,owner,renamed) { return false }
+    }
+    return true
+}
+func renameResult(output:edit json.Document, changes:view List<Change>, name:view String):u64 {
+    let result=output.newObject()
+    let files=output.newArray()
+    for i in 0..changes.length {
+        let change=view changes[i]
+        let file=output.newObject()
+        let target=output.newObject()
+        let uri=output.newTextOf(view change.document.uri)
+        output.set(target,"uri",uri)
+        if change.document.version==-1 { let version=output.newNull()
+            output.set(target,"version",version) }
+        else { numberField(edit output,target,"version",change.document.version) }
+        output.set(file,"textDocument",target)
+        let edits=output.newArray()
+        for j in 0..change.edits.length {
+            let changedRange=change.edits[j]
+            let range=sourceRange(edit output,view change.document,changedRange.start-changedRange.lead,changedRange.end)
+            let item=output.newObject()
+            output.set(item,"range",range)
+            let words=rewritten(change,changedRange,name)
+            let copy=output.newTextOf(view words)
+            output.set(item,"newText",copy)
+            output.push(edits,item)
+        }
+        output.set(file,"edits",edits)
+        output.push(files,file)
+    }
+    output.set(result,"documentChanges",files)
+    return result
+}
+func visible(symbol:symbols.Symbol, source:u64, cursor:u64):bool {
+    if symbol.definition.source!=source || symbol.kind==symbols.Kind.Field || symbol.kind==symbols.Kind.Method || symbol.kind==symbols.Kind.Variant { return false }
+    if symbol.scope.source==0 { return symbol.kind!=symbols.Kind.Unknown }
+    return symbol.scope.source==source && symbol.scope.start<=cursor && cursor<symbol.scope.end && symbol.definition.start<=cursor
+}
+func completionKind(kind:symbols.Kind):i64 {
+    match kind {
+        symbols.Kind.Method=>{return 2}
+        symbols.Kind.Function=>{return 3}
+        symbols.Kind.Field=>{return 5}
+        symbols.Kind.Type=>{return 7}
+        symbols.Kind.Module=>{return 9}
+        symbols.Kind.Constant=>{return 21}
+        symbols.Kind.TypeParameter=>{return 25}
+        _=>{return 6}
+    }
+}
+func matchesPrefix(name:view String, bytes:ViewSlice<u8>, start:u64, cursor:u64):bool {
+    if cursor-start>name.byteLength { return false }
+    for i in start..cursor { if bytes[i]!=name.byte(i-start) { return false } }
+    return true
+}
+func completionItem(output:edit json.Document, document:view Document, name:view String, kind:i64, first:u64, last:u64):u64 {
+    let item=output.newObject()
+    let label=output.newTextOf(name)
+    output.set(item,"label",label)
+    numberField(edit output,item,"kind",kind)
+    let range=sourceRange(edit output,document,first,last)
+    let text=output.newTextOf(name)
+    let replacement=output.newObject()
+    output.set(replacement,"range",range)
+    output.set(replacement,"newText",text)
+    output.set(item,"textEdit",replacement)
+    return item
+}
+func lent(module:view ir.Module, given:u64):u64 {
+    var id=given
+    while id!=0 && (module.types[id-1].kind==ir.TypeKind.View || module.types[id-1].kind==ir.TypeKind.Edit || module.types[id-1].kind==ir.TypeKind.Box) { id=module.types[id-1].element }
+    return id
+}
+func namedAs(module:view ir.Module, name:u64, spelled:view String):bool {
+    var text=String("")
+    return appendName(edit text,module,name) && text==spelled
+}
+// `(self, by: f32): f32` of a declaration, as its source would spell it: what tells two overloads apart.
+func signatureText(module:view ir.Module, given:u64):String {
+    var out=String("(")
+    let signature=module.signatures[given-1]
+    for i in 0..signature.parameters.count {
+        let parameter=module.parameters[signature.parameters.start+i]
+        if i!=0 { out.append(", ") }
+        if i==0 && signature.receiver!=ir.Receiver.None {
+            if signature.receiver==ir.Receiver.View { out.append("view ") } else if signature.receiver==ir.Receiver.Edit { out.append("edit ") } else { out.append("take ") }
+            out.append("self")
+            continue
+        }
+        if parameter.name!=0 { if appendName(edit out,module,parameter.name) { out.append(": ") } }
+        if !appendType(edit out,module,parameter.ty,0) { out.append("?") }
+    }
+    out.append("): ")
+    if !appendType(edit out,module,signature.result,0) { out.append("?") }
+    return take out
+}
+// Declarations by name, for one request: `first` by name, then `next` by declaration, 0 at the end.
+struct ByName { first:List<u64>
+    next:List<u64> }
+func byName(module:view ir.Module):ByName {
+    var out=ByName{first:list[],next:list[]}
+    for i in 0..module.names.length+1 { out.first.add(0) }
+    for i in 0..module.declarations.length {
+        let held=module.declarations[i]
+        var name:u64=0
+        if held.symbol!=0 && (held.signature!=0 || held.kind==ir.DeclKind.Interface) { name=module.symbols[held.symbol-1].name }
+        out.next.add(0)
+        if name==0 { continue }
+        out.next[i]=out.first[name]
+        out.first[name]=i+1
+    }
+    return take out
+}
+// The signature of the function or method whose name is at `place`: the innermost declaration around it of that name.
+func declaredAt(module:view ir.Module, named:view ByName, name:u64, place:ir.Span):u64 {
+    var best:u64=0
+    var size:u64=0
+    if name==0 || name>=named.first.length { return 0 }
+    var id=named.first[name]
+    while id!=0 {
+        let held=module.declarations[id-1]
+        id=named.next[id-1]
+        if held.signature==0 { continue }
+        var at=held.span
+        if at==0 { at=module.symbols[held.symbol-1].span }
+        if at==0 { continue }
+        let range=module.spans[at-1]
+        if range.source!=place.source || range.start>place.start || range.end<place.end { continue }
+        if best==0 || range.end-range.start<size { best=held.signature
+            size=range.end-range.start }
+    }
+    return best
+}
+func isInterface(module:view ir.Module, named:view ByName, name:u64, place:ir.Span):bool {
+    if name==0 || name>=named.first.length { return false }
+    var id=named.first[name]
+    while id!=0 {
+        let held=module.declarations[id-1]
+        id=named.next[id-1]
+        if held.kind!=ir.DeclKind.Interface || module.symbols[held.symbol-1].span==0 { continue }
+        let range=module.spans[module.symbols[held.symbol-1].span-1]
+        if range.source==place.source && range.start<=place.start && place.end<=range.end { return true }
+    }
+    return false
+}
+func addSignature(output:edit json.Document, item:u64, module:view ir.Module, signature:u64) {
+    if signature==0 { return }
+    let words=signatureText(module,signature)
+    let details=output.newObject()
+    let text=output.newTextOf(view words)
+    output.set(details,"detail",text)
+    output.set(item,"labelDetails",details)
+}
+// The call whose arguments are being typed at the cursor: the end of its name, and which argument it is.
+struct Call implements Copy { found:bool
+    name:u64
+    argument:u64 }
+func callAt(text:view String, cursor:u64):Call {
+    let bytes=sourceBytes(text)
+    let lexed=lexer.lex(view bytes)
+    var depth:u64=0
+    var argument:u64=0
+    var i=lexed.tokens.length
+    while i>0 {
+        i-=1
+        let token=lexed.tokens[i]
+        if token.end>cursor { continue }
+        if token.end-token.start!=1 { continue }
+        let c=bytes[token.start]
+        if c==41 || c==93 || c==125 { depth+=1 }
+        if c==44 && depth==0 { argument+=1 }
+        if c!=40 && c!=91 && c!=123 { continue }
+        if depth>0 { depth-=1
+            continue }
+        // A list or a block around the cursor: the commas so far were its own, and a block ends the search.
+        if c==123 { break }
+        if c==91 { argument=0
+            continue }
+        // `name(` or `name<i32>(`.
+        var at=i
+        if at>0 && lexed.tokens[at-1].kind==tokens.Kind.Gt {
+            while at>0 && lexed.tokens[at-1].kind!=tokens.Kind.Lt { at-=1 }
+            if at>0 { at-=1 }
+        }
+        if at>0 && lexed.tokens[at-1].kind==tokens.Kind.Ident { return Call{found:true,name:lexed.tokens[at-1].end,argument:argument} }
+        argument=0
+    }
+    return Call{found:false,name:0,argument:0}
+}
+// Every form of the called name, with the places of its parameters in the words shown.
+func signatures(output:edit json.Document, items:u64, call:Call, name:view String):u64 {
+    let result=output.newObject()
+    let all=output.newArray()
+    var best:u64=0
+    var chosen=false
+    let found=output.get(items,"items")
+    for i in 0..output.count(found) {
+        let item=output.item(found,i)
+        let detail=output.get(output.get(item,"labelDetails"),"detail")
+        let label=output.textOr(output.get(item,"label"),"")
+        if !output.exists(detail) || label!=name { continue }
+        let shape=output.textOr(detail,"")
+        let whole="{label}{shape}"
+        let one=output.newObject()
+        let words=output.newTextOf(view whole)
+        output.set(one,"label",words)
+        let parts=output.newArray()
+        var count:u64=0
+        var depth:u64=0
+        var from=label.byteLength+1
+        // What stands before the dot is no argument.
+        var before=output.exists(output.get(item,"data"))
+        for k in label.byteLength+1..whole.byteLength {
+            let c=whole.byte(k)
+            if c==40 || c==60 || c==91 { depth+=1 }
+            let ends=depth==0 && (c==44 || c==41)
+            if ends && k>from {
+                if before || endsAt(view whole,k," self") { before=false } else {
+                    let part=output.newObject()
+                    let place=output.newArray()
+                    let a=output.newUint(from)
+                    let b=output.newUint(k)
+                    output.push(place,a)
+                    output.push(place,b)
+                    output.set(part,"label",place)
+                    output.push(parts,part)
+                    count+=1
+                }
+            }
+            if ends { from=k+2 }
+            if c==41 && depth==0 { break }
+            if c==41 || c==62 || c==93 { if depth>0 { depth-=1 } }
+        }
+        output.set(one,"parameters",parts)
+        // The first form that takes so many.
+        if !chosen && call.argument<count { chosen=true
+            best=output.count(all) }
+        output.push(all,one)
+    }
+    output.set(result,"signatures",all)
+    let active=output.newUint(best)
+    output.set(result,"activeSignature",active)
+    let at=output.newUint(call.argument)
+    output.set(result,"activeParameter",at)
+    return result
+}
+// The name that ends at `end`.
+func nameBefore(text:view String, end:u64):String {
+    var from=end
+    while from>0 {
+        let c=text.byte(from-1)
+        if c!=95 && c<128 && !(c>=48 && c<=57) && !(c>=65 && c<=90) && !(c>=97 && c<=122) { break }
+        from-=1
+    }
+    return String(text.sliceBytes(from,end))
+}
+func endsAt(text:view String, end:u64, word:str):bool {
+    if end<word.byteLength { return false }
+    for i in 0..word.byteLength { if text.byte(end-word.byteLength+i)!=word.byte(i) { return false } }
+    return true
+}
+// The type of `a.b.c` just before the dot being typed, by name: that text may be newer than the last accepted one, so
+// its own places have no types yet. `link` is the module it names instead.
+struct Owner implements Copy { ty:u64
+    link:u64 }
+func ownerOf(units:view graph.Graph, analysis:view frontend.Analysis, source:u64, text:view String, lexed:view tokens.Output, dot:u64, at:u64):Owner {
+    let module=view analysis.module
+    let index=view analysis.index
+    var head=dot-1
+    while head>=2 && lexed.tokens[head-1].kind==tokens.Kind.Dot && lexed.tokens[head-2].kind==tokens.Kind.Ident { head-=2 }
+    if head>0 && lexed.tokens[head-1].kind==tokens.Kind.Dot { return Owner{ty:0,link:0} }
+    var ty:u64=0
+    var token=head
+    while token<dot {
+        let word=String(text.sliceBytes(lexed.tokens[token].start,lexed.tokens[token].end))
+        var best:u64=0
+        for i in 0..index.symbols.length {
+            let symbol=index.symbols[i]
+            if token==head {
+                if !visible(symbol,source,at) { continue }
+                if best!=0 && symbol.scope.start<index.symbols[best-1].scope.start { continue }
+            } else if symbol.kind!=symbols.Kind.Field || symbol.owner!=ty { continue }
+            if namedAs(module,symbol.name,view word) { best=i+1 }
+        }
+        if best==0 { return Owner{ty:0,link:0} }
+        let held=index.symbols[best-1]
+        if token==head && held.kind==symbols.Kind.Module {
+            for i in 0..units.links.length {
+                let link=units.links[i]
+                let start=units.units[link.source-1].start
+                if token+1==dot && link.source==source && link.start==start+held.definition.start && link.end==start+held.definition.end { return Owner{ty:0,link:link.target} }
+            }
+            return Owner{ty:0,link:0}
+        }
+        ty=lent(module,held.ty)
+        if ty==0 { return Owner{ty:0,link:0} }
+        token+=2
+    }
+    return Owner{ty:ty,link:0}
+}
+// The type an `Option` holds, or 0.
+func optionPayload(module:view ir.Module, ty:u64):u64 {
+    if ty==0 { return 0 }
+    let shape=module.types[ty-1]
+    if shape.kind!=ir.TypeKind.Enum || shape.symbol==0 || module.symbols[shape.symbol-1].source!=0 || shape.variants.count!=2 { return 0 }
+    let first=module.variants[shape.variants.start]
+    let last=module.variants[shape.variants.start+1]
+    if first.fields.count!=1 || last.fields.count!=0 { return 0 }
+    return lent(module,module.fields[first.fields.start].ty)
+}
+func startsLine(lexed:view tokens.Output, token:u64):bool {
+    return token==0 || lexed.tokens[token-1].kind==tokens.Kind.Newline
+}
+// Whether the dot before the cursor starts a `.name(...)` of a builder block (spec 26.84): nothing stands before it on its
+// line that a member could be of.
+func startsOwn(text:view String, lexed:view tokens.Output, dot:u64):bool {
+    if dot==0 { return true }
+    let before=lexed.tokens[dot-1]
+    if startsLine(lexed,dot) { return true }
+    if before.kind==tokens.Kind.Ident { return spells(text,before,"try") }
+    return before.kind!=tokens.Kind.RParen && before.kind!=tokens.Kind.RBracket && before.kind!=tokens.Kind.RBrace && before.kind!=tokens.Kind.String
+}
+// What `.` stands for in the block around the token `dot`: the module or the value named before the opener's own dot. The
+// opener is the last call before an open brace; one that is itself `.name(...)` stands for what the block around it does.
+func blockOwner(units:view graph.Graph, analysis:view frontend.Analysis, source:u64, text:view String, lexed:view tokens.Output, dot:u64, at:u64):Owner {
+    var token=dot
+    var closed:u64=0
+    while token>0 {
+        token-=1
+        let kind=lexed.tokens[token].kind
+        if kind==tokens.Kind.RBrace { closed+=1 }
+        if kind!=tokens.Kind.LBrace { continue }
+        if closed!=0 { closed-=1
+            continue }
+        if token<3 || lexed.tokens[token-1].kind!=tokens.Kind.RParen { continue }
+        var head=token-1
+        var depth:u64=1
+        while head>0 && depth!=0 {
+            head-=1
+            if lexed.tokens[head].kind==tokens.Kind.RParen { depth+=1 }
+            if lexed.tokens[head].kind==tokens.Kind.LParen { depth-=1 }
+        }
+        if depth!=0 || head==0 || lexed.tokens[head-1].kind!=tokens.Kind.Ident { continue }
+        var start=head-1
+        while start>=2 && lexed.tokens[start-1].kind==tokens.Kind.Dot && lexed.tokens[start-2].kind==tokens.Kind.Ident && !startsLine(lexed,start-1) { start-=2 }
+        // `if ready() {` is another kind of block: a builder block's call starts its statement.
+        if !startsLine(lexed,start) && lexed.tokens[start-1].kind!=tokens.Kind.LBrace && lexed.tokens[start-1].kind!=tokens.Kind.FatArrow { continue }
+        if start+1==head { return Owner{ty:0,link:source} }
+        return ownerOf(units,analysis,source,text,lexed,head-2,at)
+    }
+    return Owner{ty:0,link:0}
+}
+// After `a.`, what `a` has itself is followed by the functions in sight that take `a` first (spec 26.90). A generic one is
+// not offered: whether it fits is known only once it is called.
+func freeFunctions(output:edit json.Document, items:u64, units:view graph.Graph, analysis:view frontend.Analysis, named:view ByName, source:u64, document:view Document, bytes:view List<u8>, receiver:u64, first:u64, last:u64, cursor:u64) {
+    let module=view analysis.module
+    let index=view analysis.index
+    if module.types[receiver-1].kind==ir.TypeKind.Dyn || module.types[receiver-1].kind==ir.TypeKind.TypeParameter { return }
+    var reached:List<bool> =list[]
+    for i in 0..units.units.length+1 { reached.add(i==source) }
+    for i in 0..units.links.length { if units.links[i].source==source { reached[units.links[i].target]=true } }
+    var taken:List<bool> =list[]
+    for i in 0..module.names.length+1 { taken.add(false) }
+    for i in 0..index.symbols.length { if index.symbols[i].owner==receiver { taken[index.symbols[i].name]=true } }
+    for i in 0..index.symbols.length {
+        let symbol=index.symbols[i]
+        let home=symbol.definition.source
+        if symbol.kind!=symbols.Kind.Function || taken[symbol.name] || home>=reached.length || !reached[home] || home!=source && !symbol.public { continue }
+        let declared=declaredAt(module,named,symbol.name,symbol.definition)
+        if declared==0 || module.signatures[declared-1].parameters.count==0 { continue }
+        if lent(module,module.parameters[module.signatures[declared-1].parameters.start].ty)!=receiver { continue }
+        var name=String("")
+        if !appendName(edit name,module,symbol.name) || !matchesPrefix(view name,bytes.slice(0,bytes.length),first,cursor) { continue }
+        let item=completionItem(edit output,document,view name,completionKind(symbol.kind),first,last)
+        addSignature(edit output,item,module,declared)
+        // Its first argument stands before the dot: signatureHelp leaves it out.
+        let free=output.newText("free")
+        output.set(item,"data",free)
+        output.push(items,item)
+    }
+}
+// `at` is the cursor in the text `analysis` was read from: the document's own, or the last one that was accepted while
+// the document is being typed in.
+func completions(output:edit json.Document, units:view graph.Graph, analysis:view frontend.Analysis, source:u64, document:view Document, cursor:u64, at:u64, current:bool):u64 {
+    let bytes=sourceBytes(view document.text)
+    let lexed=lexer.lex(view bytes)
+    var first=cursor
+    var last=cursor
+    var previous:u64=0
+    for i in 0..lexed.tokens.length {
+        let token=lexed.tokens[i]
+        if token.kind==tokens.Kind.Ident && token.start<=cursor && cursor<=token.end { first=token.start
+            last=token.end
+            previous=i
+            break }
+        if token.end<=cursor { previous=i+1 }
+    }
+    var namespace:u64=0
+    var receiver:u64=0
+    var qualified=false
+    let linked=previous>=2 && lexed.tokens[previous-1].kind==tokens.Kind.QuestionDot
+    if !linked && previous>=1 && lexed.tokens[previous-1].kind==tokens.Kind.Dot && startsOwn(view document.text,view lexed,previous-1) {
+        qualified=true
+        let named=blockOwner(units,analysis,source,view document.text,view lexed,previous-1,at)
+        receiver=named.ty
+        namespace=named.link
+    } else if previous>=2 && (linked || lexed.tokens[previous-1].kind==tokens.Kind.Dot) {
+        qualified=true
+        let owner=lexed.tokens[previous-2]
+        var resolved=Resolution{source:0,site:NameRange{start:0,end:0,found:false},definition:NameRange{start:0,end:0,found:false},ty:0}
+        if current { resolved=resolution(analysis,source,owner.start) }
+        receiver=resolved.ty
+        if resolved.definition.found {
+            for i in 0..units.links.length {
+                let link=units.links[i]
+                let start=units.units[link.source-1].start
+                if link.source==resolved.source && link.start==start+resolved.definition.start && link.end==start+resolved.definition.end { namespace=link.target
+                    receiver=0
+                    break }
+            }
+        } else if owner.kind==tokens.Kind.Ident {
+            let named=ownerOf(units,analysis,source,view document.text,view lexed,previous-1,at)
+            receiver=named.ty
+            namespace=named.link
+        }
+    }
+    let module=view analysis.module
+    receiver=lent(module,receiver)
+    // `a?.` offers what the value inside the Option has.
+    if linked { receiver=optionPayload(module,receiver) }
+    // After `dyn` only an interface can follow.
+    var interfaces=previous>=1 && lexed.tokens[previous-1].kind==tokens.Kind.Ident && spells(view document.text,lexed.tokens[previous-1],"dyn")
+    if namespace!=0 && previous>=3 && lexed.tokens[previous-3].kind==tokens.Kind.Ident && spells(view document.text,lexed.tokens[previous-3],"dyn") { interfaces=true }
+    let index=view analysis.index
+    let named=byName(module)
+    var hides:List<bool> =list[]
+    for i in 0..module.names.length+1 { hides.add(false) }
+    if !qualified { for i in 0..index.symbols.length { if index.symbols[i].scope.source!=0 && visible(index.symbols[i],source,at) { hides[index.symbols[i].name]=true } } }
+    let items=output.newArray()
+    for i in 0..index.symbols.length {
+        let symbol=index.symbols[i]
+        var available=false
+        if namespace!=0 {
+            available=symbol.definition.source==namespace && (symbol.public || namespace==source) && (symbol.kind==symbols.Kind.Type || symbol.kind==symbols.Kind.Function || symbol.kind==symbols.Kind.Constant)
+        } else if receiver!=0 {
+            available=symbol.owner==receiver && (symbol.kind==symbols.Kind.Field || symbol.kind==symbols.Kind.Method) && (symbol.definition.source==source || symbol.public)
+        } else if !qualified { available=visible(symbol,source,at) }
+        if available && interfaces {
+            available=symbol.kind==symbols.Kind.Module || isInterface(module,view named,symbol.name,symbol.definition)
+        }
+        if !available { continue }
+        var name=String("")
+        if !appendName(edit name,module,symbol.name) || !matchesPrefix(view name,bytes.slice(0,bytes.length),first,cursor) { continue }
+        var shadowed=false
+        // Only a name declared in a narrower place hides another.
+        if !qualified && hides[symbol.name] {
+            for j in 0..index.symbols.length {
+                let other=index.symbols[j]
+                if i==j || other.name!=symbol.name || !visible(other,source,at) { continue }
+                if other.scope.source!=0 && (symbol.scope.source==0 || other.scope.end-other.scope.start<symbol.scope.end-symbol.scope.start || other.scope.start==symbol.scope.start && other.definition.start>symbol.definition.start) { shadowed=true }
+            }
+        }
+        if shadowed { continue }
+        let item=completionItem(edit output,document,view name,completionKind(symbol.kind),first,last)
+        var detail=String("")
+        if appendType(edit detail,module,symbol.ty,0) { let text=output.newTextOf(view detail)
+            output.set(item,"detail",text) }
+        if symbol.kind==symbols.Kind.Function || symbol.kind==symbols.Kind.Method { addSignature(edit output,item,module,declaredAt(module,view named,symbol.name,symbol.definition)) }
+        output.push(items,item)
+    }
+    // `view dyn I`: the methods are I's, the slots of its table.
+    if receiver!=0 && module.types[receiver-1].kind==ir.TypeKind.Dyn && output.count(items)==0 {
+        let table=module.types[receiver-1].fields
+        for i in 0..table.count {
+            let slot=module.fields[table.start+i]
+            var name=String("")
+            if !appendName(edit name,module,slot.name) || !matchesPrefix(view name,bytes.slice(0,bytes.length),first,cursor) { continue }
+            let item=completionItem(edit output,document,view name,2,first,last)
+            var detail=String("")
+            if appendType(edit detail,module,slot.ty,0) { let text=output.newTextOf(view detail)
+                output.set(item,"detail",text) }
+            addSignature(edit output,item,module,module.types[slot.ty-1].call_signature)
+            output.push(items,item)
+        }
+    }
+    if receiver!=0 { freeFunctions(edit output,items,units,analysis,view named,source,document,view bytes,receiver,first,last,cursor) }
+    if !qualified && !interfaces {
+        let words:List<str> =list["func","let","var","view","edit","take","defer","errdefer","try","const","struct","enum","interface","implements","where","type","match","if","else","for","while","return","break","continue","true","false","dyn","with","unit","bool","i8","i16","i32","i64","u8","u16","u32","u64","f32","f64","str","String","List","Box","Option","Result"]
+        for i in 0..words.length {
+            let name=String(words[i])
+            if !matchesPrefix(view name,bytes.slice(0,bytes.length),first,cursor) { continue }
+            let item=completionItem(edit output,document,view name,14,first,last)
+            output.push(items,item)
+        }
+    }
+    let result=output.newObject()
+    let incomplete=output.newBool(false)
+    output.set(result,"isIncomplete",incomplete)
+    output.set(result,"items",items)
+    return result
+}
+func semanticKind(kind:symbols.Kind):i64 {
+    match kind {
+        symbols.Kind.Module=>{return 0}
+        symbols.Kind.Type=>{return 1}
+        symbols.Kind.TypeParameter=>{return 2}
+        symbols.Kind.Parameter=>{return 3}
+        symbols.Kind.Local=>{return 4}
+        symbols.Kind.Constant=>{return 4}
+        symbols.Kind.Field=>{return 5}
+        symbols.Kind.Function=>{return 6}
+        symbols.Kind.Method=>{return 7}
+        symbols.Kind.Variant=>{return 8}
+        _=>{return -1}
+    }
+}
+// Offsets of a text as LSP positions: the starts of its lines.
+func lineStarts(text:view String):List<u64> {
+    var starts:List<u64> =list[0]
+    var at:u64=0
+    while at<text.byteLength {
+        let byte=text.byte(at)
+        at+=1
+        if byte==13 && at<text.byteLength && text.byte(at)==10 { at+=1 }
+        if byte==10 || byte==13 { starts.add(at) }
+    }
+    return take starts
+}
+func lineOf(starts:view List<u64>, offset:u64):u64 {
+    var low:u64=0
+    var high=starts.length
+    while high-low>1 {
+        let middle=low+(high-low)/2
+        if starts[middle]<=offset { low=middle } else { high=middle }
+    }
+    return low
+}
+func columnOf(text:view String, start:u64, offset:u64):i64 {
+    var character:i64=0
+    var at=start
+    while at<offset && at<text.byteLength {
+        let byte=text.byte(at)
+        if byte==10 || byte==13 { break }
+        if byte>=240 { character+=2
+            at+=4 }
+        else { character+=1
+            if byte>=224 { at+=3 } else if byte>=192 { at+=2 } else { at+=1 } }
+    }
+    return character
+}
+func positionIn(doc:edit json.Document, text:view String, starts:view List<u64>, offset:u64):u64 {
+    let line=lineOf(starts,offset)
+    let point=doc.newObject()
+    numberField(edit doc,point,"line",line as i64)
+    numberField(edit doc,point,"character",columnOf(text,starts[line],offset))
+    return point
+}
+// The occurrences of one source by where they start, earlier ones first for the same start.
+func ordered(index:view symbols.Index, source:u64):List<u64> {
+    var order:List<u64> =list[]
+    for i in 0..index.occurrences.length { if index.occurrences[i].span.source==source { order.add(i) } }
+    var width:u64=1
+    while width<order.length {
+        var merged:List<u64> =list[]
+        var low:u64=0
+        while low<order.length {
+            var middle=low+width
+            if middle>order.length { middle=order.length }
+            var high=middle+width
+            if high>order.length { high=order.length }
+            var a=low
+            var b=middle
+            while a<middle || b<high {
+                if b>=high || a<middle && index.occurrences[order[a]].span.start<=index.occurrences[order[b]].span.start { merged.add(order[a])
+                    a+=1 }
+                else { merged.add(order[b])
+                    b+=1 }
+            }
+            low=high
+        }
+        order=take merged
+        width*=2
+    }
+    return take order
+}
+struct Painted implements Copy { start:u64
+    end:u64
+    kind:i64
+    flags:i64 }
+func painted(index:view symbols.Index, source:u64):List<Painted> {
+    let order=ordered(index,source)
+    var out:List<Painted> =list[]
+    var end:u64=0
+    for i in 0..order.length {
+        let occurrence=index.occurrences[order[i]]
+        let symbol=index.symbols[occurrence.symbol-1]
+        if occurrence.span.start<end || semanticKind(symbol.kind)<0 { continue }
+        var flags:i64=0
+        if occurrence.span.source==symbol.definition.source && occurrence.span.start==symbol.definition.start && occurrence.span.end==symbol.definition.end { flags=1 }
+        out.add(Painted{start:occurrence.span.start,end:occurrence.span.end,kind:semanticKind(symbol.kind),flags:flags})
+        end=occurrence.span.end
+    }
+    return take out
+}
+func semanticTokens(output:edit json.Document, program:view Program, document:view Document):u64 {
+    let concrete=painted(view program.names.index,program.focus)
+    let written=painted(view program.generic.index,program.focus)
+    let starts=lineStarts(view document.text)
+    let data=output.newArray()
+    var line:i64=0
+    var column:i64=0
+    var end:u64=0
+    var a:u64=0
+    var b:u64=0
+    while a<concrete.length || b<written.length {
+        var next=Painted{start:0,end:0,kind:0,flags:0}
+        if b>=written.length || a<concrete.length && concrete[a].start<=written[b].start { next=concrete[a]
+            a+=1 }
+        else { next=written[b]
+            b+=1 }
+        if next.start<end { continue }
+        // What a macro declares has the place of its whole call, which is not a name.
+        var word=next.end<=document.text.byteLength
+        if word { for i in next.start..next.end { if document.text.byte(i)==40 { word=false } } }
+        if !word { continue }
+        let at=lineOf(view starts,next.start)
+        let nextLine=at as i64
+        let nextColumn=columnOf(view document.text,starts[at],next.start)
+        let length=columnOf(view document.text,starts[at],next.end)-nextColumn
+        if lineOf(view starts,next.end)!=at || length<=0 { continue }
+        let deltaLine=output.newNumber((nextLine-line) as f64)
+        var delta=nextColumn
+        if line==nextLine { delta-=column }
+        let deltaColumn=output.newNumber(delta as f64)
+        let size=output.newNumber(length as f64)
+        let kind=output.newNumber(next.kind as f64)
+        let modifiers=output.newNumber(next.flags as f64)
+        output.push(data,deltaLine)
+        output.push(data,deltaColumn)
+        output.push(data,size)
+        output.push(data,kind)
+        output.push(data,modifiers)
+        line=nextLine
+        column=nextColumn
+        end=next.end
+    }
+    let result=output.newObject()
+    output.set(result,"data",data)
+    return result
+}
+// Whether the cursor is in a generic declaration, whose names are the written ones.
+func inGeneric(program:view Program, cursor:u64):bool {
+    let index=view program.generic.index
+    for i in 0..index.symbols.length {
+        let symbol=index.symbols[i]
+        if symbol.kind==symbols.Kind.TypeParameter && symbol.scope.source==program.focus && symbol.scope.start<=cursor && cursor<symbol.scope.end { return true }
+    }
+    return false
+}
+// References and renames read every module of every open root: a full analysis, not the warm one.
+func projectQuery(documents: view List<Document>, request: view json.Document, kind:Query): bool {
+    let params = request.get(request.root(), "params")
+    let target = request.get(params, "textDocument")
+    let uri = request.textOr(request.get(target, "uri"), "")
+    let found = locate(documents, view uri)
+    if found == 0 { return failure(request,-32602,"Document is not open") }
+    let document = view documents[found - 1]
+    if document.limited { return failure(request,-32803,"Compiler resource limit") }
+    let version = request.get(target,"version")
+    if request.exists(version) && request.intOr(version,2147483648) != document.version { return failure(request,-32801,"Document version has changed") }
+    let cursor=byteOffset(view document.text,request,request.get(params,"position"))
+    if cursor.isNone() { return failure(request,-32602,"Invalid UTF-16 source position") }
+    let prepared=context(documents,document)
+    if prepared.isErr() { return failure(request,-32803,"Cannot resolve source graph with load or frontend errors") }
+    let checked=(take prepared).unwrap()
+    let resolved=resolution(view checked.analysis,checked.source,cursor.unwrap())
+    var output = response(request)
+    if true {
+        if !resolved.definition.found {
+            if kind==Query.Rename { return failure(request,-32602,"No renameable declaration at this position") }
+            let empty=output.newArray()
+            output.set(output.root(),"result",empty)
+            return send(view output)
+        }
+        let target=view checked.sources[resolved.source-1]
+        if kind==Query.Rename && packedDocument(target) { return failure(request,-32602,"This name belongs to the standard library or to a data file") }
+        let options=request.get(params,"context")
+        let declaration=kind==Query.Rename || request.boolOr(request.get(options,"includeDeclaration"),false)
+        var changes:List<Change> =list[]
+        gather(view checked,target,resolved.definition,edit changes,declaration)
+        for i in 0..documents.length {
+            if documents[i].uri==document.uri { continue }
+            let relevant=depends(documents,view documents[i],target)
+            if relevant.isErr() { return failure(request,-32803,"Cannot resolve an open import graph safely") }
+            if !relevant.unwrap() { continue }
+            let prepared=context(documents,view documents[i])
+            if prepared.isErr() { return failure(request,-32803,"Cannot resolve all open project roots") }
+            let project=(take prepared).unwrap()
+            gather(view project,target,resolved.definition,edit changes,declaration)
+        }
+        if kind==Query.Rename {
+            let id=request.get(params,"newName")
+            if !request.isText(id) { return failure(request,-32602,"Missing new name") }
+            let name=request.textOr(id,"")
+            let bytes=sourceBytes(view name)
+            let lexed=lexer.lex(view bytes)
+            if lexed.errors.length!=0 || lexed.tokens.length!=2 || lexed.tokens[0].kind!=tokens.Kind.Ident || lexed.tokens[0].start!=0 || lexed.tokens[0].end!=bytes.length {
+                return failure(request,-32602,"New name must be one non-keyword Kon identifier")
+            }
+            if !validateRename(documents,view changes,view name,view target.uri,resolved.definition) { return failure(request,-32803,"Rename would change binding resolution, fail checking or exceed compiler support") }
+            let result=renameResult(edit output,view changes,view name)
+            output.set(output.root(),"result",result)
+        } else {
+            let locations=output.newArray()
+            for i in 0..changes.length { let change=view changes[i]
+                if packedDocument(view change.document) { continue }
+                for j in 0..change.edits.length { let range=change.edits[j]
+                    let value=location(edit output,view change.document,range.start,range.end)
+                    output.push(locations,value) } }
+            output.set(output.root(),"result",locations)
+        }
+    }
+    return send(view output)
+}
+// Where `cursor` of the text being typed is in the last accepted text: the same place up to where they start to
+// differ, and counted from the end after the last difference.
+func carried(current:view String, accepted:view String, cursor:u64):u64 {
+    let kept=keptBetween(current,accepted)
+    if cursor<=kept.same { return cursor }
+    if current.byteLength-cursor<=kept.tail { return accepted.byteLength-(current.byteLength-cursor) }
+    return kept.same
+}
+struct Kept implements Copy { same:u64
+    tail:u64 }
+// How many bytes two texts share at the start, and after that at the end.
+func keptBetween(current:view String, accepted:view String):Kept {
+    var same:u64=0
+    while same<current.byteLength && same<accepted.byteLength && current.byte(same)==accepted.byte(same) { same+=1 }
+    var tail:u64=0
+    while tail<current.byteLength-same && tail<accepted.byteLength-same && current.byte(current.byteLength-1-tail)==accepted.byte(accepted.byteLength-1-tail) { tail+=1 }
+    return Kept{same:same,tail:tail}
+}
+// The program that last named this document, though its text has changed since.
+func lastNamed(server:view Server, found:u64):u64 {
+    var at:u64=0
+    for p in 0..server.programs.length {
+        let program=view server.programs[p]
+        if program.focus!=0 && program.session.length>0 && unitOf(program,view server.documents[found-1])==program.focus { at=p+1 }
+    }
+    return at
+}
+// A macro named at a place: the unit that declares it and where, in that unit, its name, its first word and the end of its
+// parameters are; `first` and `last` are the name that was asked about.
+struct MacroPlace implements Copy { unit:u64
+    start:u64
+    end:u64
+    head:u64
+    close:u64
+    first:u64
+    last:u64 }
+func unitText(units:view graph.Graph, unit:u64):List<u8> {
+    var out:List<u8> =list[]
+    for i in units.units[unit-1].start..units.units[unit-1].end { out.add(units.bytes[i]) }
+    return take out
+}
+func sameWord(a:view List<u8>, one:tokens.Token, b:view List<u8>, two:tokens.Token):bool {
+    if one.end-one.start!=two.end-two.start { return false }
+    for i in 0..one.end-one.start { if a[one.start+i]!=b[two.start+i] { return false } }
+    return true
+}
+func macroAt(units:view graph.Graph, source:u64, offset:u64):MacroPlace {
+    var out=MacroPlace{unit:0,start:0,end:0,head:0,close:0,first:0,last:0}
+    let here=unitText(units,source)
+    let lexed=lexer.lex(view here)
+    var at:u64=0
+    while at<lexed.tokens.length && lexed.tokens[at].end<offset { at+=1 }
+    // Between two words, the one that starts here.
+    if at+1<lexed.tokens.length && lexed.tokens[at].kind!=tokens.Kind.Ident && lexed.tokens[at+1].start==offset { at+=1 }
+    if at+1>=lexed.tokens.length || lexed.tokens[at].kind!=tokens.Kind.Ident || lexed.tokens[at].start>offset { return out }
+    let word=lexed.tokens[at]
+    let next=lexed.tokens[at+1]
+    let call=next.kind==tokens.Kind.Bang && next.start==word.end && at+2<lexed.tokens.length && lexed.tokens[at+2].kind==tokens.Kind.LParen && lexed.tokens[at+2].start==next.end
+    let declared=next.kind==tokens.Kind.LParen && at>0 && isMacroWord(view here,lexed.tokens[at-1])
+    if !call && !declared { return out }
+    var unit=source
+    if call && at>=2 && lexed.tokens[at-1].kind==tokens.Kind.Dot && lexed.tokens[at-2].kind==tokens.Kind.Ident {
+        unit=0
+        let alias=lexed.tokens[at-2]
+        for i in 0..units.links.length {
+            let link=units.links[i]
+            if link.source!=source || link.end-link.start!=alias.end-alias.start { continue }
+            var same=true
+            for j in 0..alias.end-alias.start { if units.bytes[link.start+j]!=here[alias.start+j] { same=false } }
+            if same { unit=link.target }
+        }
+        if unit==0 { return out }
+    }
+    let there=unitText(units,unit)
+    let read=lexer.lex(view there)
+    var depth:u64=0
+    for i in 0..read.tokens.length {
+        let token=read.tokens[i]
+        if token.kind==tokens.Kind.LBrace { depth+=1 }
+        if token.kind==tokens.Kind.RBrace && depth>0 { depth-=1 }
+        if depth!=0 || i==0 || i+1>=read.tokens.length || token.kind!=tokens.Kind.Ident || read.tokens[i+1].kind!=tokens.Kind.LParen { continue }
+        if !isMacroWord(view there,read.tokens[i-1]) || !sameWord(view there,token,view here,word) { continue }
+        var close=i+1
+        while close+1<read.tokens.length && read.tokens[close].kind!=tokens.Kind.RParen { close+=1 }
+        return MacroPlace{unit:unit,start:token.start,end:token.end,head:read.tokens[i-1].start,close:read.tokens[close].end,first:word.start,last:word.end}
+    }
+    return out
+}
+func isMacroWord(text:view List<u8>, token:tokens.Token):bool {
+    let word:str="macro"
+    if token.kind!=tokens.Kind.Ident || token.end-token.start!=word.byteLength { return false }
+    for i in 0..word.byteLength { if text[token.start+i]!=word.byte(i) { return false } }
+    return true
+}
+func query(server: edit Server, request: view json.Document, kind:Query): bool {
+    if kind==Query.References || kind==Query.Rename { return projectQuery(view server.documents,request,kind) }
+    let params = request.get(request.root(), "params")
+    let target = request.get(params, "textDocument")
+    let uri = request.textOr(request.get(target, "uri"), "")
+    let found = locate(view server.documents, view uri)
+    if found == 0 { return failure(request,-32602,"Document is not open") }
+    if server.documents[found - 1].limited { return failure(request,-32803,"Compiler resource limit") }
+    let version = request.get(target,"version")
+    if request.exists(version) && request.intOr(version,2147483648) != server.documents[found - 1].version { return failure(request,-32801,"Document version has changed") }
+    var cursor:Option<u64> =some(0)
+    if kind!=Query.SemanticTokens { cursor=byteOffset(view server.documents[found - 1].text,request,request.get(params,"position")) }
+    if cursor.isNone() { return failure(request,-32602,"Invalid UTF-16 source position") }
+    var at=answering(edit server,found)
+    var offset=cursor.unwrap()
+    if at==0 && (kind==Query.Completion || kind==Query.Signature) {
+        // While a line is being typed the module rarely parses: complete from the last text that did.
+        at=lastNamed(view server,found)
+        if at!=0 { offset=carried(view server.documents[found-1].text,view server.programs[at-1].text,offset) }
+    }
+    if at==0 { return failure(request,-32803,"Cannot resolve source graph with load or frontend errors") }
+    let program=view server.programs[at-1]
+    let document=view server.documents[found-1]
+    let units=view program.session[0].graph
+    var analysis=view program.names
+    if inGeneric(program,offset) { analysis=view program.generic }
+    let module=view analysis.module
+    let source=program.focus
+    var output = response(request)
+    if kind==Query.SemanticTokens {
+        let result=semanticTokens(edit output,program,document)
+        output.set(output.root(),"result",result)
+        return send(view output)
+    }
+    if kind==Query.Completion {
+        let result=completions(edit output,units,analysis,source,document,cursor.unwrap(),offset,document.text==program.text)
+        output.set(output.root(),"result",result)
+        return send(view output)
+    }
+    if kind==Query.Signature {
+        let call=callAt(view document.text,cursor.unwrap())
+        if call.found {
+            let back=cursor.unwrap()-call.name
+            let items=completions(edit output,units,analysis,source,document,call.name,if offset>back { offset-back } else { 0 },document.text==program.text)
+            let name=nameBefore(view document.text,call.name)
+            let result=signatures(edit output,items,call,view name)
+            output.set(output.root(),"result",result)
+        } else {
+            let nothing=output.newNull()
+            output.set(output.root(),"result",nothing)
+        }
+        return send(view output)
+    }
+    let told=macroAt(units,source,offset)
+    if told.unit!=0 {
+        // A macro is not in the lowered program: it is found by its name (spec 26.85).
+        if kind==Query.Definition {
+            let locations=output.newArray()
+            if !packedUnit(units,told.unit) {
+                let place=sourceDocument(units,told.unit,view server.documents)
+                let value=location(edit output,view place,told.start,told.end)
+                output.push(locations,value)
+            }
+            output.set(output.root(),"result",locations)
+            return send(view output)
+        }
+        let hover=output.newObject()
+        let contents=output.newObject()
+        textField(edit output,contents,"kind","plaintext")
+        let first=units.units[told.unit-1].start
+        var head:List<u8> =list[]
+        for i in first+told.head..first+told.close { head.add(units.bytes[i]) }
+        let words=byteString(view head)
+        let value=output.newTextOf(view words)
+        output.set(contents,"value",value)
+        output.set(hover,"contents",contents)
+        let range=sourceRange(edit output,document,told.first,told.last)
+        output.set(hover,"range",range)
+        output.set(output.root(),"result",hover)
+        return send(view output)
+    }
+    let resolved=resolution(analysis,source,offset)
+    if kind==Query.Definition {
+        let locations = output.newArray()
+        if resolved.definition.found && dataUnit(units,resolved.source) {
+            let location=dataLocation(edit output,units,resolved.source,resolved.definition.start,resolved.definition.end)
+            output.push(locations,location)
+        } else if resolved.definition.found && !packedUnit(units,resolved.source) {
+            let place=sourceDocument(units,resolved.source,view server.documents)
+            let location=location(edit output,view place,resolved.definition.start,resolved.definition.end)
+            output.push(locations,location)
+        }
+        output.set(output.root(),"result",locations)
+    } else {
+        var text = String("")
+        if resolved.site.found && appendType(edit text,module,resolved.ty,0) {
+            let hover = output.newObject()
+            let contents = output.newObject()
+            textField(edit output,contents,"kind","plaintext")
+            let value = output.newTextOf(view text)
+            output.set(contents,"value",value)
+            output.set(hover,"contents",contents)
+            let range=sourceRange(edit output,document,resolved.site.start,resolved.site.end)
+            output.set(hover,"range",range)
+            output.set(output.root(),"result",hover)
+        } else {
+            let empty = output.newNull()
+            output.set(output.root(),"result",empty)
+        }
+    }
+    return send(view output)
+}
+func hasColonAfter(text: view String, offset: u64): bool {
+    var i = offset
+    while i < text.byteLength {
+        let b = text.byte(i)
+        if b == 32 || b == 9 {
+            i += 1
+            continue
+        }
+        return b == 58
+    }
+    return false
+}
+
+func wordBefore(text: view String, offset: u64, word: str): bool {
+    var end = offset
+    while end > 0 && (text.byte(end - 1) == 32 || text.byte(end - 1) == 9) {
+        end -= 1
+    }
+    if end < word.byteLength {
+        return false
+    }
+    let start = end - word.byteLength
+    for i in 0..word.byteLength {
+        if text.byte(start + i) != word.byte(i) {
+            return false
+        }
+    }
+    if start > 0 {
+        let prev = text.byte(start - 1)
+        let isId = (prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57) || prev == 95
+        if isId {
+            return false
+        }
+    }
+    return true
+}
+
+func startsWithWord(text: view String, offset: u64, word: str): bool {
+    var at = offset
+    while at < text.byteLength && (text.byte(at) == 32 || text.byte(at) == 9) {
+        at += 1
+    }
+    if at + word.byteLength > text.byteLength {
+        return false
+    }
+    for i in 0..word.byteLength {
+        if text.byte(at + i) != word.byte(i) {
+            return false
+        }
+    }
+    if at + word.byteLength < text.byteLength {
+        let nxt = text.byte(at + word.byteLength)
+        let isId = (nxt >= 65 && nxt <= 90) || (nxt >= 97 && nxt <= 122) || (nxt >= 48 && nxt <= 57) || nxt == 95
+        if isId {
+            return false
+        }
+    }
+    return true
+}
+
+// `shown` is the text a hint goes in, `read` the last accepted one it was made from; a hint inside what changed between
+// them is dropped.
+struct Page { hints: u64
+    starts: List<u64>
+    kept: Kept
+    read: u64 }
+func hint(output: edit json.Document, page: view Page, document: view Document, given: u64, label: view String, kind: i64) {
+    var at = given
+    if given > page.kept.same || (given == page.kept.same && page.kept.same != page.read) {
+        if page.read - given > page.kept.tail { return }
+        at = document.text.byteLength - (page.read - given)
+    }
+    let item = output.newObject()
+    let place = positionIn(edit output, view document.text, view page.starts, at)
+    output.set(item, "position", place)
+    let text = output.newTextOf(label)
+    output.set(item, "label", text)
+    numberField(edit output, item, "kind", kind)
+    output.push(page.hints, item)
+}
+// True once for each place and kind of hint: one source place gives one hint, however many specializations lower it.
+func fresh(taken: edit List<u8>, at: u64, bit: u8): bool {
+    if at >= taken.length || (taken[at] & bit) != 0 { return false }
+    taken[at] |= bit
+    return true
+}
+// The hints of one analysis inside a range of the document:
+//   `let x = ...`            the inferred type
+//   `f(x)`                 `view` where a loan is made without the word
+//   `xs.add(1)`, `o.unwrap()`   the receiver is borrowed for `edit`, or consumed (`take`)
+//   `return x`             `take` where an owned local leaves the function
+//   `f(x)` with contexts   the caller's context each hidden argument is
+func addHints(output: edit json.Document, page: view Page, analysis: view frontend.Analysis, document: view Document, text: view String, focus: u64, low: u64, high: u64, taken: edit List<u8>) {
+    let module = view analysis.module
+    let index = view analysis.index
+    for i in 0..index.symbols.length {
+        let symbol = index.symbols[i]
+        if symbol.kind != symbols.Kind.Local || symbol.definition.source != focus { continue }
+        let end = symbol.definition.end
+        if end < low || end > high || hasColonAfter(text, end) { continue }
+        var ty: u64 = symbol.ty
+        if ty == 0 { continue }
+        var label = String(": ")
+        if !appendType(edit label, module, ty, 0) { continue }
+        if fresh(edit taken, end, 1) { hint(edit output, page, document, end, view label, 1) }
+    }
+    for i in 0..module.nodes.length {
+        let node = module.nodes[i]
+        if node.span == 0 { continue }
+        let whole = module.spans[node.span - 1]
+        if whole.source != focus || whole.end < low || whole.start > high { continue }
+        if node.kind == ir.NodeKind.Return && node.a != 0 {
+            let value = module.nodes[node.a - 1]
+            if value.kind != ir.NodeKind.TransferIntent || value.span == 0 { continue }
+            let range = module.spans[value.span - 1]
+            if range.source != focus || range.start == whole.start || startsWithWord(text, range.start, "take") || wordBefore(text, range.start, "take") { continue }
+            let label = String("take ")
+            if fresh(edit taken, range.start, 2) { hint(edit output, page, document, range.start, view label, 2) }
+            continue
+        }
+        if node.kind != ir.NodeKind.Call || node.call_target != ir.CallTargetKind.Declaration || node.a == 0 { continue }
+        let declaration = module.declarations[node.a - 1]
+        if declaration.signature == 0 { continue }
+        let signature = module.signatures[declaration.signature - 1]
+        var contexts = String("")
+        var written = false
+        // A method call keeps its receiver, the first parameter, beside the other arguments.
+        var offset: u64 = 0
+        if node.c != 0 { offset = 1 }
+        for k in 0..node.operands.count+offset {
+            if k >= signature.parameters.count { break }
+            var argument = node.c
+            if k >= offset { argument = module.node_inputs[node.operands.start + k - offset] }
+            if argument == 0 { continue }
+            let given = module.nodes[argument - 1]
+            if given.span == 0 { continue }
+            let range = module.spans[given.span - 1]
+            if range.source != focus { continue }
+            let parameter = module.parameters[signature.parameters.start + k]
+            if range.start == whole.start && range.end == whole.end {
+                // Made by the compiler at the call: a context (spec 26.11), when it lends a named local.
+                if given.kind != ir.NodeKind.LoanIntent || given.a == 0 { continue }
+                let place = module.places[given.a - 1]
+                if place.root == 0 || place.projections.count != 0 { continue }
+                let name = module.locals[place.root - 1].name
+                if name == 0 || module.names[name - 1].count == 0 || module.bytes[module.names[name - 1].start] == 36 { continue }
+                if contexts.byteLength == 0 { if written { contexts.append(" with ") } else { contexts.append("with ") } } else { contexts.append(", ") }
+                appendName(edit contexts, module, name)
+                continue
+            }
+            let receiver = k == 0 && signature.receiver != ir.Receiver.None
+            if !receiver { written = true }
+            if range.start < low || range.start > high { continue }
+            var word: str = ""
+            // A named place that is not a loan already: passing a loan on borrows nothing new.
+            if (given.kind != ir.NodeKind.LoanIntent && given.kind != ir.NodeKind.Read && given.kind != ir.NodeKind.TransferIntent) || given.a == 0 { continue }
+            let held = module.types[module.places[given.a - 1].ty - 1]
+            if held.kind == ir.TypeKind.View || held.kind == ir.TypeKind.Edit { continue }
+            let wanted = module.types[parameter.ty - 1].kind
+            if receiver {
+                // A `view self` call is what a method call looks like; only the other two change or end the value.
+                if signature.receiver == ir.Receiver.Edit { word = "edit" }
+                else if signature.receiver == ir.Receiver.Take && held.copy != ir.CopyState.Copy { word = "take" }
+            } else if wanted == ir.TypeKind.View { word = "view" }
+            else if wanted == ir.TypeKind.Edit { word = "edit" }
+            if word.byteLength == 0 || startsWithWord(text, range.start, word) || wordBefore(text, range.start, word) { continue }
+            var label = String(word)
+            label.append(" ")
+            if fresh(edit taken, range.start, 4) { hint(edit output, page, document, range.start, view label, 2) }
+        }
+        if contexts.byteLength != 0 && whole.end > whole.start && text.byte(whole.end - 1) == 41 && fresh(edit taken, whole.end, 8) {
+            hint(edit output, page, document, whole.end - 1, view contexts, 2)
+        }
+    }
+}
+
+func inlayHints(server: edit Server, request: view json.Document): bool {
+    let params = request.get(request.root(), "params")
+    let docObj = request.get(params, "textDocument")
+    let uriId = request.get(docObj, "uri")
+    if !request.isText(uriId) {
+        return failure(request, -32602, "Invalid textDocument uri")
+    }
+    let uri = request.textOr(uriId, "")
+    let found = locate(view server.documents, view uri)
+    if found == 0 {
+        return failure(request, -32602, "Document is not open")
+    }
+    var at = answering(edit server, found)
+    // While a line is being typed the rest of the page keeps its hints.
+    if at == 0 { at = lastNamed(view server, found) }
+    let document = view server.documents[found - 1]
+    var rangeStart: u64 = 0
+    var rangeEnd: u64 = document.text.byteLength
+    let reqRange = request.get(params, "range")
+    if request.isObject(reqRange) {
+        let sOpt = byteOffset(view document.text, request, request.get(reqRange, "start"))
+        let eOpt = byteOffset(view document.text, request, request.get(reqRange, "end"))
+        if sOpt.isSome() { rangeStart = (take sOpt).unwrap() }
+        if eOpt.isSome() { rangeEnd = (take eOpt).unwrap() }
+    }
+
+    var output = response(request)
+    let hints = output.newArray()
+    if at == 0 {
+        output.set(output.root(), "result", hints)
+        return send(view output)
+    }
+    let program = view server.programs[at - 1]
+    // First the generic bodies as written, with `T` and `N`; their specializations then say nothing new.
+    var taken: List<u8> = list[]
+    for i in 0..program.text.byteLength+1 { taken.add(0) }
+    let kept = keptBetween(view document.text, view program.text)
+    let page = Page { hints: hints, starts: lineStarts(view document.text), kept: kept, read: program.text.byteLength }
+    let low = carried(view document.text, view program.text, rangeStart)
+    let high = carried(view document.text, view program.text, rangeEnd)
+    addHints(edit output, view page, view program.generic, document, view program.text, program.focus, low, high, edit taken)
+    addHints(edit output, view page, view program.names, document, view program.text, program.focus, low, high, edit taken)
+    output.set(output.root(), "result", hints)
+    return send(view output)
+}
+
+// ---- quick fixes ----------------------------------------------------------------------------------------------
+func duplicateOf(module:view ir.Module, ty:u64):quick.Duplicate {
+    var id=ty
+    while id!=0 && (module.types[id-1].kind==ir.TypeKind.View || module.types[id-1].kind==ir.TypeKind.Edit) { id=module.types[id-1].element }
+    if id==0 { return quick.Duplicate.No }
+    let value=module.types[id-1]
+    if value.copy==ir.CopyState.Copy { return quick.Duplicate.Copied }
+    if value.kind==ir.TypeKind.String { return quick.Duplicate.Cloned }
+    if value.kind==ir.TypeKind.List && module.types[value.element-1].copy==ir.CopyState.Copy { return quick.Duplicate.Cloned }
+    return quick.Duplicate.No
+}
+// The type of the innermost node at exactly this place of a unit, or 0.
+func typeAt(module:view ir.Module, source:u64, start:u64, end:u64):u64 {
+    for i in 0..module.nodes.length {
+        let node=module.nodes[i]
+        if node.span==0 || node.ty==0 { continue }
+        let range=module.spans[node.span-1]
+        if range.source==source && range.start==start && range.end==end && module.types[node.ty-1].kind!=ir.TypeKind.Unit { return node.ty }
+    }
+    return 0
+}
+func folderOf(path:view String):String {
+    var end=path.byteLength
+    while end>0 && path.byte(end-1)!=47 && path.byte(end-1)!=92 { end-=1 }
+    return String(path.sliceBytes(0,end))
+}
+func codeActions(server: edit Server, request: view json.Document): bool {
+    let params = request.get(request.root(), "params")
+    let uriId = request.get(request.get(params, "textDocument"), "uri")
+    if !request.isText(uriId) { return failure(request, -32602, "Invalid textDocument uri") }
+    let uri = request.textOr(uriId, "")
+    let found = locate(view server.documents, view uri)
+    if found == 0 { return failure(request, -32602, "Document is not open") }
+    refresh(edit server,false)
+    let document = view server.documents[found - 1]
+    var output = response(request)
+    let actions = output.newArray()
+    // The diagnostics as they are now, with their messages and related places.
+    var known=json.document()
+    var reports:List<Report> =list[]
+    for p in 0..server.programs.length {
+        if !server.programs[p].used { continue }
+        let root=locate(view server.documents,view server.programs[p].uri)
+        reportProgram(edit known,edit reports,view server.documents,view server.documents[root-1],view server.programs[p])
+        reportFindings(edit known,edit reports,view server.documents,view server.programs[p])
+    }
+    reportTexts(edit known,edit reports,view server)
+    let asked = request.get(request.get(params, "context"), "diagnostics")
+    let folder = folderOf(view document.path)
+    for r in 0..reports.length {
+        if reports[r].document.uri!=document.uri { continue }
+        let held=known.count(reports[r].diagnostics)
+        for i in 0..held {
+            let item=known.item(reports[r].diagnostics,i)
+            let code=known.textOr(known.get(item,"code"),"")
+            let range=known.get(item,"range")
+            let start=byteOffset(view document.text,view known,known.get(range,"start"))
+            let end=byteOffset(view document.text,view known,known.get(range,"end"))
+            if start.isNone() || end.isNone() { continue }
+            // With diagnostics from the client, only the ones it asks about.
+            if request.isArray(asked) && request.count(asked)>0 {
+                var wanted=false
+                let chosen=request.count(asked)
+                for k in 0..chosen {
+                    let other=request.item(asked,k)
+                    let place=request.get(other,"range")
+                    let from_at=byteOffset(view document.text,request,request.get(place,"start"))
+                    if request.textOr(request.get(other,"code"),"")==code && from_at.isSome() && from_at.unwrap()==start.unwrap() { wanted=true }
+                }
+                if !wanted { continue }
+            }
+            var problem=quick.Problem{code:copyText(view code),message:known.textOr(known.get(item,"message"),""),start:start.unwrap(),end:end.unwrap(),related:false,relatedStart:0,relatedEnd:0,
+                duplicate:quick.Duplicate.No,valueType:String("")}
+            let links=known.get(item,"relatedInformation")
+            if known.isArray(links) && known.count(links)>0 {
+                let place=known.get(known.item(links,0),"location")
+                if known.textOr(known.get(place,"uri"),"")==document.uri {
+                    let first=byteOffset(view document.text,view known,known.get(known.get(place,"range"),"start"))
+                    let last=byteOffset(view document.text,view known,known.get(known.get(place,"range"),"end"))
+                    if first.isSome() && last.isSome() { problem.related=true
+                        problem.relatedStart=first.unwrap()
+                        problem.relatedEnd=last.unwrap() }
+                }
+            }
+            for p in 0..server.programs.length {
+                let program=view server.programs[p]
+                let unit=unitOf(program,document)
+                if !program.used || unit==0 || program.failed { continue }
+                if problem.related {
+                    let ty=typeAt(view program.analysis.module,unit,problem.relatedStart,problem.relatedEnd)
+                    if ty!=0 { problem.duplicate=duplicateOf(view program.analysis.module,ty) }
+                }
+                if program.deepened && same(view code,"K2-TAINT-001") {
+                    let module=view program.deep.module
+                    for n in 0..module.nodes.length {
+                        let node=module.nodes[n]
+                        if node.span==0 || node.kind!=ir.NodeKind.Call || node.operands.count!=1 { continue }
+                        let at=module.spans[node.span-1]
+                        if at.source!=unit || at.start!=problem.start || at.end!=problem.end { continue }
+                        var spelled=String("")
+                        let operand=module.node_inputs[node.operands.start]
+                        if operand!=0 && appendType(edit spelled,module,module.nodes[operand-1].ty,0) { problem.valueType=take spelled }
+                    }
+                }
+            }
+            let fixes=quick.fixes(view document.text,view problem,view folder)
+            for f in 0..fixes.length {
+                let fix=view fixes[f]
+                let action=output.newObject()
+                let title=output.newTextOf(view fix.title)
+                output.set(action,"title",title)
+                textField(edit output,action,"kind","quickfix")
+                if f==0 && fixes.length==1 { let preferred=output.newBool(true)
+                    output.set(action,"isPreferred",preferred) }
+                let edits=output.newArray()
+                for k in 0..fix.edits.length {
+                    let change=output.newObject()
+                    let place=sourceRange(edit output,document,fix.edits[k].start,fix.edits[k].end)
+                    output.set(change,"range",place)
+                    let text=output.newTextOf(view fix.edits[k].text)
+                    output.set(change,"newText",text)
+                    output.push(edits,change)
+                }
+                let files=output.newObject()
+                output.setAt(files,view document.uri,edits)
+                let edited=output.newObject()
+                output.set(edited,"changes",files)
+                output.set(action,"edit",edited)
+                output.push(actions,action)
+            }
+        }
+    }
+    output.set(output.root(), "result", actions)
+    return send(view output)
+}
+
+func initialized(request: view json.Document): bool {
+    var output = response(request)
+    let result = output.newObject()
+    let capabilities = output.newObject()
+    // Advertise only queries implemented by this server.
+    let sync = output.newObject()
+    let openClose = output.newBool(true)
+    output.set(sync, "openClose", openClose)
+    numberField(edit output, sync, "change", 2)
+    output.set(capabilities, "textDocumentSync", sync)
+    let formats = output.newBool(true)
+    output.set(capabilities, "documentFormattingProvider", formats)
+    let hovers = output.newBool(true)
+    output.set(capabilities, "hoverProvider", hovers)
+    let semantic=output.newObject()
+    let legend=output.newObject()
+    let types=output.newArray()
+    let typeNames:List<str> =list["namespace","type","typeParameter","parameter","variable","property","function","method","enumMember"]
+    for i in 0..typeNames.length { let name=output.newText(typeNames[i])
+        output.push(types,name) }
+    let modifiers=output.newArray()
+    let declaration=output.newText("declaration")
+    output.push(modifiers,declaration)
+    output.set(legend,"tokenTypes",types)
+    output.set(legend,"tokenModifiers",modifiers)
+    output.set(semantic,"legend",legend)
+    let full=output.newBool(true)
+    output.set(semantic,"full",full)
+    output.set(capabilities,"semanticTokensProvider",semantic)
+    let complete=output.newObject()
+    output.set(capabilities,"completionProvider",complete)
+    let helps=output.newObject()
+    let opens=output.newArray()
+    for sign in list["(",","] {
+        let one=output.newText(sign)
+        output.push(opens,one)
+    }
+    output.set(helps,"triggerCharacters",opens)
+    output.set(capabilities,"signatureHelpProvider",helps)
+    let renames=output.newBool(true)
+    output.set(capabilities,"renameProvider",renames)
+    let references=output.newBool(true)
+    output.set(capabilities,"referencesProvider",references)
+    let definitions = output.newBool(true)
+    output.set(capabilities, "definitionProvider", definitions)
+    let inlayHintsCap = output.newBool(true)
+    output.set(capabilities, "inlayHintProvider", inlayHintsCap)
+    let codeActionsCap = output.newBool(true)
+    output.set(capabilities, "codeActionProvider", codeActionsCap)
+    output.set(result, "capabilities", capabilities)
+    let info = output.newObject()
+    textField(edit output, info, "name", "KonLang")
+    output.set(result, "serverInfo", info)
+    output.set(output.root(), "result", result)
+    return send(view output)
+}
+pub func run(): i32 {
+    unsafe { if kon_cli_stdio_binary() != 0 { return 2 } }
+    var ready = false
+    var shutdown = false
+    var server = Server { documents: list[], published: list[], programs: list[], strictTaint: false, sensed: String("") }
+    while true {
+        let input = readFrame()
+        if input.isErr() { return 2 }
+        let next = (take input).unwrap()
+        if next.isNone() {
+            if shutdown { return 0 }
+            return 1
+        }
+        let body = (take next).unwrap()
+        if !boundedJson(view body) {
+            let empty = json.document()
+            if !failure(view empty, -32600, "JSON request resource limit") { return 2 }
+            continue
+        }
+        let request = json.parse(view body)
+        if !request.isValid() {
+            if !failure(view request, -32700, "Parse error") { return 2 }
+            continue
+        }
+        let root = request.root()
+        let methodId = request.get(root, "method")
+        let versionId = request.get(root, "jsonrpc")
+        let method = request.textOr(methodId, "")
+        let version = request.textOr(versionId, "")
+        let hasId = request.exists(request.get(root, "id"))
+        let id = request.get(root, "id")
+        if !request.isObject(root) || !request.isText(methodId) || !same(view version, "2.0") || (hasId && !validId(view request, id)) {
+            if !failure(view request, -32600, "Invalid Request") { return 2 }
+            continue
+        }
+        if same(view method, "exit") {
+            if shutdown { return 0 }
+            return 1
+        }
+        if !hasId {
+            if ready && !shutdown {
+                if !notify(edit server, view request, view method) { return 2 }
+            }
+            continue
+        }
+        if shutdown {
+            if !failure(view request, -32600, "Server has shut down") { return 2 }
+        } else if same(view method, "initialize") {
+            if ready {
+                if !failure(view request, -32600, "Already initialized") { return 2 }
+            } else {
+                let options = request.get(request.get(request.root(), "params"), "initializationOptions")
+                server.strictTaint = request.boolOr(request.get(options, "strictTaint"), false)
+                if !initialized(view request) { return 2 }
+                ready = true
+            }
+        } else if !ready {
+            if !failure(view request, -32002, "Server not initialized") { return 2 }
+        } else if same(view method, "shutdown") {
+            var output = response(view request)
+            let value = output.newNull()
+            output.set(output.root(), "result", value)
+            if !send(view output) { return 2 }
+            shutdown = true
+        } else if same(view method, "kon/stats") {
+            if !stats(view server, view request) { return 2 }
+        } else if same(view method, "textDocument/formatting") {
+            if !formatting(view server.documents, view request) { return 2 }
+        } else if same(view method, "textDocument/hover") {
+            if !query(edit server, view request, Query.Hover) { return 2 }
+        } else if same(view method,"textDocument/semanticTokens/full") {
+            if !query(edit server,view request,Query.SemanticTokens) { return 2 }
+        } else if same(view method,"textDocument/completion") {
+            if !query(edit server,view request,Query.Completion) { return 2 }
+        } else if same(view method,"textDocument/signatureHelp") {
+            if !query(edit server,view request,Query.Signature) { return 2 }
+        } else if same(view method,"textDocument/rename") {
+            if !query(edit server,view request,Query.Rename) { return 2 }
+        } else if same(view method,"textDocument/references") {
+            if !query(edit server,view request,Query.References) { return 2 }
+        } else if same(view method, "textDocument/definition") {
+            if !query(edit server, view request, Query.Definition) { return 2 }
+        } else if same(view method, "textDocument/inlayHint") {
+            if !inlayHints(edit server, view request) { return 2 }
+        } else if same(view method, "textDocument/codeAction") {
+            if !codeActions(edit server, view request) { return 2 }
+        } else {
+            if !failure(view request, -32601, "Method not found") { return 2 }
+        }
+    }
+    return 1
+}

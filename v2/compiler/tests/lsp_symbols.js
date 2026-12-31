@@ -1,0 +1,141 @@
+'use strict';
+const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
+const {spawnSync}=require('node:child_process'),{pathToFileURL}=require('node:url');
+const compiler=path.resolve(process.argv[2]),work=fs.mkdtempSync(path.resolve(__dirname,'../../../target/lsp-symbols-'));
+const file=path.join(work,'main.kon'),dependency=path.join(work,'dep.kon');
+const uri=pathToFileURL(file).href,depUri=pathToFileURL(dependency).href;
+const dep='pub func identity<T>(value:T):T { return take value }\nfunc privateValue():i64 { return 9 }\n';
+const source='import "dep.kon" as dep\nfunc main():i32 {\n    let value:i64=3\n    if true {\n        let value:bool=true\n        if value { print(1) }\n    }\n    let answer=dep.identity<i64>(value)\n    return (answer-3) as i32\n}\n';
+fs.writeFileSync(file,'func main() {}\n');fs.writeFileSync(dependency,dep);
+const messages=[],send=(id,method,params={})=>messages.push({jsonrpc:'2.0',...(id===undefined?{}:{id}),method,params});
+send(1,'initialize');send(undefined,'textDocument/didOpen',{textDocument:{uri,version:1,text:source}});
+send(undefined,'textDocument/didOpen',{textDocument:{uri:depUri,version:1,text:dep}});
+send(undefined,'textDocument/didOpen',{textDocument:{uri:pathToFileURL(path.join(work,'unrelated.kon')).href,version:1,text:'func broken( {\n'}});
+send(2,'textDocument/references',{textDocument:{uri},position:{line:7,character:19},context:{includeDeclaration:true}});
+send(3,'textDocument/references',{textDocument:{uri:depUri},position:{line:0,character:12},context:{includeDeclaration:false}});
+send(4,'textDocument/references',{textDocument:{uri},position:{line:7,character:35},context:{includeDeclaration:true}});
+send(6,'textDocument/rename',{textDocument:{uri:depUri,version:1},position:{line:0,character:12},newName:'renamedIdentity'});
+send(7,'textDocument/rename',{textDocument:{uri},position:{line:7,character:19},newName:'func'});
+send(8,'textDocument/rename',{textDocument:{uri,version:0},position:{line:7,character:19},newName:'other'});
+send(9,'textDocument/rename',{textDocument:{uri},position:{line:7,character:19},newName:'privateValue'});
+const scopeUri=pathToFileURL(path.join(work,'scope.kon')).href;
+send(undefined,'textDocument/didOpen',{textDocument:{uri:scopeUri,version:3,text:'func main() {\n    let outer:i64=3\n    if true {\n        let inner:i64=4\n        print(outer)\n    }\n}\n'}});
+send(10,'textDocument/rename',{textDocument:{uri:scopeUri,version:3},position:{line:1,character:10},newName:'inner'});
+send(11,'textDocument/completion',{textDocument:{uri},position:{line:7,character:21}});
+send(12,'textDocument/completion',{textDocument:{uri},position:{line:5,character:12}});
+send(13,'textDocument/completion',{textDocument:{uri},position:{line:7,character:35}});
+send(14,'textDocument/semanticTokens/full',{textDocument:{uri:depUri,version:1}});
+send(15,'textDocument/semanticTokens/full',{textDocument:{uri:depUri,version:0}});
+send(27,'textDocument/rename',{textDocument:{uri:depUri,version:1},position:{line:1,character:8},newName:'renamedPrivate'});
+const fieldUri=pathToFileURL(path.join(work,'fields.kon')).href;
+const fieldDep=path.join(work,'fields_api.kon');
+fs.writeFileSync(fieldDep,'pub struct Counter {\n    pub shown:i64\n    hidden:i64\n    pub func expose(view self):i64 { return self.shown }\n    func secret(view self):i64 { return self.hidden }\n}\npub func make():Counter { return Counter{shown:3,hidden:4} }\n');
+send(undefined,'textDocument/didOpen',{textDocument:{uri:fieldUri,version:1,text:'import "fields_api.kon" as api\nfunc main():i32 {\n    let counter=api.make()\n    return counter.shown as i32\n}\n'}});
+send(17,'textDocument/completion',{textDocument:{uri:fieldUri},position:{line:3,character:19}});
+const diagnostics=path.join(work,'diagnostics');
+fs.cpSync(path.join(__dirname,'fixtures/diagnostics'),diagnostics,{recursive:true});
+for(const [name,id]of [['generic-argument',18],['generic-result',19]]){
+    const file=path.join(diagnostics,name+'.kon'),diagnosticUri=pathToFileURL(file).href;
+    const text=fs.readFileSync(file,'utf8'),site=point(text,name==='generic-argument'?'true':'api.identity');
+    send(undefined,'textDocument/didOpen',{textDocument:{uri:diagnosticUri,version:1,text}});
+    send(id,'textDocument/hover',{textDocument:{uri:diagnosticUri},position:site});
+    send(undefined,'textDocument/didClose',{textDocument:{uri:diagnosticUri}});
+}
+// Execute the frozen TOOL-01-symbols project, including alias identity across imports.
+const project=path.join(work,'public-project');
+fs.cpSync(path.resolve(__dirname,'../../conformance/projects/MOD-01-public'),project,{recursive:true});
+const app=path.join(project,'app/main.kon'),api=path.join(project,'lib/api.kon');
+const appUri=pathToFileURL(app).href,apiUri=pathToFileURL(api).href;
+const appText=fs.readFileSync(app,'utf8'),apiText=fs.readFileSync(api,'utf8');
+function point(text,occurrence,delta=0){const at=text.indexOf(occurrence);assert(at>=0);const lines=text.slice(0,at+delta).split(/\r\n|\r|\n/);return {line:lines.length-1,character:lines.at(-1).length};}
+send(undefined,'textDocument/didOpen',{textDocument:{uri:appUri,version:1,text:appText}});
+send(undefined,'textDocument/didOpen',{textDocument:{uri:apiUri,version:1,text:apiText}});
+const make=point(appText,'api.make',4),alias=point(appText,'api.Count',4);
+send(20,'textDocument/completion',{textDocument:{uri:appUri},position:make});
+send(21,'textDocument/hover',{textDocument:{uri:appUri},position:make});
+send(22,'textDocument/definition',{textDocument:{uri:appUri},position:make});
+send(23,'textDocument/references',{textDocument:{uri:appUri},position:alias,context:{includeDeclaration:true}});
+send(24,'textDocument/rename',{textDocument:{uri:appUri,version:1},position:alias,newName:'TotalCount'});
+send(25,'textDocument/rename',{textDocument:{uri:appUri,version:1},position:alias,newName:'Counter'});
+send(26,'textDocument/formatting',{textDocument:{uri:appUri,version:1}});
+send(undefined,'textDocument/didClose',{textDocument:{uri:appUri}});
+send(undefined,'textDocument/didClose',{textDocument:{uri:apiUri}});
+send(undefined,'textDocument/didOpen',{textDocument:{uri:pathToFileURL(path.join(work,'unknown_imports.kon')).href,version:1,text:'import "dep.kon" as dep\nfunc broken( {\n'}});
+send(16,'textDocument/rename',{textDocument:{uri},position:{line:7,character:19},newName:'another'});
+send(5,'shutdown');send(undefined,'exit');
+const input=Buffer.concat(messages.map(m=>{const b=Buffer.from(JSON.stringify(m));return Buffer.concat([Buffer.from(`Content-Length: ${b.length}\r\n\r\n`),b]);}));
+const run=spawnSync(compiler,['lsp'],{input,timeout:30000,windowsHide:true});assert.ifError(run.error);assert.equal(run.status,0,run.stdout.toString()+run.stderr.toString());
+let bytes=run.stdout;const responses=[];
+while(bytes.length){const end=bytes.indexOf('\r\n\r\n');assert(end>=0);const size=Number(/^Content-Length: (\d+)$/.exec(bytes.subarray(0,end).toString())[1]);responses.push(JSON.parse(bytes.subarray(end+4,end+4+size)));bytes=bytes.subarray(end+4+size);}
+fs.writeFileSync(path.join(work,'responses.json'),JSON.stringify(responses,null,2));
+const result=id=>{const response=responses.find(r=>r.id===id);assert(!response.error,JSON.stringify(response));return response.result;};
+assert.equal(responses[0].result.capabilities.referencesProvider,true);
+assert.equal(result(2).length,2);assert.equal(result(2).filter(r=>r.uri===depUri).length,1);
+assert.deepEqual(result(3),result(2).filter(r=>r.uri!==depUri));
+assert.deepEqual(result(4).map(r=>r.range.start.line).sort((a,b)=>a-b),[2,7],'shadowed bindings must not become references');
+assert.equal(responses[0].result.capabilities.renameProvider,true);
+const renamed=result(6).documentChanges;
+assert.equal(renamed.length,2);assert(renamed.every(c=>c.textDocument.version===1));
+assert.equal(renamed.flatMap(c=>c.edits).length,2);
+assert(renamed.flatMap(c=>c.edits).every(e=>e.newText==='renamedIdentity'));
+for(const change of renamed)for(const edit of change.edits){
+    const text=change.textDocument.uri===uri?source:dep;
+    assert(edit.range,'rename must include each replacement range');
+    assert.equal(edit.range.start.line,edit.range.end.line);
+    assert.equal(text.split(/\r\n|\r|\n/)[edit.range.start.line].slice(edit.range.start.character,edit.range.end.character),'identity');
+}
+for(const[id,code]of [[7,-32602],[8,-32801],[9,-32803],[10,-32803]])assert.equal(responses.find(r=>r.id===id).error.code,code);
+assert(responses[0].result.capabilities.completionProvider);
+assert.deepEqual(result(11).items.map(i=>i.label),['identity'],'import member completion excludes private declarations');
+assert.deepEqual(result(11).items[0].textEdit,{range:{start:{line:7,character:19},end:{line:7,character:27}},newText:'identity'},'completion carries a usable replacement range');
+assert.equal(result(12).items.find(i=>i.label==='value').detail,'bool');
+assert.equal(result(13).items.find(i=>i.label==='value').detail,'i64');
+const legend=responses[0].result.capabilities.semanticTokensProvider.legend.tokenTypes;
+const data=result(14).data;assert.equal(data.length%5,0);
+let line=0,column=0;const semantic=[];
+for(let i=0;i<data.length;i+=5){line+=data[i];column=data[i]===0?column+data[i+1]:data[i+1];semantic.push({line,column,kind:legend[data[i+3]]});}
+assert(semantic.some(t=>t.line===0&&t.column===9&&t.kind==='function'));
+assert(semantic.some(t=>t.line===0&&t.column===18&&t.kind==='typeParameter'));
+assert.equal(responses.find(r=>r.id===15).error.code,-32801);
+assert.equal(result(27).documentChanges.length,1);
+assert.equal(result(27).documentChanges[0].textDocument.uri,depUri);
+assert.equal(result(27).documentChanges[0].edits.length,1,'a private declaration does not rewrite unrelated module names');
+// V1 user fields remain public (spec 3.2); V2 methods require pub across modules.
+assert.deepEqual(result(17).items.map(i=>i.label).sort(),['expose','hidden','shown'],'member completion excludes private imported methods');
+for(const name of ['generic-argument','generic-result']){
+    const file=path.join(diagnostics,name+'.kon'),diagnosticUri=pathToFileURL(file).href;
+    const text=fs.readFileSync(file,'utf8'),site=point(text,name==='generic-argument'?'true':'api.identity');
+    const report=responses.find(r=>r.method==='textDocument/publishDiagnostics'&&r.params.uri===diagnosticUri&&r.params.diagnostics.length);
+    assert(report,`${name}: mismatch must be reported in the caller`);
+    assert.equal(report.params.diagnostics[0].code,'K2-TYPE-002');
+    assert.deepEqual(report.params.diagnostics[0].range.start,site);
+    const checked=spawnSync(compiler,['check',file],{encoding:'utf8',windowsHide:true,timeout:30000});
+    assert.ifError(checked.error);assert.equal(checked.status,3,checked.stdout+checked.stderr);
+    assert(checked.stdout.includes(`${name}.kon:${site.line+1}:${site.character+1}`),checked.stdout);
+}
+assert.equal(responses.find(r=>r.id===16).error.code,-32803,'an unresolved import graph cannot be assumed unrelated');
+assert.deepEqual(result(20).items.map(i=>[i.label,i.kind]).sort(),[['Count',7],['Counter',7],['make',3]]);
+assert.match(result(21).contents.value,/Func<i32, Counter>/);
+assert.equal(result(22)[0].uri,apiUri);
+assert.deepEqual(result(22)[0].range.start,point(apiText,'make('));
+assert.equal(result(23).length,3,'alias references include its declaration and both modules');
+const aliases=result(24).documentChanges;
+assert.equal(aliases.length,2);assert(aliases.every(c=>c.textDocument.version===1));
+assert.equal(aliases.flatMap(c=>c.edits).length,3);
+assert(aliases.flatMap(c=>c.edits).every(e=>e.newText==='TotalCount'));
+assert.equal(responses.find(r=>r.id===25).error.code,-32803);
+const formatting=result(26);assert(formatting.length<=1);
+if(formatting.length){
+    assert.deepEqual(formatting[0].range.start,{line:0,character:0});
+    const lines=appText.split(/\r\n|\r|\n/);
+    assert.deepEqual(formatting[0].range.end,{line:lines.length-1,character:lines.at(-1).length});
+}
+const formatted=formatting.length?formatting[0].newText:appText;
+const candidate=path.join(project,'app/formatted.kon');fs.writeFileSync(candidate,formatted);
+const tidy=spawnSync(compiler,['fmt','--stdout',candidate],{encoding:'utf8',windowsHide:true,timeout:30000});
+assert.ifError(tidy.error);assert.equal(tidy.status,0,tidy.stdout+tidy.stderr);
+assert.equal(tidy.stdout,formatted,'LSP uses the shared formatter and its result is idempotent');
+assert.equal(fs.readFileSync(app,'utf8'),appText);assert.equal(fs.readFileSync(api,'utf8'),apiText);
+for(const closed of [appUri,apiUri])assert(responses.some(r=>r.method==='textDocument/publishDiagnostics'&&r.params.uri===closed&&r.params.diagnostics.length===0));
+assert.equal(fs.readFileSync(file,'utf8'),'func main() {}\n');assert.equal(fs.readFileSync(dependency,'utf8'),dep);
+console.log('LSP symbols: TOOL-01 public project/aliases, imported generics, completion ranges, reverse lookup and memory-only rename; stale versions, collisions and scope capture reject');

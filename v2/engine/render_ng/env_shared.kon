@@ -1,0 +1,293 @@
+// KonRender fidelity, phase 1: image-based lighting, one source for the GPU shaders and their CPU reference.
+//
+// The environment is a latlong RGBA16F map (env.kon builds it: a procedural sky, a neon studio, or a Radiance .hdr
+// file) whose mip levels are GGX-prefiltered for rising roughness, and nine spherical-harmonic coefficients of its
+// diffuse irradiance, kept in the Env uniform block. Map row v = 0 is straight up, u = 0 is -x, turning through +z.
+//
+// Env.mode.x picks the source: 0 the two-colour sky / ground hemisphere of pbr.kon, exactly as before (what every
+// renderer starts with); 1 a procedural map, tinted by the camera's sky and ground colours relative to the default
+// ones, with the sun's glow added analytically so it follows the sun; 2 a loaded map, used as it is.
+//
+// Functions taking `rich` first serve the passes' two versions (passes/): with it false they are the hemisphere.
+//
+// The map is filtered by hand from texel fetches (bilinear, wrapping in u, linear between levels), so the GPU and the CPU
+// read the same values.
+import "../../gpu/shader.kon" as s
+import "pbr.kon" as p
+import "strand_light.kon" as sl
+import "rt_shared.kon" as rs
+
+pub struct Env implements Copy {
+    // x source (0, 1, 2 above), y intensity, z the last mip level, w turn about +y as a fraction of a whole turn.
+    pub mode: s.Vec4
+    // x, y the map's size in texels; z the sun's angular radius, w the sun glow's strength.
+    pub size: s.Vec4
+    // The tint of directions above and below the horizon (source 1); tint_sky.w: how grey clouds make it, 0 to 1.
+    pub tint_sky: s.Vec4
+    pub tint_ground: s.Vec4
+    // Irradiance over pi (the mean radiance a diffuse surface sees): the SH basis constants are folded in.
+    pub sh0: s.Vec4
+    pub sh1: s.Vec4
+    pub sh2: s.Vec4
+    pub sh3: s.Vec4
+    pub sh4: s.Vec4
+    pub sh5: s.Vec4
+    pub sh6: s.Vec4
+    pub sh7: s.Vec4
+    pub sh8: s.Vec4
+}
+
+/// Light under a covered sky has no colour of its own.
+func covered(c: s.Vec3, env: Env): s.Vec3 {
+    let much = env.tint_sky.w
+    if much <= 0.0 { return c }
+    let grey = c.x * 0.30 + c.y * 0.50 + c.z * 0.20
+    return s.add3(s.scale3(c, 1.0 - much), s.scale3(s.vec3(0.97, 1.0, 1.04), grey * much * 1.35))
+}
+
+func zero3(): s.Vec3 { return s.vec3(0.0 as f32, 0.0 as f32, 0.0 as f32) }
+
+// The arc tangent of a in 0..1 (a minimax polynomial, within 2e-6 radians).
+func atan01(a: f32): f32 {
+    let q = a * a
+    var r = (0.0028662257 as f32) * q - (0.0161657367 as f32)
+    r = r * q + (0.0429096138 as f32)
+    r = r * q - (0.0752896400 as f32)
+    r = r * q + (0.1065626393 as f32)
+    r = r * q - (0.1420889944 as f32)
+    r = r * q + (0.1999355085 as f32)
+    r = r * q - (0.3333314528 as f32)
+    return a + a * q * r
+}
+
+// The angle of (x, y) in -pi..pi; 0 for the origin.
+pub func atan2(y: f32, x: f32): f32 {
+    let ax = s.abs(x)
+    let ay = s.abs(y)
+    let low = s.min(ax, ay)
+    let high = s.max(s.max(ax, ay), 0.000000000001 as f32)
+    var r = atan01(low / high)
+    if ay > ax { r = (1.57079633 as f32) - r }
+    if x < (0.0 as f32) { r = (3.14159265 as f32) - r }
+    if y < (0.0 as f32) { r = (0.0 as f32) - r }
+    return r
+}
+
+// Unit direction to map coordinates in 0..1 and back.
+pub func uv_of(d: s.Vec3): s.Vec2 {
+    let flat = s.sqrt(d.x * d.x + d.z * d.z)
+    return s.vec2((0.5 as f32) + atan2(d.z, d.x) * (0.159154943 as f32), (0.5 as f32) - atan2(d.y, flat) * (0.318309886 as f32))
+}
+
+pub func direction_of(u: f32, v: f32): s.Vec3 {
+    let phi = (u - (0.5 as f32)) * (6.2831853 as f32)
+    let theta = ((0.5 as f32) - v) * (3.14159265 as f32)
+    let flat = s.cos(theta)
+    return s.vec3(flat * s.cos(phi), s.sin(theta), flat * s.sin(phi))
+}
+
+// The map at `uv` on mip level `level`: bilinear, wrapped in u, clamped in v.
+pub func map_level(map: s.TextureF, env: Env, uv: s.Vec2, level: i32): s.Vec3 {
+    let one = 1.0 as f32
+    let w = s.level_extent(env.size.x as u32, level as u32) as i32
+    let h = s.level_extent(env.size.y as u32, level as u32) as i32
+    let x = uv.x * (w as f32) - (0.5 as f32)
+    let y = uv.y * (h as f32) - (0.5 as f32)
+    let fx = s.floor(x)
+    let fy = s.floor(y)
+    let tx = x - fx
+    let ty = y - fy
+    var x0 = fx as i32
+    if x0 < 0 { x0 = x0 + w }
+    if x0 >= w { x0 = x0 - w }
+    var x1 = x0 + 1
+    if x1 >= w { x1 = 0 }
+    let y0 = fy as i32
+    let a = s.xyz(s.texelF(map, x0, y0, level))
+    let b = s.xyz(s.texelF(map, x1, y0, level))
+    let c = s.xyz(s.texelF(map, x0, y0 + 1, level))
+    let d = s.xyz(s.texelF(map, x1, y0 + 1, level))
+    let top = s.add3(s.scale3(a, one - tx), s.scale3(b, tx))
+    let bottom = s.add3(s.scale3(c, one - tx), s.scale3(d, tx))
+    return s.add3(s.scale3(top, one - ty), s.scale3(bottom, ty))
+}
+
+// The tint of direction height `y` (source 1): ground to sky over a soft horizon.
+func tint(env: Env, y: f32): s.Vec3 {
+    let t = s.clamp(y * (2.0 as f32) + (0.5 as f32), 0.0 as f32, 1.0 as f32)
+    return p.mix3(s.xyz(env.tint_ground), s.xyz(env.tint_sky), t)
+}
+
+// The sun's glow in the air around it (source 1), wider for rougher lookups.
+func glow(cam: p.Camera, env: Env, d: s.Vec3, lod: f32): s.Vec3 {
+    let c = s.max(s.dot3(d, s.xyz(cam.sun_dir)), 0.0 as f32)
+    let c2 = c * c
+    let c4 = c2 * c2
+    let c8 = c4 * c4
+    let c32 = c8 * c8 * c8 * c8
+    let c128 = c32 * c32 * c32 * c32
+    let sharp = s.max((1.0 as f32) - lod * (0.5 as f32), 0.0 as f32)
+    return s.scale3(s.xyz(cam.sun_color), cam.sun_dir.w * env.size.w * (c8 * (0.02 as f32) + c32 * (0.06 as f32) + c128 * c128 * (0.22 as f32) * sharp))
+}
+
+// The environment's radiance along unit direction `d` at mip level `lod` (0 the sharp map). Without the sun's disc.
+pub func radiance(rich: bool, map: s.TextureF, env: Env, cam: p.Camera, d: s.Vec3, lod: f32): s.Vec3 {
+    if !rich || env.mode.x < (0.5 as f32) { return p.sky_dir(cam, d) }
+    let one = 1.0 as f32
+    var uv = uv_of(d)
+    uv.x = s.fract(uv.x + env.mode.w)
+    let l = s.clamp(lod, 0.0 as f32, env.mode.z)
+    let base = s.floor(l)
+    let t = l - base
+    var c = map_level(map, env, uv, base as i32)
+    if t > (0.001 as f32) { c = s.add3(s.scale3(c, one - t), s.scale3(map_level(map, env, uv, (base as i32) + 1), t)) }
+    if env.mode.x < (1.5 as f32) { c = s.add3(s.mul3(c, tint(env, d.y)), s.scale3(glow(cam, env, d, l), 1.0 - env.tint_sky.w)) }
+    return s.scale3(covered(c, env), env.mode.y)
+}
+
+// The mip level prefiltered for `rough`.
+pub func rough_lod(env: Env, rough: f32): f32 { return rough * env.mode.z }
+
+// The sun's disc seen along `d` (sources 1 and 2 keep the sun out of the map): its irradiance over its solid angle.
+pub func sun_disc(rich: bool, env: Env, cam: p.Camera, d: s.Vec3): s.Vec3 {
+    if !rich || env.mode.x < (0.5 as f32) || env.size.z <= (0.0 as f32) { return zero3() }
+    let cos_max = s.cos(env.size.z)
+    if s.dot3(d, s.xyz(cam.sun_dir)) < cos_max { return zero3() }
+    return s.scale3(s.xyz(cam.sun_color), cam.sun_dir.w / ((6.2831853 as f32) * s.max((1.0 as f32) - cos_max, 0.000001 as f32)))
+}
+
+// The mean radiance a diffuse surface facing `n` sees (irradiance over pi).
+pub func irradiance(env: Env, cam: p.Camera, n: s.Vec3): s.Vec3 {
+    if env.mode.x < (0.5 as f32) {
+        let t = n.y * (0.5 as f32) + (0.5 as f32)
+        return s.vec3(s.mix(cam.ground.x, cam.sky.x, t), s.mix(cam.ground.y, cam.sky.y, t), s.mix(cam.ground.z, cam.sky.z, t))
+    }
+    // The map's turn, undone on the normal: u + w turns the direction by -w about +y.
+    let angle = env.mode.w * (6.2831853 as f32)
+    let ca = s.cos(angle)
+    let sa = s.sin(angle)
+    let x = n.x * ca - n.z * sa
+    let z = n.x * sa + n.z * ca
+    let y = n.y
+    let one = 1.0 as f32
+    var c = s.xyz(env.sh0)
+    c = s.add3(c, s.scale3(s.xyz(env.sh1), y))
+    c = s.add3(c, s.scale3(s.xyz(env.sh2), z))
+    c = s.add3(c, s.scale3(s.xyz(env.sh3), x))
+    c = s.add3(c, s.scale3(s.xyz(env.sh4), x * y))
+    c = s.add3(c, s.scale3(s.xyz(env.sh5), y * z))
+    c = s.add3(c, s.scale3(s.xyz(env.sh6), (3.0 as f32) * y * y - one))
+    c = s.add3(c, s.scale3(s.xyz(env.sh7), x * z))
+    c = s.add3(c, s.scale3(s.xyz(env.sh8), x * x - z * z))
+    if env.mode.x < (1.5 as f32) { c = s.mul3(c, tint(env, n.y * (0.5 as f32))) }
+    return s.scale3(covered(s.vec3(s.max(c.x, 0.0 as f32), s.max(c.y, 0.0 as f32), s.max(c.z, 0.0 as f32)), env), env.mode.y)
+}
+
+// The split-sum specular scale and bias for roughness and n.v (Karis's analytic fit): f0 * x + y.
+pub func env_brdf(rough: f32, nv: f32): s.Vec2 {
+    let one = 1.0 as f32
+    let rx = one - rough
+    let ry = rough * (-0.0275 as f32) + (0.0425 as f32)
+    let rz = rough * (-0.572 as f32) + (1.04 as f32)
+    let rw = rough * (0.022 as f32) - (0.04 as f32)
+    let a = s.min(rx * rx, s.exp2((-9.28 as f32) * nv)) * rx + ry
+    return s.vec2((-1.04 as f32) * a + rz, (1.04 as f32) * a + rw)
+}
+
+// The specular colour of a surface towards the eye, integrated over its lobe.
+func specular_tint(sf: p.Surface, nv: f32): s.Vec3 {
+    let ab = env_brdf(sf.rough, nv)
+    return s.vec3(sf.f0.x * ab.x + ab.y, sf.f0.y * ab.x + ab.y, sf.f0.z * ab.x + ab.y)
+}
+
+// The environment mirrored by a surface: its prefiltered reflection, and its clearcoat's.
+pub func reflection(map: s.TextureF, env: Env, cam: p.Camera, sf: p.Surface): s.Vec3 {
+    let one = 1.0 as f32
+    // (Hair has all of its sky from diffuse_tint.)
+    if sf.kind > 3.5 { return s.vec3(0.0, 0.0, 0.0) }
+    let nv = s.clamp(s.dot3(sf.n, sf.v), 0.0 as f32, one)
+    let r = p.reflect3(s.scale3(sf.v, (0.0 as f32) - one), sf.n)
+    let color = s.mul3(specular_tint(sf, nv), radiance(true, map, env, cam, r, rough_lod(env, sf.rough)))
+    if sf.coat <= (0.0 as f32) { return color }
+    let fc = p.coat_fresnel(sf, nv)
+    return s.add3(s.scale3(color, one - fc), s.scale3(radiance(true, map, env, cam, r, rough_lod(env, sf.coat_rough)), fc))
+}
+
+// Glass without rays (the raster path): the environment mirrored by its face, by Fresnel and through its thin film, and what is
+// left of the light behind it, bent as by a solid ball (into the face, out of the opposite one), tinted once on each way
+// through. Frosted glass looks into the blurred levels; dispersive glass bends each colour by itself. `b` is its material record.
+pub func glass(map: s.TextureF, env: Env, cam: p.Camera, materials: ViewSlice<f32>, b: u64, sf: p.Surface, tint: s.Vec3): s.Vec3 {
+    let one = 1.0 as f32
+    let zero = 0.0 as f32
+    let nv = s.clamp(s.dot3(sf.n, sf.v), 0.02 as f32, one)
+    let toward = s.scale3(sf.v, zero - one)
+    let f = rs.schlick3(sf.f0, nv)
+    let mirror = radiance(true, map, env, cam, p.reflect3(toward, sf.n), rough_lod(env, sf.rough))
+    let dispersion = materials[b + 5]
+    var behind = s.vec3(zero, zero, zero)
+    var c: u32 = 0
+    while c < 3 {
+        let ior = rs.channel_ior(materials[b + 7], dispersion, c)
+        let inside = rs.refract3(toward, sf.n, one / ior)
+        // The far face of a ball: its inward normal is this one's mirror image about the ray.
+        let across = s.dot3(sf.n, inside)
+        let back = s.sub3(s.scale3(inside, (2.0 as f32) * across), sf.n)
+        let l = radiance(true, map, env, cam, rs.refract3(inside, back, ior), rough_lod(env, sf.rough))
+        if dispersion <= zero {
+            behind = l
+            break
+        }
+        if c == 0 { behind.x = l.x }
+        if c == 1 { behind.y = l.y }
+        if c == 2 { behind.z = l.z }
+        c += 1
+    }
+    // Thicker where the ray crosses more of it.
+    let depth = s.mix(0.6 as f32, 1.6 as f32, nv)
+    let colored = s.vec3(s.pow(s.max(tint.x, 0.001 as f32), depth), s.pow(s.max(tint.y, 0.001 as f32), depth), s.pow(s.max(tint.z, 0.001 as f32), depth))
+    return s.add3(s.mul3(mirror, f), s.mul3(s.mul3(behind, colored), s.vec3(one - f.x, one - f.y, one - f.z)))
+}
+
+// The surface's diffuse colour as diffuse light leaves it: less what its specular lobe and its clearcoat reflect.
+pub func diffuse_tint(sf: p.Surface): s.Vec3 {
+    if sf.kind > 3.5 { return sl.about(sf.along, sf.v, sf.diffuse, sf.rough) }
+    let one = 1.0 as f32
+    let nv = s.clamp(s.dot3(sf.n, sf.v), 0.0 as f32, one)
+    let t = specular_tint(sf, nv)
+    let kd = s.mul3(sf.diffuse, s.vec3(one - t.x, one - t.y, one - t.z))
+    if sf.coat <= (0.0 as f32) { return kd }
+    return s.scale3(kd, one - p.coat_fresnel(sf, nv))
+}
+
+// How bright the open sky and the sun make what lies flat under them, about: the light a pool scatters back.
+pub func daylight(rich: bool, map: s.TextureF, env: Env, cam: p.Camera): f32 {
+    let overhead = p.luminance(radiance(rich, map, env, cam, s.vec3(0.0, 1.0, 0.0), 6.0))
+    return overhead + cam.sun_dir.w * s.max(cam.sun_dir.y, 0.0) * 0.16
+}
+
+// The environment behind pixel (x, y): sharp, with the sun's disc.
+pub func background(rich: bool, map: s.TextureF, env: Env, cam: p.Camera, x: i32, y: i32): s.Vec3 {
+    if !rich || env.mode.x < (0.5 as f32) { return p.sky(cam, x, y) }
+    let half = 0.5 as f32
+    let far = p.world_at(cam, ((x as f32) + half) * cam.screen.z, ((y as f32) + half) * cam.screen.w, 1.0 as f32)
+    let d = s.normalize3(s.sub3(far, s.xyz(cam.eye)))
+    return s.add3(radiance(true, map, env, cam, d, 0.0 as f32), sun_disc(true, env, cam, d))
+}
+
+// The radiance leaving ray hit `h` (met along `dir`): rs.shade_hit, with the light it leaves out taken from the
+// environment instead of the hemisphere; a metal or a clearcoat also mirrors the environment (the hit's further bounces
+// are not traced).
+pub func shade(rich: bool, tlas: s.AccelStruct, instances: ViewSlice<f32>, lights: ViewSlice<f32>, cam: p.Camera, env: Env, map: s.TextureF, pc: rs.RtPush, h: rs.Hit, dir: s.Vec3, u1: f32, u2: f32,
+    u3: f32, fill: f32): s.Vec3 {
+    if !rich || env.mode.x < (0.5 as f32) { return rs.shade_hit(tlas, lights, cam, pc, h, u1, u2, u3, fill) }
+    var color = rs.shade_hit(tlas, lights, cam, pc, h, u1, u2, u3, 0.0 as f32)
+    if fill > (0.0 as f32) {
+        color = s.add3(color, s.scale3(s.mul3(s.scale3(h.albedo, (1.0 as f32) - h.metal), irradiance(env, cam, h.n)), fill))
+        let sf = rs.hit_surface(instances, h, dir)
+        if h.metal > (0.5 as f32) || sf.coat > (0.0 as f32) {
+            // Half of it: much of what a hit inside the scene would mirror is the scene, not the sky.
+            color = s.add3(color, s.scale3(reflection(map, env, cam, sf), 0.5 as f32))
+        }
+    }
+    return color
+}

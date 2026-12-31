@@ -1,0 +1,174 @@
+// link: v2/runtime/scoped_thread.c
+// std/supervisor.kon, driven like a game loop with a fake clock (one tick = 16 ms): a flaky child fails now and then
+// and is restarted one-for-one after a doubling backoff; a doomed child fails every step and is given up after its
+// cap while the loop goes on; a producer posts into a consumer's bounded mailbox (full mailboxes refuse, which is the
+// backpressure); the drain lets the consumer empty its mailbox. Then 64 children with failures on 8 workers give the
+// same results as on 1 worker.
+import "supervisor.kon" as sup
+
+struct World {
+    // Children fail on steps that are multiples of their `every`.
+    unused: u64
+}
+
+struct Kid implements sup.Child<World> {
+    kind: u64
+    // Steps since the last restart, and work that survives restarts (as a real child would save it).
+    since: u64
+    total: u64
+    every: u64
+    target: u64
+    received: u64
+    peer: u64
+    restartsSeen: u64
+
+    func step(edit self, me: sup.Here, group: view sup.Group<World>): sup.Outcome {
+        self.since += 1
+        if self.kind == 1 {
+            // Doomed: fails every time.
+            return sup.Outcome.Failed
+        }
+        if self.kind == 2 {
+            // Producer: ten messages a step into the consumer's mailbox, some refused when it is full.
+            for i in 0..10 as u64 { let posted = group.post(self.peer, self.total * 10 + i + 1) }
+            self.total += 1
+            if self.total >= self.target { return sup.Outcome.Done }
+            return sup.Outcome.Running
+        }
+        if self.kind == 3 {
+            // Consumer: up to four messages a step; while draining, all that is left.
+            var limit: u64 = 4
+            if group.stopping() { limit = 1000000 }
+            var taken: u64 = 0
+            while taken < limit {
+                let got = group.receive(me)
+                if got.isNone() { break }
+                self.received += 1
+                taken += 1
+            }
+            if group.stopping() { return sup.Outcome.Done }
+            return sup.Outcome.Running
+        }
+        // Flaky (kind 0): fails on every `every`-th step since its last restart, until `target` steps are done.
+        if self.every > 0 && self.since % self.every == 0 { return sup.Outcome.Failed }
+        self.total += 1
+        if self.total >= self.target { return sup.Outcome.Done }
+        return sup.Outcome.Running
+    }
+
+    func restart(edit self) {
+        self.since = 0
+        self.restartsSeen += 1
+    }
+    func dropped(edit self, me: sup.Here, group: view sup.Group<World>) {}
+}
+
+func kid(kind: u64, every: u64, target: u64, peer: u64): Kid {
+    return Kid { kind: kind, since: 0, total: 0, every: every, target: target, received: 0, peer: peer, restartsSeen: 0 }
+}
+
+func step(slot: edit sup.Slot<Kid>, group: view sup.Group<World>) { sup.step(edit slot, view group) }
+
+func loop(): i32 {
+    var kids: List<Kid> = list[]
+    kids.add(kid(0, 12, 40, 0))
+    kids.add(kid(1, 0, 0, 0))
+    kids.add(kid(2, 0, 30, 3))
+    kids.add(kid(3, 0, 0, 0))
+    var slots = sup.slots(take kids)
+    let group = sup.group(World { unused: 0 }, slots.length, 16)
+    // 3 restarts in 500 ms; backoff 20, 40, 80 ms, at most 80.
+    let policy = sup.oneForOne(3, 500, 20, 80)
+    var now: i64 = 0
+    var frames: u64 = 0
+    var doomedWaits: List<i64> = list[]
+    var gaveUpAt: u64 = 0
+    var lastUntil: i64 = 0
+    while frames < 400 {
+        parallelFor(edit slots, 4, step, view group)
+        now += 16
+        let report = sup.settle(edit slots, policy, now)
+        let until = slots[1].waitUntil()
+        if slots[1].mode() == sup.Mode.Backoff && until != lastUntil {
+            doomedWaits.add(until - now)
+            lastUntil = until
+        }
+        if gaveUpAt == 0 && slots[1].mode() == sup.Mode.GaveUp { gaveUpAt = frames }
+        frames += 1
+        // The flaky child and the producer are done: shut down.
+        if slots[0].mode() == sup.Mode.Done && slots[2].mode() == sup.Mode.Done { break }
+    }
+    if frames >= 400 { return 1 }
+    // Doomed: three restarts after waiting 20, 40 and 80 ms, then given up on its fourth failure.
+    if doomedWaits.length != 3 || doomedWaits[0] != 20 || doomedWaits[1] != 40 || doomedWaits[2] != 80 { return 2 }
+    if slots[1].mode() != sup.Mode.GaveUp || slots[1].restarts() != 3 || gaveUpAt == 0 { return 3 }
+    // Flaky: failed on every 12th step, so 11 good steps between restarts: 3 restarts for 40 steps, spread out enough
+    // never to reach the cap.
+    if slots[0].restarts() != 3 || slots[0].mode() != sup.Mode.Done { return 4 }
+
+    // Drain: the consumer empties its mailbox and finishes.
+    sup.drain(edit slots, view group)
+    var rounds: u64 = 0
+    while sup.alive(view slots) > 0 && rounds < 20 {
+        parallelFor(edit slots, 4, step, view group)
+        now += 16
+        let report = sup.settle(edit slots, policy, now)
+        rounds += 1
+    }
+    if sup.alive(view slots) != 0 || slots[3].mode() != sup.Mode.Done { return 5 }
+    if group.post(3, 1) { return 6 }
+    let done = sup.children(take slots)
+    // Every posted message was received; refusals were the backpressure (and the post after the stop).
+    if done[3].received != group.posted() || group.posted() == 0 || group.refused() == 0 { return 7 }
+    if done[0].total != 40 || done[2].total != 30 || done[1].restartsSeen != 3 || done[0].restartsSeen != 3 { return 8 }
+    return 0
+}
+
+// 64 flaky children; results must not depend on the number of workers.
+func many(workers: u64): List<u64> {
+    var kids: List<Kid> = list[]
+    for i in 0..64 as u64 {
+        var every: u64 = i % 7 + 2
+        if i % 9 == 0 { every = 1 }
+        kids.add(kid(0, every, 50 + i, 0))
+    }
+    var slots = sup.slots(take kids)
+    let group = sup.group(World { unused: 0 }, slots.length, 4)
+    let policy = sup.oneForOne(3, 400, 16, 64)
+    var now: i64 = 0
+    var frames: u64 = 0
+    while sup.alive(view slots) > 0 && frames < 5000 {
+        parallelFor(edit slots, workers, step, view group)
+        now += 16
+        let report = sup.settle(edit slots, policy, now)
+        frames += 1
+    }
+    var out: List<u64> = list[frames]
+    for i in 0..slots.length {
+        let mode = slots[i].mode()
+        var code: u64 = 0
+        if mode == sup.Mode.Done { code = 1 }
+        if mode == sup.Mode.GaveUp { code = 2 }
+        out.add(code * 1000000 + slots[i].restarts() * 1000 + slots[i].steps())
+    }
+    return take out
+}
+
+func main(): i32 {
+    for repeat in 0..5 {
+        let r = loop()
+        if r != 0 { return r }
+        let one = many(1)
+        let all = many(8)
+        if one.length != all.length { return 20 }
+        var gaveUp: u64 = 0
+        for i in 0..one.length {
+            if one[i] != all[i] { return 21 }
+            if i > 0 && one[i] / 1000000 == 2 { gaveUp += 1 }
+        }
+        // Children failing every step give up; the others finish.
+        if gaveUp == 0 || gaveUp == 64 { return 22 }
+    }
+    print("supervisor: a doomed child restarted after 20, 40 and 80 ms and was given up while the loop went on; a flaky one restarted one-for-one three times and finished; a bounded mailbox pushed back and drained on stop; 64 children on 8 workers matched 1 worker")
+    return 0
+}

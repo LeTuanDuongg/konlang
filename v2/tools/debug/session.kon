@@ -1,0 +1,842 @@
+// The watched program itself: started, stopped at a line, let go on by a line, a call or to the end. What is asked of it in
+// words is in console.kon and protocol.kon.
+//
+// While it stands still its code is as it was made. When it goes on, a stop is put at every place it may have to stop at:
+// the first byte of the instruction there is 204, `int3`. A step puts them at the lines of the function it is in, and at
+// the place the function goes back to; one that goes into calls also at the first line of every function of the program's
+// own. So nothing is counted instruction by instruction, and a step over a long call takes as long as the call.
+import "../../lib/text.kon" as text
+import "../common/watched.kon" as far
+import "told.kon" as told
+import "values.kon" as values
+
+extern "C" func CreateProcessW(
+    program: *u8,
+    line: *u8,
+    process: *u8,
+    thread: *u8,
+    inherit: i32,
+    flags: u32,
+    environment: *u8,
+    folder: *u8,
+    startup: *u8,
+    information: *u8
+): i32
+extern "C" func WaitForDebugEvent(event: *u8, millis: u32): i32
+extern "C" func ContinueDebugEvent(process: u32, thread: u32, how: u32): i32
+extern "C" func SuspendThread(thread: u64): u32
+extern "C" func ResumeThread(thread: u64): u32
+extern "C" func TerminateProcess(process: u64, code: u32): i32
+extern "C" func DebugBreakProcess(process: u64): i32
+extern "C" func CloseHandle(handle: u64): i32
+extern "C" func CreatePipe(read: *u8, write: *u8, security: *u8, size: u32): i32
+extern "C" func SetHandleInformation(handle: u64, mask: u32, flags: u32): i32
+extern "C" func PeekNamedPipe(pipe: u64, to: *u8, size: u32, read: *u8, there: *u8, left: *u8): i32
+extern "C" func ReadFile(file: u64, to: *u8, size: u32, read: *u8, overlapped: u64): i32
+extern "C" func CreateFileA(name: *u8, access: u32, share: u32, security: *u8, how: u32, flags: u32, template: u64): u64
+extern "C" func SetEnvironmentVariableA(name: *u8, value: *u8): i32
+
+const Breakpoint: u32 = 0x80000003
+const SingleStep: u32 = 0x80000004
+const Continue: u32 = 0x00010002
+const NotHandled: u32 = 0x80010001
+/// The flag of the processor that lets it do one instruction.
+const OneStep: u64 = 256
+
+/// A place somebody wants to stop at.
+pub struct Stop {
+    pub id: u64
+    pub file: u64
+    /// The line that was found, 0 for a function by its name.
+    pub line: u64
+    /// Where in the image.
+    pub places: List<u64>
+    /// Stops only when this holds, empty for always; only from the `from`th time on.
+    pub condition: String
+    pub from: u64
+    /// Not empty: it is said, with the values of what stands in braces, and the program goes on.
+    pub says: String
+    pub seen: u64
+}
+
+pub struct Thread derive(Copy) {
+    pub id: u32
+    pub handle: u64
+    // Its first instruction, until it gets there. Windows makes a thread with registers it has set aside, so what is set before
+    // that is lost.
+    begins: u64
+}
+pub struct Frame {
+    pub function: u64
+    pub line: u64
+    /// What the variables are counted from.
+    pub base: u64
+    pub at: u64
+}
+/// 1 over the calls of this line, 2 into them, 3 to the end of the function.
+struct Step derive(Copy) {
+    kind: u64
+    thread: u32
+    function: u64
+    line: u64
+    base: u64
+    /// Where the function goes back to.
+    back: u64
+}
+
+pub const Nothing: u64 = 0
+pub const Stopped: u64 = 1
+pub const Ended: u64 = 2
+pub const Said: u64 = 3
+pub struct Happening {
+    pub kind: u64
+    /// "breakpoint", "step", "pause", "exception" or "entry".
+    pub reason: String
+    pub words: String
+}
+
+/// What is watched for changes: a question asked in one frame, and where its answer is in memory.
+struct Watch {
+    question: String
+    scope: values.Scope
+    /// Of the function it was asked in, with its thread and where it goes back to: when it is over, so are its variables.
+    base: u64
+    back: u64
+    thread: u32
+    trail: List<u64>
+    places: List<(u64, u64)>
+    was: String
+}
+
+pub struct Session {
+    pub program: told.Program
+    pub it: far.Watched
+    pub threads: List<Thread>
+    pub stops: List<Stop>
+    pub code: u32
+    /// The thread that is looked at.
+    pub thread: u32
+    pub running: bool
+    pub over: bool
+    /// Stops at the first line of `main`.
+    pub entry: bool
+    base: u64
+    /// The code as it was made, and where in it a stop is now.
+    begin: u64
+    made: List<u8>
+    planted: List<u64>
+    on: List<bool>
+    step: Step
+    /// Set while one thread makes a step alone to get away from a stop.
+    alone: u32
+    pausing: bool
+    /// The event that is not answered yet.
+    process: u32
+    waits: u32
+    answer: u32
+    out: u64
+    errors: u64
+    nextStop: u64
+    /// Where the process and its first thread were left before anything of it ran.
+    begun: bool
+    /// One or none.
+    watched: List<Watch>
+    /// The thread stands behind the instruction that is meant and not before it.
+    past: bool
+}
+
+func calm(): Step { return Step { kind: 0, thread: 0, function: 0, line: 0, base: 0, back: 0 } }
+func nothing(): Happening { return Happening { kind: Nothing, reason: String(""), words: String("") } }
+func happened(kind: u64, reason: str, words: String): Happening { return Happening { kind: kind, reason: String(reason), words: take words } }
+
+func wide(value: view String): List<u8> {
+    // UTF-8 to UTF-16, with a zero behind it.
+    var out: List<u8> = list[]
+    let b = text.toBytes(value)
+    var i: u64 = 0
+    while i < b.length {
+        let c = b[i] as u32
+        let more: u64 = if c < 128 { 0 } else if c < 224 { 1 } else if c < 240 { 2 } else { 3 }
+        var sign = if more == 0 { c } else if more == 1 { c & 31 } else if more == 2 { c & 15 } else { c & 7 }
+        for k in 1..more + 1 { if i + k < b.length { sign = sign << 6 | (b[i + k] as u32 & 63) } }
+        i += more + 1
+        if sign >= 65536 {
+            pair(edit out, 55296 + (sign - 65536 >> 10))
+            pair(edit out, 56320 + (sign - 65536 & 1023))
+        } else { pair(edit out, sign) }
+    }
+    pair(edit out, 0)
+    return take out
+}
+func pair(out: edit List<u8>, value: u32) {
+    out.add((value & 255) as u8)
+    out.add((value >> 8 & 255) as u8)
+}
+/// One argument as Windows programs take their line apart.
+func argument(value: view String): String {
+    let b = text.toBytes(value)
+    var plain = b.length > 0
+    for c in b { if c == 32 || c == 9 || c == 34 { plain = false } }
+    if plain { return value.clone() }
+    var out: List<u8> = list[34]
+    var slashes: u64 = 0
+    for c in b {
+        if c == 92 { slashes += 1 } else {
+            // Before a quote each backslash stands twice.
+            if c == 34 { for i in 0..slashes + 1 { out.add(92) } }
+            slashes = 0
+        }
+        out.add(c)
+    }
+    for i in 0..slashes { out.add(92) }
+    out.add(34)
+    return text.fromBytes(view out) ?: String("")
+}
+func name(words: str): List<u8> {
+    var out: List<u8> = list[]
+    for i in 0..words.byteLength { out.add(words.byte(i)) }
+    out.add(0)
+    return take out
+}
+
+/// A pipe whose far end the program gets.
+struct Pipe derive(Copy) {
+    near: u64
+    far_: u64
+}
+func pipe(): Pipe {
+    var near = far.zeros(8)
+    var other = far.zeros(8)
+    var security = far.zeros(24)
+    security[0] = 24
+    security[16] = 1
+    unsafe {
+        let made = CreatePipe(near.data(), other.data(), security.data(), 1048576)
+        let own = SetHandleInformation(far.long(view near, 0), 1, 0)
+    }
+    return Pipe { near: far.long(view near, 0), far_: far.long(view other, 0) }
+}
+
+/// Starts the program at `path`; `caught` keeps what it prints for `printed` in place of the window it was started from.
+pub func start(path: view String, arguments: view List<String>, folder: view String, caught: bool): Result<Session, String> {
+    let read_ = told.read(path)
+    if read_.isErr() { return err((take read_).unwrapError()) }
+    let program: told.Program = (take read_).unwrap()
+    // Windows looks for a name with / in it among its own folders.
+    var line = argument(text.replace(path, "/", "\\"))
+    for one in arguments { line.append(" {argument(one)}") }
+    var words = wide(view line)
+    var place = wide(folder)
+    var begin = far.zeros(104)
+    begin[0] = 104
+    var out = Pipe { near: 0, far_: 0 }
+    var errors = Pipe { near: 0, far_: 0 }
+    var empty: u64 = 0
+    if caught {
+        out = pipe()
+        errors = pipe()
+        var nul = name("NUL")
+        var security = far.zeros(24)
+        security[0] = 24
+        security[16] = 1
+        unsafe { empty = CreateFileA(nul.data(), 0x80000000, 3, security.data(), 3, 0, 0) }
+        far.setWord(edit begin, 60, 256)
+        far.setLong(edit begin, 80, empty)
+        far.setLong(edit begin, 88, out.far_)
+        far.setLong(edit begin, 96, errors.far_)
+    }
+    var information = far.zeros(24)
+    // Without this Windows checks every allocation of a program that is debugged.
+    var heap = name("_NO_DEBUG_HEAP")
+    var yes = name("1")
+    var now = name("KON_PRINT_NOW")
+    var good = false
+    unsafe {
+        let set = SetEnvironmentVariableA(heap.data(), yes.data())
+        let also = SetEnvironmentVariableA(now.data(), yes.data())
+        let whole = if folder.byteLength > 0 { place.data() } else { 0 as *u8 }
+        // Only this process is debugged, not those it starts; no window of its own when it is caught.
+        good = CreateProcessW(0 as *u8, words.data(), 0 as *u8, 0 as *u8, if caught { 1 } else { 0 }, if caught { 0x08000002 } else { 2 }, 0 as *u8, whole, begin.data(), information.data()) != 0
+        if caught {
+            let a = CloseHandle(out.far_)
+            let b = CloseHandle(errors.far_)
+            let c = CloseHandle(empty)
+        }
+        if good {
+            let b = CloseHandle(far.long(view information, 8))
+        }
+    }
+    if !good { return err("{path} does not start") }
+    return ok(Session {
+        program: take program, it: far.Watched { process: far.long(view information, 0), modules: list[] }, threads: list[], stops: list[], code: 0, thread: 0, running: true, over: false, entry: false,
+        base: 0, begin: 0, made: list[], planted: list[], on: list[], step: calm(), alone: 0, pausing: false, process: 0, waits: 0, answer: Continue,
+        out: out.near, errors: errors.near, nextStop: 1, begun: false, watched: list[], past: false
+    })
+}
+
+/// What the program printed since the last time, and whether it was to its errors.
+pub func printed(s: view Session, errors: bool): List<u8> {
+    let from = if errors { s.errors } else { s.out }
+    var out: List<u8> = list[]
+    if from == 0 { return take out }
+    while true {
+        var there = far.zeros(4)
+        var good = false
+        unsafe { good = PeekNamedPipe(from, 0 as *u8, 0, 0 as *u8, there.data(), 0 as *u8) != 0 }
+        let count = far.word(view there, 0)
+        if !good || count == 0 { return take out }
+        let size = if count > 65536 { 65536 as u64 } else { count }
+        var part = far.zeros(size)
+        var read = far.zeros(4)
+        unsafe { good = ReadFile(from, part.data(), size as u32, read.data(), 0) != 0 }
+        if !good { return take out }
+        part.truncate(far.word(view read, 0))
+        out.addAll(part.slice(0, part.length))
+    }
+    return take out
+}
+
+// ---------- stops ----------
+
+/// Sets a stop at a line of a file, or at the next line that has something to do. None when there is none, or no such file.
+pub func stopAt(s: edit Session, file: u64, line: u64): Option<u64> {
+    var best: u64 = 0
+    for f in s.program.functions {
+        if f.file != file { continue }
+        for one in f.lines { if one.line >= line && (best == 0 || one.line < best) { best = one.line } }
+    }
+    if best == 0 { return none }
+    var places: List<u64> = list[]
+    for f in s.program.functions { if f.file == file { for at in told.beginsOf(f, best) { places.add(f.start + at) } } }
+    return some(kept(edit s, file, best, take places))
+}
+/// Sets a stop where the functions of this name begin.
+pub func stopIn(s: edit Session, function: view String): Option<u64> {
+    var places: List<u64> = list[]
+    var file: u64 = 0
+    let tail = ".{function}"
+    for f in s.program.functions {
+        if f.lines.length == 0 || f.name != function && !text.endsWith(view f.name, view tail) { continue }
+        places.add(f.start + f.lines[0].at)
+        file = f.file
+    }
+    if places.length == 0 { return none }
+    return some(kept(edit s, file, 0, take places))
+}
+func kept(s: edit Session, file: u64, line: u64, places: List<u64>): u64 {
+    let id = s.nextStop
+    s.nextStop += 1
+    s.stops.add(Stop { id: id, file: file, line: line, places: take places, condition: String(""), from: 1, says: String(""), seen: 0 })
+    return s.stops.length - 1
+}
+pub func removeStop(s: edit Session, id: u64): bool {
+    for i, one in s.stops {
+        if one.id == id {
+            let gone = s.stops.remove(i)
+            return true
+        }
+    }
+    return false
+}
+
+func wantedAt(s: view Session, places: edit List<u64>) {
+    for one in s.stops { for at in one.places { places.add(at) } }
+    for one in s.watched { if one.back != 0 { places.add(one.back) } }
+    if s.entry { for f in s.program.functions { if f.name == "main" && f.lines.length > 0 { places.add(f.start + f.lines[0].at) } } }
+    if s.step.kind == 0 { return }
+    if s.step.back != 0 { places.add(s.step.back) }
+    if s.step.kind == 3 { return }
+    let own = view s.program.functions[s.step.function]
+    for one in own.lines { if !one.aside { places.add(own.start + one.at) } }
+    if s.step.kind == 2 {
+        for f in s.program.functions { if f.lines.length > 0 && !told.ofLibrary(view s.program, f.file) { places.add(f.start + f.lines[0].at) } }
+    }
+}
+func plant(s: edit Session) {
+    var places: List<u64> = list[]
+    wantedAt(view s, edit places)
+    for at in places {
+        if at < s.begin || at - s.begin >= s.on.length || s.on[at - s.begin] { continue }
+        s.on[at - s.begin] = true
+        s.planted.add(at)
+        far.putByte(view s.it, s.base + at, 204)
+    }
+}
+/// The stops were changed: a program that runs meanwhile gets the new ones and loses the old.
+pub func changed(s: edit Session) {
+    if s.over || !s.running || !s.begun || s.alone != 0 { return }
+    var wanted: List<u64> = list[]
+    wantedAt(view s, edit wanted)
+    var kept_: List<u64> = list[]
+    for at in s.planted {
+        var still_ = false
+        for one in wanted { if one == at { still_ = true } }
+        if still_ { kept_.add(at) } else {
+            far.putByte(view s.it, s.base + at, s.made[at - s.begin])
+            s.on[at - s.begin] = false
+        }
+    }
+    s.planted = take kept_
+    plant(edit s)
+}
+func lift(s: edit Session) {
+    for at in s.planted {
+        far.putByte(view s.it, s.base + at, s.made[at - s.begin])
+        s.on[at - s.begin] = false
+    }
+    s.planted.clear()
+}
+
+// ---------- threads and frames ----------
+
+pub func handleOf(s: view Session, id: u32): u64 {
+    for t in s.threads { if t.id == id { return t.handle } }
+    return 0
+}
+/// The functions the thread is in, the innermost first. Those of Windows and the ones nothing is told of are left out.
+pub func frames(s: view Session, thread: u32): List<Frame> {
+    var out: List<Frame> = list[]
+    var c: List<u8> = list[]
+    if !far.registers(edit c, handleOf(s, thread)) { return take out }
+    for i in 0..10000 {
+        let at = far.long(view c, far.RIP)
+        // The address behind a call belongs to the call.
+        let asked = if i == 0 && !(s.past && thread == s.thread) { at } else { at - 1 }
+        if asked >= s.base {
+            if some(f) = told.functionAt(view s.program, asked - s.base) {
+                let one = view s.program.functions[f]
+                out.add(Frame { function: f, line: told.lineAt(one, asked - s.base - one.start), base: far.register(view c, 5), at: at })
+            }
+        }
+        if !far.back(view s.it, edit c, i > 0) { break }
+    }
+    return take out
+}
+/// What can be seen by name in a frame.
+pub func scope(s: view Session, frame: view Frame): values.Scope {
+    var out = values.Scope { names: list[], values: list[] }
+    let f = view s.program.functions[frame.function]
+    for v in f.variables {
+        if frame.line < v.first || v.last != 0 && frame.line > v.last { continue }
+        let there = far.memory(view s.it, added(frame.base, v.there), 1)
+        if there.length == 0 || there[0] & 1 == 0 { continue }
+        let one = values.inMemory(v.ty, added(frame.base, v.at))
+        if v.name == "$env" {
+            // What a function without a name took along.
+            for piece in values.parts(view s.program, view s.it, view one, 0, 1000) { put(edit out, view piece.name, values.inMemory(piece.value.ty, piece.value.at)) }
+        } else if !text.startsWith(view v.name, "$") { put(edit out, view v.name, take one) }
+    }
+    return take out
+}
+func put(out: edit values.Scope, name_: view String, value: values.Value) {
+    // A name that is given again hides the one before.
+    for i, one in out.names {
+        if one == name_ {
+            let gone = out.names.remove(i)
+            let old = out.values.remove(i)
+            break
+        }
+    }
+    out.names.add(name_.clone())
+    out.values.add(take value)
+}
+@wraps
+func added(base: u64, by: i64): u64 { return base + by as u64 }
+
+/// `words` with what stands in braces asked and put in its place.
+pub func filled(s: view Session, scope_: view values.Scope, words: view String): String {
+    var out: List<u8> = list[]
+    let b = text.toBytes(words)
+    var i: u64 = 0
+    while i < b.length {
+        var end = i
+        if b[i] == 123 { while end < b.length && b[end] != 125 { end += 1 } }
+        if end == i || end == b.length {
+            out.add(b[i])
+            i += 1
+            continue
+        }
+        let question = text.substring(words, i + 1, end) ?: String("")
+        for c in text.toBytes(answered(s, scope_, view question)) { out.add(c) }
+        i = end + 1
+    }
+    return text.fromBytes(view out) ?: String("")
+}
+pub func answered(s: view Session, scope_: view values.Scope, question: view String): String {
+    match values.ask(view s.program, view s.it, scope_, question) {
+        ok(v) => { return values.show(view s.program, view s.it, view v, 0) }
+        err(why) => { return "({why})" }
+    }
+}
+
+/// Puts a number or truth into a variable, given as two questions: `bag.gold`, `7`. The words say why not, or are empty.
+pub func assign(s: view Session, scope_: view values.Scope, place: view String, value: view String): String {
+    let to = values.ask(view s.program, view s.it, scope_, place)
+    if to.isErr() { return (take to).unwrapError() }
+    let what = values.ask(view s.program, view s.it, scope_, value)
+    if what.isErr() { return (take what).unwrapError() }
+    return values.put(view s.program, view s.it, (take to).unwrap(), (take what).unwrap())
+}
+
+// ---------- going on ----------
+
+/// Lets the program go on: 0 freely, else as in `Step`.
+pub func go(s: edit Session, how: u64) {
+    if s.over || s.running && s.begun { return }
+    s.step = calm()
+    s.entry = false
+    if how != 0 {
+        let all = frames(view s, s.thread)
+        if all.length > 0 {
+            let top = view all[0]
+            var back: u64 = 0
+            if all.length > 1 { back = all[1].at - s.base }
+            s.step = Step { kind: how, thread: s.thread, function: top.function, line: top.line, base: top.base, back: back }
+        }
+    }
+    away(edit s)
+}
+/// Goes on from where the thread of the last event stands: when a stop is right there, that instruction is made first, alone.
+func away(s: edit Session) {
+    var places: List<u64> = list[]
+    wantedAt(view s, edit places)
+    let handle = handleOf(view s, s.waits)
+    var c: List<u8> = list[]
+    var here = false
+    if far.registers(edit c, handle) {
+        let at = far.long(view c, far.RIP)
+        for one in places { if s.base + one == at { here = true } }
+    }
+    if here {
+        let flags = far.word(view c, far.EFLAGS)
+        far.setWord(edit c, far.EFLAGS, flags | OneStep)
+        far.setRegisters(view c, handle)
+        s.alone = s.waits
+        others(view s, true)
+    } else { plant(edit s) }
+    resume(edit s)
+}
+func others(s: view Session, hold: bool) {
+    for t in s.threads {
+        if t.id == s.alone { continue }
+        unsafe { let count = if hold { SuspendThread(t.handle) } else { ResumeThread(t.handle) } }
+    }
+}
+func resume(s: edit Session) {
+    s.running = true
+    unsafe { let on = ContinueDebugEvent(s.process, s.waits, s.answer) }
+    s.answer = Continue
+}
+/// Asks a program that runs to stop where it is.
+pub func pause(s: edit Session) {
+    if s.over || !s.running { return }
+    s.pausing = true
+    unsafe { let asked = DebugBreakProcess(s.it.process) }
+}
+pub func end(s: edit Session) {
+    if s.over { return }
+    unsafe { let done = TerminateProcess(s.it.process, 1) }
+    if !s.running { resume(edit s) }
+}
+
+/// Waits up to `millis` for something to happen to the program and says what it is worth to say.
+pub func turn(s: edit Session, millis: u32): Happening {
+    if s.over { return happened(Ended, "", String("")) }
+    var e = far.zeros(176)
+    var got = false
+    unsafe { got = WaitForDebugEvent(e.data(), millis) != 0 }
+    if !got { return nothing() }
+    s.process = far.word(view e, 4) as u32
+    s.waits = far.word(view e, 8) as u32
+    let kind = far.word(view e, 0)
+    if kind == 3 {
+        s.base = far.long(view e, 40)
+        s.thread = s.waits
+        s.threads.add(Thread { id: s.waits, handle: far.long(view e, 32), begins: 0 })
+        far.addModule(edit s.it, s.base)
+        keepCode(edit s)
+        close(far.long(view e, 16))
+    } else if kind == 2 {
+        s.threads.add(Thread { id: s.waits, handle: far.long(view e, 16), begins: far.long(view e, 32) })
+        armOne(view s, s.threads.length - 1)
+        if s.alone != 0 { unsafe { let count = SuspendThread(far.long(view e, 16)) } }
+    } else if kind == 4 {
+        for i, t in s.threads {
+            if t.id == s.waits {
+                let gone = s.threads.remove(i)
+                break
+            }
+        }
+        if s.step.thread == s.waits { s.step = calm() }
+    } else if kind == 5 {
+        s.code = far.word(view e, 16) as u32
+        s.over = true
+        unsafe { let on = ContinueDebugEvent(s.process, s.waits, Continue) }
+        return happened(Ended, "", String(""))
+    } else if kind == 6 {
+        far.addModule(edit s.it, far.long(view e, 24))
+        close(far.long(view e, 16))
+    } else if kind == 1 { return thrown(edit s, far.word(view e, 16) as u32, far.long(view e, 32), far.word(view e, 168) != 0) }
+    resume(edit s)
+    return nothing()
+}
+func close(handle: u64) { if handle != 0 { unsafe { let done = CloseHandle(handle) } } }
+/// The code before any stop is in it: from the first function told of to the end of the last.
+func keepCode(s: edit Session) {
+    if s.program.functions.length == 0 { return }
+    s.begin = s.program.functions[0].start
+    let last = view s.program.functions[s.program.functions.length - 1]
+    s.made = far.memory(view s.it, s.base + s.begin, last.start + last.size - s.begin)
+    s.on = List<bool>.filled(s.made.length, false)
+}
+
+/// Stands still: the code is as it was made, and `thread` is the one that is looked at.
+func still(s: edit Session, thread: u32, reason: str, words: String): Happening {
+    lift(edit s)
+    s.running = false
+    s.pausing = false
+    s.step = calm()
+    s.thread = thread
+    s.entry = false
+    s.past = reason == "change"
+    return happened(Stopped, reason, take words)
+}
+
+func thrown(s: edit Session, code: u32, at: u64, first: bool): Happening {
+    let thread = s.waits
+    if code == SingleStep && begun_(edit s, thread) {
+        resume(edit s)
+        return nothing()
+    }
+    if s.alone != 0 && thread == s.alone {
+        others(view s, false)
+        s.alone = 0
+        plant(edit s)
+        if code == SingleStep {
+            if touched(view s, thread) { return seen(edit s, thread) }
+            resume(edit s)
+            return nothing()
+        }
+    }
+    if code == SingleStep && touched(view s, thread) { return seen(edit s, thread) }
+    if code == Breakpoint {
+        if !s.begun {
+            // Windows stops every program once, before anything of its own has run.
+            s.begun = true
+            plant(edit s)
+            resume(edit s)
+            return nothing()
+        }
+        let place = at - s.base
+        if at >= s.base + s.begin && place - s.begin < s.made.length && s.made[place - s.begin] != 204 {
+            // One of ours, also one that was lifted meanwhile: the instruction is still to be made.
+            var c: List<u8> = list[]
+            let handle = handleOf(view s, thread)
+            if far.registers(edit c, handle) {
+                far.setLong(edit c, far.RIP, at)
+                far.setRegisters(view c, handle)
+            }
+            return reached(edit s, place, view c)
+        }
+        if s.pausing { return still(edit s, s.threads[0].id, "pause", String("")) }
+        resume(edit s)
+        return nothing()
+    }
+    // Windows names threads and the like by exceptions that nobody minds. What the program itself does wrong happens in it,
+    // or is taken by nobody.
+    s.answer = NotHandled
+    let own = at >= s.base && s.it.modules.length > 0 && at < s.base + s.it.modules[0].size
+    if own || !first { return still(edit s, thread, "exception", fault(code)) }
+    resume(edit s)
+    return nothing()
+}
+// ---------- who changes a value ----------
+
+/// Watches the answer of a question for changes, as it is in this frame. The words say why it cannot, or are empty. The processor
+/// itself looks at up to four places in memory, so the program is as fast as before.
+pub func watch(s: edit Session, frame: view Frame, question: view String): String {
+    let names = scope(view s, frame)
+    match values.find(view s.program, view s.it, view names, question) {
+        ok(found) => {
+            var one = take found
+            let there = one.place ?: return "`{question}` is in many places: name a number, a text or a list in it"
+            let was = values.show(view s.program, view s.it, view one.value, 0)
+            var back: u64 = 0
+            let all = frames(view s, s.thread)
+            for i, f in all { if f.base == frame.base && f.function == frame.function && i + 1 < all.length { back = all[i + 1].at - s.base } }
+            s.watched.clear()
+            s.watched.add(Watch { question: question.clone(), scope: take names, base: frame.base, back: back, thread: s.thread, trail: take one.trail, places: list[there], was: take was })
+            arm(edit s)
+            return String("")
+        }
+        err(why) => { return take why }
+    }
+}
+pub func unwatch(s: edit Session) {
+    s.watched.clear()
+    arm(edit s)
+}
+func arm(s: edit Session) {
+    for edit one in s.watched {
+        one.places.truncate(1)
+        // The last ones lead there; more than three are too many for the processor.
+        var i = one.trail.length
+        while i > 0 && one.places.length < 4 {
+            i -= 1
+            one.places.add((one.trail[i], 8))
+        }
+    }
+    for i in 0..s.threads.length { armOne(view s, i) }
+}
+// CONTEXT_AMD64 with CONTEXT_DEBUG_REGISTERS.
+const ONLY_WATCH: u64 = 0x00100010
+func armOne(s: view Session, which: u64) {
+    let handle = s.threads[which].handle
+    var c: List<u8> = list[]
+    if !far.registers(edit c, handle) { return }
+    var how: u64 = 0
+    for i in 0..4 { far.setLong(edit c, far.DR0 + i * 8, 0) }
+    if s.threads[which].begins != 0 {
+        // It says when it gets to its first instruction (begun_).
+        far.setLong(edit c, far.DR0, s.threads[which].begins)
+        how = 1
+    } else { for one in s.watched {
+        for i, place in one.places {
+            let (at, size) = place
+            far.setLong(edit c, far.DR0 + i * 8, at)
+            // Only what is written; 0, 1, 3 and 2 stand for 1, 2, 4 and 8 bytes.
+            let bytes: u64 = if size == 8 { 2 } else { size - 1 }
+            how = how | (1 as u64) << (i * 2) | (1 | bytes << 2) << (16 + i * 4)
+        }
+    } }
+    // DR6 stays: another thread's write may be waiting there to be told. Only the watch registers are written, as a thread that is just
+    // being made has the others still on their way.
+    far.setLong(edit c, far.DR7, how)
+    far.setWord(edit c, far.FLAGS, ONLY_WATCH)
+    far.setRegisters(view c, handle)
+}
+/// Whether the thread has just got to its first instruction; from here on it is watched like the others.
+func begun_(s: edit Session, thread: u32): bool {
+    for i in 0..s.threads.length {
+        if s.threads[i].id != thread || s.threads[i].begins == 0 { continue }
+        var c: List<u8> = list[]
+        let handle = s.threads[i].handle
+        if !far.registers(edit c, handle) || far.long(view c, far.RIP) != s.threads[i].begins { return false }
+        s.threads[i].begins = 0
+        far.setLong(edit c, far.DR6, 0)
+        far.setWord(edit c, far.FLAGS, ONLY_WATCH)
+        far.setRegisters(view c, handle)
+        armOne(view s, i)
+        return true
+    }
+    return false
+}
+/// Whether the thread has just written to a place that is watched.
+func touched(s: view Session, thread: u32): bool {
+    if s.watched.length == 0 { return false }
+    let handle = handleOf(s, thread)
+    var c: List<u8> = list[]
+    if !far.registers(edit c, handle) || far.long(view c, far.DR6) & 15 == 0 { return false }
+    far.setLong(edit c, far.DR6, 0)
+    far.setRegisters(view c, handle)
+    return true
+}
+func seen(s: edit Session, thread: u32): Happening {
+    var one = s.watched.pop() ?: return nothing()
+    var now = String("")
+    match values.find(view s.program, view s.it, view one.scope, view one.question) {
+        ok(found) => {
+            var there = take found
+            now = values.show(view s.program, view s.it, view there.value, 0)
+            if some(place) = there.place { one.places = list[place] }
+            one.trail = take there.trail
+        }
+        err(why) => now = "nothing ({why})"
+    }
+    let same = now == one.was
+    let words = "{one.question}: {one.was} -> {now}"
+    one.was = take now
+    s.watched.add(take one)
+    arm(edit s)
+    // What is cleared away behind the end of the program is no change.
+    if !same && frames(view s, thread).length > 0 { return still(edit s, thread, "change", take words) }
+    resume(edit s)
+    return nothing()
+}
+
+func fault(code: u32): String {
+    if code == 0xC000001D { return String("the program stopped itself: a check did not hold") }
+    if code == 0xC0000005 { return String("memory that is not the program's own was touched") }
+    if code == 0xC00000FD { return String("the stack is full: a function calls itself without end") }
+    if code == 0xC0000094 { return String("a number was divided by zero") }
+    return "the exception {code}"
+}
+
+func reached(s: edit Session, place: u64, c: view List<u8>): Happening {
+    let thread = s.waits
+    let base = far.register(c, 5)
+    let stack = far.register(c, 4)
+    var here = false
+    var word = String("")
+    // The stack grows downwards: the function that was asked in is over when it is behind that.
+    var over = false
+    for one in s.watched {
+        if one.back == place && one.thread == thread && stack > one.base {
+            word = "`{one.question}` is gone: the function it was asked in is over"
+            over = true
+        }
+    }
+    if over {
+        unwatch(edit s)
+        return still(edit s, thread, "over", take word)
+    }
+    for i in 0..s.stops.length {
+        var mine = false
+        for at in s.stops[i].places { if at == place { mine = true } }
+        if !mine { continue }
+        let all = frames(view s, thread)
+        if all.length == 0 { continue }
+        let seen = scope(view s, view all[0])
+        if s.stops[i].condition.byteLength > 0 {
+            match values.ask(view s.program, view s.it, view seen, view s.stops[i].condition) {
+                ok(v) => { if !values.holds(view v) && !truthIn(view s, view v) { continue } }
+                err(why) => {
+                    word = "the condition `{s.stops[i].condition}` has no answer: {why}"
+                    here = true
+                }
+            }
+        }
+        s.stops[i].seen += 1
+        if s.stops[i].seen < s.stops[i].from { continue }
+        if s.stops[i].says.byteLength > 0 {
+            let said = filled(view s, view seen, view s.stops[i].says)
+            word = if word.byteLength > 0 { "{word}\n{said}" } else { take said }
+            continue
+        }
+        here = true
+    }
+    if here { return still(edit s, thread, "breakpoint", take word) }
+    if s.entry && s.step.kind == 0 {
+        let f = told.functionAt(view s.program, place)
+        if some(which) = f { if s.program.functions[which].name == "main" { return still(edit s, thread, "entry", take word) } }
+    }
+    if s.step.kind != 0 && thread == s.step.thread && ofStep(view s, place, base, stack) { return still(edit s, thread, "step", take word) }
+    // Not for us: on, and the stop stays.
+    lift(edit s)
+    away(edit s)
+    return if word.byteLength > 0 { happened(Said, "", take word) } else { nothing() }
+}
+func truthIn(s: view Session, v: view values.Value): bool { return values.show(view s.program, view s.it, v, 0) == "true" }
+func ofStep(s: view Session, place: u64, base: u64, stack: u64): bool {
+    // The stack grows downwards: what lies below the frame was called from it.
+    if place == s.step.back && stack > s.step.base { return true }
+    if s.step.kind == 3 { return false }
+    let own = view s.program.functions[s.step.function]
+    if place >= own.start && place < own.start + own.size && base == s.step.base { return told.lineAt(own, place - own.start) != s.step.line }
+    return s.step.kind == 2 && base < s.step.base
+}
+
+pub func quiet(): Happening { return nothing() }
+extern "C" func Sleep(millis: u32)
+/// Between two looks at what the editor says, while the program stands still.
+pub func rest() { unsafe { Sleep(5) } }

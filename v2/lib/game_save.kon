@@ -1,0 +1,337 @@
+// Pure Kon crash-safe game saves: versioned save slots with a checksum, optional compression, schema migration
+// hooks, a backup of the previous save, and an autosave throttle. Settings use the same container.
+//
+// A save file is a small header and the game's own bytes (written with binary.kon or anything else):
+//   "KSAV"  u16 container version  u32 schema  u8 flags  i64 saved-at ms  u32 size  u32 stored size  u32 CRC32
+// followed by the stored bytes, raw or zlib-compressed. The CRC covers the uncompressed bytes, so a damaged file
+// is refused whether the damage is in the header, the compressed stream or the data.
+//
+// Writing a slot never leaves it without a good copy, nor does a power cut: the new bytes go to slot.tmp, on the disk
+// itself, and are read back and checked, the old slot.sav becomes slot.bak, and only then does slot.tmp become slot.sav. Loading tries slot.sav, then a
+// complete slot.tmp (a crash between the two renames), then slot.bak.
+
+import "binary.kon" as bin
+import "compress.kon" as zip
+import "sys.kon" as sys
+
+pub const CONTAINER_VERSION: u16 = 1
+const FLAG_COMPRESSED: u8 = 1
+const HEADER_SIZE: u64 = 31
+
+pub enum SaveError derive(Copy, Show, Order) {
+    Missing
+    BadMagic
+    Truncated
+    Corrupt
+    TooLarge
+    TooNew
+    Migration
+    Io
+}
+
+pub struct SaveHeader derive(Copy) {
+    pub schema: u32
+    pub savedAtMs: i64
+    pub size: u64
+    pub compressed: bool
+}
+
+pub struct Loaded {
+    pub header: SaveHeader
+    pub payload: List<u8>
+    /// True when slot.sav was missing or damaged and an older copy was used instead.
+    pub recovered: bool
+}
+
+/// The bytes of a save file for `payload` at `schema`. Compression is kept only when it makes the file smaller.
+/// ```kon
+/// import "game_save.kon" as save
+/// func main(): i32 {
+///     var payload: List<u8> = list[]
+///     for i in 0..100 { payload.add(7 as u8) }
+///     let file = save.encode(view payload, 3 as u32, 1000, true)
+///     let back = save.decode(view file, 1 << 20)
+///     if back.isErr() { return 1 }
+///     let loaded = (take back).unwrap()
+///     if loaded.header.schema != (3 as u32) || loaded.payload.length != 100 { return 2 }
+///     return 0
+/// }
+/// ```
+pub func encode(payload: view List<u8>, schema: u32, savedAtMs: i64, compress: bool): List<u8> {
+    var stored: List<u8> = list[]
+    var flags: u8 = 0
+    if compress {
+        let packed = zip.zlibCompress(view payload)
+        if packed.length < payload.length {
+            stored = take packed
+            flags = FLAG_COMPRESSED
+        }
+    }
+    if flags == 0 { stored.addAll(payload.slice(0, payload.length)) }
+    var out: List<u8> = list[]
+    out.reserve(HEADER_SIZE + stored.length)
+    out.addAll("KSAV")
+    bin.writeU16(edit out, CONTAINER_VERSION)
+    bin.writeU32(edit out, schema)
+    bin.writeU8(edit out, flags)
+    bin.writeI64(edit out, savedAtMs)
+    bin.writeU32(edit out, payload.length as u32)
+    bin.writeU32(edit out, stored.length as u32)
+    bin.writeU32(edit out, zip.crc32(view payload))
+    out.addAll(stored.slice(0, stored.length))
+    return take out
+}
+
+/// Reads only the header, for a load menu. Does not check the data.
+pub func peek(bytes: view List<u8>): Result<SaveHeader, SaveError> {
+    if bytes.length < 4 { return err(SaveError.Truncated) }
+    if bytes[0] != 75 || bytes[1] != 83 || bytes[2] != 65 || bytes[3] != 86 { return err(SaveError.BadMagic) }
+    if bytes.length < HEADER_SIZE { return err(SaveError.Truncated) }
+    var cursor: u64 = 4
+    let version = bin.readU16(view bytes, edit cursor).unwrap()
+    if version > CONTAINER_VERSION { return err(SaveError.TooNew) }
+    let schema = bin.readU32(view bytes, edit cursor).unwrap()
+    let flags = bin.readU8(view bytes, edit cursor).unwrap()
+    let savedAt = bin.readI64(view bytes, edit cursor).unwrap()
+    let size = bin.readU32(view bytes, edit cursor).unwrap()
+    return ok(SaveHeader {
+            schema: schema,
+            savedAtMs: savedAt,
+            size: size as u64,
+            compressed: (flags & FLAG_COMPRESSED) != (0 as u8)
+    })
+}
+
+/// Checks and unpacks a save file. `maxPayload` bounds the memory a damaged or hostile size can ask for.
+pub func decode(bytes: view List<u8>, maxPayload: u64): Result<Loaded, SaveError> {
+    let header = try peek(view bytes)
+    var cursor: u64 = 23
+    let storedSize = bin.readU32(view bytes, edit cursor).unwrap() as u64
+    let crc = bin.readU32(view bytes, edit cursor).unwrap()
+    if header.size > maxPayload { return err(SaveError.TooLarge) }
+    if bytes.length - HEADER_SIZE < storedSize { return err(SaveError.Truncated) }
+    if bytes.length - HEADER_SIZE > storedSize { return err(SaveError.Corrupt) }
+    var payload: List<u8> = list[]
+    if header.compressed {
+        var stored: List<u8> = list[]
+        stored.addAll(bytes.slice(HEADER_SIZE, bytes.length))
+        let unpacked = zip.zlibDecompress(view stored, maxPayload)
+        if unpacked.isErr() { return err(SaveError.Corrupt) }
+        payload = (take unpacked).unwrap()
+    } else {
+        if storedSize != header.size { return err(SaveError.Corrupt) }
+        payload.addAll(bytes.slice(HEADER_SIZE, bytes.length))
+    }
+    if payload.length != header.size || zip.crc32(view payload) != crc { return err(SaveError.Corrupt) }
+    return ok(Loaded { header: header, payload: take payload, recovered: false })
+}
+
+// ---- Migration ---------------------------------------------------------------------------------------------------
+
+/// One schema upgrade: takes the bytes of version n and returns those of version n + 1, or none if they cannot be
+/// read.
+pub struct Migrator {
+    pub steps: List<Func<List<u8>, Option<List<u8>>>>
+    /// The schema of the first step's input; step k upgrades from firstSchema + k.
+    pub firstSchema: u32
+}
+
+pub func migrator(firstSchema: u32): Migrator {
+    return Migrator { steps: list[], firstSchema: firstSchema }
+}
+
+/// The schema the game writes now: one past the last step.
+pub func currentSchema(m: view Migrator): u32 {
+    return m.firstSchema + (m.steps.length as u32)
+}
+
+/// Runs the steps from the loaded schema up to the current one. A save from a newer game is refused (TooNew), as is
+/// one older than the first step (Migration).
+pub func migrate(m: view Migrator, loaded: Loaded): Result<Loaded, SaveError> {
+    var current = take loaded
+    let target = currentSchema(view m)
+    if current.header.schema > target { return err(SaveError.TooNew) }
+    if current.header.schema < m.firstSchema { return err(SaveError.Migration) }
+    while current.header.schema < target {
+        let k = (current.header.schema - m.firstSchema) as u64
+        let step = m.steps[k]
+        current.payload = step(take current.payload) ?: return err(SaveError.Migration)
+        current.header.schema = current.header.schema + (1 as u32)
+        current.header.size = current.payload.length
+    }
+    return ok(take current)
+}
+
+// ---- Slots on disk -----------------------------------------------------------------------------------------------
+
+/// Save slots in one folder: slot files are <folder>/<name>.sav with .tmp and .bak beside them.
+pub struct Slots {
+    pub folder: List<u8>
+    pub maxPayload: u64
+    pub compress: bool
+}
+
+/// Slots in `folder`, which is created if missing. maxPayload bounds what a load may allocate.
+pub func slots(folder: view str, maxPayload: u64): Slots {
+    var bytes: List<u8> = list[]
+    bytes.addAll(folder)
+    if !sys.existsAt(view bytes) { sys.makeDirectoryAt(view bytes) }
+    return Slots { folder: take bytes, maxPayload: maxPayload, compress: true }
+}
+
+func slotPath(s: view Slots, name: view str, extension: view str): List<u8> {
+    var out: List<u8> = list[]
+    out.addAll(s.folder.slice(0, s.folder.length))
+    if out.length != 0 { out.add(47) }
+    out.addAll(name)
+    out.addAll(extension)
+    return take out
+}
+
+/// The name of numbered slot n: "slot1", "slot2", ...
+pub func slotName(n: u32): String {
+    return "slot{n}"
+}
+
+/// Writes a slot so a crash at any point leaves a good copy: the new save if it got as far as its rename, else
+/// the previous one.
+pub func write(s: view Slots, name: view str, payload: view List<u8>, schema: u32, savedAtMs: i64):
+Result<unit, SaveError> {
+    if payload.length > s.maxPayload { return err(SaveError.TooLarge) }
+    let file = encode(view payload, schema, savedAtMs, s.compress)
+    let tmp = slotPath(view s, name, ".tmp")
+    let main = slotPath(view s, name, ".sav")
+    let backup = slotPath(view s, name, ".bak")
+    // On the disk itself before any name changes: after a power cut a new name could stand over bytes that never came.
+    if !sys.writeLasting(view tmp, view file) { return err(SaveError.Io) }
+    var check: List<u8> = list[]
+    if !sys.readFileAt(view tmp, edit check) { return err(SaveError.Io) }
+    let verified = decode(view check, s.maxPayload)
+    if verified.isErr() {
+        sys.removeFileAt(view tmp)
+        return err(SaveError.Io)
+    }
+    if sys.existsAt(view main) {
+        if sys.existsAt(view backup) && !sys.removeFileAt(view backup) { return err(SaveError.Io) }
+        if !sys.renameAt(view main, view backup) { return err(SaveError.Io) }
+    }
+    if !sys.renameAt(view tmp, view main) { return err(SaveError.Io) }
+    return ok(())
+}
+
+func readOne(s: view Slots, path: view List<u8>): Result<Loaded, SaveError> {
+    if !sys.existsAt(view path) { return err(SaveError.Missing) }
+    var bytes: List<u8> = list[]
+    if !sys.readFileAt(view path, edit bytes) { return err(SaveError.Io) }
+    return decode(view bytes, s.maxPayload)
+}
+
+/// Loads a slot: slot.sav, else a complete slot.tmp, else slot.bak. Missing when none exists; otherwise the error
+/// of the main file when no copy is good.
+pub func read(s: view Slots, name: view str): Result<Loaded, SaveError> {
+    let main = slotPath(view s, name, ".sav")
+    let first = readOne(view s, view main)
+    if first.isOk() { return first }
+    let tmp = slotPath(view s, name, ".tmp")
+    let second = readOne(view s, view tmp)
+    if second.isOk() {
+        var loaded = (take second).unwrap()
+        loaded.recovered = true
+        return ok(take loaded)
+    }
+    let backup = slotPath(view s, name, ".bak")
+    let third = readOne(view s, view backup)
+    if third.isOk() {
+        var loaded = (take third).unwrap()
+        loaded.recovered = true
+        return ok(take loaded)
+    }
+    return first
+}
+
+/// Loads a slot and upgrades it to the migrator's current schema.
+pub func readMigrated(s: view Slots, name: view str, m: view Migrator): Result<Loaded, SaveError> {
+    let loaded = try read(view s, name)
+    return migrate(view m, take loaded)
+}
+
+/// The header of a slot's best copy, for a load menu.
+pub func info(s: view Slots, name: view str): Option<SaveHeader> {
+    let loaded = read(view s, name)
+    if loaded.isErr() { return none }
+    return some((take loaded).unwrap().header)
+}
+
+/// Removes a slot and its temporary and backup files. True if nothing of it remains.
+pub func erase(s: view Slots, name: view str): bool {
+    var gone = true
+    let paths: [str; 3] = [".sav", ".tmp", ".bak"]
+    for i in 0..3 {
+        let path = slotPath(view s, name, paths[i])
+        if sys.existsAt(view path) && !sys.removeFileAt(view path) {
+            gone = false
+        }
+    }
+    return gone
+}
+
+/// Settings text (for example TOML) in the same checked, backed-up container, as the slot "settings".
+pub func writeSettings(s: view Slots, settings: view String, savedAtMs: i64): Result<
+    unit,
+    SaveError> {
+    var bytes: List<u8> = list[]
+    for i in 0..settings.byteLength {
+        bytes.add(settings.byte(i))
+    }
+    return write(view s, "settings", view bytes, 1 as u32, savedAtMs)
+}
+
+pub func readSettings(s: view Slots): Result<String, SaveError> {
+    var loaded = try read(view s, "settings")
+    let text = String.fromBytes(take loaded.payload) ?: return err(SaveError.Corrupt)
+    return ok(take text)
+}
+
+// ---- Autosave ----------------------------------------------------------------------------------------------------
+
+/// Decides when to autosave: only when something changed, at most every `intervalMs`, and never twice within
+/// `minGapMs` even when a checkpoint asks for a save now.
+pub struct Autosave derive(Copy) {
+    pub intervalMs: i64
+    pub minGapMs: i64
+    pub lastSaveMs: i64
+    pub dirty: bool
+    pub urgent: bool
+
+    pub func markDirty(edit self) {
+        self.dirty = true
+    }
+
+    /// A checkpoint: save as soon as the minimum gap allows.
+    pub func requestNow(edit self) {
+        self.dirty = true
+        self.urgent = true
+    }
+
+    pub func due(view self, nowMs: i64): bool {
+        if !self.dirty { return false }
+        let since = nowMs - self.lastSaveMs
+        return since >= if self.urgent { self.minGapMs } else { self.intervalMs }
+    }
+
+    pub func saved(edit self, nowMs: i64) {
+        self.lastSaveMs = nowMs
+        self.dirty = false
+        self.urgent = false
+    }
+}
+
+pub func autosave(intervalMs: i64, minGapMs: i64, nowMs: i64): Autosave {
+    return Autosave {
+        intervalMs: intervalMs,
+        minGapMs: minGapMs,
+        lastSaveMs: nowMs,
+        dirty: false,
+        urgent: false
+    }
+}

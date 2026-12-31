@@ -1,0 +1,528 @@
+// Interprocedural effect inference and `when` guard validation (spec 8.2, 25.3).
+//
+// Each declaration gets a transitive effect set:
+//   mutation  edits, writes or takes reaching a parameter (state outside the call)
+//   io        input/output (from verified summaries, e.g. builtins)
+//   allocate  heap allocation (constructing String/List/Map/Set/Box/Shared/AllocList)
+//   unknown   unsafe code, foreign or unsummarized callees (fail closed)
+//   moves     a value that can hold a borrow is written to where a parameter or a reference leads (own_lower mix)
+// Bodies in the module are summarized from their typed IR, callees without a
+// body from a Known, hash-verified ImportedSummary; recursion reaches a fixed point.
+// A guard may only read: K2-GUARD-001 (state/ownership change, escape, defer),
+// -002 (I/O), -003 (allocation), -004 (unverified effects).
+//
+// Canonical V2 replacement; the bootstrap effect checker remains until integration.
+import "../ir/model_v2.kon" as ir
+import "../ir/sync_types_v2.kon" as sync_types
+import "../ir/lock_types_v2.kon" as lock_types
+
+
+pub func mutation():u64 { return 1
+ }
+pub func io():u64 { return 2
+ }
+pub func allocate():u64 { return 4
+ }
+pub func unknown():u64 { return 8
+ }
+// An atomic or a lock, which other threads see or change. Guards, summaries and code generation do not read it; the
+// effect contracts do, for a function whose body a cached build leaves out (contracts_v2.kon, attack round 5, 22).
+pub func shared_state():u64 { return 16
+ }
+// Attack finding 62: after the call one part of an `edit` argument may hold what another part of it held. A write to a
+// plain variable of the function itself is the only one that does not count.
+pub func moves():u64 { return 32
+ }
+
+// Guard problem: code 1..4 = K2-GUARD-001..004 at a typed-IR span.
+pub struct Issue implements Copy { code:u32
+ span:u64 }
+
+func push_node(out:edit List<u64>, id:u64) { if id!=0 { (out).add(id)
+ } }
+
+func place_nodes(m:view ir.Module, place_id:u64, out:edit List<u64>) {
+    if place_id==0 || place_id>(m.places).length { return
+ }
+    let value:ir.Place=(m.places)[place_id-1]
+
+    var  i:u64=0
+
+    while i<value.projections.count {
+        let step:ir.Projection=(m.projections)[value.projections.start+i]
+
+        if step.kind==ir.ProjectionKind.Index { push_node(edit out,step.index_node)
+ }
+        i=i+1
+
+    }
+}
+
+// Executable children of a node (not nested closure bodies: those are functions).
+pub func children(m:view ir.Module, id:u64):List<u64> {
+    var  out:List<u64> =list[]
+
+    if true {
+        let list:edit List<u64> =edit out
+
+        let n:ir.Node=(m.nodes)[id-1]
+
+        var  i:u64=0
+
+        while i<n.operands.count { push_node(edit list,(m.node_inputs)[n.operands.start+i])
+i=i+1
+ }
+        let k:ir.NodeKind=n.kind
+
+        if k==ir.NodeKind.Read || k==ir.NodeKind.LoanIntent || k==ir.NodeKind.TransferIntent { place_nodes(view m,n.a,edit list)
+ } else if k==ir.NodeKind.Assign { place_nodes(view m,n.a,edit list)
+push_node(edit list,n.b)
+ } else if k==ir.NodeKind.Bind { push_node(edit list,n.b)
+ } else if k==ir.NodeKind.Call {
+            if n.call_target==ir.CallTargetKind.Place { place_nodes(view m,n.a,edit list)
+ } else if n.call_target==ir.CallTargetKind.Value { push_node(edit list,n.a)
+ } else { push_node(edit list,n.c)
+ }
+        } else if k==ir.NodeKind.If || k==ir.NodeKind.While || k==ir.NodeKind.Binary ||
+                k==ir.NodeKind.IndexValue || k==ir.NodeKind.RawStore {
+            push_node(edit list,n.a)
+push_node(edit list,n.b)
+
+            if k==ir.NodeKind.If { push_node(edit list,n.c)
+ }
+        } else if k==ir.NodeKind.For { push_node(edit list,n.b)
+push_node(edit list,n.c)
+ } else if k==ir.NodeKind.Return || k==ir.NodeKind.Try || k==ir.NodeKind.Defer || k==ir.NodeKind.Unsafe ||
+                k==ir.NodeKind.Unary || k==ir.NodeKind.Cast || k==ir.NodeKind.Dereference ||
+                k==ir.NodeKind.Extract || k==ir.NodeKind.Match {
+            push_node(edit list,n.a)
+
+        }
+        if k==ir.NodeKind.Match {
+            var  j:u64=0
+
+            while j<n.arms.count {
+                let arm:ir.Arm=(m.arms)[n.arms.start+j]
+
+                push_node(edit list,arm.guard)
+push_node(edit list,arm.body)
+
+                j=j+1
+
+            }
+        }
+    }
+    return take out
+
+}
+
+// Every node of the tree rooted at `root` (breadth first, root first).
+pub func subtree(m:view ir.Module, root:u64):List<u64> {
+    var  out:List<u64> =list[]
+
+    if root!=0 { (out).add(root)
+ }
+    var  i:u64=0
+
+    while i<(out).length {
+        let next:List<u64> =children(view m,(out)[i])
+
+        var  j:u64=0
+
+        while j<(next).length { (out).add((next)[j])
+j=j+1
+ }
+        i=i+1
+
+    }
+    return take out
+
+}
+
+func heap(m:view ir.Module, ty:u64):bool {
+    if ty==0 || ty>(m.types).length { return false
+ }
+    let k:ir.TypeKind=(m.types)[ty-1].kind
+
+    return k==ir.TypeKind.String || k==ir.TypeKind.List || k==ir.TypeKind.Map || k==ir.TypeKind.Set ||
+        k==ir.TypeKind.Box || k==ir.TypeKind.Shared || k==ir.TypeKind.AllocList
+
+}
+
+func parameter_place(m:view ir.Module, place_id:u64):bool {
+    if place_id==0 || place_id>(m.places).length { return false
+ }
+    let root:u64=(m.places)[place_id-1].root
+
+    return root!=0 && root<=(m.locals).length && (m.locals)[root-1].role==ir.LocalRole.Parameter
+
+}
+
+// Whether a value of type `ty` can hold a borrow; what is not known here can. `seen` ends types that contain themselves.
+func can_borrow(m:view ir.Module, ty:u64, seen:edit List<u64>):bool {
+    if ty==0 || ty>m.types.length { return true }
+    for known in seen { if known==ty { return false } }
+    seen.add(ty)
+    let value=m.types[ty-1]
+    let k=value.kind
+    if k==ir.TypeKind.Unit || k==ir.TypeKind.Bool || k==ir.TypeKind.Integer || k==ir.TypeKind.Float || k==ir.TypeKind.StaticText ||
+        k==ir.TypeKind.String || k==ir.TypeKind.RawPointer || k==ir.TypeKind.Foreign || k==ir.TypeKind.Function || k==ir.TypeKind.Allocator { return false }
+    if k==ir.TypeKind.Map { return true }
+    if !heap(view m,ty) && k!=ir.TypeKind.Struct && k!=ir.TypeKind.Enum && k!=ir.TypeKind.Array { return true }
+    if value.element!=0 && can_borrow(view m,value.element,edit seen) { return true }
+    for i in 0..value.fields.count { if can_borrow(view m,m.fields[value.fields.start+i].ty,edit seen) { return true } }
+    for v in 0..value.variants.count {
+        let fields=m.variants[value.variants.start+v].fields
+        for i in 0..fields.count { if can_borrow(view m,m.fields[fields.start+i].ty,edit seen) { return true } }
+    }
+    return false
+}
+
+// Whether the write to this place gives a borrow to something that is not a variable of the function alone.
+func moves_borrow(m:view ir.Module, place_id:u64):bool {
+    if place_id==0 || place_id>m.places.length { return true }
+    let place=m.places[place_id-1]
+    var seen:List<u64> =list[]
+    if !can_borrow(view m,place.ty,edit seen) { return false }
+    if place.projections.count!=0 || place.root==0 || place.root>m.locals.length { return true }
+    let local=m.locals[place.root-1]
+    return local.role!=ir.LocalRole.Local || local.ty==0 || m.types[local.ty-1].kind==ir.TypeKind.Edit
+}
+
+// The same for a function without a body here, by what it is given: something that can hold a borrow, to change or to call.
+func unseen_moves(m:view ir.Module, declaration:u64, known:u64):bool {
+    let id=m.declarations[declaration-1].signature
+    if id==0 || id>m.signatures.length { return true }
+    let signature=m.signatures[id-1]
+    for i in 0..signature.parameters.count {
+        let given=m.parameters[signature.parameters.start+i]
+        if given.ty==0 || given.ty>m.types.length { return true }
+        let k=m.types[given.ty-1].kind
+        let ty=if k==ir.TypeKind.View || k==ir.TypeKind.Edit || ir.slice_kind(k) { m.types[given.ty-1].element } else { given.ty }
+        var seen:List<u64> =list[]
+        if !can_borrow(view m,ty,edit seen) { continue }
+        if (known & mutation())!=0 || given.capability==ir.Capability.Edit || k==ir.TypeKind.Edit || k==ir.TypeKind.EditSlice || k==ir.TypeKind.Closure { return true }
+    }
+    return false
+}
+
+func zero(hash:ir.Fingerprint):bool { return hash.a==0 && hash.b==0 && hash.c==0 && hash.d==0
+ }
+
+// The first verified Known imported summary of each declaration (index DeclarationId-1, summary from 1), or 0;
+// one pass, so a module whose functions mostly come from summaries is not scanned once per declaration.
+pub func summary_ids(m:view ir.Module):List<u64> {
+    var  out:List<u64> =list[]
+    var  d:u64=0
+    while d<(m.declarations).length { out.add(0)
+        d=d+1
+    }
+    var  i:u64=(m.imported_summaries).length
+    while i>0 {
+        i=i-1
+        let value:ir.ImportedSummary=(m.imported_summaries)[i]
+        if value.declaration!=0 && value.declaration<=(m.declarations).length && value.knowledge==ir.Knowledge.Known &&
+           !zero(value.module_hash) && !zero(value.interface_hash) && !zero(value.target_hash) {
+            out.set(value.declaration-1,i+1)
+        }
+    }
+    return take out
+}
+
+// Effects of a declaration without a body: its verified Known summary, else unknown.
+func summarized(m:view ir.Module, ids:view List<u64>, declaration:u64):u64 {
+    if declaration!=0 && declaration<=ids.length && ids[declaration-1]!=0 {
+        let value:ir.ImportedSummary=(m.imported_summaries)[ids[declaration-1]-1]
+        if true {
+            var  flags:u64=0
+
+            var  j:u64=0
+
+            while j<value.effects.count && value.effects.start+j<(m.effects).length {
+                let e:ir.EffectKind=(m.effects)[value.effects.start+j].kind
+
+                if e==ir.EffectKind.Edit || e==ir.EffectKind.Transfer || e==ir.EffectKind.Escape { flags=flags | mutation()
+ } else if e==ir.EffectKind.Io { flags=flags | io()
+ } else if e==ir.EffectKind.Allocate { flags=flags | allocate()
+ } else if e!=ir.EffectKind.Read { flags=flags | unknown()
+ }
+                j=j+1
+
+            }
+            return flags
+
+        }
+    }
+    return unknown()
+
+}
+
+func same_span(m:view ir.Module, a:u64, b:u64):bool {
+    if a==0 || b==0 || a>(m.spans).length || b>(m.spans).length { return false }
+    let sa:ir.Span=(m.spans)[a-1]
+    let sb:ir.Span=(m.spans)[b-1]
+    return sa.source==sb.source && sa.start==sb.start && sa.end==sb.end
+}
+
+pub func body_of(m:view ir.Module, declaration:u64):u64 {
+    var  f:u64=0
+
+    while f<(m.functions).length {
+        let value:ir.Function=(m.functions)[f]
+
+        if value.declaration==declaration { return value.body
+ }
+        f=f+1
+
+    }
+    // Resolve a synthesized template-nominal method prototype to a body-bearing
+    // method declaration from the exact same AST span in the same module.
+    if declaration==0 || declaration>(m.declarations).length { return 0 }
+    let decl:ir.Declaration=(m.declarations)[declaration-1]
+    if decl.kind!=ir.DeclKind.Method || decl.imported || decl.span==0 || decl.signature==0 || decl.symbol==0 { return 0 }
+    let sym:ir.Symbol=(m.symbols)[decl.symbol-1]
+    let sig:ir.Signature=(m.signatures)[decl.signature-1]
+    f=0
+    while f<(m.functions).length {
+        let value:ir.Function=(m.functions)[f]
+        if value.declaration!=0 && value.declaration<=(m.declarations).length {
+            let cand:ir.Declaration=(m.declarations)[value.declaration-1]
+            if cand.kind==ir.DeclKind.Method && same_span(view m,cand.span,decl.span) && cand.signature!=0 && cand.symbol!=0 {
+                let csym:ir.Symbol=(m.symbols)[cand.symbol-1]
+                let csig:ir.Signature=(m.signatures)[cand.signature-1]
+                if csym.source==sym.source && csym.name==sym.name &&
+                   csig.receiver==sig.receiver && csig.parameters.count==sig.parameters.count {
+                    return value.body
+                }
+            }
+        }
+        f=f+1
+    }
+    return 0
+
+}
+
+// body_of of every declaration (index DeclarationId-1), without a scan of the functions per declaration.
+pub func bodies(m:view ir.Module):List<u64> {
+    var  out:List<u64> =list[]
+    var  seen:List<bool> =list[]
+    var  d:u64=0
+    while d<(m.declarations).length { out.add(0)
+        seen.add(false)
+        d=d+1
+    }
+    var  f:u64=0
+    while f<(m.functions).length {
+        let value:ir.Function=(m.functions)[f]
+        if value.declaration!=0 && value.declaration<=(m.declarations).length && !seen[value.declaration-1] {
+            seen.set(value.declaration-1,true)
+            out.set(value.declaration-1,value.body)
+        }
+        f=f+1
+    }
+    d=0
+    while d<(m.declarations).length {
+        // No function names it, so only a method prototype can still stand for one (body_of).
+        if !seen[d] && (m.declarations)[d].kind==ir.DeclKind.Method { out.set(d,body_of(view m,d+1)) }
+        d=d+1
+    }
+    return take out
+}
+
+// Direct effects of a body (callees excluded).
+pub func direct(m:view ir.Module, body:u64):u64 {
+    let nodes:List<u64> =subtree(view m,body)
+
+    var  flags:u64=0
+
+    var  i:u64=0
+
+    while i<(nodes).length {
+        let n:ir.Node=(m.nodes)[(nodes)[i]-1]
+
+        if n.kind==ir.NodeKind.Construct && heap(view m,n.ty) { flags=flags | allocate()
+ }
+        if n.kind==ir.NodeKind.Unsafe || n.kind==ir.NodeKind.Dereference || n.kind==ir.NodeKind.RawStore { flags=flags | unknown()
+ }
+        // A dynamic callable's body is not known here.
+        if n.kind==ir.NodeKind.Call && n.call_target!=ir.CallTargetKind.Declaration { flags=flags | unknown()
+ }
+        if (n.kind==ir.NodeKind.Assign || n.kind==ir.NodeKind.TransferIntent ||
+            n.kind==ir.NodeKind.LoanIntent && n.op==ir.Operator.Edit) && parameter_place(view m,n.a) {
+            flags=flags | mutation()
+
+        }
+        if n.kind==ir.NodeKind.Assign && moves_borrow(view m,n.a) { flags=flags | moves() }
+        i=i+1
+
+    }
+    return flags
+
+}
+
+pub func callees(m:view ir.Module, body:u64):List<u64> {
+    let nodes:List<u64> =subtree(view m,body)
+
+    var  out:List<u64> =list[]
+
+    var  i:u64=0
+
+    while i<(nodes).length {
+        let n:ir.Node=(m.nodes)[(nodes)[i]-1]
+
+        if n.kind==ir.NodeKind.Call && n.call_target==ir.CallTargetKind.Declaration && n.a!=0 { (out).add(n.a)
+ }
+        i=i+1
+
+    }
+    return take out
+
+}
+
+// Work is charged before processing a declaration, including unchanged summaries.
+pub struct Inferred {
+    flags:List<u64>
+    complete:bool
+    declaration:u64
+    used:u64
+    maximum:u64
+}
+// A function whose body this module does not hold (unit builds, docs/v3/roadmap/INCREMENTAL_CACHE.md): the direct
+// effects of its body and the declarations it calls, as the build that lowered it found them. Inference treats it as
+// a body, so a recursion through it reaches the same fixed point as the build that holds every body.
+pub struct Seed { declaration:u64
+ flags:u64
+ callees:List<u64> }
+pub func infer_budgeted(m:view ir.Module, requested:u64):Inferred {
+    let seeds:List<Seed> =list[]
+    return infer_budgeted_capped(view m,requested,1048576,view seeds)
+}
+pub func infer_budgeted_large(m:view ir.Module, requested:u64):Inferred {
+    let seeds:List<Seed> =list[]
+    return infer_budgeted_capped(view m,requested,67108864,view seeds)
+}
+pub func infer_budgeted_large_seeded(m:view ir.Module, requested:u64, seeds:view List<Seed>):Inferred {
+    return infer_budgeted_capped(view m,requested,67108864,view seeds)
+}
+pub func infer_seeded(m:view ir.Module, seeds:view List<Seed>):List<u64> {
+    var result=infer_budgeted_capped(view m,1048576,1048576,view seeds)
+    if !result.complete {
+        while result.flags.length<m.declarations.length { result.flags.add(unknown()) }
+        for i in 0..result.flags.length { result.flags.set(i,result.flags[i] | unknown()) }
+    }
+    return take result.flags
+}
+func infer_budgeted_capped(m:view ir.Module, requested:u64, cap:u64, seeds:view List<Seed>):Inferred {
+    var maximum=requested
+    if maximum>cap { maximum=cap }
+    var used:u64=0
+    var flags:List<u64> = list[]
+    let found=bodies(view m)
+    let ids=summary_ids(view m)
+    // Callees of each body, gathered once; every round reads them again.
+    var calls:List<List<u64>> =list[]
+    for d in 0..m.declarations.length {
+        if used>=maximum { return Inferred{flags:take flags,complete:false,declaration:d+1,used:used,maximum:maximum} }
+        used+=1
+        let body=found[d]
+        if body!=0 { flags.add(direct(view m,body))
+            calls.add(callees(view m,body)) }
+        else {
+            var known=summarized(view m,view ids,d+1)
+            if unseen_moves(view m,d+1,known) { known=known | moves() }
+            if sync_types.operation(view m,d+1)!=0 || lock_types.operation(view m,d+1)!=0 { known=known | shared_state() }
+            flags.add(known)
+            let empty:List<u64> =list[]
+            calls.add(take empty) }
+    }
+    var seeded:List<bool> =list[]
+    for d in 0..m.declarations.length { seeded.add(false) }
+    for i in 0..seeds.length {
+        let d=seeds[i].declaration
+        if d==0 || d>m.declarations.length || found[d-1]!=0 { continue }
+        flags.set(d-1,seeds[i].flags)
+        var called:List<u64> =list[]
+        for j in 0..seeds[i].callees.length {
+            let c=seeds[i].callees[j]
+            if c!=0 && c<=m.declarations.length { called.add(c) }
+        }
+        calls.set(d-1,take called)
+        seeded.set(d-1,true)
+    }
+    var changed=true
+    while changed {
+        changed=false
+        for d in 0..m.declarations.length {
+            if used>=maximum { return Inferred{flags:take flags,complete:false,declaration:d+1,used:used,maximum:maximum} }
+            used+=1
+            let body=found[d]
+            if body!=0 || seeded[d] {
+                let called=view calls[d]
+                var value=flags[d]
+                for i in 0..called.length { value=value | flags[called[i]-1] }
+                if value!=flags[d] { flags.set(d,value)
+                    changed=true }
+            }
+        }
+    }
+    return Inferred{flags:take flags,complete:true,declaration:0,used:used,maximum:maximum}
+}
+// Flag-only callers cannot mistake a partial fixed point for verified effects.
+pub func infer(m:view ir.Module):List<u64> {
+    var result=infer_budgeted(view m,1048576)
+    if !result.complete {
+        while result.flags.length<m.declarations.length { result.flags.add(unknown()) }
+        for i in 0..result.flags.length { result.flags.set(i,result.flags[i] | unknown()) }
+    }
+    return take result.flags
+}
+
+func issue(out:edit List<Issue>, code:u32, span:u64) { (out).add(Issue{code:code,span:span})
+ }
+
+// Problems of a `when` guard expression.
+pub func guard(m:view ir.Module, flags:view List<u64>, root:u64):List<Issue> {
+    var  issues:List<Issue> =list[]
+
+    let nodes:List<u64> =subtree(view m,root)
+
+    if true {
+        let out:edit List<Issue> =edit issues
+
+        var  i:u64=0
+
+        while i<(nodes).length {
+            let n:ir.Node=(m.nodes)[(nodes)[i]-1]
+
+            let k:ir.NodeKind=n.kind
+
+            if k==ir.NodeKind.TransferIntent || k==ir.NodeKind.Assign || k==ir.NodeKind.Defer ||
+               k==ir.NodeKind.Closure || k==ir.NodeKind.LoanIntent && n.op==ir.Operator.Edit {
+                issue(edit out,1,n.span)
+
+            }
+            if k==ir.NodeKind.Construct && heap(view m,n.ty) { issue(edit out,3,n.span)
+ }
+            if k==ir.NodeKind.Unsafe || k==ir.NodeKind.Dereference || k==ir.NodeKind.RawStore { issue(edit out,4,n.span)
+ }
+            if k==ir.NodeKind.Call && n.call_target!=ir.CallTargetKind.Declaration { issue(edit out,4,n.span)
+ }
+            if k==ir.NodeKind.Call && n.call_target==ir.CallTargetKind.Declaration && n.a!=0 && n.a<=(flags).length {
+                let callee:u64=(flags)[n.a-1]
+
+                if (callee & mutation())!=0 { issue(edit out,1,n.span)
+ }
+                if (callee & io())!=0 { issue(edit out,2,n.span)
+ }
+                if (callee & allocate())!=0 { issue(edit out,3,n.span)
+ }
+                if (callee & unknown())!=0 { issue(edit out,4,n.span)
+ }
+            }
+            i=i+1
+
+        }
+    }
+    return take issues
+
+}

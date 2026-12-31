@@ -1,0 +1,153 @@
+// A single-thread async executor that owns its frames and stops on a CancelToken (queued spec 1 phase 4: structured
+// cancellation through async I/O, with a graceful drain).
+//
+// It is the loop the reactor tests wrote by hand: take a ready ticket, bind the reactor, poll the frame parked under
+// it, settle the poll (executor.kon). It runs on the thread that owns the reactor; frames that only compute can go to
+// all cores through multi.kon instead.
+//
+// When the token is cancelled, `run` stops polling and retires every parked frame the way ASYNC_MODEL.md requires:
+// the ready queue cancels the ticket, the frame is dropped (that is its cleanup), the reactor cancels the frame's
+// outstanding operations, and the ticket is released. Then it pumps until the reactor holds no operation, so no
+// completion can arrive after `run` returns. Frames that finished keep their results.
+//
+// The token is a plain view: the coordinating thread (a TaskScope body, say) cancels it when a worker asks by
+// message, when a deadline passes or when the program shuts down.
+import "std/future.kon" as future
+import "std/cancel.kon" as cancel
+import "ready.kon" as asyncQueue
+import "reactor.kon" as reactor
+import "executor.kon" as executor
+
+pub struct Parked<F> {
+    ticket: asyncQueue.Ticket
+    frame: F
+}
+
+pub struct Finished<T> {
+    ticket: asyncQueue.Ticket
+    value: T
+}
+
+pub enum Outcome implements Copy {
+    // Every frame finished.
+    AllDone
+    // The token was cancelled: unfinished frames were dropped and the reactor drained.
+    Cancelled
+    // Nothing became ready for `quietMillis`.
+    Quiet
+}
+
+pub struct Driver<F, T> {
+    parked: List<Parked<F>>
+    done: List<Finished<T>>
+    live: u64
+    dropped: u64
+    drained: u64
+
+    // Frames spawned and neither finished nor dropped.
+    pub func live(view self): u64 { return self.live }
+    pub func dropped(view self): u64 { return self.dropped }
+    // Operations the last cancel had to wait for before the reactor was empty.
+    pub func drained(view self): u64 { return self.drained }
+    pub func finished(view self): u64 { return self.done.length }
+}
+
+pub func driver<F, T>(): Driver<F, T> {
+    return Driver<F, T> { parked: list[], done: list[], live: 0, dropped: 0, drained: 0 }
+}
+
+// Registers `frame` and queues its first poll; none when the queue cannot take another ticket.
+pub func spawn<F, T>(d: edit Driver<F, T>, queue: edit asyncQueue.ReadyQueue, frame: F): Option<asyncQueue.Ticket> {
+    let made = queue.register()
+    if some(ticket) = made {
+        d.parked.add(Parked<F> { ticket: ticket, frame: take frame })
+        d.live += 1
+        return some(ticket)
+    }
+    return none
+}
+
+func unpark<F, T>(d: edit Driver<F, T>, ticket: asyncQueue.Ticket): Option<F> {
+    for i in 0..d.parked.length {
+        let at = d.parked[i].ticket
+        if at.slot == ticket.slot && at.generation == ticket.generation {
+            let found = d.parked.remove(i)
+            return some(take found.frame)
+        }
+    }
+    return none
+}
+
+// Drops every parked frame and drains the reactor. Returns how many frames were dropped.
+pub func cancelAll<F, T>(d: edit Driver<F, T>, queue: edit asyncQueue.ReadyQueue, io: edit reactor.Reactor): u64 {
+    var count: u64 = 0
+    var retiring: u64 = 0
+    while d.parked.length > 0 {
+        let parked = d.parked.remove(d.parked.length - 1)
+        let ticket = parked.ticket
+        let state = queue.cancel(ticket)
+        // Parked frames are never mid-poll here, so the ticket retires at once; the frame drops with `parked`.
+        retiring += io.retire(ticket) as u64
+        let released = queue.retired(ticket)
+        count += 1
+    }
+    d.dropped += count
+    d.live -= count
+    // Cancelled operations complete inside the reactor and free their slots; wait until none is left.
+    var rounds: u64 = 0
+    while io.outstanding() > 0 && rounds < 1000 {
+        let event = io.pump(edit queue, 10)
+        rounds += 1
+    }
+    d.drained = retiring
+    return count
+}
+
+// Polls frames until all finish, `token` is cancelled, or nothing is ready for `quietMillis`. The reactor is pumped
+// in slices of at most 10 ms, so a cancel is seen within about that long.
+pub func run<F, T>(d: edit Driver<F, T>, queue: edit asyncQueue.ReadyQueue, io: edit reactor.Reactor,
+                   token: view cancel.CancelToken, quietMillis: u64): Outcome where F: future.Future<T> {
+    var quiet: u64 = 0
+    var cx = future.context()
+    while true {
+        if token.isCancelled() {
+            let dropped = cancelAll(edit d, edit queue, edit io)
+            return Outcome.Cancelled
+        }
+        if d.live == 0 { return Outcome.AllDone }
+        let next = queue.takeReady()
+        if some(ticket) = next {
+            quiet = 0
+            let held = unpark(edit d, ticket)
+            if some(frame) = take held {
+                io.bind(edit cx, ticket)
+                match (take frame).poll(edit cx) {
+                    future.Poll.Ready(value) => {
+                        let step = executor.settle(edit queue, ticket, edit cx, true)
+                        d.done.add(Finished<T> { ticket: ticket, value: take value })
+                        d.live -= 1
+                    }
+                    future.Poll.Pending(waiting) => {
+                        let step = executor.settle(edit queue, ticket, edit cx, false)
+                        d.parked.add(Parked<F> { ticket: ticket, frame: take waiting })
+                    }
+                }
+            }
+            continue
+        }
+        if quiet >= quietMillis { return Outcome.Quiet }
+        let event = io.pump(edit queue, 10)
+        if event.isNone() { quiet += 10 }
+    }
+    return Outcome.Quiet
+}
+
+// The results of the frames that finished, in the order they finished.
+pub func results<F, T>(d: edit Driver<F, T>): List<Finished<T>> {
+    var out: List<Finished<T>> = list[]
+    while d.done.length > 0 {
+        let first = d.done.remove(0)
+        out.add(take first)
+    }
+    return take out
+}

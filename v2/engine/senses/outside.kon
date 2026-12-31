@@ -1,0 +1,619 @@
+// Watching a program from outside, as a debugger does (`kon sense PROGRAM`). The program is the one people get: it imports
+// nothing for it, is built in no other way and has not one instruction more. It is stopped only where it calls Windows,
+// at the first instruction of the call, by the processor's own watch registers:
+//
+//   waveOutWrite                                   samples go to the loudspeaker: they are copied
+//   SwapBuffers, vkQueuePresentKHR, StretchDIBits  a picture goes to the window: a frame ends
+//   an exception nobody takes                      the program stops: where, and how it got there
+//
+// When a frame is overdue the thread that shows the pictures is looked at every few milliseconds, so what is told of a late
+// frame is what the program was seen doing. Where it was, as file and line, comes out of the table every Kon program has
+// (places.kon); the way back through its callers from the unwind data every Windows program has.
+//
+// This is the one place of the senses that talks to Windows by addresses, so all its `unsafe` is here. Only Windows on x64.
+import "../../lib/sys.kon" as sys
+import "../../lib/text.kon" as text
+import "../../tools/common/watched.kon" as far
+import "nerve.kon" as nerve
+import "pace.kon" as pace
+import "places.kon" as places
+
+extern "C" func CreateProcessW(
+    program: *u8,
+    line: *u8,
+    process: *u8,
+    thread: *u8,
+    inherit: i32,
+    flags: u32,
+    environment: *u8,
+    folder: *u8,
+    startup: *u8,
+    information: *u8
+): i32
+extern "C" func WaitForDebugEvent(event: *u8, millis: u32): i32
+extern "C" func ContinueDebugEvent(process: u32, thread: u32, how: u32): i32
+extern "C" func WriteProcessMemory(process: u64, at: u64, from: *u8, size: u64, done: u64): i32
+extern "C" func SuspendThread(thread: u64): u32
+extern "C" func ResumeThread(thread: u64): u32
+extern "C" func TerminateProcess(process: u64, code: u32): i32
+extern "C" func CloseHandle(handle: u64): i32
+extern "C" func LoadLibraryA(name: *u8): u64
+extern "C" func GetProcAddress(module: u64, name: *u8): u64
+extern "C" func QueryPerformanceCounter(out: *i64): i32
+extern "C" func QueryPerformanceFrequency(out: *i64): i32
+extern "C" func SetEnvironmentVariableA(name: *u8, value: *u8): i32
+
+// Which watch register is at which call.
+const WRITE: u64 = 0
+const SWAP: u64 = 1
+const PRESENT: u64 = 2
+const DRAW: u64 = 3
+
+/// Where a program was, and how often it was seen there.
+pub struct Seen {
+    pub place: places.Place
+    pub times: u64
+}
+
+/// A frame that was overdue while it was looked at.
+pub struct Look {
+    /// Seconds since the program began, when the frame began.
+    pub at: f64
+    pub looks: u64
+    /// Where the program itself was, whatever it had called in Windows.
+    pub seen: List<Seen>
+}
+
+pub struct Stop {
+    pub code: u32
+    pub at: f64
+    /// The program's own functions, the innermost first.
+    pub way: List<places.Place>
+}
+
+pub struct Run {
+    /// Why it could not be watched, or empty.
+    pub refused: String
+    pub known: bool
+    pub seconds: f64
+    pub code: u32
+    /// Whether it was ended by the watcher when its time was over.
+    pub ended: bool
+    pub frames: List<pace.Frame>
+    pub looks: List<Look>
+    pub stops: List<Stop>
+    /// Where samples are handed to the loudspeaker.
+    pub mixer: List<places.Place>
+    pub samples: u64
+    /// Pieces of sound whose form is not known here: they were played and not heard.
+    pub unheard: u64
+    /// The sound that was written down is what the program made, one piece behind the other. Where it paused or came late,
+    /// what follows was heard later by that much: `from` seconds of sound on, `more` seconds in all.
+    pub shifts: List<Shift>
+    /// Moments when the loudspeaker had nothing left to play in the middle of a sound: seconds, and for how long.
+    pub dry: List<Dry>
+}
+
+pub struct Dry derive(Copy) {
+    pub at: f64
+    pub millis: f64
+}
+
+pub struct Shift derive(Copy) {
+    pub from: f64
+    pub more: f64
+}
+
+struct Thread derive(Copy) {
+    id: u32
+    handle: u64
+}
+
+struct Watch {
+    it: far.Watched
+    threads: List<Thread>
+    table: places.Places
+    /// The four calls as addresses, 0 for one that is not there.
+    calls: List<u64>
+    /// waveOutOpen, watched by an instruction of its own since there are four registers only.
+    open: u64
+    kept: u8
+    armed: bool
+    /// Where every thread begins, watched the same way: Windows clears the registers of a new thread just before.
+    first: u64
+    firstByte: u8
+    /// The thread that is making the step over that instruction, 0 for none.
+    stepping: u32
+    begun: i64
+    clock: f64
+    /// The registers of the thread that is looked at.
+    context: List<u8>
+    folder: String
+    mute: bool
+    ear: nerve.Nerve
+    rate: f64
+    channels: u64
+    bits: u64
+    /// Up to when the loudspeaker has something to play, in seconds.
+    played: f64
+    loudEnd: bool
+    /// The header of the last piece.
+    piece: u64
+    painter: u32
+    last: f64
+    out: Run
+}
+
+func name(words: str): List<u8> {
+    var out: List<u8> = list[]
+    for i in 0..words.byteLength { out.add(words.byte(i)) }
+    out.add(0)
+    return take out
+}
+
+func now(w: view Watch): f64 {
+    var ticks: List<i64> = list[0]
+    unsafe { let read = QueryPerformanceCounter(ticks.data()) }
+    return ((ticks[0]-w.begun) as f64)/w.clock
+}
+
+func watchThread(w: view Watch, thread: u64) {
+    var c: List<u8> = list[]
+    if !far.registers(edit c, thread) { return }
+    var on: u64 = 0
+    for i, at in w.calls {
+        far.setLong(edit c, far.DR0+i*8, at)
+        // One bit each: this thread, stop when the instruction is reached.
+        if at != 0 { on += 1 << (i*2) }
+    }
+    far.setLong(edit c, far.DR7, on)
+    far.setWord(edit c, far.FLAGS, 1048592)
+    far.setRegisters(view c, thread)
+}
+
+/// Looks for the calls that are not watched yet. A library of Windows lies at the same place in every program, so what is
+/// found here is found there; its first bytes are compared to be sure.
+func findCalls(w: edit Watch) {
+    if w.first == 0 {
+        w.first = there(view w, "ntdll.dll", "RtlUserThreadStart")
+        let start = far.memory(view w.it, w.first, 1)
+        if start.length == 1 {
+            w.firstByte = start[0]
+            far.putByte(view w.it, w.first, 204)
+        } else { w.first = 0 }
+    }
+    let libraries: List<str> = list["winmm.dll", "gdi32.dll", "vulkan-1.dll", "gdi32.dll"]
+    let names: List<str> = list["waveOutWrite", "SwapBuffers", "vkQueuePresentKHR", "StretchDIBits"]
+    var more = false
+    for i in 0..(4 as u64) {
+        if w.calls[i] != 0 { continue }
+        let at = there(view w, libraries[i], names[i])
+        if at == 0 { continue }
+        w.calls[i] = at
+        more = true
+    }
+    if more { for t in w.threads { watchThread(view w, t.handle) } }
+    if w.open == 0 { w.open = there(view w, "winmm.dll", "waveOutOpen") }
+    // Windows loads libraries on several threads, and one it has mapped may be dropped and mapped anew at the same place,
+    // without what was written into it.
+    if w.armed {
+        let still = far.memory(view w.it, w.open, 1)
+        if still.length == 1 && still[0] != 204 { w.armed = false }
+    }
+    watchOpen(edit w)
+}
+
+func watchOpen(w: edit Watch) {
+    if w.armed || w.open == 0 { return }
+    let first = far.memory(view w.it, w.open, 1)
+    if first.length == 0 { return }
+    w.kept = first[0]
+    far.putByte(view w.it, w.open, 204)
+    w.armed = true
+}
+
+/// The address of a call, 0 when the program has not loaded it.
+func there(w: view Watch, library: str, call: str): u64 {
+    var at: u64 = 0
+    var same = false
+    var mine: List<u8> = list[]
+    var one = name(library)
+    var two = name(call)
+    unsafe {
+        let module = LoadLibraryA(one.data())
+        if module != 0 { at = GetProcAddress(module, two.data()) }
+        if at != 0 { for i in 0..(16 as u64) { mine.add(*((at+i) as *u8)) } }
+    }
+    if at == 0 { return 0 }
+    let theirs = far.memory(view w.it, at, 16)
+    if theirs.length == 0 { return 0 }
+    for i, b in mine { if theirs[i] != b { return 0 } }
+    return at
+}
+
+// ---------- the way back through the callers ----------
+
+/// Where in the program's own source `at` is; `called` when it is the address behind a call.
+func placeOf(w: view Watch, at: u64, called: bool): Option<places.Place> {
+    let m = view w.it.modules[0]
+    if at < m.base || at >= m.base+m.size { return none }
+    if called { if some(p) = places.placeAt(view w.table, at-m.base) { return some(take p) } }
+    let entry = far.entryOf(m, if called { at-1 } else { at })
+    if entry >= m.entries.length { return none }
+    return places.placeNear(view w.table, at-m.base, far.word(view m.entries, entry), far.word(view m.entries, entry+4))
+}
+
+/// The program's own functions on the way back from these registers, the innermost first, up to `most`.
+func way(w: view Watch, start: view List<u8>, most: u64): List<places.Place> {
+    var out: List<places.Place> = list[]
+    if !w.out.known || w.it.modules.length == 0 { return take out }
+    var c = start.clone()
+    for step in 0..(200 as u64) {
+        if out.length >= most { break }
+        if some(p) = placeOf(w, far.long(view c, far.RIP), step > 0) { out.add(take p) }
+        if !far.back(view w.it, edit c, step > 0) { break }
+    }
+    return take out
+}
+
+// ---------- what happens ----------
+
+func handleOf(w: view Watch, id: u32): u64 {
+    for t in w.threads { if t.id == id { return t.handle } }
+    return 0
+}
+
+/// waveOutOpen(out, which, format, ...): how the samples will come.
+func opened(w: edit Watch, c: view List<u8>) {
+    let format = far.memory(view w.it, far.register(c, 8), 18)
+    if format.length < 16 { return }
+    let kind = far.small(view format, 0)
+    w.channels = far.small(view format, 2)
+    w.rate = far.word(view format, 4) as f64
+    w.bits = far.small(view format, 14)
+    // Whole numbers of 16 bits or fractions of 32; others are not heard.
+    if w.channels == 0 || w.rate < 1000.0 || (w.bits != 16 && w.bits != 32) { w.channels = 0 }
+}
+
+func sample(b: view List<u8>, at: u64, bits: u64): i16 {
+    if bits == 16 {
+        let x = far.small(b, at) as i64
+        return (if x >= 32768 { x-65536 } else { x }) as i16
+    }
+    return fraction(far.word(b, at) as u32)
+}
+
+/// A fraction of 32 bits between -1 and 1.
+func fraction(bits: u32): i16 {
+    let power = ((bits >> 23) & 255) as i64
+    let part = ((bits & 8388607) as f64)/8388608.0+1.0
+    if power < 90 { return 0 }
+    var x = part*32767.0
+    for i in power..127 { x = x*0.5 }
+    if power >= 127 || x > 32767.0 { x = 32767.0 }
+    return (if bits >= 2147483648 { 0.0-x } else { x }) as i16
+}
+
+/// waveOutWrite(device, header, size): the samples behind the header go to the loudspeaker now.
+func written(w: edit Watch, c: view List<u8>, at: f64) {
+    if w.out.mixer.length == 0 { w.out.mixer = way(view w, c, 3) }
+    watchOpen(edit w)
+    if w.channels == 0 {
+        w.out.unheard += 1
+        return
+    }
+    let header = far.memory(view w.it, far.register(c, 2), 16)
+    if header.length < 16 { return }
+    let size = far.word(view header, 8)
+    if size == 0 || size > 67108864 { return }
+    let data = far.memory(view w.it, far.long(view header, 0), size)
+    let step = w.channels*w.bits/8
+    if data.length == 0 { return }
+    if w.mute {
+        // Heard here, and nowhere else.
+        var none_ = far.zeros(size)
+        unsafe { let done = WriteProcessMemory(w.it.process, far.long(view header, 0), none_.data(), size, 0) }
+    }
+    var out: List<i16> = list[]
+    if w.ear.made == 0 && w.played == 0.0 {
+        w.ear = nerve.overheard(text.toBytes("{w.folder}/outside"), w.rate)
+        shift(edit w, at)
+    } else if at > w.played+0.004 {
+        // Windows marks a piece when it has been played. When it is the last one, there was nothing behind it.
+        let flags = far.memory(view w.it, w.piece+24, 4)
+        let done = flags.length == 4 && flags[0]%2 == 1
+        let gap = at-w.played
+        let from = w.played
+        if w.loudEnd && done { w.out.dry.add(Dry { at: from, millis: gap*1000.0 }) }
+        shift(edit w, gap)
+    }
+    w.piece = far.register(c, 2)
+    var highest: i64 = 0
+    let count = data.length/step
+    for i in 0..count {
+        let left = sample(view data, i*step, w.bits)
+        let right = if w.channels > 1 { sample(view data, i*step+w.bits/8, w.bits) } else { left }
+        out.add(left)
+        out.add(right)
+        if i+200 > count {
+            let x = left as i64
+            if x > highest || 0-x > highest { highest = if x < 0 { 0-x } else { x } }
+        }
+    }
+    nerve.heard(edit w.ear, view out, 0)
+    w.out.samples += count
+    w.loudEnd = highest > 300
+    w.played += (count as f64)/w.rate
+}
+
+func shift(w: edit Watch, more: f64) {
+    let before = if w.out.shifts.length > 0 { w.out.shifts[w.out.shifts.length-1].more } else { 0.0 }
+    w.out.shifts.add(Shift { from: (w.out.samples as f64)/w.rate, more: before+more })
+    w.played += more
+}
+
+/// A picture goes to the window: the frame ends that began with the one before it.
+func shown(w: edit Watch, thread: u32, at: f64) {
+    w.painter = thread
+    if w.last >= 0.0 { w.out.frames.add(pace.Frame { at: w.last, ms: (at-w.last)*1000.0, allocations: 0, models: 0, pages: 0, swaps: 0, building: 0, pictures: 0 }) }
+    w.last = at
+}
+
+/// Looks at the thread that shows the pictures, whose frame is overdue.
+func look(w: edit Watch) {
+    let thread = handleOf(view w, w.painter)
+    if thread == 0 { return }
+    var c: List<u8> = list[]
+    var good = false
+    unsafe { good = SuspendThread(thread) != 4294967295 }
+    if !good { return }
+    good = far.registers(edit c, thread)
+    let found = if good { way(view w, view c, 1) } else { way(view w, view c, 0) }
+    unsafe { let on = ResumeThread(thread) }
+    if w.out.looks.length == 0 || w.out.looks[w.out.looks.length-1].at != w.last { w.out.looks.add(Look { at: w.last, looks: 0, seen: list[] }) }
+    let edit_ = w.out.looks.length-1
+    w.out.looks[edit_].looks += 1
+    if found.length == 0 { return }
+    for edit s in w.out.looks[edit_].seen {
+        if s.place.line == found[0].line && s.place.path == found[0].path {
+            s.times += 1
+            return
+        }
+    }
+    w.out.looks[edit_].seen.add(Seen { place: places.Place { function: found[0].function.clone(), path: found[0].path.clone(), line: found[0].line, near: found[0].near }, times: 1 })
+}
+
+/// How many milliseconds until the running frame is overdue. The usual length is the middle of the last frames.
+func patience(w: view Watch): u32 {
+    if w.last < 0.0 || w.out.frames.length < 20 { return 50 }
+    let n = w.out.frames.length
+    var most: List<f64> = list[]
+    for i in n-15..n { most.add(w.out.frames[i].ms) }
+    var usual = 0.0
+    for a in most {
+        var below: u64 = 0
+        for b in most { if b < a { below += 1 } }
+        if below == 7 { usual = a }
+    }
+    if usual == 0.0 { usual = most[7] }
+    let left = pace.limit(usual)-(now(w)-w.last)*1000.0
+    return if left > 2.0 { left as u32 } else { 2 }
+}
+
+func overdue(w: view Watch): bool { return w.last >= 0.0 && w.out.frames.length >= 20 && patience(w) == 2 }
+
+/// One event. What to answer: 65538 to go on, 2147549185 when the exception is the program's own.
+func event(w: edit Watch, e: view List<u8>): u32 {
+    let kind = far.word(e, 0)
+    let thread = far.word(e, 8) as u32
+    if kind == 3 {
+        w.it.process = far.long(e, 24)
+        w.threads.add(Thread { id: thread, handle: far.long(e, 32) })
+        far.addModule(edit w.it, far.long(e, 40))
+        close(far.long(e, 16))
+    }
+    if kind == 2 {
+        w.threads.add(Thread { id: thread, handle: far.long(e, 16) })
+        watchThread(view w, far.long(e, 16))
+    }
+    if kind == 4 {
+        for i, t in w.threads {
+            if t.id != thread { continue }
+            let gone = w.threads.remove(i)
+            break
+        }
+    }
+    if kind == 6 {
+        far.addModule(edit w.it, far.long(e, 24))
+        close(far.long(e, 16))
+        findCalls(edit w)
+    }
+    if kind != 1 { return 65538 }
+    let code = far.word(e, 16) as u32
+    let at = far.long(e, 32)
+    let handle = handleOf(view w, thread)
+    let moment = now(view w)
+    if code == 2147483651 {
+        if at == w.first && w.first != 0 {
+            watchThread(view w, handle)
+            var c: List<u8> = list[]
+            let whole = far.memory(view w.it, at, 4)
+            if far.registers(edit c, handle) && w.firstByte == 72 && whole.length == 4 && whole[1] == 131 && whole[2] == 236 && whole[3] < 128 {
+                // sub rsp, N: done here, so that the mark stays where it is while other threads begin.
+                let stack = far.register(view c, 4)-(whole[3] as u64)
+                far.setLong(edit c, far.REGISTERS+32, stack)
+                far.setLong(edit c, far.RIP, at+4)
+                far.setRegisters(view c, handle)
+            } else if c.length > 0 {
+                // Makes this one instruction, then the watch is put back.
+                far.putByte(view w.it, w.first, w.firstByte)
+                w.stepping = thread
+                let flags = far.word(view c, far.EFLAGS)
+                far.setWord(edit c, far.EFLAGS, flags | 256)
+                far.setLong(edit c, far.RIP, at)
+                far.setRegisters(view c, handle)
+            }
+            return 65538
+        }
+        // Ours, or the one Windows makes when a program is ready to run.
+        if at != w.open || !w.armed {
+            findCalls(edit w)
+            return 65538
+        }
+        var c: List<u8> = list[]
+        if far.registers(edit c, handle) {
+            opened(edit w, view c)
+            far.setLong(edit c, far.RIP, at)
+            far.setRegisters(view c, handle)
+        }
+        far.putByte(view w.it, w.open, w.kept)
+        w.armed = false
+        return 65538
+    }
+    if code == 2147483652 {
+        if thread == w.stepping {
+            w.stepping = 0
+            far.putByte(view w.it, w.first, 204)
+            return 65538
+        }
+        var which: u64 = 4
+        for i, call in w.calls { if call != 0 && call == at { which = i } }
+        if which == 4 { return 2147549185 }
+        var c: List<u8> = list[]
+        if far.registers(edit c, handle) {
+            if which == WRITE { written(edit w, view c, moment) } else { shown(edit w, thread, moment) }
+            // Goes on over the watched instruction without stopping at it again.
+            let flags = far.word(view c, far.EFLAGS)
+            far.setWord(edit c, far.EFLAGS, flags | 65536)
+            far.setLong(edit c, far.DR6, 0)
+            far.setRegisters(view c, handle)
+        }
+        return 65538
+    }
+    // The program's own: it may take it itself, so it only counts when the program ends by it.
+    if code >= 3221225472 {
+        var c: List<u8> = list[]
+        if far.registers(edit c, handle) { w.out.stops.add(Stop { code: code, at: moment, way: way(view w, view c, 12) }) }
+        if w.out.stops.length > 8 { let gone = w.out.stops.remove(0) }
+    }
+    return 2147549185
+}
+
+func close(handle: u64) { if handle != 0 { unsafe { let done = CloseHandle(handle) } } }
+
+func setting(key: str, words: view String) {
+    var one = name(key)
+    var two = text.toBytes(words)
+    two.add(0)
+    unsafe { let done = SetEnvironmentVariableA(one.data(), two.data()) }
+}
+
+/// The parts of a command as Windows takes them, in one line.
+func lineOf(parts: view List<String>): List<u16> {
+    var line: List<u8> = list[]
+    for i, p in parts {
+        if i > 0 { line.add(32) }
+        var plain = p.byteLength > 0
+        for k in 0..p.byteLength { if p.byte(k) == 32 || p.byte(k) == 34 || p.byte(k) == 9 { plain = false } }
+        if !plain { line.add(34) }
+        // Backslashes count twice before a quotation mark, and as they are elsewhere.
+        var slashes: u64 = 0
+        for k in 0..p.byteLength {
+            let b = p.byte(k)
+            if b == 34 { for n in 0..slashes+1 { line.add(92) } }
+            slashes = if b == 92 { slashes+1 } else { 0 }
+            line.add(b)
+        }
+        if !plain {
+            for n in 0..slashes { line.add(92) }
+            line.add(34)
+        }
+    }
+    return wide(view line)
+}
+
+/// UTF-8 as the 16 bits Windows takes, with a zero at the end.
+func wide(line: view List<u8>): List<u16> {
+    var out: List<u16> = list[]
+    var i: u64 = 0
+    while i < line.length {
+        let first = line[i] as u32
+        let more: u64 = if first < 128 { 0 } else if first < 224 { 1 } else if first < 240 { 2 } else { 3 }
+        var point = if more == 0 { first } else if more == 1 { first & 31 } else if more == 2 { first & 15 } else { first & 7 }
+        i += 1
+        for k in 0..more {
+            if i < line.length { point = point*64+((line[i] & 63) as u32) }
+            i += 1
+        }
+        if point < 65536 { out.add(point as u16) } else {
+            out.add((55296+(point-65536)/1024) as u16)
+            out.add((56320+(point-65536)%1024) as u16)
+        }
+    }
+    out.add(0)
+    return take out
+}
+
+/// Runs a program and watches it until it ends, or for `seconds` when that is above 0. What it plays goes to `folder`, in
+/// the form nerve.kon writes; a program whose mixer has a nerve writes there itself, with the names of its sounds. With
+/// `mute` the loudspeaker gets silence in place of it.
+pub func run(parts: view List<String>, folder: view String, seconds: f64, mute: bool): Run {
+    var w = Watch {
+        it: far.Watched { process: 0, modules: list[] }, threads: list[], table: places.placesOf(parts[0]),
+        calls: list[0, 0, 0, 0], open: 0, kept: 0, armed: false, first: 0, firstByte: 0, stepping: 0, begun: 0, clock: 1.0, context: list[],
+        folder: folder.clone(), mute: mute, ear: nerve.into(list[], 44100.0, true), rate: 44100.0, channels: 0, bits: 16, played: 0.0, loudEnd: false, piece: 0, painter: 0, last: -1.0,
+        out: Run { refused: String(""), known: false, seconds: 0.0, code: 0, ended: false, frames: list[], looks: list[], stops: list[], mixer: list[], samples: 0, unheard: 0, shifts: list[], dry: list[] }
+    }
+    w.out.known = w.table.known
+    setting("KON_SENSE", folder)
+    setting("KON_SENSE_LIVE", String("1"))
+    // Windows looks for a name with / in it among its own folders.
+    var command: List<String> = list[]
+    for i, p in parts { command.add(if i == 0 { text.replace(p, String("/"), String("\\")) } else { p.clone() }) }
+    var line = lineOf(view command)
+    var start = far.zeros(104)
+    start[0] = 104
+    var made = far.zeros(24)
+    var ticks: List<i64> = list[0, 0]
+    var good = false
+    unsafe {
+        let read = QueryPerformanceFrequency(ticks.data())
+        w.clock = ticks[0] as f64
+        let begun = QueryPerformanceCounter(ticks.data())
+        w.begun = ticks[0]
+        // Only this program, not those it starts.
+        good = CreateProcessW(0 as *u8, line.data() as *u8, 0 as *u8, 0 as *u8, 1, 2, 0 as *u8, 0 as *u8, start.data(), made.data()) != 0
+    }
+    setting("KON_SENSE", String(""))
+    setting("KON_SENSE_LIVE", String(""))
+    if !good {
+        w.out.refused = "{parts[0]} cannot be started"
+        return take w.out
+    }
+    let own = far.long(view made, 0)
+    let ownThread = far.long(view made, 8)
+    var e = far.zeros(176)
+    while true {
+        var came = false
+        let wait = patience(view w)
+        unsafe { came = WaitForDebugEvent(e.data(), wait) != 0 }
+        if !w.out.ended && seconds > 0.0 && now(view w) > seconds {
+            w.out.ended = true
+            unsafe { let stopped = TerminateProcess(own, 0) }
+        }
+        if !came {
+            if !w.out.ended && overdue(view w) { look(edit w) }
+            continue
+        }
+        let answer = event(edit w, view e)
+        let over = far.word(view e, 0) == 5
+        if over { w.out.code = far.word(view e, 16) as u32 }
+        unsafe { let on = ContinueDebugEvent(far.word(view e, 4) as u32, far.word(view e, 8) as u32, answer) }
+        if over { break }
+    }
+    w.out.seconds = now(view w)
+    nerve.write(edit w.ear)
+    close(own)
+    close(ownThread)
+    return take w.out
+}

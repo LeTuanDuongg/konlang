@@ -1,0 +1,889 @@
+// json: read, change and write JSON, strictly by RFC 8259.
+//
+// A Document holds every value in one list, and a value is its number in that list. A value that does not exist is 0,
+// and every question about it has a plain answer, so lookups chain without checks:
+//
+//     let doc = json.load("save.json")
+//     let hp = doc.numberOr(doc.get(doc.get(doc.root(), "player"), "hp"), 100.0)
+//     let same = doc.numberOr(doc.at(doc.root(), "/player/hp"), 100.0)
+//
+// A whole number written with digits only is kept exactly, from -2^63 to 2^64 - 1, and written back as it was; as an f64
+// it would be rounded from 2^53 on. What is read, refused and written is compared with yyjson by v2/absorb/yyjson.
+//
+// Two limits differ from JavaScript's JSON.parse, because they would lose data silently: a number too large for f64 and
+// half a surrogate pair in \u escapes are errors. Finding a key walks the object, so very large objects are slow to query.
+//
+// shortcut: values are numbers in a list because V2 has no recursive types through List yet. It also keeps parsing cheap.
+import "number.kon" as decimal
+import "text.kon" as text
+
+const KIND_MISSING: u8 = 0
+const KIND_NULL: u8 = 1
+const KIND_FALSE: u8 = 2
+const KIND_TRUE: u8 = 3
+const KIND_NUMBER: u8 = 4
+const KIND_TEXT: u8 = 5
+const KIND_ARRAY: u8 = 6
+const KIND_OBJECT: u8 = 7
+
+const DEPTH_LIMIT: u32 = 256
+const WRITE_DEPTH_LIMIT: u32 = 1000
+const NO_KEY: u64 = 18446744073709551615
+
+struct Node {
+    kind: u8
+    // For a number: whether textIndex is its size without the sign, which number has.
+    whole: bool
+    number: f64
+    // Of a text its place in texts.
+    textIndex: u64
+    keyIndex: u64
+    parent: u64
+    firstChild: u64
+    lastChild: u64
+    next: u64
+    count: u64
+    attached: bool
+}
+
+func hexValue(byte: u8): i32 {
+    if 48 <= byte <= 57 { return (byte as i32) - 48 }
+    if 97 <= byte <= 102 { return (byte as i32) - 87 }
+    if 65 <= byte <= 70 { return (byte as i32) - 55 }
+    return -1
+}
+
+func addUtf8(out: edit List<u8>, point: u32) {
+    if point < 128 {
+        out.add(point as u8)
+    } else if point < 2048 {
+        out.add(((point >> 6) + 192) as u8)
+        out.add(((point & 63) + 128) as u8)
+    } else if point < 65536 {
+        out.add(((point >> 12) + 224) as u8)
+        out.add((((point >> 6) & 63) + 128) as u8)
+        out.add(((point & 63) + 128) as u8)
+    } else {
+        out.add(((point >> 18) + 240) as u8)
+        out.add((((point >> 12) & 63) + 128) as u8)
+        out.add((((point >> 6) & 63) + 128) as u8)
+        out.add(((point & 63) + 128) as u8)
+    }
+}
+
+func addEscaped(out: edit List<u8>, value: view String) {
+    out.add(34)
+    // Where the part that is not written yet starts: what must be escaped is always one byte, so between two such bytes
+    // no character is cut.
+    var kept: u64 = 0
+    for at in 0..value.byteLength {
+        let byte = value.byte(at)
+        if byte < 32 || byte == 34 || byte == 92 {
+            out.addAll(value.sliceBytes(kept, at))
+            kept = at + 1
+            addEscape(edit out, byte)
+        }
+    }
+    out.addAll(value.sliceBytes(kept, value.byteLength))
+    out.add(34)
+}
+
+func addEscape(out: edit List<u8>, byte: u8) {
+    match byte {
+        34 => { out.addAll("\\\"") }
+        92 => { out.addAll("\\\\") }
+        10 => { out.addAll("\\n") }
+        13 => { out.addAll("\\r") }
+        9 => { out.addAll("\\t") }
+        8 => { out.addAll("\\b") }
+        12 => { out.addAll("\\f") }
+        _ => {
+            out.addAll("\\u00")
+            let digits = "0123456789abcdef"
+            out.add(digits.byte((byte >> 4) as u64))
+            out.add(digits.byte((byte & 15) as u64))
+        }
+    }
+}
+
+func addIndent(out: edit List<u8>, depth: u32) {
+    for step in 0..depth {
+        out.add(32)
+        out.add(32)
+    }
+}
+
+func addWhole(out: edit List<u8>, whole: i64) {
+    let digits = text.fromInt(whole)
+    out.addAll(view digits)
+}
+
+func addSize(out: edit List<u8>, size: u64) {
+    if size >= 10 { addSize(edit out, size / 10) }
+    out.add((size % 10) as u8 + 48)
+}
+
+func isWhole(value: f64): bool {
+    if value <= -1000000000000000.0 || value >= 1000000000000000.0 { return false }
+    let whole = value as i64
+    return (whole as f64) == value
+}
+
+func addNumber(out: edit List<u8>, value: f64) {
+    if value != value || value > 1.7976931348623157e308 || value < -1.7976931348623157e308 {
+        // JSON has no way to write these, and JavaScript writes null.
+        out.addAll("null")
+    } else if value == 0.0 {
+        let inverse = 1.0 / value
+        if inverse < 0.0 { out.add(45) }
+        out.add(48)
+    } else if isWhole(value) {
+        addWhole(edit out, value as i64)
+    } else {
+        decimal.addF64(edit out, value)
+    }
+}
+
+pub struct Document {
+    nodes: List<Node>
+    texts: List<String>
+    rootNode: u64
+    cursor: u64
+    failed: bool
+    problem: String
+    problemAt: u64
+
+    func addNode(edit self, kind: u8): u64 {
+        self.nodes.add(Node {
+                kind: kind,
+                whole: false,
+                number: 0.0,
+                textIndex: 0,
+                keyIndex: NO_KEY,
+                parent: 0,
+                firstChild: 0,
+                lastChild: 0,
+                next: 0,
+                count: 0,
+                attached: false
+        })
+        return self.nodes.length - 1
+    }
+
+    func kindOf(view self, value: u64): u8 {
+        if value >= self.nodes.length { return KIND_MISSING }
+        return self.nodes[value].kind
+    }
+
+    func fail(edit self, message: view str): u64 {
+        if !self.failed {
+            self.failed = true
+            self.problem = text.of(message)
+            self.problemAt = self.cursor
+        }
+        return 0
+    }
+
+    func skipSpace(edit self, source: view String) {
+        while self.cursor < source.byteLength {
+            let byte = source.byte(self.cursor)
+            if byte != 32 && byte != 10 && byte != 13 && byte != 9 { return }
+            self.cursor += 1
+        }
+    }
+
+    func hexFour(edit self, source: view String): i32 {
+        if source.byteLength - self.cursor < 4 { return -1 }
+        var total: i32 = 0
+        for step in 0..4 {
+            let digit = hexValue(source.byte(self.cursor))
+            if digit < 0 { return -1 }
+            total = total * 16 + digit
+            self.cursor += 1
+        }
+        return total
+    }
+
+    // Reads a string with the cursor on its opening quote into texts. False after recording the problem.
+    func readString(edit self, source: view String): bool {
+        self.cursor += 1
+        var bytes: List<u8> = list[]
+        // Where the part that is not copied yet starts. A quote or a backslash is one byte, so no character is cut.
+        var kept = self.cursor
+        while true {
+            if self.cursor >= source.byteLength {
+                self.fail("text is not closed")
+                return false
+            }
+            let byte = source.byte(self.cursor)
+            if byte == 34 {
+                if bytes.length == 0 {
+                    self.texts.add(String(source.sliceBytes(kept, self.cursor)))
+                    self.cursor += 1
+                    return true
+                }
+                bytes.addAll(source.sliceBytes(kept, self.cursor))
+                self.cursor += 1
+                break
+            }
+            if byte < 32 {
+                self.fail("a control character must be escaped in text")
+                return false
+            }
+            if byte != 92 {
+                self.cursor += 1
+                continue
+            }
+            bytes.addAll(source.sliceBytes(kept, self.cursor))
+            self.cursor += 1
+            if self.cursor >= source.byteLength {
+                self.fail("text is not closed")
+                return false
+            }
+            let escape = source.byte(self.cursor)
+            self.cursor += 1
+            match escape {
+                34 | 92 | 47 => { bytes.add(escape) }
+                98 => { bytes.add(8) }
+                102 => { bytes.add(12) }
+                110 => { bytes.add(10) }
+                114 => { bytes.add(13) }
+                116 => { bytes.add(9) }
+                117 => { if !self.readPoint(source, edit bytes) { return false } }
+                _ => {
+                    self.cursor -= 1
+                    self.fail("unknown escape in text")
+                    return false
+                }
+            }
+            kept = self.cursor
+        }
+        if some(value) = String.fromBytes(take bytes) {
+            self.texts.add(take value)
+            return true
+        }
+        self.fail("text is not valid UTF-8")
+        return false
+    }
+
+    // The character of a \u escape, with the cursor behind the u. From 65536 on it takes two of them.
+    func readPoint(edit self, source: view String, out: edit List<u8>): bool {
+        let first = self.hexFour(source)
+        if first < 0 {
+            self.fail("\\u needs four hex digits")
+            return false
+        }
+        if first < 55296 || first > 57343 {
+            addUtf8(edit out, first as u32)
+            return true
+        }
+        if first < 56320 && source.byteLength - self.cursor >= 6 && source.byte(self.cursor) == 92 && source.byte(self.cursor + 1) == 117 {
+            self.cursor += 2
+            let second = self.hexFour(source)
+            if 56320 <= second <= 57343 {
+                addUtf8(edit out, ((first - 55296) as u32 << 10) + (second - 56320) as u32 + 65536)
+                return true
+            }
+        }
+        self.fail("half a surrogate pair")
+        return false
+    }
+
+    func readDigits(edit self, source: view String): u64 {
+        let start = self.cursor
+        while self.cursor < source.byteLength {
+            let byte = source.byte(self.cursor)
+            if byte < 48 || byte > 57 { break }
+            self.cursor += 1
+        }
+        return self.cursor - start
+    }
+
+    func parseNumber(edit self, source: view String): u64 {
+        let begin = self.cursor
+        if source.byte(self.cursor) == 45 { self.cursor += 1 }
+        let start = self.cursor
+        if self.readDigits(source) == 0 { return self.fail("a number needs digits") }
+        if source.byte(start) == 48 && self.cursor - start > 1 {
+            self.cursor = start
+            return self.fail("a number cannot start with 0")
+        }
+        if self.cursor < source.byteLength && source.byte(self.cursor) == 46 {
+            self.cursor += 1
+            if self.readDigits(source) == 0 { return self.fail("a number needs digits after the point") }
+        }
+        if self.cursor < source.byteLength && (source.byte(self.cursor) == 101 || source.byte(self.cursor) == 69) {
+            self.cursor += 1
+            if self.cursor < source.byteLength && (source.byte(self.cursor) == 45 || source.byte(self.cursor) == 43) {
+                self.cursor += 1
+            }
+            if self.readDigits(source) == 0 { return self.fail("a number needs digits in its exponent") }
+        }
+        var bytes: List<u8> = list[]
+        bytes.addAll(source.sliceBytes(begin, self.cursor))
+        let value = decimal.readF64(bytes.slice(0, bytes.length)) ?: return self.fail("a number is too large")
+        let node = self.addNode(KIND_NUMBER)
+        self.nodes[node].number = value
+        // Digits alone are kept as they are, except -0, which only an f64 has.
+        var size: u64 = 0
+        var exact = !(bytes[0] == 45 && value == 0.0)
+        var at: u64 = 0
+        if bytes[0] == 45 { at = 1 }
+        while at < bytes.length && exact {
+            if bytes[at] < 48 || bytes[at] > 57 { exact = false } else {
+                let digit = bytes[at] as u64 - 48
+                if size > (18446744073709551615 - digit) / 10 { exact = false } else { size = size * 10 + digit }
+            }
+            at += 1
+        }
+        if bytes[0] == 45 && size > 9223372036854775808 { exact = false }
+        if exact {
+            self.nodes[node].whole = true
+            self.nodes[node].textIndex = size
+        }
+        return node
+    }
+
+    func readWord(edit self, source: view String, word: view str, kind: u8): u64 {
+        for at in 0..word.byteLength {
+            if self.cursor >= source.byteLength || source.byte(self.cursor) != word.byte(at) { return self.fail("expected a value") }
+            self.cursor += 1
+        }
+        return self.addNode(kind)
+    }
+
+    func link(edit self, parent: u64, child: u64) {
+        let last = self.nodes[parent].lastChild
+        if last == 0 {
+            self.nodes[parent].firstChild = child
+        } else {
+            self.nodes[last].next = child
+        }
+        self.nodes[parent].lastChild = child
+        self.nodes[parent].count += 1
+        self.nodes[child].parent = parent
+        self.nodes[child].attached = true
+    }
+
+    func parseArray(edit self, source: view String, depth: u32): u64 {
+        let node = self.addNode(KIND_ARRAY)
+        self.cursor += 1
+        self.skipSpace(source)
+        if self.cursor < source.byteLength && source.byte(self.cursor) == 93 {
+            self.cursor += 1
+            return node
+        }
+        while true {
+            let child = self.parseValue(source, depth + 1)
+            if self.failed { return 0 }
+            self.link(node, child)
+            self.skipSpace(source)
+            if self.cursor >= source.byteLength { return self.fail("a list is not closed") }
+            let byte = source.byte(self.cursor)
+            self.cursor += 1
+            if byte == 93 { return node }
+            if byte != 44 {
+                self.cursor -= 1
+                return self.fail("expected , or ] in a list")
+            }
+        }
+        return node
+    }
+
+    func parseObject(edit self, source: view String, depth: u32): u64 {
+        let node = self.addNode(KIND_OBJECT)
+        self.cursor += 1
+        self.skipSpace(source)
+        if self.cursor < source.byteLength && source.byte(self.cursor) == 125 {
+            self.cursor += 1
+            return node
+        }
+        while true {
+            self.skipSpace(source)
+            if self.cursor >= source.byteLength || source.byte(self.cursor) != 34 { return self.fail("expected a key in text quotes") }
+            if !self.readString(source) { return 0 }
+            let key = self.texts.length - 1
+            self.skipSpace(source)
+            if self.cursor >= source.byteLength || source.byte(self.cursor) != 58 { return self.fail("expected : after a key") }
+            self.cursor += 1
+            let child = self.parseValue(source, depth + 1)
+            if self.failed { return 0 }
+            self.nodes[child].keyIndex = key
+            self.link(node, child)
+            self.skipSpace(source)
+            if self.cursor >= source.byteLength { return self.fail("an object is not closed") }
+            let byte = source.byte(self.cursor)
+            self.cursor += 1
+            if byte == 125 { return node }
+            if byte != 44 {
+                self.cursor -= 1
+                return self.fail("expected , or }} in an object")
+            }
+        }
+        return node
+    }
+
+    func parseValue(edit self, source: view String, depth: u32): u64 {
+        if depth > DEPTH_LIMIT { return self.fail("nested too deeply") }
+        self.skipSpace(source)
+        if self.cursor >= source.byteLength { return self.fail("expected a value") }
+        let byte = source.byte(self.cursor)
+        if byte == 123 { return self.parseObject(source, depth) }
+        if byte == 91 { return self.parseArray(source, depth) }
+        if byte == 34 {
+            if !self.readString(source) { return 0 }
+            let node = self.addNode(KIND_TEXT)
+            self.nodes[node].textIndex = self.texts.length - 1
+            return node
+        }
+        if byte == 116 { return self.readWord(source, "true", KIND_TRUE) }
+        if byte == 102 { return self.readWord(source, "false", KIND_FALSE) }
+        if byte == 110 { return self.readWord(source, "null", KIND_NULL) }
+        if byte == 45 || 48 <= byte <= 57 {
+            if byte == 45 && source.byteLength - self.cursor < 2 { return self.fail("a number needs digits") }
+            return self.parseNumber(source)
+        }
+        return self.fail("expected a value")
+    }
+
+    // Whether parsing succeeded. A failed document has no values, and errorText says why.
+    pub func isValid(view self): bool {
+        return !self.failed
+    }
+
+    // Like "line 3, column 5: expected , or ] in a list". Empty if there is no error.
+    pub func errorText(view self, source: view String): String {
+        if !self.failed { return text.empty() }
+        var line: i64 = 1
+        var column: i64 = 1
+        var at: u64 = 0
+        while at < self.problemAt && at < source.byteLength {
+            if source.byte(at) == 10 {
+                line += 1
+                column = 1
+            } else if (source.byte(at) & 192) != 128 {
+                column += 1
+            }
+            at += 1
+        }
+        var message = text.of("line ")
+        let lineText = text.fromInt(line)
+        let columnText = text.fromInt(column)
+        message.append(lineText)
+        message.append(", column ")
+        message.append(columnText)
+        message.append(": ")
+        message.append(self.problem)
+        return take message
+    }
+
+    pub func root(view self): u64 {
+        return self.rootNode
+    }
+
+    pub func exists(view self, value: u64): bool {
+        return self.kindOf(value) != KIND_MISSING
+    }
+
+    pub func isNull(view self, value: u64): bool {
+        return self.kindOf(value) == KIND_NULL
+    }
+
+    pub func isBool(view self, value: u64): bool {
+        let kind = self.kindOf(value)
+        return kind == KIND_TRUE || kind == KIND_FALSE
+    }
+
+    pub func isNumber(view self, value: u64): bool {
+        return self.kindOf(value) == KIND_NUMBER
+    }
+
+    pub func isText(view self, value: u64): bool {
+        return self.kindOf(value) == KIND_TEXT
+    }
+
+    pub func isArray(view self, value: u64): bool {
+        return self.kindOf(value) == KIND_ARRAY
+    }
+
+    pub func isObject(view self, value: u64): bool {
+        return self.kindOf(value) == KIND_OBJECT
+    }
+
+    pub func numberOr(view self, value: u64, fallback: f64): f64 {
+        if self.kindOf(value) != KIND_NUMBER { return fallback }
+        return self.nodes[value].number
+    }
+
+    // The number if it is whole and fits, otherwise the fallback.
+    pub func intOr(view self, value: u64, fallback: i64): i64 {
+        return self.intOf(value) ?: fallback
+    }
+
+    // The number, exactly, if it is whole and an i64 holds it. None for one that was rounded when it was read, such as
+    // 9007199254740993.0, and for what is no number.
+    pub func intOf(view self, value: u64): Option<i64> {
+        if self.kindOf(value) != KIND_NUMBER { return none }
+        let number = self.nodes[value].number
+        if self.nodes[value].whole {
+            let size = self.nodes[value].textIndex
+            if number < 0.0 {
+                if size == 9223372036854775808 { return some(-9223372036854775807 - 1) }
+                return some(0 - (size as i64))
+            }
+            if size > 9223372036854775807 { return none }
+            return some(size as i64)
+        }
+        // From 2^53 on, several numbers are the same f64.
+        if number <= -9007199254740992.0 || number >= 9007199254740992.0 { return none }
+        let whole = number as i64
+        if (whole as f64) != number { return none }
+        return some(whole)
+    }
+
+    // The same for a u64.
+    pub func uintOf(view self, value: u64): Option<u64> {
+        if self.kindOf(value) != KIND_NUMBER || self.nodes[value].number < 0.0 { return none }
+        if self.nodes[value].whole { return some(self.nodes[value].textIndex) }
+        let whole = try self.intOf(value)
+        return some(whole as u64)
+    }
+
+    pub func boolOr(view self, value: u64, fallback: bool): bool {
+        let kind = self.kindOf(value)
+        if kind == KIND_TRUE { return true }
+        if kind == KIND_FALSE { return false }
+        return fallback
+    }
+
+    pub func textOr(view self, value: u64, fallback: view str): String {
+        if self.kindOf(value) != KIND_TEXT { return text.of(fallback) }
+        return text.copy(self.texts[self.nodes[value].textIndex])
+    }
+
+    // How many items a list or members an object has.
+    pub func count(view self, value: u64): u64 {
+        let kind = self.kindOf(value)
+        if kind != KIND_ARRAY && kind != KIND_OBJECT { return 0 }
+        return self.nodes[value].count
+    }
+
+    // Walking a list or object: first gives its first value, next the one after, and 0 means the end.
+    pub func first(view self, value: u64): u64 {
+        let kind = self.kindOf(value)
+        if kind != KIND_ARRAY && kind != KIND_OBJECT { return 0 }
+        return self.nodes[value].firstChild
+    }
+
+    pub func next(view self, value: u64): u64 {
+        if self.kindOf(value) == KIND_MISSING { return 0 }
+        return self.nodes[value].next
+    }
+
+    // An item of a list by position. This walks the list, so use first and next to go through all of them.
+    pub func item(view self, value: u64, index: u64): u64 {
+        if self.kindOf(value) != KIND_ARRAY { return 0 }
+        var at = self.nodes[value].firstChild
+        var step: u64 = 0
+        while at != 0 && step < index {
+            at = self.nodes[at].next
+            step += 1
+        }
+        return at
+    }
+
+    // The key of an object's member, or empty text.
+    pub func keyOf(view self, value: u64): String {
+        if self.kindOf(value) == KIND_MISSING || self.nodes[value].keyIndex == NO_KEY { return text.empty() }
+        return text.copy(self.texts[self.nodes[value].keyIndex])
+    }
+
+    // A member of an object. If a file repeats a key, the last one counts, as in JavaScript.
+    pub func get(view self, value: u64, key: view str): u64 {
+        if self.kindOf(value) != KIND_OBJECT { return 0 }
+        var found: u64 = 0
+        var at = self.nodes[value].firstChild
+        while at != 0 {
+            if text.isText(self.texts[self.nodes[at].keyIndex], key) { found = at }
+            at = self.nodes[at].next
+        }
+        return found
+    }
+
+    pub func getAt(view self, value: u64, key: view String): u64 {
+        if self.kindOf(value) != KIND_OBJECT { return 0 }
+        var found: u64 = 0
+        var at = self.nodes[value].firstChild
+        while at != 0 {
+            if text.equal(self.texts[self.nodes[at].keyIndex], key) { found = at }
+            at = self.nodes[at].next
+        }
+        return found
+    }
+
+    // The value at a path from `value` by RFC 6901, or 0: "/player/items/0" is get "player", get "items", item 0, and ""
+    // is `value` itself. In a key, ~1 stands for / and ~0 for ~.
+    pub func at(view self, value: u64, path: view str): u64 {
+        var found = value
+        var place: u64 = 0
+        while place < path.byteLength {
+            if path.byte(place) != 47 { return 0 }
+            place += 1
+            var key: List<u8> = list[]
+            while place < path.byteLength && path.byte(place) != 47 {
+                var byte = path.byte(place)
+                if byte == 126 {
+                    place += 1
+                    if place >= path.byteLength || path.byte(place) != 48 && path.byte(place) != 49 { return 0 }
+                    if path.byte(place) == 49 { byte = 47 }
+                }
+                key.add(byte)
+                place += 1
+            }
+            if self.kindOf(found) == KIND_ARRAY {
+                // A position has no zeros before it.
+                if key.length == 0 || key.length > 19 || key[0] == 48 && key.length > 1 { return 0 }
+                var index: u64 = 0
+                for i in 0..key.length {
+                    if key[i] < 48 || key[i] > 57 { return 0 }
+                    index = index * 10 + (key[i] - 48) as u64
+                }
+                found = self.item(found, index)
+            } else {
+                let name = String.fromBytes(take key).unwrap()
+                found = self.getAt(found, name)
+            }
+            if found == 0 { return 0 }
+        }
+        if self.kindOf(found) == KIND_MISSING { return 0 }
+        return found
+    }
+
+    pub func newNull(edit self): u64 {
+        return self.addNode(KIND_NULL)
+    }
+
+    pub func newBool(edit self, value: bool): u64 {
+        return self.addNode(if value { KIND_TRUE } else { KIND_FALSE })
+    }
+
+    pub func newNumber(edit self, value: f64): u64 {
+        let node = self.addNode(KIND_NUMBER)
+        self.nodes[node].number = value
+        return node
+    }
+
+    // A whole number that is written with all its digits.
+    pub func newInt(edit self, value: i64): u64 {
+        if value >= 0 { return self.newUint(value as u64) }
+        let node = self.newNumber(value as f64)
+        self.nodes[node].whole = true
+        self.nodes[node].textIndex = ((0 - (value + 1)) as u64) + 1
+        return node
+    }
+
+    pub func newUint(edit self, value: u64): u64 {
+        let node = self.newNumber(value as f64)
+        self.nodes[node].whole = true
+        self.nodes[node].textIndex = value
+        return node
+    }
+
+    pub func newText(edit self, value: view str): u64 {
+        self.texts.add(text.of(value))
+        let node = self.addNode(KIND_TEXT)
+        self.nodes[node].textIndex = self.texts.length - 1
+        return node
+    }
+
+    pub func newTextOf(edit self, value: view String): u64 {
+        self.texts.add(text.copy(value))
+        let node = self.addNode(KIND_TEXT)
+        self.nodes[node].textIndex = self.texts.length - 1
+        return node
+    }
+
+    pub func newArray(edit self): u64 {
+        return self.addNode(KIND_ARRAY)
+    }
+
+    pub func newObject(edit self): u64 {
+        return self.addNode(KIND_OBJECT)
+    }
+
+    pub func setRoot(edit self, value: u64) {
+        self.rootNode = value
+    }
+
+    // Whether child may go under parent: it exists, has no parent yet, and does not contain parent.
+    func canAttach(view self, parent: u64, child: u64): bool {
+        if self.kindOf(child) == KIND_MISSING || self.nodes[child].attached { return false }
+        var at = parent
+        while at != 0 {
+            if at == child { return false }
+            at = self.nodes[at].parent
+        }
+        return true
+    }
+
+    // Adds to the end of a list. False if value already has a parent, or if this would put a value inside itself.
+    pub func push(edit self, list_: u64, value: u64): bool {
+        if self.kindOf(list_) != KIND_ARRAY || !self.canAttach(list_, value) { return false }
+        self.link(list_, value)
+        return true
+    }
+
+    func replaceMember(edit self, object: u64, keyIndex: u64, value: u64) {
+        var previous: u64 = 0
+        var at = self.nodes[object].firstChild
+        while at != 0 {
+            let follow = self.nodes[at].next
+            if text.equal(self.texts[self.nodes[at].keyIndex], self.texts[keyIndex]) {
+                if previous == 0 {
+                    self.nodes[object].firstChild = follow
+                } else {
+                    self.nodes[previous].next = follow
+                }
+                if self.nodes[object].lastChild == at { self.nodes[object].lastChild = previous }
+                self.nodes[object].count -= 1
+                self.nodes[at].attached = false
+                self.nodes[at].parent = 0
+                self.nodes[at].next = 0
+            } else {
+                previous = at
+            }
+            at = follow
+        }
+        self.nodes[value].keyIndex = keyIndex
+        self.link(object, value)
+    }
+
+    // Sets a member of an object, replacing one with the same key. False as for push.
+    pub func set(edit self, object: u64, key: view str, value: u64): bool {
+        if self.kindOf(object) != KIND_OBJECT || !self.canAttach(object, value) { return false }
+        self.texts.add(text.of(key))
+        self.replaceMember(object, self.texts.length - 1, value)
+        return true
+    }
+
+    pub func setAt(edit self, object: u64, key: view String, value: u64): bool {
+        if self.kindOf(object) != KIND_OBJECT || !self.canAttach(object, value) { return false }
+        self.texts.add(text.copy(key))
+        self.replaceMember(object, self.texts.length - 1, value)
+        return true
+    }
+
+    func write(view self, value: u64, out: edit List<u8>, pretty: bool, depth: u32): bool {
+        if depth > WRITE_DEPTH_LIMIT { return false }
+        let kind = self.kindOf(value)
+        if kind == KIND_NULL {
+            out.addAll("null")
+        } else if kind == KIND_TRUE {
+            out.addAll("true")
+        } else if kind == KIND_FALSE {
+            out.addAll("false")
+        } else if kind == KIND_NUMBER {
+            if self.nodes[value].whole {
+                if self.nodes[value].number < 0.0 { out.add(45) }
+                addSize(edit out, self.nodes[value].textIndex)
+            } else { addNumber(edit out, self.nodes[value].number) }
+        } else if kind == KIND_TEXT {
+            addEscaped(edit out, self.texts[self.nodes[value].textIndex])
+        } else if kind == KIND_ARRAY || kind == KIND_OBJECT {
+            var close: u8 = 93
+            if kind == KIND_ARRAY {
+                out.add(91)
+            } else {
+                out.add(123)
+                close = 125
+            }
+            var at = self.nodes[value].firstChild
+            let anything = at != 0
+            while at != 0 {
+                if pretty {
+                    out.add(10)
+                    addIndent(edit out, depth + 1)
+                }
+                if kind == KIND_OBJECT {
+                    addEscaped(edit out, self.texts[self.nodes[at].keyIndex])
+                    out.add(58)
+                    if pretty { out.add(32) }
+                }
+                if !self.write(at, edit out, pretty, depth + 1) { return false }
+                at = self.nodes[at].next
+                if at != 0 { out.add(44) }
+            }
+            if pretty && anything {
+                out.add(10)
+                addIndent(edit out, depth)
+            }
+            out.add(close)
+        } else {
+            return false
+        }
+        return true
+    }
+
+    // The root as JSON text, indented if pretty. None if there is no root, or it is nested over 1000 levels deep.
+    pub func toText(view self, pretty: bool): Option<String> {
+        var bytes: List<u8> = list[]
+        if !self.write(self.rootNode, edit bytes, pretty, 0) { return none }
+        return String.fromBytes(take bytes)
+    }
+
+    // Writes the root to a file, indented. It appears complete or not at all.
+    pub func save(view self, path: view str): bool {
+        var content = self.toText(true) ?: return false
+        content.append("\n")
+        return text.writeFile(path, content)
+    }
+}
+
+// A new document with no values and no root yet.
+pub func document(): Document {
+    var doc = Document {
+        nodes: list[],
+        texts: list[],
+        rootNode: 0,
+        cursor: 0,
+        failed: false,
+        problem: text.empty(),
+        problemAt: 0
+    }
+    // Number 0 is the value that does not exist.
+    let missing = doc.addNode(KIND_MISSING)
+    return take doc
+}
+
+pub func parse(source: view String): Document {
+    var doc = document()
+    let top = doc.parseValue(source, 0)
+    if !doc.failed {
+        doc.skipSpace(source)
+        if doc.cursor != source.byteLength {
+            doc.fail("extra text after the value")
+        }
+    }
+    if !doc.failed { doc.setRoot(top) }
+    return take doc
+}
+
+// Reads a file. If it cannot be read, or its JSON is wrong, the document is not valid.
+pub func load(path: view str): Document {
+    if some(source) = text.readFile(path) { return parse(source) }
+    var doc = document()
+    doc.fail("cannot read the file")
+    return take doc
+}
+
+// Whether a number is an integer in [minimum, maximum] that an f64 holds. A number of a Document that may be above 2^53 is
+// better asked for by intOf or uintOf, which know whether it was rounded.
+pub func exactInteger(number: f64, minimum: i64, maximum: i64): bool {
+    // The bounds are compared as whole numbers: `maximum as f64` can be above `maximum`. From 2^63 on nothing is an i64.
+    if !(number >= -9223372036854775808.0 && number < 9223372036854775808.0) { return false }
+    let whole = number as i64
+    return (whole as f64) == number && minimum <= whole <= maximum
+}
+
+// What derive(Json) asks of an integer after intOf.
+pub func inRange(whole: i64, minimum: i64, maximum: i64): bool { return minimum <= whole <= maximum }

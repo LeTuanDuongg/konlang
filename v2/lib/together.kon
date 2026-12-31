@@ -1,0 +1,308 @@
+/// A game for 2 to 8 players over a network, of which you write only the rules: what a match starts with, and one tick.
+///
+/// ```kon
+/// import "together.kon" as together
+///
+/// struct Duel {
+///     left: i64
+///     right: i64
+/// }
+/// struct Rules implements together.Game<Duel> {
+///     func start(view self): Duel { return Duel { left: 0, right: 0 } }
+///     func step(view self, state: edit Duel, inputs: view List<u64>) {
+///         if inputs[0] == 1 { state.left += 1 }
+///         if inputs[1] == 1 { state.right += 1 }
+///     }
+/// }
+///
+/// func main(): i32 {
+///     // On each machine: how many play, and which of them sits here.
+///     let some(mine) = together.play<Rules, Duel>(Rules {}, 2, 0, true) else { return 1 }
+///     let some(theirs) = together.play<Rules, Duel>(Rules {}, 2, 1, true) else { return 1 }
+///     var here = take mine
+///     var there = take theirs
+///     for _ in 0..60 {
+///         // Sixty times a second: play a tick with the buttons held here, send a packet to all others, take theirs in.
+///         here.tick(1)
+///         there.tick(0)
+///         let out = here.packet()
+///         let back = there.packet()
+///         there.accept(view out)
+///         here.accept(view back)
+///     }
+///     if here.state().left < 50 || here.problem().isSome() { return 2 }
+///     return 0
+/// }
+/// ```
+///
+/// The own buttons count at once. For the others the last ones known are taken, and when a guess was wrong the match goes
+/// back to that tick and runs forward again, all inside `tick`. Packets may be lost, come twice or in any order: each one
+/// repeats what the others do not have yet.
+///
+/// A tick may depend only on the state and the inputs. With `checked`, which is for the time of making the game, every tick
+/// is run twice from the same state, and `problem` names the part that came out different, as `monsters[3].hp`, before a
+/// second player is there. When the states of two machines differ, it names the player, the tick and, with `checked` on
+/// both, the part.
+///
+/// The state may be anything `@saved` can keep. The sending is yours: `std/net.kon` for UDP, a relay, or a test in memory.
+import "rollback.kon" as rollback
+import "saved.kon" as saved
+
+/// The rules of a game with the state S.
+pub interface Game<S> {
+    /// The state before the first tick, the same on every machine.
+    func start(view self): S
+    /// One tick. `inputs` holds one number for each player, whose meaning is up to the game: a bit for each button.
+    func step(view self, state: edit S, inputs: view List<u64>)
+}
+
+// How far a machine runs ahead of the inputs it knows, in ticks, and after how many its own buttons count.
+const AHEAD: u64 = 12
+const DELAY: u64 = 2
+// The marks of this many ticks are kept, and with `checked` the states of the last `STATES`.
+const MARKS: u64 = 128
+const STATES: u64 = 32
+// The marks in one packet, the most inputs in one, and the most bytes of a state in one: a packet stays below 1,200 bytes.
+const SENT: u64 = 4
+const INPUTS: u64 = 40
+const PIECE: u64 = 600
+// No state is taken in that is larger than this.
+const LARGEST: u64 = 16777216
+const MAGIC: u64 = 0x314B
+
+/// A match as one machine sees it.
+pub opaque struct Match<G, S> where G: Game<S> {
+    game: G
+    now: S
+    form: saved.Form<S>
+    session: rollback.Session
+    // The state before a tick, in bytes, in the session's places.
+    past: List<List<u8>>
+    given: List<u64>
+    // The number of the first state: machines with another game do not hear each other.
+    first: u64
+    checked: bool
+    // For each player: how many of the inputs given here are there.
+    arrived: List<u64>
+    // The marks of the states every input of is known: how many there are, and the last `MARKS` of them.
+    marked: u64
+    marks: List<u64>
+    states: List<List<u8>>
+    // For each player the first tick, plus 1, before which that machine had another state; and then its state, piece by piece.
+    differs: List<u64>
+    theirs: List<List<u8>>
+    heard: List<u64>
+    // The state another machine asked for, and which part goes next.
+    asked: u64
+    shown: List<u8>
+    piece: u64
+    trouble: Option<String>
+
+    /// The state to draw.
+    pub func state(view self): view S from self { return view self.now }
+
+    /// The number of ticks played.
+    pub func ticks(view self): u64 { return self.session.frame }
+
+    /// Plays one tick with the buttons held on this machine. False when the others are too far behind: then nothing was
+    /// played, and the packets go on.
+    pub func tick(edit self, buttons: u64): bool {
+        self.mend()
+        self.mark()
+        if !self.session.canAdvance() { return false }
+        let at_ = self.session.addLocal(buttons)
+        self.run(self.session.frame)
+        self.session.advance()
+        return true
+    }
+
+    /// The player for whose buttons the match waits, when `tick` gave false.
+    pub func waitsFor(view self): Option<u64> {
+        if self.session.canAdvance() { return none }
+        let known = self.session.confirmed()
+        for p in 0..self.session.players { if self.session.received(p) == known { return some(p) } }
+        return none
+    }
+
+    /// What is wrong with the match, for the one who makes the game.
+    pub func problem(view self): Option<view String> from self {
+        let some(what) = view self.trouble else { return none }
+        return some(what)
+    }
+
+    // One tick from the state before it, which `past` holds.
+    func run(edit self, at: u64) {
+        self.session.inputs(at, edit self.given)
+        self.game.step(edit self.now, view self.given)
+        let after = self.form.bytes(view self.now)
+        if self.checked && self.trouble.isNone() { self.again(at, view after) }
+        self.past[self.session.slot(at + 1)] = take after
+    }
+
+    func again(edit self, at: u64, after: view List<u8>) {
+        let some(before) = self.form.value(view self.past[self.session.slot(at)]) else { return }
+        var state = take before
+        self.game.step(edit state, view self.given)
+        let second = self.form.bytes(view state)
+        let some(part) = self.form.difference(after, view second) else { return }
+        self.trouble = some("tick {at}: `{part}` came out different when the same tick ran again; a tick may depend on the state and the inputs alone")
+    }
+
+    // Goes back to the first wrong guess and runs forward again.
+    func mend(edit self) {
+        let some(back) = self.session.takeRollback() else { return }
+        let some(before) = self.form.value(view self.past[self.session.slot(back)]) else { return }
+        self.now = take before
+        for at in back..self.session.frame { self.run(at) }
+    }
+
+    // Marks the states that no input can change any more.
+    func mark(edit self) {
+        let known = self.session.confirmed()
+        let last = if known < self.session.frame { known } else { self.session.frame }
+        while self.marked <= last {
+            let state = view self.past[self.session.slot(self.marked)]
+            self.marks[self.marked % MARKS] = self.form.number(state)
+            if self.checked { self.states[self.marked % STATES] = state.clone() }
+            self.marked += 1
+        }
+    }
+
+    /// What to send to every other player, after each tick and also while `tick` gives false.
+    pub func packet(edit self): List<u8> {
+        let me = self.session.local
+        var out: List<u8> = list[]
+        put(edit out, MAGIC, 2)
+        put(edit out, self.first, 8)
+        put(edit out, self.session.players, 1)
+        put(edit out, me, 1)
+        for p in 0..self.session.players { put(edit out, self.session.received(p), 4) }
+        // The inputs somebody lacks.
+        let have = self.session.received(me)
+        var from_ = have
+        for p in 0..self.session.players { if p != me && self.arrived[p] < from_ { from_ = self.arrived[p] } }
+        let many = if have - from_ < INPUTS { have - from_ } else { INPUTS }
+        put(edit out, from_, 4)
+        put(edit out, many, 1)
+        for i in from_..from_ + many { put(edit out, self.session.localInput(i), 8) }
+        // The last marks.
+        let some_ = if self.marked < SENT { self.marked } else { SENT }
+        put(edit out, self.marked - some_, 4)
+        put(edit out, some_, 1)
+        for i in self.marked - some_..self.marked { put(edit out, self.marks[i % MARKS], 8) }
+        // The state wanted of each player, and a part of the one that was asked for.
+        for p in 0..self.session.players { put(edit out, self.differs[p], 4) }
+        put(edit out, self.asked, 4)
+        put(edit out, self.shown.length, 4)
+        let start = self.piece * PIECE
+        let left = if start < self.shown.length { self.shown.length - start } else { 0 }
+        let size = if left < PIECE { left } else { PIECE }
+        put(edit out, start, 4)
+        put(edit out, size, 2)
+        for i in start..start + size { out.add(self.shown[i]) }
+        self.piece = if start + size < self.shown.length { self.piece + 1 } else { 0 }
+        return take out
+    }
+
+    /// Takes in a packet of another player. False when it is none of this match.
+    pub func accept(edit self, data: view List<u8>): bool {
+        var at: u64 = 0
+        let players = self.session.players
+        let me = self.session.local
+        if (read(data, edit at, 2) ?: return false) != MAGIC { return false }
+        if (read(data, edit at, 8) ?: return false) != self.first { return false }
+        if (read(data, edit at, 1) ?: return false) != players { return false }
+        let who = read(data, edit at, 1) ?: return false
+        if who >= players || who == me { return false }
+        for p in 0..players {
+            let has = read(data, edit at, 4) ?: return false
+            if p == me && has > self.arrived[who] && has <= self.session.received(me) { self.arrived[who] = has }
+        }
+        let from_ = read(data, edit at, 4) ?: return false
+        let many = read(data, edit at, 1) ?: return false
+        for i in from_..from_ + many {
+            let input = read(data, edit at, 8) ?: return false
+            let new_ = self.session.addRemote(who, i, input)
+        }
+        let first = read(data, edit at, 4) ?: return false
+        let marks = read(data, edit at, 1) ?: return false
+        for i in first..first + marks {
+            let mark = read(data, edit at, 8) ?: return false
+            self.compare(who, i, mark)
+        }
+        for p in 0..players {
+            let wanted = read(data, edit at, 4) ?: return false
+            if p == me && wanted > 0 { self.show(wanted) }
+        }
+        let which = read(data, edit at, 4) ?: return false
+        let total = read(data, edit at, 4) ?: return false
+        let start = read(data, edit at, 4) ?: return false
+        let size = read(data, edit at, 2) ?: return false
+        if size > data.length - at { return false }
+        if size > 0 && which == self.differs[who] { self.hear(who, total, start, data, at, size) }
+        return true
+    }
+
+    func compare(edit self, who: u64, tick: u64, mark: u64) {
+        if self.differs[who] != 0 || tick >= self.marked || tick + MARKS <= self.marked || self.marks[tick % MARKS] == mark { return }
+        self.differs[who] = tick + 1
+        if self.trouble.isSome() { return }
+        self.trouble = some("the state before tick {tick} is another one on the machine of player {who}")
+    }
+
+    // Another machine asks for the state before a tick.
+    func show(edit self, wanted: u64) {
+        if self.asked == wanted || !self.checked { return }
+        let tick = wanted - 1
+        if tick >= self.marked || tick + STATES <= self.marked { return }
+        self.asked = wanted
+        self.shown = self.states[tick % STATES].clone()
+        self.piece = 0
+    }
+
+    // A part of the state of another machine. The parts come in order and again from the start; one that does not fit waits.
+    func hear(edit self, who: u64, total: u64, start: u64, data: view List<u8>, from_: u64, size: u64) {
+        if self.theirs[who].length != start || total == self.heard[who] || total > LARGEST { return }
+        for i in from_..from_ + size { self.theirs[who].add(data[i]) }
+        if self.theirs[who].length < total { return }
+        self.heard[who] = total
+        let tick = self.differs[who] - 1
+        if !self.checked || tick + STATES <= self.marked { return }
+        let some(part) = self.form.difference(view self.states[tick % STATES], view self.theirs[who]) else { return }
+        self.trouble = some("the state before tick {tick} is another one on the machine of player {who}: `{part}` differs")
+    }
+}
+
+/// Begins a match of `players`, 2 to 8, on the machine of player `me`. None when the state cannot be kept.
+pub func play<G, S>(game: G, players: u64, me: u64, checked: bool): Option<Match<G, S>> where G: Game<S> {
+    let session = rollback.session(players, me, DELAY, AHEAD)
+    let some(form) = saved.form<S>() else { return none }
+    let now = game.start()
+    let bytes = form.bytes(view now)
+    if bytes.length == 0 { return none }
+    let count = session.players
+    let first = form.number(view bytes)
+    var past: List<List<u8>> = list[]
+    for _ in 0..session.slots() { past.add(list[]) }
+    past[0] = take bytes
+    var states: List<List<u8>> = list[]
+    for _ in 0..STATES { states.add(list[]) }
+    var theirs: List<List<u8>> = list[]
+    for _ in 0..count { theirs.add(list[]) }
+    return some(Match<G, S> {
+        game: take game, now: take now, form: take form, session: take session, past: take past, given: list[], first: first,
+        checked: checked, arrived: List<u64>.filled(count, 0), marked: 0, marks: List<u64>.filled(MARKS, 0), states: take states,
+        differs: List<u64>.filled(count, 0), theirs: take theirs, heard: List<u64>.filled(count, 0), asked: 0, shown: list[],
+        piece: 0, trouble: none
+    })
+}
+
+func put(out: edit List<u8>, value: u64, width: u64) { for i in 0..width { out.add((value >> (i * 8) & 255) as u8) } }
+
+func read(data: view List<u8>, at: edit u64, width: u64): Option<u64> {
+    if width > data.length - at { return none }
+    var value: u64 = 0
+    for i in 0..width { value = value | (data[at + i] as u64) << (i * 8) }
+    at += width
+    return some(value)
+}

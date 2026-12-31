@@ -1,0 +1,805 @@
+// 3D game audio in pure Kon over audio.kon's PCM clips: a bus mixer (Master,
+// Music, SFX, Voice) with gain in dB, mute, sidechain ducking, fades and
+// equal-power crossfades; 3D voices with
+// distance rolloff, equal-power panning and Doppler pitch; a fixed voice pool that
+// steals the least important voice when full; pitch and gain variation, loop
+// regions; biquad low/high-pass filters and a Freeverb-style reverb send.
+//
+// mixerRender is @noalloc: all buffers are sized when the mixer is made, so
+// mixing never touches the heap. Output is interleaved stereo f64 in [-1, 1]
+// before any clipping; toPcm16 converts it.
+import "audio.kon" as pcm
+import "math3d.kon" as m
+
+pub const BUS_MASTER: u32 = 0
+pub const BUS_MUSIC: u32 = 1
+pub const BUS_SFX: u32 = 2
+pub const BUS_VOICE: u32 = 3
+const BUSES: u64 = 4
+
+/// Frames mixed per inner block; spatial parameters update once a block and ramp across it.
+pub const BLOCK: u64 = 256
+
+const COMBS: u64 = 4
+const ALLPASSES: u64 = 2
+
+pub struct Bus derive(Copy) {
+    pub gainDb: f64
+    pub muted: bool
+    /// The bus whose sound ducks this one, or -1.
+    pub duckBy: i64
+    /// How far ducking lowers this bus, in dB (negative).
+    pub duckDb: f64
+    /// Seconds to reach the ducked level, and to come back.
+    pub attack: f64
+    pub release: f64
+    /// Level of the ducking bus (peak, linear) above which ducking engages.
+    pub threshold: f64
+    /// How much of this bus goes to the reverb (linear).
+    pub reverbSend: f64
+    envelope: f64
+    level: f64
+    // A fade in progress: linear gain from fadeStart to fadeEnd over fadeLength samples, fadeDone of them mixed.
+    // fadeShape picks the curve (FADE_*); gainDb becomes fadeDb when it ends.
+    fadeStart: f64
+    fadeEnd: f64
+    fadeDone: u64
+    fadeLength: u64
+    fadeShape: u32
+    fadeDb: f64
+}
+
+// Fade curves. Smooth starts and ends flat, so a fade never clicks; the two quarter
+// sines of a crossfade keep cos^2 + sin^2 = 1, so the loudness stays even.
+const FADE_SMOOTH: u32 = 0
+const FADE_IN: u32 = 1
+const FADE_OUT: u32 = 2
+
+/// The level a crossfaded-out bus is left at: silent.
+pub const SILENT_DB: f64 = -144.0
+
+pub struct Listener derive(Copy) {
+    pub pos: m.Vec3
+    pub forward: m.Vec3
+    pub up: m.Vec3
+    pub vel: m.Vec3
+}
+
+/// How to play one sound.
+pub struct Sound derive(Copy) {
+    pub clip: u64
+    pub bus: u32
+    /// Linear gain and playback rate (1 = as recorded).
+    pub gain: f64
+    pub pitch: f64
+    /// Random variation: gain within +-gainJitterDb, rate within +-pitchJitter (ratio).
+    pub gainJitterDb: f64
+    pub pitchJitter: f64
+    pub looping: bool
+    /// Loop region in clip frames; loopEnd 0 means the clip's end.
+    pub loopStart: u64
+    pub loopEnd: u64
+    /// Panning for non-spatial sounds, -1 left .. 1 right.
+    pub pan: f64
+    pub spatial: bool
+    pub pos: m.Vec3
+    pub vel: m.Vec3
+    pub minDist: f64
+    pub maxDist: f64
+    pub rolloff: f64
+    /// Low-pass cutoff in Hz for occlusion or muffling; 0 is off.
+    pub lowpass: f64
+    pub priority: i32
+}
+
+/// A two-pole filter (RBJ cookbook), transposed direct form II, with state for two channels.
+pub struct Biquad derive(Copy) {
+    pub b0: f64
+    pub b1: f64
+    pub b2: f64
+    pub a1: f64
+    pub a2: f64
+    z1L: f64
+    z2L: f64
+    z1R: f64
+    z2R: f64
+}
+
+struct Voice derive(Copy) {
+    active: bool
+    generation: u32
+    sound: Sound
+    rate: f64
+    gain: f64
+    position: f64
+    age: u64
+    left: f64
+    right: f64
+    doppler: f64
+    itd: f64
+    filter: Biquad
+    filtered: bool
+}
+
+struct Reverb {
+    buffer: List<f64>
+    combStart: [u64; 4]
+    combLength: [u64; 4]
+    combAt: [u64; 4]
+    combStore: [f64; 4]
+    passStart: [u64; 4]
+    passLength: [u64; 4]
+    passAt: [u64; 4]
+    pub feedback: f64
+    pub damping: f64
+    pub wet: f64
+}
+
+pub struct Mixer {
+    pub rate: u32
+    pub buses: List<Bus>
+    pub listener: Listener
+    pub clips: List<pcm.PcmClip>
+    pub speedOfSound: f64
+    pub dopplerScale: f64
+    voices: List<Voice>
+    mixL: List<f64>
+    mixR: List<f64>
+    sendL: List<f64>
+    sendR: List<f64>
+    rng: u64
+    clock: u64
+    reverb: Reverb
+}
+
+pub struct VoiceInfo derive(Copy) {
+    pub playing: bool
+    pub position: f64
+    pub gain: f64
+    pub left: f64
+    pub right: f64
+    pub doppler: f64
+    /// Interaural time difference in seconds (right ear later is positive), for a delay stage.
+    pub itd: f64
+}
+
+// ---- Filters --------------------------------------------------------------------
+
+func biquadOf(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64): Biquad {
+    let inv = 1.0 / a0
+    return Biquad { b0: b0 * inv, b1: b1 * inv, b2: b2 * inv, a1: a1 * inv, a2: a2 * inv, z1L: 0.0, z2L: 0.0, z1R: 0.0, z2R: 0.0 }
+}
+
+/// A low-pass filter at `cutoff` Hz with quality q (0.7071 is Butterworth).
+@noalloc
+pub func lowPass(rate: f64, cutoff: f64, q: f64): Biquad {
+    let w = 2.0 * m.pi() * m.clampF(cutoff, 10.0, rate * 0.49) / rate
+    let alpha = m.sinF(w) / (2.0 * q)
+    let c = m.cosF(w)
+    return biquadOf((1.0 - c) * 0.5, 1.0 - c, (1.0 - c) * 0.5, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+}
+
+/// A high-pass filter at `cutoff` Hz with quality q.
+@noalloc
+pub func highPass(rate: f64, cutoff: f64, q: f64): Biquad {
+    let w = 2.0 * m.pi() * m.clampF(cutoff, 10.0, rate * 0.49) / rate
+    let alpha = m.sinF(w) / (2.0 * q)
+    let c = m.cosF(w)
+    return biquadOf((1.0 + c) * 0.5, -(1.0 + c), (1.0 + c) * 0.5, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+}
+
+/// Filters one sample of channel 0 (left) or 1 (right).
+@noalloc
+pub func biquadStep(f: edit Biquad, x: f64, channel: u32): f64 {
+    if channel == 0 {
+        let y = f.b0 * x + f.z1L
+        f.z1L = f.b1 * x - f.a1 * y + f.z2L
+        f.z2L = f.b2 * x - f.a2 * y
+        return y
+    }
+    let y = f.b0 * x + f.z1R
+    f.z1R = f.b1 * x - f.a1 * y + f.z2R
+    f.z2R = f.b2 * x - f.a2 * y
+    return y
+}
+
+/// Keeps a filter's coefficients from `next` and its state from `f`.
+@noalloc
+func retune(f: Biquad, next: Biquad): Biquad {
+    var out = next
+    out.z1L = f.z1L
+    out.z2L = f.z2L
+    out.z1R = f.z1R
+    out.z2R = f.z2R
+    return out
+}
+
+// ---- Reverb -----------------------------------------------------------------------
+
+func reverbNew(rate: u32): Reverb {
+    // Freeverb's comb and all-pass lengths at 44.1 kHz, scaled to the mixer's rate.
+    let combs: [u64; 4] = [1116, 1188, 1277, 1356]
+    let passes: [u64; 4] = [556, 441, 579, 464]
+    let scale = (rate as f64) / 44100.0
+    var r = Reverb {
+        buffer: list[],
+        combStart: [0; 4],
+        combLength: [0; 4],
+        combAt: [0; 4],
+        combStore: [0.0; 4],
+        passStart: [0; 4],
+        passLength: [0; 4],
+        passAt: [0; 4],
+        feedback: 0.84,
+        damping: 0.2,
+        wet: 0.3
+    }
+    var total: u64 = 0
+    for i in 0..COMBS {
+        let n = m.maxF(1.0, m.floorF((combs[i] as f64) * scale)) as u64
+        r.combStart[i] = total
+        r.combLength[i] = n
+        total += n
+    }
+    for i in 0..ALLPASSES * 2 {
+        let n = m.maxF(1.0, m.floorF((passes[i] as f64) * scale)) as u64
+        r.passStart[i] = total
+        r.passLength[i] = n
+        total += n
+    }
+    r.buffer = List<f64>.filled(total, 0.0)
+    return take r
+}
+
+/// One sample through the reverb: four damped combs in parallel, then two all-passes per side.
+@noalloc
+func reverbStep(r: edit Reverb, input: f64, left: edit f64, right: edit f64) {
+    var sum = 0.0
+    for i in 0..COMBS {
+        let at = r.combStart[i] + r.combAt[i]
+        let out = r.buffer[at]
+        r.combStore[i] = out * (1.0 - r.damping) + r.combStore[i] * r.damping
+        r.buffer[at] = input + r.combStore[i] * r.feedback
+        r.combAt[i] = (r.combAt[i] + 1) % r.combLength[i]
+        sum = sum + out
+    }
+    var l = sum
+    var rr = sum
+    for k in 0..ALLPASSES {
+        let at = r.passStart[k] + r.passAt[k]
+        let held = r.buffer[at]
+        r.buffer[at] = l + held * 0.5
+        l = held - l
+        r.passAt[k] = (r.passAt[k] + 1) % r.passLength[k]
+        let k2 = k + ALLPASSES
+        let at2 = r.passStart[k2] + r.passAt[k2]
+        let held2 = r.buffer[at2]
+        r.buffer[at2] = rr + held2 * 0.5
+        rr = held2 - rr
+        r.passAt[k2] = (r.passAt[k2] + 1) % r.passLength[k2]
+    }
+    left = l * r.wet * 0.25
+    right = rr * r.wet * 0.25
+}
+
+// ---- Mixer --------------------------------------------------------------------
+
+pub func busNew(gainDb: f64): Bus {
+    return Bus {
+        gainDb: gainDb,
+        muted: false,
+        duckBy: -1,
+        duckDb: 0.0,
+        attack: 0.05,
+        release: 0.3,
+        threshold: 0.01,
+        reverbSend: 0.0,
+        envelope: 0.0,
+        level: 0.0,
+        fadeStart: 0.0,
+        fadeEnd: 0.0,
+        fadeDone: 0,
+        fadeLength: 0,
+        fadeShape: FADE_SMOOTH,
+        fadeDb: gainDb
+    }
+}
+
+/// A sound with neutral settings: full gain, no variation, centred, not spatial.
+pub func sound(clip: u64, bus: u32): Sound {
+    return Sound {
+        clip: clip,
+        bus: bus,
+        gain: 1.0,
+        pitch: 1.0,
+        gainJitterDb: 0.0,
+        pitchJitter: 0.0,
+        looping: false,
+        loopStart: 0,
+        loopEnd: 0,
+        pan: 0.0,
+        spatial: false,
+        pos: m.vec3(0.0, 0.0, 0.0),
+        vel: m.vec3(0.0, 0.0, 0.0),
+        minDist: 1.0,
+        maxDist: 100.0,
+        rolloff: 1.0,
+        lowpass: 0.0,
+        priority: 0
+    }
+}
+
+/// A sound placed in the world at pos.
+pub func soundAt(clip: u64, bus: u32, pos: m.Vec3): Sound {
+    var s = sound(clip, bus)
+    s.spatial = true
+    s.pos = pos
+    return s
+}
+
+func idleVoice(): Voice {
+    return Voice {
+        active: false,
+        generation: 0,
+        sound: sound(0, BUS_SFX),
+        rate: 0.0,
+        gain: 0.0,
+        position: 0.0,
+        age: 0,
+        left: 0.0,
+        right: 0.0,
+        doppler: 1.0,
+        itd: 0.0,
+        filter: biquadOf(1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+        filtered: false
+    }
+}
+
+/// A mixer at `rate` Hz with room for `voices` sounds at once; seed drives the variation.
+pub func mixerNew(rate: u32, voices: u64, seed: u64): Mixer {
+    var buses: List<Bus> = list[]
+    for i in 0..BUSES {
+        buses.add(busNew(0.0))
+    }
+    var pool: List<Voice> = list[]
+    for i in 0..voices {
+        pool.add(idleVoice())
+    }
+    return Mixer {
+        rate: rate,
+        buses: take buses,
+        listener: Listener { pos: m.vec3(0.0, 0.0, 0.0), forward: m.vec3(0.0, 0.0, -1.0), up: m.vec3(0.0, 1.0, 0.0), vel: m.vec3(0.0, 0.0, 0.0) },
+        clips: list[],
+        speedOfSound: 343.0,
+        dopplerScale: 1.0,
+        voices: take pool,
+        mixL: List<f64>.filled(BUSES * BLOCK, 0.0),
+        mixR: List<f64>.filled(BUSES * BLOCK, 0.0),
+        sendL: List<f64>.filled(BLOCK, 0.0),
+        sendR: List<f64>.filled(BLOCK, 0.0),
+        rng: seed ^ 0x9e3779b97f4a7c15,
+        clock: 0,
+        reverb: reverbNew(rate)
+    }
+}
+
+/// Adds a clip (mono or stereo) and returns its index.
+pub func mixerAddClip(mx: edit Mixer, clip: pcm.PcmClip): u64 {
+    mx.clips.add(take clip)
+    return mx.clips.length - 1
+}
+
+func nextRandom(mx: edit Mixer): f64 {
+    mx.rng = mx.rng ^ (mx.rng << 13)
+    mx.rng = mx.rng ^ (mx.rng >> 7)
+    mx.rng = mx.rng ^ (mx.rng << 17)
+    return ((mx.rng >> 11) as f64) / 9007199254740992.0
+}
+
+func voiceId(slot: u64, generation: u32): u64 {
+    return ((generation as u64) << 32) | slot
+}
+
+/// Starts a sound and returns its voice id. When every voice is busy, the voice with the lowest
+/// priority, then the quietest, then the oldest is stopped for it; a sound less important
+/// than all playing ones is not played and returns 0.
+pub func mixerPlay(mx: edit Mixer, s: Sound): u64 {
+    if s.clip >= mx.clips.length || mx.voices.length == 0 { return 0 }
+    var slot = mx.voices.length
+    for i in 0..mx.voices.length {
+        if !mx.voices[i].active {
+            slot = i
+            break
+        }
+    }
+    if slot == mx.voices.length {
+        var victim: u64 = 0
+        for i in 1..mx.voices.length {
+            let a = mx.voices[i]
+            let b = mx.voices[victim]
+            let lower = a.sound.priority < b.sound.priority
+            let same = a.sound.priority == b.sound.priority
+            let quieter = a.gain < b.gain
+            let level = a.gain == b.gain
+            if lower || (same && quieter) || (same && level && a.age < b.age) {
+                victim = i
+            }
+        }
+        if mx.voices[victim].sound.priority > s.priority { return 0 }
+        slot = victim
+    }
+    var v = mx.voices[slot]
+    v.active = true
+    v.generation = v.generation + 1
+    v.sound = s
+    let clipRate = mx.clips[s.clip].sampleRate as f64
+    let jitterGain = (nextRandom(edit mx) * 2.0 - 1.0) * s.gainJitterDb
+    let jitterRate = 1.0 + (nextRandom(edit mx) * 2.0 - 1.0) * s.pitchJitter
+    v.gain = s.gain * pcm.dbToLinear(jitterGain)
+    v.rate = s.pitch * jitterRate * clipRate / (mx.rate as f64)
+    v.position = 0.0
+    v.age = mx.clock
+    v.left = 0.0
+    v.right = 0.0
+    v.doppler = 1.0
+    v.itd = 0.0
+    v.filtered = s.lowpass > 0.0
+    if v.filtered { v.filter = lowPass(mx.rate as f64, s.lowpass, 0.7071) }
+    mx.clock += 1
+    mx.voices[slot] = v
+    return voiceId(slot, v.generation)
+}
+
+func slotOf(mx: view Mixer, id: u64): u64 {
+    let slot = id & 4294967295
+    let generation = (id >> 32) as u32
+    if slot >= mx.voices.length || !mx.voices[slot].active || mx.voices[slot].generation != generation {
+        return mx.voices.length
+    }
+    return slot
+}
+
+pub func mixerStop(mx: edit Mixer, id: u64) {
+    let slot = slotOf(mx, id)
+    if slot < mx.voices.length {
+        var v = mx.voices[slot]
+        v.active = false
+        mx.voices[slot] = v
+    }
+}
+
+/// Moves a spatial voice (and sets its velocity for Doppler).
+pub func mixerMove(mx: edit Mixer, id: u64, pos: m.Vec3, vel: m.Vec3) {
+    let slot = slotOf(mx, id)
+    if slot < mx.voices.length {
+        var v = mx.voices[slot]
+        v.sound.pos = pos
+        v.sound.vel = vel
+        mx.voices[slot] = v
+    }
+}
+
+/// Sets a voice's low-pass cutoff (0 turns the filter off).
+pub func mixerMuffle(mx: edit Mixer, id: u64, cutoff: f64) {
+    let slot = slotOf(mx, id)
+    if slot < mx.voices.length {
+        var v = mx.voices[slot]
+        v.sound.lowpass = cutoff
+        v.filtered = cutoff > 0.0
+        if v.filtered {
+            v.filter = retune(v.filter, lowPass(mx.rate as f64, cutoff, 0.7071))
+        }
+        mx.voices[slot] = v
+    }
+}
+
+pub func mixerVoice(mx: view Mixer, id: u64): VoiceInfo {
+    let slot = slotOf(mx, id)
+    if slot >= mx.voices.length {
+        return VoiceInfo { playing: false, position: 0.0, gain: 0.0, left: 0.0, right: 0.0, doppler: 1.0, itd: 0.0 }
+    }
+    let v = mx.voices[slot]
+    return VoiceInfo { playing: true, position: v.position, gain: v.gain, left: v.left, right: v.right, doppler: v.doppler, itd: v.itd }
+}
+
+/// How many voices are playing.
+pub func mixerActive(mx: view Mixer): u64 {
+    var n: u64 = 0
+    for voice in mx.voices { if voice.active { n += 1 } }
+    return n
+}
+
+/// Distance gain: 1 inside minDist, then minDist / (minDist + rolloff * (d - minDist)), held beyond maxDist.
+/// ```kon
+/// import "spatial_audio.kon" as sa
+/// func main(): i32 {
+///     if sa.attenuation(2.0, 1.0, 50.0, 1.0) != 0.5 { return 1 }
+///     if sa.attenuation(99.0, 1.0, 50.0, 1.0) != sa.attenuation(50.0, 1.0, 50.0, 1.0) { return 2 }
+///     return 0
+/// }
+/// ```
+@noalloc
+pub func attenuation(dist: f64, minDist: f64, maxDist: f64, rolloff: f64): f64 {
+    let d = m.clampF(dist, minDist, m.maxF(maxDist, minDist))
+    if minDist <= 0.0 {
+        return 1.0
+    }
+    return minDist / (minDist + rolloff * (d - minDist))
+}
+
+/// Left and right gains for a pan in -1..1 with constant power (left^2 + right^2 = 1).
+@noalloc
+pub func equalPower(pan: f64, left: edit f64, right: edit f64) {
+    let a = (m.clampF(pan, -1.0, 1.0) + 1.0) * m.pi() * 0.25
+    left = m.cosF(a)
+    right = m.sinF(a)
+}
+
+/// Square root in plain Kon (an exponent-halving guess, then Newton steps), so the mix loop
+/// makes no foreign call; exact to the last bit or one off.
+@noalloc
+pub func rootOf(x: f64): f64 {
+    if !(x > 0.0) {
+        return 0.0
+    }
+    var y = f64.fromBits((x.bits() >> 1) + 2303591209400008704)
+    for i in 0..6 {
+        y = 0.5 * (y + x / y)
+    }
+    return y
+}
+
+/// Where a voice sits this block: its target left/right gains, Doppler ratio and ITD.
+@noalloc
+func placeVoice(mx: view Mixer, v: edit Voice, targetL: edit f64, targetR: edit f64) {
+    let s = v.sound
+    var pan = s.pan
+    var gain = v.gain
+    v.doppler = 1.0
+    v.itd = 0.0
+    if s.spatial {
+        let lis = mx.listener
+        let offset = s.pos.sub(lis.pos)
+        let dist = rootOf(offset.dot(offset))
+        gain = gain * attenuation(dist, s.minDist, s.maxDist, s.rolloff)
+        if dist > 1e-9 {
+            let dir = offset.scale(1.0 / dist)
+            let side = lis.forward.cross(lis.up)
+            let right = side.scale(1.0 / m.maxF(rootOf(side.dot(side)), 1e-12))
+            pan = dir.dot(right)
+            v.itd = 0.00066 * pan
+            // Doppler: u points from the source to the listener.
+            let u = dir.scale(-1.0)
+            let c = mx.speedOfSound
+            let towardListener = s.vel.dot(u) * mx.dopplerScale
+            let listenerToward = -lis.vel.dot(u) * mx.dopplerScale
+            let ratio = (c + listenerToward) / m.maxF(c - towardListener, 1e-6)
+            v.doppler = m.clampF(ratio, 0.5, 2.0)
+        }
+    }
+    var l = 0.0
+    var r = 0.0
+    equalPower(pan, edit l, edit r)
+    targetL = gain * l
+    targetR = gain * r
+}
+
+/// The clip's sample at a fractional frame, mono (stereo clips are averaged).
+@noalloc
+func clipSample(clip: view pcm.PcmClip, at: f64): f64 {
+    let ch = clip.channels as u64
+    let frames = clip.samples.length / m.maxF(ch as f64, 1.0) as u64
+    if frames == 0 || ch == 0 {
+        return 0.0
+    }
+    let i = m.floorF(at) as u64
+    let t = at - (i as f64)
+    let j = m.minF((i + 1) as f64, (frames - 1) as f64) as u64
+    var a = 0.0
+    var b = 0.0
+    for c in 0..ch {
+        a = a + clip.samples[i * ch + c]
+        b = b + clip.samples[j * ch + c]
+    }
+    let inv = 1.0 / (ch as f64)
+    return (a + (b - a) * t) * inv
+}
+
+// ---- Fades --------------------------------------------------------------------
+
+// The bus's linear gain now, mute aside: the fade's point on its curve, or gainDb.
+@noalloc
+func busGain(bus: view Bus): f64 {
+    if bus.fadeLength == 0 {
+        return pcm.dbToLinear(bus.gainDb)
+    }
+    let t = (bus.fadeDone as f64) / (bus.fadeLength as f64)
+    var w = t * t * (3.0 - 2.0 * t)
+    if bus.fadeShape == FADE_IN {
+        w = m.sinF(t * 1.5707963267948966)
+    } else if bus.fadeShape == FADE_OUT {
+        w = 1.0 - m.cosF(t * 1.5707963267948966)
+    }
+    return bus.fadeStart + (bus.fadeEnd - bus.fadeStart) * w
+}
+
+// One sample of the fade; at its end the bus keeps the faded-to level as gainDb.
+@noalloc
+func busStep(bus: edit Bus) {
+    if bus.fadeLength == 0 {
+        return
+    }
+    bus.fadeDone = bus.fadeDone + 1
+    if bus.fadeDone >= bus.fadeLength {
+        bus.gainDb = bus.fadeDb
+        bus.fadeLength = 0
+        bus.fadeDone = 0
+    }
+}
+
+func startFade(mx: edit Mixer, bus: u32, from: f64, db: f64, seconds: f64, shape: u32) {
+    let b = (bus as u64) % BUSES
+    var it = mx.buses[b]
+    let samples = m.maxF(seconds, 0.0) * (mx.rate as f64)
+    it.fadeDb = db
+    if !(samples >= 1.0) {
+        it.gainDb = db
+        it.fadeLength = 0
+        it.fadeDone = 0
+    } else {
+        it.fadeStart = from
+        it.fadeEnd = pcm.dbToLinear(db)
+        it.fadeLength = samples as u64
+        it.fadeDone = 0
+        it.fadeShape = shape
+    }
+    mx.buses[b] = it
+}
+
+/// Moves a bus's gain to `db` over `seconds` on a curve that starts and ends flat, from
+/// wherever it is now (a fade in progress included), so it never clicks. 0 seconds jumps.
+pub func fadeTo(mx: edit Mixer, bus: u32, db: f64, seconds: f64) {
+    let now = busGain(view mx.buses[(bus as u64) % BUSES])
+    startFade(edit mx, bus, now, db, seconds, FADE_SMOOTH)
+}
+
+/// Equal-power crossfade over `seconds`: `from` goes to silence (SILENT_DB) while `to`
+/// rises from silence to `toDb`; the summed power of the two stays constant.
+pub func crossfade(mx: edit Mixer, from: u32, to: u32, toDb: f64, seconds: f64) {
+    let now = busGain(view mx.buses[(from as u64) % BUSES])
+    startFade(edit mx, from, now, SILENT_DB, seconds, FADE_OUT)
+    startFade(edit mx, to, 0.0, toDb, seconds, FADE_IN)
+}
+
+/// True while a fade or crossfade is moving this bus.
+pub func fading(mx: view Mixer, bus: u32): bool {
+    return mx.buses[(bus as u64) % BUSES].fadeLength > 0
+}
+
+/// Mixes `frames` frames of interleaved stereo into out[0 .. frames*2] (out must be that long).
+@noalloc
+pub func mixerRender(mx: edit Mixer, out: edit List<f64>, frames: u64) {
+    var done: u64 = 0
+    while done < frames && out.length >= frames * 2 {
+        let n = m.minF((frames - done) as f64, BLOCK as f64) as u64
+        for i in 0..BUSES * BLOCK {
+            mx.mixL[i] = 0.0
+            mx.mixR[i] = 0.0
+        }
+        for i in 0..BLOCK {
+            mx.sendL[i] = 0.0
+            mx.sendR[i] = 0.0
+        }
+        // Voices into their buses.
+        for slot in 0..mx.voices.length {
+            var v = mx.voices[slot]
+            if v.active {
+                var targetL = 0.0
+                var targetR = 0.0
+                placeVoice(mx, edit v, edit targetL, edit targetR)
+                let clip = view mx.clips[v.sound.clip]
+                let ch = clip.channels as u64
+                var frameCount: u64 = 0
+                if ch > 0 {
+                    frameCount = clip.samples.length / ch
+                }
+                var loopEnd = frameCount
+                if v.sound.loopEnd > 0 && v.sound.loopEnd < frameCount {
+                    loopEnd = v.sound.loopEnd
+                }
+                let loopStart = m.minF(v.sound.loopStart as f64, loopEnd as f64)
+                let bus = (v.sound.bus as u64) % BUSES
+                let step = v.rate * v.doppler
+                let startL = v.left
+                let startR = v.right
+                var k: u64 = 0
+                while k < n && v.active {
+                    let t = ((k + 1) as f64) / (n as f64)
+                    let gl = startL + (targetL - startL) * t
+                    let gr = startR + (targetR - startR) * t
+                    var x = clipSample(clip, v.position)
+                    var y = x
+                    if v.filtered {
+                        x = biquadStep(edit v.filter, x, 0)
+                        y = x
+                    }
+                    mx.mixL[bus * BLOCK + k] = mx.mixL[bus * BLOCK + k] + x * gl
+                    mx.mixR[bus * BLOCK + k] = mx.mixR[bus * BLOCK + k] + y * gr
+                    v.position = v.position + step
+                    if v.position >= (loopEnd as f64) {
+                        if v.sound.looping && (loopEnd as f64) > loopStart {
+                            v.position = loopStart + (v.position - (loopEnd as f64))
+                        } else {
+                            v.active = false
+                        }
+                    }
+                    k += 1
+                }
+                v.left = targetL
+                v.right = targetR
+                mx.voices[slot] = v
+            }
+        }
+        // Bus levels drive ducking.
+        for b in 0..BUSES {
+            var peak = 0.0
+            for k in 0..n {
+                peak = m.maxF(peak, m.maxF(m.absF(mx.mixL[b * BLOCK + k]), m.absF(mx.mixR[b * BLOCK + k])))
+            }
+            var bus = mx.buses[b]
+            bus.level = peak
+            mx.buses[b] = bus
+        }
+        // Each bus into master, with its gain, duck envelope (per sample) and reverb send.
+        for b in 1..BUSES {
+            var bus = mx.buses[b]
+            var unmuted = 1.0
+            if bus.muted {
+                unmuted = 0.0
+            }
+            var target = 0.0
+            if bus.duckBy >= 0 && (bus.duckBy as u64) < BUSES && mx.buses[bus.duckBy as u64].level > bus.threshold {
+                target = 1.0
+            }
+            var seconds = bus.release
+            if target > bus.envelope {
+                seconds = bus.attack
+            }
+            let perSample = 1.0 - m.expF(-1.0 / m.maxF(seconds * (mx.rate as f64), 1.0))
+            let ducked = pcm.dbToLinear(bus.duckDb)
+            for k in 0..n {
+                bus.envelope = bus.envelope + (target - bus.envelope) * perSample
+                let g = unmuted * busGain(view bus) * (1.0 + (ducked - 1.0) * bus.envelope)
+                busStep(edit bus)
+                let l = mx.mixL[b * BLOCK + k] * g
+                let r = mx.mixR[b * BLOCK + k] * g
+                mx.mixL[k] = mx.mixL[k] + l
+                mx.mixR[k] = mx.mixR[k] + r
+                mx.sendL[k] = mx.sendL[k] + (l + r) * 0.5 * bus.reverbSend
+            }
+            mx.buses[b] = bus
+        }
+        var master = mx.buses[0]
+        var masterOn = 1.0
+        if master.muted {
+            masterOn = 0.0
+        }
+        for k in 0..n {
+            let masterGain = masterOn * busGain(view master)
+            busStep(edit master)
+            var wetL = 0.0
+            var wetR = 0.0
+            reverbStep(edit mx.reverb, mx.sendL[k], edit wetL, edit wetR)
+            out[(done + k) * 2] = (mx.mixL[k] + wetL) * masterGain
+            out[(done + k) * 2 + 1] = (mx.mixR[k] + wetR) * masterGain
+        }
+        mx.buses[0] = master
+        done = done + n
+    }
+}
+
+/// Converts mixed f64 stereo to 16-bit PCM, clipping at full scale.
+pub func toPcm16(mixed: view List<f64>, out: edit List<i16>) {
+    out.clear()
+    for sample in mixed { out.add((m.clampF(sample, -1.0, 1.0) * 32767.0) as i16) }
+}

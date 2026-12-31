@@ -1,0 +1,993 @@
+// What a unit build knows a source file by (docs/v3/roadmap/INCREMENTAL_CACHE.md, "The key of a unit"): a SHA-256 of
+// its syntax tree in a normal form, so that a comment, a line break, spacing or another name for a local gives the
+// same key, and the same key means the same program.
+//
+// The normal form is every token as it is spelled (line ends left out) and every tree node with the tokens it spans.
+// The nodes are there because a line end is not only layout: `return` before a line end returns nothing, and a tree
+// that differs in this way spans other tokens.
+//
+// A local is written as a number, the order in which its function declares it. Only when that is safe beyond doubt:
+// every place in the function that spells its name must be one the walk below resolves to that local, or a field or
+// method name after a dot, which never means a local. A name also used for a parameter, a type, a capture, a called
+// function, in an attribute, or for a second local while the first is in scope, stays spelled. That costs a rebuild when it changes.
+//
+// The same walk over the tokens gives the places a trap report needs. A frame of a unit build holds where it is as
+// `unit | item | token of the item` (place_of), which no layout changes; the line table of the program (block) turns
+// that into a line of the file when a trap is reported.
+import "parser.kon" as parser
+import "syntax.kon" as syn
+import "tokens.kon" as tok
+import "constant_names_v2.kon" as constants
+import "large_objects_v2.kon" as large
+
+pub struct Keys {
+    // The whole file, and the file without the bodies of its plain functions (units_v2.kon, a unit's interface).
+    tree: List<u8>
+    outline: List<u8>
+    places: Places
+}
+
+// Where a file's tokens are, by item: a declaration with its attributes, or a method with its own.
+pub struct Places {
+    // The byte each token starts at, in order; tokens of interpolated text are among them.
+    starts: List<u64>
+    // Three numbers for each stretch of one item, in order: the byte it starts at, the item from 0, and the item's
+    // first token (index into `starts`).
+    stretches: List<u64>
+    // The file's part of the line table: u32 items, u32 lines, for each item its first token (u32), then for each
+    // line how many tokens start on it (LEB128).
+    block: List<u8>
+}
+
+pub func no_places(): Places { return Places { starts: list[], stretches: list[], block: list[] } }
+
+// ---------- places ----------
+
+const ITEM_SHIFT: u64 = 20
+const UNIT_SHIFT: u64 = 50
+pub const MOST_UNITS: u64 = 16383
+
+// The first index from `low` to `high`, `step` numbers apart, whose number is above `value`, of an ordered list.
+func above(items: view List<u64>, from: u64, count: u64, step: u64, value: u64): u64 {
+    var low: u64 = 0
+    var high = count
+    while low < high {
+        let middle = (low + high) / 2
+        if items[from + middle * step] <= value { low = middle + 1 } else { high = middle }
+    }
+    return low
+}
+
+// The places as one list for the backend: how many stretches, the stretches, the starts.
+pub func packed(p: view Places): List<u64> {
+    var out: List<u64> = list[]
+    out.add(p.stretches.length / 3)
+    for i in 0..p.stretches.length { out.add(p.stretches[i]) }
+    for i in 0..p.starts.length { out.add(p.starts[i]) }
+    return take out
+}
+
+// Byte `at` of unit `unit` (from 1) as a frame holds it, or 0 when it is before every item.
+pub func place_of(places: view List<u64>, unit: u64, at: u64): u64 {
+    let stretches = places[0]
+    let starts = 1 + stretches * 3
+    let token = above(places, starts, places.length - starts, 1, at)
+    let stretch = above(places, 1, stretches, 3, at)
+    if token == 0 || stretch == 0 { return 0 }
+    let base = places[1 + (stretch - 1) * 3 + 2]
+    if token <= base { return 0 }
+    var offset = token - base
+    let most = ((1 as u64) << ITEM_SHIFT) - 1
+    if offset > most { offset = most }
+    return (unit << UNIT_SHIFT) | (places[1 + (stretch - 1) * 3 + 1] << ITEM_SHIFT) | offset
+}
+
+func put4(out: edit List<u8>, value: u64) {
+    var rest = value
+    for i in 0..(4 as u64) {
+        out.add((rest & 255) as u8)
+        rest = rest >> 8
+    }
+}
+
+// The program's line table: u32 units, for each unit where its block starts (u32), then the blocks.
+pub func line_table(blocks: view List<List<u8>>): List<u8> {
+    var out: List<u8> = list[]
+    put4(edit out, blocks.length)
+    var at = 4 + blocks.length * 4
+    for i in 0..blocks.length {
+        put4(edit out, at)
+        at += blocks[i].length
+    }
+    for i in 0..blocks.length { for j in 0..blocks[i].length { out.add(blocks[i][j]) } }
+    return take out
+}
+
+// ---------- the walk ----------
+
+struct Work {
+    // By token: the number of its spelling, from 1; 0 for what is no name.
+    word: List<u64>
+    // By token: 0 not accounted for, 1 a field or method name, n + 1 the function's local n.
+    mark: List<u64>
+    // By spelling: the function that keeps it spelled.
+    kept: List<u64>
+    function: u64
+    // The locals in scope, by spelling and number, and where the innermost closure's own begin.
+    names: List<u64>
+    numbers: List<u64>
+    floor: u64
+    count: u64
+    // The spellings of the file's constants: in a pattern such a name compares, or is refused (spec 26.126).
+    constants: List<u64>
+}
+
+func plain_name(source: ViewSlice<u8>, token: tok.Token): bool { return token.kind == tok.Kind.Ident && token.end > token.start && source[token.start] != 95 }
+
+func same_spelling(source: ViewSlice<u8>, a: tok.Token, b: tok.Token): bool {
+    if a.end - a.start != b.end - b.start { return false }
+    for i in 0..(a.end - a.start) { if source[a.start + i] != source[b.start + i] { return false } }
+    return true
+}
+
+// The spelling of every name, as numbers.
+@wraps
+func spellings(source: ViewSlice<u8>, tree: view syn.Output, count: edit u64): List<u64> {
+    var out: List<u64> = list[]
+    var names: u64 = 0
+    for i in 0..tree.tokens.length {
+        out.add(0)
+        if tree.tokens[i].kind == tok.Kind.Ident { names += 1 }
+    }
+    var size: u64 = 16
+    while size < names * 2 { size = size * 2 }
+    // By slot: a token spelled so, from 1.
+    var slots = List<u64>.filled(size, 0)
+    for i in 0..tree.tokens.length {
+        let token = tree.tokens[i]
+        if token.kind != tok.Kind.Ident { continue }
+        var h: u64 = 14695981039346656037
+        for j in token.start..token.end { h = (h ^ (source[j] as u64)) * 1099511628211 }
+        var at = (h ^ (h >> 29)) & (size - 1)
+        while slots[at] != 0 && !same_spelling(source, tree.tokens[slots[at] - 1], token) { at = (at + 1) & (size - 1) }
+        if slots[at] == 0 {
+            slots.set(at, i + 1)
+            count += 1
+            out.set(i, count)
+        } else { out.set(i, out[slots[at] - 1]) }
+    }
+    return take out
+}
+
+func keep(w: edit Work, token: u64) {
+    if token == 0 || token > w.word.length || w.word[token - 1] == 0 { return }
+    w.kept.set(w.word[token - 1] - 1, w.function)
+}
+
+func declare(w: edit Work, token: u64) {
+    if token == 0 || token > w.word.length || w.word[token - 1] == 0 { return }
+    let word = w.word[token - 1]
+    for i in 0..w.names.length { if w.names[i] == word { w.kept.set(word - 1, w.function) } }
+    w.count += 1
+    w.names.add(word)
+    w.numbers.add(w.count)
+    w.mark.set(token - 1, w.count + 1)
+}
+
+func used(w: edit Work, token: u64) {
+    if token == 0 || token > w.word.length || w.word[token - 1] == 0 { return }
+    let word = w.word[token - 1]
+    var i = w.names.length
+    while i > 0 {
+        i -= 1
+        if w.names[i] != word { continue }
+        // A closure's environment names what it captures.
+        if i < w.floor { w.kept.set(word - 1, w.function) } else { w.mark.set(token - 1, w.numbers[i] + 1) }
+        return
+    }
+}
+
+func member_name(w: edit Work, token: u64) {
+    if token != 0 && token <= w.word.length && w.word[token - 1] != 0 { w.mark.set(token - 1, 1) }
+}
+
+func leave(w: edit Work, count: u64) {
+    while w.names.length > count {
+        let name = w.names.pop()
+        let number = w.numbers.pop()
+    }
+}
+
+func walk_all(w: edit Work, tree: view syn.Output, head: u64) {
+    var next = head
+    while next != 0 {
+        let edge = tree.edges[next - 1]
+        next = edge.next
+        walk(edit w, tree, edge.value)
+    }
+}
+
+func names_constant(w: view Work, token: u64): bool {
+    let word = w.word[token - 1]
+    for one in w.constants { if one == word { return word != 0 } }
+    return false
+}
+
+// The names a pattern binds. `whole` is a pattern that would take any value and is not the last: named like a variant
+// it is refused, so its spelling counts.
+func pattern(w: edit Work, tree: view syn.Output, id: u64, whole: bool) {
+    if id == 0 { return }
+    let node = tree.nodes[id - 1]
+    if node.kind == syn.Kind.BindingPattern {
+        if names_constant(view w, node.a) { return }
+        if whole { keep(edit w, node.a) }
+        declare(edit w, node.a)
+        return
+    }
+    if node.kind == syn.Kind.PatternField {
+        if (node.flags & 1) != 0 { return shared_field(edit w, tree, node, false) }
+        member_name(edit w, node.a)
+        pattern(edit w, tree, node.b, false)
+        return
+    }
+    // Every alternative gives the names of the first (spec 26.100), so the others only use them.
+    if node.kind == syn.Kind.ChoicePattern && node.head != 0 {
+        let first = tree.edges[node.head - 1]
+        pattern(edit w, tree, first.value, false)
+        var other = first.next
+        while other != 0 {
+            let edge = tree.edges[other - 1]
+            other = edge.next
+            names_again(edit w, tree, edge.value)
+        }
+        return
+    }
+    var next = node.head
+    while next != 0 {
+        let edge = tree.edges[next - 1]
+        next = edge.next
+        pattern(edit w, tree, edge.value, false)
+    }
+}
+// `x` in `P { x }` is a field and a name at once: how it is spelled counts.
+func shared_field(w: edit Work, tree: view syn.Output, node: syn.Node, again: bool) {
+    keep(edit w, node.a)
+    if again { names_again(edit w, tree, node.b) } else { pattern(edit w, tree, node.b, false) }
+}
+func names_again(w: edit Work, tree: view syn.Output, id: u64) {
+    if id == 0 { return }
+    let node = tree.nodes[id - 1]
+    if node.kind == syn.Kind.BindingPattern {
+        if names_constant(view w, node.a) { return }
+        used(edit w, node.a)
+        return
+    }
+    if node.kind == syn.Kind.PatternField {
+        if (node.flags & 1) != 0 { return shared_field(edit w, tree, node, true) }
+        member_name(edit w, node.a)
+        names_again(edit w, tree, node.b)
+        return
+    }
+    var next = node.head
+    while next != 0 {
+        let edge = tree.edges[next - 1]
+        next = edge.next
+        names_again(edit w, tree, edge.value)
+    }
+}
+
+// `transaction shop` and `handle edit files` name what is already there: the one word stands for both.
+func again(tree: view syn.Output, given: syn.Node): bool {
+    let value = tree.nodes[given.b - 1]
+    return value.kind == syn.Kind.Capability && value.first == given.first
+}
+
+// The names the head of a transaction gives.
+func givens(w: edit Work, tree: view syn.Output, head: u64) {
+    var next = head
+    while next != 0 {
+        let edge = tree.edges[next - 1]
+        next = edge.next
+        let given = tree.nodes[edge.value - 1]
+        if !again(tree, given) { declare(edit w, given.a) }
+    }
+}
+
+// Marks what names a local below a node. What it does not visit (types, called names, captures) keeps its spelling.
+func walk(w: edit Work, tree: view syn.Output, id: u64) {
+    if id == 0 { return }
+    let node = tree.nodes[id - 1]
+    let scope = w.names.length
+    match node.kind {
+        syn.Kind.Name => { used(edit w, node.a) }
+        syn.Kind.Block => {
+            walk_all(edit w, tree, node.head)
+            leave(edit w, scope)
+        }
+        syn.Kind.Binding => {
+            walk(edit w, tree, node.c)
+            declare(edit w, node.a)
+        }
+        syn.Kind.Assignment => { walk_two(edit w, tree, node) }
+        syn.Kind.RawStore => { walk_two(edit w, tree, node) }
+        syn.Kind.Binary => { walk_two(edit w, tree, node) }
+        syn.Kind.Range => { walk_two(edit w, tree, node) }
+        syn.Kind.OptionalChain => { walk_two(edit w, tree, node) }
+        syn.Kind.Otherwise => { walk_two(edit w, tree, node) }
+        syn.Kind.Index => { walk_two(edit w, tree, node) }
+        syn.Kind.Return => { walk(edit w, tree, node.a) }
+        syn.Kind.ExpressionStatement => { walk(edit w, tree, node.a) }
+        syn.Kind.Group => { walk(edit w, tree, node.a) }
+        syn.Kind.Unary => { walk(edit w, tree, node.a) }
+        syn.Kind.Cast => { walk(edit w, tree, node.a) }
+        syn.Kind.Try => { walk(edit w, tree, node.a) }
+        syn.Kind.Await => { walk(edit w, tree, node.a) }
+        syn.Kind.Capability => { walk(edit w, tree, node.a) }
+        syn.Kind.Constructor => { walk(edit w, tree, node.a) }
+        syn.Kind.Interpolation => { walk(edit w, tree, node.a) }
+        syn.Kind.Unsafe => { walk(edit w, tree, node.a) }
+        syn.Kind.Defer => { walk(edit w, tree, node.a) }
+        syn.Kind.InterpolatedString => { walk_all(edit w, tree, node.head) }
+        syn.Kind.List => { walk_all(edit w, tree, node.head) }
+        syn.Kind.Array => { walk_all(edit w, tree, node.head) }
+        syn.Kind.Tuple => { walk_all(edit w, tree, node.head) }
+        syn.Kind.Record => { walk_all(edit w, tree, node.head) }
+        syn.Kind.Initializer => {
+            // `..p` names no field.
+            if node.flags == 0 { member_name(edit w, node.a) }
+            walk(edit w, tree, node.b)
+        }
+        syn.Kind.NamedArgument => {
+            member_name(edit w, node.a)
+            walk(edit w, tree, node.b)
+        }
+        syn.Kind.Member => {
+            walk(edit w, tree, node.a)
+            member_name(edit w, node.b)
+        }
+        syn.Kind.Builder => {
+            walk(edit w, tree, node.a)
+            if node.c != 0 { declare(edit w, node.c) }
+            walk(edit w, tree, node.b)
+            leave(edit w, scope)
+        }
+        syn.Kind.Call => {
+            // `.name(args)`: the head's part was walked there.
+            if (node.flags & syn.OwnCall) != 0 {
+                var after = node.head
+                if (node.flags & syn.GivenFirst) != 0 { after = tree.edges[node.head - 1].next }
+                walk_all(edit w, tree, after)
+                return
+            }
+            if node.a != 0 && tree.nodes[node.a - 1].kind != syn.Kind.Name { walk(edit w, tree, node.a) }
+            walk_all(edit w, tree, node.head)
+        }
+        syn.Kind.If => {
+            walk_two(edit w, tree, node)
+            walk(edit w, tree, node.c)
+        }
+        syn.Kind.While => {
+            walk_two(edit w, tree, node)
+            walk(edit w, tree, node.c)
+        }
+        syn.Kind.For => {
+            walk(edit w, tree, node.b)
+            if node.head != 0 { declare(edit w, tree.nodes[tree.edges[node.head - 1].value - 1].a) }
+            declare(edit w, node.a)
+            walk(edit w, tree, node.c)
+            leave(edit w, scope)
+        }
+        syn.Kind.Transaction => {
+            walk_all(edit w, tree, node.head)
+            givens(edit w, tree, node.head)
+            walk(edit w, tree, node.a)
+            leave(edit w, scope)
+        }
+        syn.Kind.Handle => {
+            // A handler's value may name those before it.
+            var next = node.head
+            while next != 0 {
+                let edge = tree.edges[next - 1]
+                next = edge.next
+                let given = tree.nodes[edge.value - 1]
+                walk(edit w, tree, given.b)
+                if !again(tree, given) { declare(edit w, given.a) }
+            }
+            walk(edit w, tree, node.a)
+            leave(edit w, scope)
+        }
+        syn.Kind.Given => { walk(edit w, tree, node.b) }
+        syn.Kind.Region => {
+            declare(edit w, node.a)
+            walk(edit w, tree, node.d)
+            leave(edit w, scope)
+        }
+        syn.Kind.Match => {
+            walk(edit w, tree, node.a)
+            var next = node.head
+            while next != 0 {
+                let edge = tree.edges[next - 1]
+                next = edge.next
+                let arm = tree.nodes[edge.value - 1]
+                pattern(edit w, tree, arm.a, next != 0 && arm.b == 0)
+                walk(edit w, tree, arm.b)
+                walk(edit w, tree, arm.c)
+                leave(edit w, scope)
+            }
+        }
+        syn.Kind.Closure => {
+            let floor = w.floor
+            var next = node.head
+            w.floor = scope
+            while next != 0 {
+                let edge = tree.edges[next - 1]
+                next = edge.next
+                let parameter = tree.nodes[edge.value - 1]
+                // A section, `(* 2)`, has its signs for names: they stay as they are.
+                if parameter.kind == syn.Kind.Parameter && (node.flags & syn.SectionFunction) == 0 { declare(edit w, parameter.a) }
+            }
+            walk(edit w, tree, node.c)
+            leave(edit w, scope)
+            w.floor = floor
+        }
+        _ => {}
+    }
+}
+
+func walk_two(w: edit Work, tree: view syn.Output, node: syn.Node) {
+    walk(edit w, tree, node.a)
+    walk(edit w, tree, node.b)
+}
+
+// ---------- the normal form ----------
+
+struct Item implements Copy {
+    // Its bytes with its attributes, and its node; `body` is the node of a plain function's body, or 0.
+    start: u64
+    end: u64
+    node: u64
+    body: u64
+}
+
+// A plain function: not generic, const, async or exported. Other units read only its signature; of the others they hold
+// copies, an exported one's too (large_objects_v2.kon).
+pub func plain(tree: view syn.Output, node: syn.Node): bool {
+    if node.kind != syn.Kind.Function || node.c == 0 { return false }
+    if (node.flags & 4294967294) != 0 { return false }
+    if node.d != 0 && tree.nodes[node.d - 1].count != 0 { return false }
+    return true
+}
+
+// An interface with a body in it (spec 26.108): a function of each type that has it, in whatever file that is.
+pub func gives(tree: view syn.Output, node: syn.Node): bool {
+    if node.kind != syn.Kind.Interface { return false }
+    var next = node.head
+    while next != 0 {
+        let edge = tree.edges[next - 1]
+        next = edge.next
+        if tree.nodes[edge.value - 1].c != 0 { return true }
+    }
+    return false
+}
+
+func add_items(tree: view syn.Output, head: u64, templates: bool, methods: bool, items: edit List<Item>) {
+    var first: u64 = 0
+    var attributed = false
+    var next = head
+    while next != 0 {
+        let edge = tree.edges[next - 1]
+        next = edge.next
+        let node = tree.nodes[edge.value - 1]
+        if node.kind == syn.Kind.Attribute {
+            if !attributed { first = node.start }
+            attributed = true
+            continue
+        }
+        if !attributed { first = node.start }
+        attributed = false
+        if methods && node.kind != syn.Kind.Function { continue }
+        var body: u64 = 0
+        if !templates && plain(tree, node) { body = node.c }
+        items.add(Item { start: first, end: node.end, node: edge.value, body: body })
+        if node.kind == syn.Kind.Struct || node.kind == syn.Kind.Enum {
+            // Methods of a generic type are templates: their bodies stay in its interface.
+            add_items(tree, node.head, node.d != 0 && tree.nodes[node.d - 1].count != 0, true, edit items)
+        }
+    }
+}
+
+func node_code(kind: syn.Kind): u64 {
+    match kind {
+        syn.Kind.Program => { return 1 }
+        syn.Kind.Signature => { return 2 }
+        syn.Kind.Constraints => { return 3 }
+        syn.Kind.Conformances => { return 4 }
+        syn.Kind.Captures => { return 5 }
+        syn.Kind.PatternName => { return 6 }
+        syn.Kind.PatternMember => { return 7 }
+        syn.Kind.OriginRoot => { return 8 }
+        syn.Kind.Import => { return 9 }
+        syn.Kind.TypeAlias => { return 10 }
+        syn.Kind.Constant => { return 11 }
+        syn.Kind.Struct => { return 12 }
+        syn.Kind.Field => { return 13 }
+        syn.Kind.Enum => { return 14 }
+        syn.Kind.Variant => { return 15 }
+        syn.Kind.Interface => { return 16 }
+        syn.Kind.Function => { return 17 }
+        syn.Kind.MethodSignature => { return 18 }
+        syn.Kind.ForeignFunction => { return 19 }
+        syn.Kind.TypeParameter => { return 20 }
+        syn.Kind.Constraint => { return 21 }
+        syn.Kind.Origin => { return 22 }
+        syn.Kind.Parameter => { return 23 }
+        syn.Kind.Receiver => { return 24 }
+        syn.Kind.NamedType => { return 25 }
+        syn.Kind.BorrowType => { return 26 }
+        syn.Kind.PointerType => { return 27 }
+        syn.Kind.ArrayType => { return 28 }
+        syn.Kind.GenericArgument => { return 29 }
+        syn.Kind.Block => { return 30 }
+        syn.Kind.Binding => { return 31 }
+        syn.Kind.Assignment => { return 32 }
+        syn.Kind.RawStore => { return 33 }
+        syn.Kind.Return => { return 34 }
+        syn.Kind.Break => { return 35 }
+        syn.Kind.Continue => { return 36 }
+        syn.Kind.ExpressionStatement => { return 37 }
+        syn.Kind.If => { return 38 }
+        syn.Kind.While => { return 39 }
+        syn.Kind.For => { return 40 }
+        syn.Kind.Unsafe => { return 41 }
+        syn.Kind.Defer => { return 42 }
+        syn.Kind.Name => { return 43 }
+        syn.Kind.IntegerLiteral => { return 44 }
+        syn.Kind.FloatLiteral => { return 45 }
+        syn.Kind.StringLiteral => { return 46 }
+        syn.Kind.BooleanLiteral => { return 47 }
+        syn.Kind.UnitLiteral => { return 48 }
+        syn.Kind.Group => { return 49 }
+        syn.Kind.Member => { return 50 }
+        syn.Kind.Index => { return 51 }
+        syn.Kind.Instantiate => { return 52 }
+        syn.Kind.Call => { return 53 }
+        syn.Kind.Unary => { return 54 }
+        syn.Kind.Binary => { return 55 }
+        syn.Kind.Range => { return 56 }
+        syn.Kind.Cast => { return 57 }
+        syn.Kind.Capability => { return 58 }
+        syn.Kind.Try => { return 59 }
+        syn.Kind.Record => { return 60 }
+        syn.Kind.Initializer => { return 61 }
+        syn.Kind.List => { return 62 }
+        syn.Kind.Array => { return 63 }
+        syn.Kind.Constructor => { return 64 }
+        syn.Kind.Closure => { return 65 }
+        syn.Kind.Capture => { return 66 }
+        syn.Kind.Match => { return 67 }
+        syn.Kind.Arm => { return 68 }
+        syn.Kind.InterpolatedString => { return 69 }
+        syn.Kind.TextFragment => { return 70 }
+        syn.Kind.Interpolation => { return 71 }
+        syn.Kind.WildcardPattern => { return 72 }
+        syn.Kind.BindingPattern => { return 73 }
+        syn.Kind.LiteralPattern => { return 74 }
+        syn.Kind.VariantPattern => { return 75 }
+        syn.Kind.RecordPattern => { return 76 }
+        syn.Kind.PatternField => { return 77 }
+        syn.Kind.ArrayPattern => { return 78 }
+        syn.Kind.Await => { return 79 }
+        syn.Kind.LetElse => { return 80 }
+        syn.Kind.TupleType => { return 81 }
+        syn.Kind.Tuple => { return 82 }
+        syn.Kind.TuplePattern => { return 83 }
+        syn.Kind.Attribute => { return 84 }
+        syn.Kind.NamedArgument => { return 85 }
+        syn.Kind.DynType => { return 86 }
+        syn.Kind.Region => { return 87 }
+        syn.Kind.OptionalChain => { return 88 }
+        syn.Kind.Otherwise => { return 89 }
+        syn.Kind.Transaction => { return 90 }
+        syn.Kind.Given => { return 91 }
+        syn.Kind.Handle => { return 92 }
+        syn.Kind.Actor => { return 93 }
+        syn.Kind.Handler => { return 94 }
+        syn.Kind.Builder => { return 95 }
+        syn.Kind.Macro => { return 96 }
+        syn.Kind.MacroParameter => { return 97 }
+        syn.Kind.MacroCall => { return 98 }
+        syn.Kind.AnyPattern => { return 99 }
+        syn.Kind.ChoicePattern => { return 100 }
+        syn.Kind.RangePattern => { return 101 }
+        syn.Kind.Middle => { return 102 }
+    }
+}
+
+func put_name(out: edit List<u8>, number: u64) {
+    out.add(1)
+    put4(edit out, number)
+}
+func put_bytes(out: edit List<u8>, source: ViewSlice<u8>, start: u64, end: u64) {
+    out.add(2)
+    put4(edit out, end - start)
+    for i in start..end { out.add(source[i]) }
+}
+
+// Orders tokens by where they start. They come nearly in order: only text inside text moves.
+func ordered(tree: view syn.Output, tokens: edit List<u64>) {
+    var i: u64 = 1
+    while i < tokens.length {
+        let held = tokens[i]
+        let start = tree.tokens[held].start
+        var j = i
+        while j > 0 && tree.tokens[tokens[j - 1]].start > start {
+            tokens.set(j, tokens[j - 1])
+            j -= 1
+        }
+        tokens.set(j, held)
+        i += 1
+    }
+}
+
+func inside(bodies: view List<u64>, start: u64, end: u64): bool {
+    var low: u64 = 0
+    var high = bodies.length / 2
+    while low < high {
+        let middle = (low + high) / 2
+        if bodies[middle * 2] <= start { low = middle + 1 } else { high = middle }
+    }
+    return low != 0 && end <= bodies[(low - 1) * 2 + 1] && start < bodies[(low - 1) * 2 + 1]
+}
+
+func put_node(out: edit List<u8>, node: syn.Node, rank: view List<u64>) {
+    out.add(node_code(node.kind) as u8)
+    put4(edit out, rank_at(rank, node.first))
+    put4(edit out, rank_at(rank, node.last + 1))
+    put4(edit out, node.count)
+    put4(edit out, node.flags as u64)
+}
+func rank_at(rank: view List<u64>, token: u64): u64 {
+    if token == 0 { return 0 }
+    if token > rank.length { return rank[rank.length - 1] }
+    return rank[token - 1]
+}
+
+// Token `i` of the file in the normal form; `cursor` goes over the tokens of interpolated text beside it.
+func put_token(out: edit List<u8>, source: ViewSlice<u8>, tree: view syn.Output, marks: view List<u64>, inner: view List<u64>, cursor: edit u64, i: u64) {
+    if marks[i] > 1 {
+        put_name(edit out, marks[i] - 1)
+        return
+    }
+    let token = tree.tokens[i]
+    // Text in quotes is written in parts when it names a local.
+    var written = token.start
+    while cursor < inner.length && tree.tokens[inner[cursor]].start < token.start { cursor += 1 }
+    while cursor < inner.length && tree.tokens[inner[cursor]].start < token.end {
+        let at = inner[cursor]
+        cursor += 1
+        if marks[at] < 2 || tree.tokens[at].start < written { continue }
+        put_bytes(edit out, source, written, tree.tokens[at].start)
+        put_name(edit out, marks[at] - 1)
+        written = tree.tokens[at].end
+    }
+    put_bytes(edit out, source, written, token.end)
+}
+// Whether the call is one of a function that is only named `assert`, `todo` or `panic`.
+func asserts(source: ViewSlice<u8>, tree: view syn.Output, call: syn.Node): bool {
+    if call.a == 0 { return false }
+    let named = tree.nodes[call.a - 1]
+    if named.kind != syn.Kind.Name { return false }
+    let word = if named.end - named.start == 4 { "todo" } else if named.end - named.start == 5 { "panic" } else { "assert" }
+    if named.end - named.start != word.byteLength { return false }
+    for i in 0..word.byteLength { if source[named.start + i] != word.byte(i) { return false } }
+    return true
+}
+// The keys and places of a file, or nothing when it does not parse (the build then lowers it, and reports what is
+// wrong). With `lines` the interface also says where the bodies in it are: with debug information the copies of a
+// generic function that other units hold name its lines and columns.
+pub func keys(source: ViewSlice<u8>, lines: bool): Option<Keys> {
+    let tree = parser.parse_program_large(source)
+    if tree.root == 0 || tree.source_tokens > tree.tokens.length { return none }
+    var items: List<Item> = list[]
+    add_items(view tree, tree.nodes[tree.root - 1].head, false, false, edit items)
+    // The bodies left out of the interface, as pairs of bytes, in order.
+    var bodies: List<u64> = list[]
+    for i in 0..items.length {
+        if items[i].body == 0 { continue }
+        let body = tree.nodes[items[i].body - 1]
+        if body.end < body.start || body.end > source.length || (bodies.length > 0 && bodies[bodies.length - 1] > body.start) { return none }
+        bodies.add(body.start)
+        bodies.add(body.end)
+    }
+    // Tokens of interpolated text, in order. The same text may have been read twice.
+    var inner: List<u64> = list[]
+    for i in tree.source_tokens..tree.tokens.length {
+        let kind = tree.tokens[i].kind
+        if kind != tok.Kind.Newline && kind != tok.Kind.Eof { inner.add(i) }
+    }
+    ordered(view tree, edit inner)
+    let marks = local_marks(source, view tree, view items, view inner)
+    // Before each token (and after the last): the tokens that are no line ends, all of them and those outside bodies.
+    var rank: List<u64> = list[]
+    var outer_rank: List<u64> = list[]
+    var all: u64 = 0
+    var outer: u64 = 0
+    for i in 0..tree.tokens.length {
+        rank.add(all)
+        outer_rank.add(outer)
+        let token = tree.tokens[i]
+        if token.kind == tok.Kind.Newline || token.kind == tok.Kind.Eof { continue }
+        all += 1
+        if !inside(view bodies, token.start, token.end) { outer += 1 }
+    }
+    rank.add(all)
+    outer_rank.add(outer)
+    var whole: List<u8> = list[]
+    var outline: List<u8> = list[]
+    var body: u64 = 0
+    var cursor: u64 = 0
+    for i in 0..tree.source_tokens {
+        let token = tree.tokens[i]
+        if token.kind == tok.Kind.Newline || token.kind == tok.Kind.Eof { continue }
+        let from = whole.length
+        put_token(edit whole, source, view tree, view marks, view inner, edit cursor, i)
+        whole.add(3)
+        // A body leaves a marker, so moving text across its edge shows.
+        while body < bodies.length && token.start >= bodies[body + 1] {
+            outline.add(4)
+            body += 2
+        }
+        if body >= bodies.length || token.start < bodies[body] { for j in from..whole.length { outline.add(whole[j]) } }
+    }
+    while body < bodies.length {
+        outline.add(4)
+        body += 2
+    }
+    whole.add(5)
+    outline.add(5)
+    var breaks: List<u64> = list[]
+    for i in 0..tree.nodes.length {
+        let node = tree.nodes[i]
+        put_node(edit whole, node, view rank)
+        // `{a=}` shows how `a` is written, the name of a local too.
+        if node.kind == syn.Kind.TextFragment && node.op == tok.Kind.Eq { put_bytes(edit whole, source, node.start, node.end) }
+        let outside = !inside(view bodies, node.start, node.end)
+        if outside { put_node(edit outline, node, view outer_rank) }
+        // `assert(...)` says its line and how it is written when it does not hold, and `todo(...)` where it stops.
+        if node.kind == syn.Kind.Call && asserts(source, view tree, node) {
+            if breaks.length == 0 {
+                breaks.add(0)
+                for k in 0..source.length { if source[k] == 10 { breaks.add(k) } }
+            }
+            let line = above(view breaks, 0, breaks.length, 1, node.start)
+            put4(edit whole, line)
+            put_bytes(edit whole, source, node.start, node.end)
+            if outside {
+                put4(edit outline, line)
+                put_bytes(edit outline, source, node.start, node.end)
+            }
+        }
+    }
+    if lines {
+        var line: u64 = 1
+        var at: u64 = 0
+        for i in 0..items.length {
+            let node = tree.nodes[items[i].node - 1]
+            if node.kind != syn.Kind.Function && !gives(view tree, node) || items[i].body != 0 { continue }
+            while at < items[i].start {
+                if source[at] == 10 { line += 1 }
+                at += 1
+            }
+            put4(edit outline, line)
+            put_bytes(edit outline, source, items[i].start, items[i].end)
+        }
+    }
+    let places = places_in(source, view tree, view items, view inner)
+    return some(Keys { tree: large.sha(view whole), outline: large.sha(view outline), places: take places })
+}
+
+// Whether there is a `name!(` between the token `from` and the byte `end`.
+func calls_macro(tree: view syn.Output, from: u64, end: u64): bool {
+    var at = from
+    while at + 2 < tree.source_tokens && tree.tokens[at].start < end {
+        if tree.tokens[at].kind == tok.Kind.Ident && tree.tokens[at + 1].kind == tok.Kind.Bang && tree.tokens[at + 2].kind == tok.Kind.LParen && tree.tokens[at].end == tree.tokens[at + 1].start { return true }
+        at += 1
+    }
+    return false
+}
+
+// By token: n + 1 where it is a local that may be written as the number n.
+func local_marks(source: ViewSlice<u8>, tree: view syn.Output, items: view List<Item>, inner: view List<u64>): List<u64> {
+    var count: u64 = 0
+    var w = Work { word: spellings(source, tree, edit count), mark: List<u64>.filled(tree.tokens.length, 0), kept: list[], function: 0, names: list[], numbers: list[], floor: 0, count: 0, constants: list[] }
+    for token in constants.declared(tree, 0, source.length) { w.constants.add(w.word[token - 1]) }
+    w.kept = List<u64>.filled(count, 0)
+    var token: u64 = 0
+    var text: u64 = 0
+    for i in 0..items.length {
+        let node = tree.nodes[items[i].node - 1]
+        // An async function's locals become fields.
+        if node.kind != syn.Kind.Function || node.c == 0 || (node.flags & 4294967288) != 0 { continue }
+        while token < tree.source_tokens && tree.tokens[token].start < items[i].start { token += 1 }
+        // A macro may write the text of an argument out, or be refused because of a name here (spec 26.85).
+        if calls_macro(tree, token, items[i].end) { continue }
+        w.function = i + 1
+        w.count = 0
+        walk(edit w, tree, node.c)
+        while text < inner.length && tree.tokens[inner[text]].start < items[i].start { text += 1 }
+        for pass in 0..(2 as u64) {
+            var at = token
+            while at < tree.source_tokens && tree.tokens[at].start < items[i].end {
+                settle(source, edit w, tree, at, pass)
+                at += 1
+            }
+            at = text
+            while at < inner.length && tree.tokens[inner[at]].start < items[i].end {
+                settle(source, edit w, tree, inner[at], pass)
+                at += 1
+            }
+        }
+    }
+    return take w.mark
+}
+
+// First a name with a place the walk did not account for is kept; then the marks of every kept name go.
+func settle(source: ViewSlice<u8>, w: edit Work, tree: view syn.Output, token: u64, pass: u64) {
+    if w.word[token] == 0 { return }
+    if pass == 0 {
+        if w.mark[token] == 0 || !plain_name(source, tree.tokens[token]) { keep(edit w, token + 1) }
+    } else if w.kept[w.word[token] - 1] == w.function { w.mark.set(token, 0) }
+}
+
+func places_in(source: ViewSlice<u8>, tree: view syn.Output, items: view List<Item>, inner: view List<u64>): Places {
+    var out = no_places()
+    var cursor: u64 = 0
+    for i in 0..tree.source_tokens {
+        let token = tree.tokens[i]
+        if token.kind == tok.Kind.Newline || token.kind == tok.Kind.Eof { continue }
+        while cursor < inner.length && tree.tokens[inner[cursor]].start <= token.start {
+            add_start(edit out.starts, tree.tokens[inner[cursor]].start)
+            cursor += 1
+        }
+        add_start(edit out.starts, token.start)
+    }
+    while cursor < inner.length {
+        add_start(edit out.starts, tree.tokens[inner[cursor]].start)
+        cursor += 1
+    }
+    put4(edit out.block, items.length)
+    var counts: List<u8> = list[]
+    var lines: u64 = 0
+    var token: u64 = 0
+    var at: u64 = 0
+    while token < out.starts.length {
+        while at < source.length && source[at] != 10 { at += 1 }
+        var here: u64 = 0
+        while token < out.starts.length && out.starts[token] <= at {
+            token += 1
+            here += 1
+        }
+        while here > 127 {
+            counts.add(((here & 127) | 128) as u8)
+            here = here >> 7
+        }
+        counts.add(here as u8)
+        lines += 1
+        at += 1
+    }
+    put4(edit out.block, lines)
+    // Items come in order, a type before its methods; after a method the type goes on.
+    var open: u64 = 0
+    var owner: u64 = 0
+    var owner_base: u64 = 0
+    for i in 0..items.length {
+        var base = above(view out.starts, 0, out.starts.length, 1, items[i].start)
+        if base > 0 { base -= 1 }
+        put4(edit out.block, base)
+        out.stretches.add(items[i].start)
+        out.stretches.add(i)
+        out.stretches.add(base)
+        let node = tree.nodes[items[i].node - 1]
+        if node.kind == syn.Kind.Struct || node.kind == syn.Kind.Enum {
+            open = items[i].end
+            owner = i
+            owner_base = base
+        } else if items[i].end <= open && (i + 1 == items.length || items[i + 1].start > items[i].end) {
+            out.stretches.add(items[i].end)
+            out.stretches.add(owner)
+            out.stretches.add(owner_base)
+        }
+    }
+    for i in 0..counts.length { out.block.add(counts[i]) }
+    return take out
+}
+func add_start(starts: edit List<u64>, start: u64) {
+    if starts.length == 0 || starts[starts.length - 1] < start { starts.add(start) }
+}
+
+// ---------- one function ----------
+
+// A function of a file: its bytes with its attributes, and a hash of its own tree in the normal form, which only a
+// change of the function itself changes (counts_v2.kon).
+pub struct FunctionKey implements Copy {
+    start: u64
+    end: u64
+    hash: u64
+}
+// In order of their places. Empty when the file does not parse.
+pub func functions(source: ViewSlice<u8>): List<FunctionKey> {
+    var out: List<FunctionKey> = list[]
+    let tree = parser.parse_program_large(source)
+    if tree.root == 0 || tree.source_tokens > tree.tokens.length { return out }
+    var items: List<Item> = list[]
+    add_items(view tree, tree.nodes[tree.root - 1].head, false, false, edit items)
+    var inner: List<u64> = list[]
+    for i in tree.source_tokens..tree.tokens.length {
+        let kind = tree.tokens[i].kind
+        if kind != tok.Kind.Newline && kind != tok.Kind.Eof { inner.add(i) }
+    }
+    ordered(view tree, edit inner)
+    let marks = local_marks(source, view tree, view items, view inner)
+    var rank: List<u64> = list[]
+    var all: u64 = 0
+    for i in 0..tree.tokens.length {
+        rank.add(all)
+        if tree.tokens[i].kind != tok.Kind.Newline && tree.tokens[i].kind != tok.Kind.Eof { all += 1 }
+    }
+    rank.add(all)
+    var texts: List<List<u8>> = list[]
+    var base: List<u64> = list[]
+    var token: u64 = 0
+    var cursor: u64 = 0
+    for i in 0..items.length {
+        if tree.nodes[items[i].node - 1].kind != syn.Kind.Function { continue }
+        if out.length > 0 && items[i].start < out[out.length - 1].end { return list[] }
+        while token < tree.source_tokens && tree.tokens[token].start < items[i].start { token += 1 }
+        base.add(rank[token])
+        var text: List<u8> = list[]
+        while token < tree.source_tokens && tree.tokens[token].start < items[i].end {
+            let kind = tree.tokens[token].kind
+            if kind != tok.Kind.Newline && kind != tok.Kind.Eof {
+                put_token(edit text, source, view tree, view marks, view inner, edit cursor, token)
+                text.add(3)
+            }
+            token += 1
+        }
+        out.add(FunctionKey { start: items[i].start, end: items[i].end, hash: 0 })
+        texts.add(take text)
+    }
+    for i in 0..tree.nodes.length {
+        // A single function can span the entire file. Its key must not
+        // include the enclosing Program, which grows with unrelated edits.
+        if i + 1 == tree.root { continue }
+        let node = tree.nodes[i]
+        let at = function_at(view out, node.start)
+        if at == out.length || node.end > out[at].end { continue }
+        let first = rank_at(view rank, node.first)
+        let last = rank_at(view rank, node.last + 1)
+        if first < base[at] || last < base[at] { continue }
+        texts[at].add(node_code(node.kind) as u8)
+        put4(edit texts[at], first - base[at])
+        put4(edit texts[at], last - base[at])
+        put4(edit texts[at], node.count)
+        put4(edit texts[at], node.flags as u64)
+    }
+    for i in 0..out.length {
+        let made = large.sha(view texts[i])
+        var key = out[i]
+        for k in 0..(8 as u64) { key.hash = key.hash << 8 | (made[k] as u64) }
+        out[i] = key
+    }
+    return take out
+}
+// The function whose bytes hold `at`, or how many there are.
+pub func function_at(keys: view List<FunctionKey>, at: u64): u64 {
+    var low: u64 = 0
+    var high = keys.length
+    while low < high {
+        let middle = (low + high) / 2
+        if keys[middle].start <= at { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 || at >= keys[low - 1].end { return keys.length }
+    return low - 1
+}

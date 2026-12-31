@@ -1,0 +1,949 @@
+// C aggregate boundaries: an extern that takes a slice or a struct, or returns a struct, and an export that does.
+// The LLVM bridge passes only storage pointers to a C adapter, which clang classifies (`c_source`). For Windows x86-64
+// the adapter is LLVM IR written here instead (`win64_import`, `win64_export`): the Win64 ABI classifies by size alone,
+// so no C compiler is needed (docs/v3/research/PURE_KON_RUNTIME.md §10). So it is for WebAssembly that Kon makes without
+// clang (`wasm32_import`, `wasm32_export`; docs/v3/research/WASM_BACKEND.md).
+import "../ir/model_v2.kon" as ir
+import "constant_bytes_v2.kon" as constants
+import "type_layout_v2.kon" as layout
+import "attributes_v2.kon" as decl_attrs
+import "../lib/text.kon" as text
+
+func number(out: edit String, value: u64) {
+    let formatted = text.fromUint(value)
+    out.append(formatted.sliceBytes(0,formatted.byteLength))
+}
+func decl_name_is(m: view ir.Module, declaration: u64, expected: str): bool {
+    let sym = m.declarations[declaration-1].symbol
+    if sym == 0 { return false }
+    let r = m.names[m.symbols[sym-1].name-1]
+    if r.count != expected.byteLength { return false }
+    for i in 0..r.count { if m.bytes[r.start+i] != expected.byte(i) { return false } }
+    return true
+}
+pub func adapted(m: view ir.Module, declaration: u64): bool {
+    let d = m.declarations[declaration-1]
+    if d.kind!=ir.DeclKind.Foreign && !d.exported { return false }
+    if d.kind==ir.DeclKind.Foreign && (decl_name_is(view m,declaration,"kon_hw_sha256_all") || decl_name_is(view m,declaration,"kon_hw_sha256_blocks")) { return false }
+    let sig = m.signatures[d.signature-1]
+    if m.types[sig.result-1].kind==ir.TypeKind.Struct { return true }
+    for i in 0..sig.parameters.count {
+        let ty=m.parameters[sig.parameters.start+i].ty
+        if m.types[ty-1].kind==ir.TypeKind.Struct || spans(m,ty) { return true }
+    }
+    return signed_narrow(view m,sig)
+}
+// Whether an `i8` or an `i16` crosses to a page: WebAssembly passes an i32, and C and JavaScript want the sign in it, which
+// the text of the module says nowhere. Together with what the adapters do not know, it stays as it is.
+func signed_narrow(m: view ir.Module, sig: ir.Signature): bool {
+    if !target_is(view m,"wasm32-unknown-unknown") || !supported(view m,sig.result,0) { return false }
+    let result=m.types[sig.result-1]
+    var found=result.kind==ir.TypeKind.Integer && result.signed && result.bits<32
+    for i in 0..sig.parameters.count {
+        let ty=m.parameters[sig.parameters.start+i].ty
+        if !supported(view m,ty,0) || m.types[ty-1].kind==ir.TypeKind.Unit { return false }
+        if m.types[ty-1].kind==ir.TypeKind.Integer && m.types[ty-1].signed && m.types[ty-1].bits<32 { found=true }
+    }
+    return found
+}
+func target_is(m: view ir.Module, word: str): bool {
+    if m.target.triple==0 { return false }
+    let range=m.names[m.target.triple-1]
+    if word.byteLength!=range.count { return false }
+    for i in 0..range.count { if m.bytes[range.start+i]!=word.byte(i) { return false } }
+    return true
+}
+// Windows x86-64 with the GNU environment: the adapters are LLVM IR.
+pub func win64(m: view ir.Module): bool {
+    return target_is(view m,"x86_64-pc-windows-gnu") || target_is(view m,"x86_64-w64-windows-gnu")
+}
+func count(m: view ir.Module, ty: ir.Type): u64 {
+    if ty.length==0 || ty.length>m.constants.length { return 0 }
+    let value=m.constants[ty.length-1]
+    let result=constants.decode_bits(m.bytes.slice(value.bytes.start,value.bytes.start+value.bytes.count),64)
+    if result.isErr() { return 0 }
+    return (take result).unwrap()
+}
+func supported(m: view ir.Module, ty: u64, depth: u64): bool {
+    if depth>=128 { return false }
+    let t=m.types[ty-1]
+    if t.kind==ir.TypeKind.Unit || t.kind==ir.TypeKind.Integer || t.kind==ir.TypeKind.Float || t.kind==ir.TypeKind.Bool || t.kind==ir.TypeKind.RawPointer { return true }
+    if t.kind==ir.TypeKind.Array { return count(view m,t)>0 && supported(view m,t.element,depth+1) }
+    if t.kind!=ir.TypeKind.Struct || t.drop!=ir.DropState.Trivial || t.fields.count==0 { return false }
+    for i in 0..t.fields.count {
+        if !supported(view m,m.fields[t.fields.start+i].ty,depth+1) { return false }
+    }
+    return true
+}
+func llvm_type(out: edit String, m: view ir.Module, ty: u64) {
+    let t=m.types[ty-1]
+    if t.kind==ir.TypeKind.Unit { out.append("void") }
+    else if t.kind==ir.TypeKind.Bool { out.append("i1") }
+    else if t.kind==ir.TypeKind.Integer { out.append("i")
+        number(edit out,t.bits as u64)
+    } else if t.kind==ir.TypeKind.Float {
+        if t.bits==32 { out.append("float") } else { out.append("double") }
+    } else if t.kind==ir.TypeKind.RawPointer { out.append("ptr") }
+    else if t.kind==ir.TypeKind.Array {
+        out.append("[")
+        number(edit out,count(view m,t))
+        out.append(" x ")
+        llvm_type(edit out,view m,t.element)
+        out.append("]")
+    } else if lent_text(m,ty) { out.append("%t13") } else { out.append("%t")
+        number(edit out,ty)
+    }
+}
+func bridge_name(out: edit String, declaration: u64, importing: bool) {
+    if importing { out.append("kon_v2_abi_import_") } else { out.append("kon_v2_abi_export_") }
+    number(edit out,declaration)
+}
+/// A `view str`: any text, lent for the call as its address and its length (spec 26.215).
+func lent_text(m: view ir.Module, ty: u64): bool { return m.types[ty-1].kind==ir.TypeKind.View && m.types[m.types[ty-1].element-1].kind==ir.TypeKind.StaticText }
+// What crosses as an address and a length.
+func spans(m: view ir.Module, ty: u64): bool { return ir.slice_kind(m.types[ty-1].kind) || lent_text(m,ty) }
+// The Kon slice contains a loan to its list plus start/end indices. Keep that
+// representation inside Kon and pass only the selected buffer span to C.
+func slice_parts(out: edit String, m: view ir.Module, ty: u64, index: u64) {
+    let id=text.fromUint(index)
+    let n:view str=id.sliceBytes(0,id.byteLength)
+    if lent_text(m,ty) {
+        out.append("  %p{id} = extractvalue %t13 %a{id}, 0\n  %n{id} = extractvalue %t13 %a{id}, 1\n")
+        return
+    }
+    for i in 0..(3 as u64) {
+        out.append("  %s")
+        out.append(n)
+        out.append("_")
+        number(edit out,i)
+        out.append(" = extractvalue ")
+        llvm_type(edit out,view m,ty)
+        out.append(" %a")
+        out.append(n)
+        out.append(", ")
+        number(edit out,i)
+        out.append("\n")
+    }
+    out.append("  %p")
+    out.append(n)
+    out.append(" = getelementptr ")
+    llvm_type(edit out,view m,m.types[ty-1].element)
+    out.append(", ptr %s")
+    out.append(n)
+    out.append("_0, i64 %s")
+    out.append(n)
+    out.append("_1\n  %n")
+    out.append(n)
+    out.append(" = sub i64 %s")
+    out.append(n)
+    out.append("_2, %s")
+    out.append(n)
+    out.append("_1\n")
+}
+
+// Clang classifies C aggregates. Slice arguments already have their pointer/count ABI.
+pub func llvm_bridge(out: edit String, m: view ir.Module, declaration: u64, importing: bool, attributes: view List<decl_attrs.Attribute>): bool {
+    let sig=m.signatures[m.declarations[declaration-1].signature-1]
+    if !supported(view m,sig.result,0) { return false }
+    for i in 0..sig.parameters.count {
+        let ty=m.parameters[sig.parameters.start+i].ty
+        let shape=m.types[ty-1]
+        if lent_text(m,ty) { if !importing { return false } } else if ir.slice_kind(shape.kind) {
+            if !importing || !supported(view m,shape.element,0) || m.types[shape.element-1].kind==ir.TypeKind.Unit { return false }
+        } else if !supported(view m,ty,0) { return false }
+    }
+    let result=m.types[sig.result-1].kind!=ir.TypeKind.Unit
+    if win64(view m) {
+        if importing { win64_import(edit out,view m,declaration,attributes) } else { win64_export(edit out,view m,declaration,attributes) }
+    }
+    let web=decl_attrs.any(attributes,"$own_web")
+    let by=shapes(m,attributes)
+    if web {
+        if importing { wasm32_import(edit out,view m,declaration,attributes) } else { wasm32_export(edit out,view m,declaration,attributes) }
+    }
+    if importing && win64(view m) || web { out.append("define internal void @") }
+    else if importing { out.append("declare hidden void @") }
+    else { out.append("define hidden void @") }
+    bridge_name(edit out,declaration,importing)
+    out.append("(")
+    if result { out.append("ptr %out") }
+    for i in 0..sig.parameters.count {
+        if result || i>0 { out.append(", ") }
+        out.append("ptr %p")
+        number(edit out,i)
+        if spans(m,m.parameters[sig.parameters.start+i].ty) {
+            out.append(", i64 %n")
+            number(edit out,i)
+        }
+    }
+    if importing && win64(view m) { win64_import_body(edit out,view m,declaration,attributes) }
+    if importing && web { wasm32_import_body(edit out,view m,declaration,attributes) }
+    if importing {
+        if win64(view m) || web { out.append("define internal ") } else { out.append(")\ndefine internal ") }
+        llvm_type(edit out,view m,sig.result)
+        out.append(" @f")
+        number(edit out,declaration)
+        out.append("(")
+        for i in 0..sig.parameters.count {
+            if i>0 { out.append(", ") }
+            llvm_type(edit out,view m,m.parameters[sig.parameters.start+i].ty)
+            out.append(" %a")
+            number(edit out,i)
+        }
+        out.append(") {{\n")
+        if result {
+            out.append("  %out = alloca ")
+            llvm_type(edit out,view m,sig.result)
+            aligned(edit out,m,sig.result,view by)
+            out.append("\n")
+        }
+        for i in 0..sig.parameters.count {
+            let ty=m.parameters[sig.parameters.start+i].ty
+            if spans(m,ty) {
+                slice_parts(edit out,view m,ty,i)
+                continue
+            }
+            out.append("  %p")
+            number(edit out,i)
+            out.append(" = alloca ")
+            llvm_type(edit out,view m,ty)
+            aligned(edit out,m,ty,view by)
+            out.append("\n  store ")
+            llvm_type(edit out,view m,ty)
+            out.append(" %a")
+            number(edit out,i)
+            out.append(", ptr %p")
+            number(edit out,i)
+            out.append("\n")
+        }
+        out.append("  call void @")
+        bridge_name(edit out,declaration,true)
+        out.append("(")
+        if result { out.append("ptr %out") }
+        for i in 0..sig.parameters.count {
+            if result || i>0 { out.append(", ") }
+            out.append("ptr %p")
+            number(edit out,i)
+            if spans(m,m.parameters[sig.parameters.start+i].ty) {
+                out.append(", i64 %n")
+                number(edit out,i)
+            }
+        }
+        out.append(")\n")
+        if result {
+            out.append("  %result = load ")
+            llvm_type(edit out,view m,sig.result)
+            out.append(", ptr %out\n")
+        }
+    } else {
+        out.append(") {{\n")
+        for i in 0..sig.parameters.count {
+            out.append("  %a")
+            number(edit out,i)
+            out.append(" = load ")
+            llvm_type(edit out,view m,m.parameters[sig.parameters.start+i].ty)
+            out.append(", ptr %p")
+            number(edit out,i)
+            out.append("\n")
+        }
+        out.append("  ")
+        if result { out.append("%result = ") }
+        out.append("call ")
+        llvm_type(edit out,view m,sig.result)
+        out.append(" @f")
+        number(edit out,declaration)
+        out.append("(")
+        for i in 0..sig.parameters.count {
+            if i>0 { out.append(", ") }
+            llvm_type(edit out,view m,m.parameters[sig.parameters.start+i].ty)
+            out.append(" %a")
+            number(edit out,i)
+        }
+        out.append(")\n")
+        if result {
+            out.append("  store ")
+            llvm_type(edit out,view m,sig.result)
+            out.append(" %result, ptr %out\n")
+        }
+    }
+    out.append("  ret ")
+    if importing {
+        llvm_type(edit out,view m,sig.result)
+        if result { out.append(" %result") }
+    } else { out.append("void") }
+    out.append("\n}}\n")
+    return true
+}
+// ---------- Win64 ----------
+// An aggregate of 1, 2, 4 or 8 bytes goes in a register as an integer of that size (its bits, else 0). Any other is
+// passed as the address of a copy the caller made, and returned through a hidden first address that the function
+// gives back in rax. An array is passed as its address, as C's arrays decay.
+func aggregate(m: view ir.Module, ty: u64): bool {
+    let kind=m.types[ty-1].kind
+    return kind==ir.TypeKind.Struct || kind==ir.TypeKind.Array
+}
+// `@packed` and `@align` change the size C sees too.
+func register_bits(m: view ir.Module, ty: u64, by: view Shapes): u64 {
+    if m.types[ty-1].kind!=ir.TypeKind.Struct { return 0 }
+    let size=if by.fault==101 { layout.of(view m,ty,0).size } else { layout.of_with(view m,view by.table,ty,0).size }
+    if size==1 || size==2 || size==4 || size==8 { return size*8 }
+    return 0
+}
+// C may count on the alignment that `@align` asks for, in what it is given the address of.
+func aligned(out: edit String, m: view ir.Module, ty: u64, by: view Shapes) {
+    if by.table.length==0 || by.fault==104 { return }
+    let asked=layout.of_with(m,view by.table,ty,0).alignment
+    if asked<=layout.of(m,ty,0).alignment { return }
+    out.append(", align ")
+    number(edit out,asked)
+}
+// The C function's result type as Win64 passes it; `hidden` when it goes through the first address.
+func win64_result(out: edit String, m: view ir.Module, ty: u64, by: view Shapes): bool {
+    if m.types[ty-1].kind==ir.TypeKind.Unit {
+        out.append("void")
+        return false
+    }
+    if !aggregate(view m,ty) {
+        llvm_type(edit out,view m,ty)
+        return false
+    }
+    let bits=register_bits(view m,ty,by)
+    if bits>0 {
+        out.append("i")
+        number(edit out,bits)
+        return false
+    }
+    out.append("ptr")
+    return true
+}
+func win64_parameter(out: edit String, m: view ir.Module, ty: u64, by: view Shapes) {
+    if spans(m,ty) { out.append("ptr, i64") }
+    else if !aggregate(view m,ty) { llvm_type(edit out,view m,ty) }
+    else {
+        let bits=register_bits(view m,ty,by)
+        if bits>0 {
+            out.append("i")
+            number(edit out,bits)
+        } else { out.append("ptr") }
+    }
+}
+// Whether an earlier extern, of another module maybe, names the same C function and has declared it.
+func declared(m: view ir.Module, declaration: u64, attributes: view List<decl_attrs.Attribute>, name: view List<u8>): bool {
+    for earlier in 1..declaration {
+        let d=m.declarations[earlier-1]
+        if d.kind!=ir.DeclKind.Foreign || d.symbol==0 || !adapted(m,earlier) { continue }
+        let other=published(m,earlier,attributes)
+        if same_bytes(view other,name) { return true }
+    }
+    return false
+}
+// The C function an extern names, declared with Win64's classes: once, though several modules declare the extern.
+func win64_import(out: edit String, m: view ir.Module, declaration: u64, attributes: view List<decl_attrs.Attribute>) {
+    let name=published(m,declaration,attributes)
+    if declared(m,declaration,attributes,view name) { return }
+    let by=shapes(m,attributes)
+    let sig=m.signatures[m.declarations[declaration-1].signature-1]
+    out.append("declare ")
+    let hidden=win64_result(edit out,view m,sig.result,view by)
+    out.append(" ")
+    quoted(edit out,view name)
+    out.append("(")
+    var first=true
+    if hidden {
+        out.append("ptr")
+        first=false
+    }
+    for i in 0..sig.parameters.count {
+        if !first { out.append(", ") }
+        first=false
+        win64_parameter(edit out,view m,m.parameters[sig.parameters.start+i].ty,view by)
+    }
+    out.append(")\n")
+}
+// The import bridge's body: the values from their storage, in Win64's classes, to the C function, and its result to
+// %out.
+func win64_import_body(out: edit String, m: view ir.Module, declaration: u64, attributes: view List<decl_attrs.Attribute>) {
+    let by=shapes(m,attributes)
+    let sig=m.signatures[m.declarations[declaration-1].signature-1]
+    out.append(") {{\n")
+    var arguments=String("")
+    var first=true
+    var probe=String("")
+    let hidden=win64_result(edit probe,view m,sig.result,view by)
+    if hidden {
+        arguments.append("ptr %out")
+        first=false
+    }
+    for i in 0..sig.parameters.count {
+        let ty=m.parameters[sig.parameters.start+i].ty
+        if !first { arguments.append(", ") }
+        first=false
+        if spans(m,ty) {
+            arguments.append("ptr %p")
+            number(edit arguments,i)
+            arguments.append(", i64 %n")
+            number(edit arguments,i)
+            continue
+        }
+        let bits=register_bits(view m,ty,by)
+        if aggregate(view m,ty) && bits==0 {
+            arguments.append("ptr %p")
+            number(edit arguments,i)
+            continue
+        }
+        out.append("  %c")
+        number(edit out,i)
+        out.append(" = load ")
+        if bits>0 {
+            out.append("i")
+            number(edit out,bits)
+            arguments.append("i")
+            number(edit arguments,bits)
+        } else {
+            llvm_type(edit out,view m,ty)
+            llvm_type(edit arguments,view m,ty)
+        }
+        out.append(", ptr %p")
+        number(edit out,i)
+        out.append("\n")
+        arguments.append(" %c")
+        number(edit arguments,i)
+    }
+    out.append("  ")
+    let unit_=m.types[sig.result-1].kind==ir.TypeKind.Unit
+    if !unit_ { out.append("%r = ") }
+    out.append("call ")
+    out.append(probe.sliceBytes(0,probe.byteLength))
+    out.append(" ")
+    let name=published(m,declaration,attributes)
+    quoted(edit out,view name)
+    out.append("(")
+    out.append(arguments.sliceBytes(0,arguments.byteLength))
+    out.append(")\n")
+    if !unit_ && !hidden {
+        out.append("  store ")
+        out.append(probe.sliceBytes(0,probe.byteLength))
+        out.append(" %r, ptr %out\n")
+    }
+    out.append("  ret void\n}}\n")
+}
+// The public C function of an export, with Win64's classes, calling the export bridge with storage addresses.
+func win64_export(out: edit String, m: view ir.Module, declaration: u64, attributes: view List<decl_attrs.Attribute>) {
+    let by=shapes(m,attributes)
+    let sig=m.signatures[m.declarations[declaration-1].signature-1]
+    out.append("define dllexport ")
+    var result_type=String("")
+    let hidden=win64_result(edit result_type,view m,sig.result,view by)
+    out.append(result_type.sliceBytes(0,result_type.byteLength))
+    out.append(" ")
+    let name=published(m,declaration,attributes)
+    quoted(edit out,view name)
+    out.append("(")
+    var first=true
+    if hidden {
+        out.append("ptr %out")
+        first=false
+    }
+    for i in 0..sig.parameters.count {
+        let ty=m.parameters[sig.parameters.start+i].ty
+        if !first { out.append(", ") }
+        first=false
+        win64_parameter(edit out,view m,ty,view by)
+        if aggregate(view m,ty) && register_bits(view m,ty,by)==0 { out.append(" %p") } else { out.append(" %a") }
+        number(edit out,i)
+    }
+    out.append(") {{\n")
+    let unit_=m.types[sig.result-1].kind==ir.TypeKind.Unit
+    if !unit_ && !hidden {
+        out.append("  %out = alloca ")
+        llvm_type(edit out,view m,sig.result)
+        aligned(edit out,m,sig.result,view by)
+        out.append("\n")
+    }
+    for i in 0..sig.parameters.count {
+        let ty=m.parameters[sig.parameters.start+i].ty
+        if aggregate(view m,ty) && register_bits(view m,ty,by)==0 { continue }
+        let bits=register_bits(view m,ty,by)
+        out.append("  %p")
+        number(edit out,i)
+        out.append(" = alloca ")
+        llvm_type(edit out,view m,ty)
+        aligned(edit out,m,ty,view by)
+        out.append("\n  store ")
+        if bits>0 {
+            out.append("i")
+            number(edit out,bits)
+        } else { llvm_type(edit out,view m,ty) }
+        out.append(" %a")
+        number(edit out,i)
+        out.append(", ptr %p")
+        number(edit out,i)
+        out.append("\n")
+    }
+    out.append("  call void @")
+    bridge_name(edit out,declaration,false)
+    out.append("(")
+    if !unit_ { out.append("ptr %out") }
+    for i in 0..sig.parameters.count {
+        if !unit_ || i>0 { out.append(", ") }
+        out.append("ptr %p")
+        number(edit out,i)
+    }
+    out.append(")\n")
+    if unit_ { out.append("  ret void\n") }
+    else if hidden { out.append("  ret ptr %out\n") }
+    else {
+        out.append("  %r = load ")
+        out.append(result_type.sliceBytes(0,result_type.byteLength))
+        out.append(", ptr %out\n  ret ")
+        out.append(result_type.sliceBytes(0,result_type.byteLength))
+        out.append(" %r\n")
+    }
+    out.append("}}\n")
+}
+
+// ---------- WebAssembly ----------
+// The C ABI of wasm32. A whole number of fewer than 32 bits is an i32, made wider by its sign. A struct that holds one
+// number and nothing else is passed and given back as that number. Of any other the address of a copy the caller made is
+// passed, and one is given back through a hidden first address. A slice is an address and a count of 64 bits.
+struct Shapes {
+    table: List<layout.Override>
+    // A mistake that a test plants and has to notice, 0 for none: wasm_own.kon from 39 on, abi_attributes.kon from 101 on.
+    fault: u64
+}
+func shapes(m: view ir.Module, attributes: view List<decl_attrs.Attribute>): Shapes {
+    return Shapes { table: decl_attrs.layout_table(m,attributes), fault: planted(attributes) }
+}
+func planted(attributes: view List<decl_attrs.Attribute>): u64 {
+    return decl_attrs.integer_of(attributes,0,if decl_attrs.any(attributes,"$own_web") { "$own_web" } else { "$abi_fault" })
+}
+func only_number(m: view ir.Module, ty: u64, depth: u64): u64 {
+    if depth>=128 { return 0 }
+    let t=m.types[ty-1]
+    if t.kind==ir.TypeKind.Array { return if count(view m,t)==1 { only_number(m,t.element,depth+1) } else { 0 as u64 } }
+    if t.kind!=ir.TypeKind.Struct { return ty }
+    return if t.fields.count==1 { only_number(m,m.fields[t.fields.start].ty,depth+1) } else { 0 as u64 }
+}
+// The type of the number that a value of the type `ty` is passed as, or 0 when its address is.
+func wasm32_number(m: view ir.Module, ty: u64, by: view Shapes): u64 {
+    if !aggregate(m,ty) { return ty }
+    let number_=if m.types[ty-1].kind==ir.TypeKind.Struct { only_number(m,ty,0) } else { 0 as u64 }
+    // `@align` can leave room behind the number: then it is a struct like any other.
+    if number_==0 || by.fault==40 { return 0 }
+    if by.fault!=41 && layout.of_with(m,view by.table,ty,0).size!=layout.of(m,number_,0).size { return 0 }
+    return number_
+}
+func narrow(m: view ir.Module, ty: u64): bool {
+    let t=m.types[ty-1]
+    return t.kind==ir.TypeKind.Bool || t.kind==ir.TypeKind.Integer && t.bits<32
+}
+func wasm32_type(out: edit String, m: view ir.Module, ty: u64) {
+    if narrow(m,ty) { out.append("i32") } else { llvm_type(edit out,m,ty) }
+}
+// Whether a number below 32 bits is made wider by its sign.
+func signed(m: view ir.Module, ty: u64, by: view Shapes): bool {
+    return m.types[ty-1].kind==ir.TypeKind.Integer && m.types[ty-1].signed && by.fault!=39
+}
+func published(m: view ir.Module, declaration: u64, attributes: view List<decl_attrs.Attribute>): List<u8> {
+    let linked=decl_attrs.text_of(attributes,declaration,"link_name")
+    let fault=planted(attributes)
+    let mistaken=fault==42 || fault==102 && !m.declarations[declaration-1].exported || fault==103 && m.declarations[declaration-1].exported
+    if linked.isSome() && !mistaken { return (take linked).unwrap() }
+    var out: List<u8> = list[]
+    let name=m.names[m.symbols[m.declarations[declaration-1].symbol-1].name-1]
+    for i in 0..name.count { out.add(m.bytes[name.start+i]) }
+    return take out
+}
+func quoted(out: edit String, name: view List<u8>) {
+    let digits: str = "0123456789ABCDEF"
+    out.append("@\"")
+    for one in name {
+        let value=one as u64
+        out.append("\\")
+        out.append(digits.sliceBytes(value/16,value/16+1))
+        out.append(digits.sliceBytes(value%16,value%16+1))
+    }
+    out.append("\"")
+}
+// `RESULT @"NAME"(TYPES)` of the C function, with the names of its parameters when it is defined here: `%out` for the
+// hidden address, `%p0` for an address and `%a0` for a number.
+func wasm32_head(out: edit String, m: view ir.Module, declaration: u64, attributes: view List<decl_attrs.Attribute>, named: bool) {
+    let by=shapes(m,attributes)
+    let sig=m.signatures[m.declarations[declaration-1].signature-1]
+    let result=wasm32_number(m,sig.result,view by)
+    if result==0 { out.append("void") } else { wasm32_type(edit out,m,result) }
+    out.append(" ")
+    let name=published(m,declaration,attributes)
+    quoted(edit out,view name)
+    out.append("(")
+    if result==0 { out.append(if named { "ptr %out" } else { "ptr" }) }
+    for i in 0..sig.parameters.count {
+        if result==0 || i>0 { out.append(", ") }
+        let ty=m.parameters[sig.parameters.start+i].ty
+        if spans(m,ty) {
+            out.append("ptr, i64")
+            continue
+        }
+        let value=wasm32_number(m,ty,view by)
+        if value==0 { out.append("ptr") } else { wasm32_type(edit out,m,value) }
+        if named {
+            out.append(if value==0 { " %p" } else { " %a" })
+            number(edit out,i)
+        }
+    }
+    out.append(")")
+}
+func same_bytes(a: view List<u8>, b: view List<u8>): bool {
+    if a.length!=b.length { return false }
+    for i in 0..a.length { if a[i]!=b[i] { return false } }
+    return true
+}
+// The C function an extern names: declared once, though several modules may declare the extern.
+func wasm32_import(out: edit String, m: view ir.Module, declaration: u64, attributes: view List<decl_attrs.Attribute>) {
+    let name=published(m,declaration,attributes)
+    if declared(m,declaration,attributes,view name) { return }
+    out.append("declare ")
+    wasm32_head(edit out,m,declaration,attributes,false)
+    out.append("\n")
+}
+// The import bridge's body: what lies in storage to the C function, and its result to %out.
+func wasm32_import_body(out: edit String, m: view ir.Module, declaration: u64, attributes: view List<decl_attrs.Attribute>) {
+    let by=shapes(m,attributes)
+    let sig=m.signatures[m.declarations[declaration-1].signature-1]
+    let result=wasm32_number(m,sig.result,view by)
+    out.append(") {{\n")
+    var arguments=String("")
+    if result==0 { arguments.append("ptr %out") }
+    for i in 0..sig.parameters.count {
+        let ty=m.parameters[sig.parameters.start+i].ty
+        if arguments.byteLength>0 { arguments.append(", ") }
+        let slice=spans(m,ty)
+        let value=if slice { 0 as u64 } else { wasm32_number(m,ty,view by) }
+        if value==0 {
+            arguments.append("ptr %p")
+            number(edit arguments,i)
+            if slice {
+                arguments.append(", i64 %n")
+                number(edit arguments,i)
+            }
+            continue
+        }
+        out.append("  %c")
+        number(edit out,i)
+        out.append(" = load ")
+        llvm_type(edit out,m,value)
+        out.append(", ptr %p")
+        number(edit out,i)
+        out.append("\n")
+        wasm32_type(edit arguments,m,value)
+        arguments.append(if narrow(m,value) { " %w" } else { " %c" })
+        number(edit arguments,i)
+        if !narrow(m,value) { continue }
+        out.append("  %w")
+        number(edit out,i)
+        out.append(if signed(m,value,view by) { " = sext " } else { " = zext " })
+        llvm_type(edit out,m,value)
+        out.append(" %c")
+        number(edit out,i)
+        out.append(" to i32\n")
+    }
+    let gives=result!=0 && m.types[result-1].kind!=ir.TypeKind.Unit
+    out.append(if gives { "  %r = call " } else { "  call " })
+    if result==0 { out.append("void") } else { wasm32_type(edit out,m,result) }
+    out.append(" ")
+    let name=published(m,declaration,attributes)
+    quoted(edit out,view name)
+    out.append("(")
+    out.append(arguments.sliceBytes(0,arguments.byteLength))
+    out.append(")\n")
+    if gives {
+        if narrow(m,result) {
+            out.append("  %s = trunc i32 %r to ")
+            llvm_type(edit out,m,result)
+            out.append("\n")
+        }
+        out.append("  store ")
+        llvm_type(edit out,m,result)
+        out.append(if narrow(m,result) { " %s, ptr %out\n" } else { " %r, ptr %out\n" })
+    }
+    out.append("  ret void\n}}\n")
+}
+// What the page or another module calls by the name of an export: it calls the export bridge with addresses.
+func wasm32_export(out: edit String, m: view ir.Module, declaration: u64, attributes: view List<decl_attrs.Attribute>) {
+    let by=shapes(m,attributes)
+    let sig=m.signatures[m.declarations[declaration-1].signature-1]
+    let result=wasm32_number(m,sig.result,view by)
+    let empty=m.types[sig.result-1].kind==ir.TypeKind.Unit
+    out.append("define ")
+    wasm32_head(edit out,m,declaration,attributes,true)
+    out.append(" {{\n")
+    if result!=0 && !empty {
+        out.append("  %out = alloca ")
+        llvm_type(edit out,m,sig.result)
+        out.append("\n")
+    }
+    for i in 0..sig.parameters.count {
+        let ty=m.parameters[sig.parameters.start+i].ty
+        let value=wasm32_number(m,ty,view by)
+        if value==0 { continue }
+        out.append("  %p")
+        number(edit out,i)
+        out.append(" = alloca ")
+        llvm_type(edit out,m,ty)
+        if narrow(m,value) {
+            out.append("\n  %c")
+            number(edit out,i)
+            out.append(" = trunc i32 %a")
+            number(edit out,i)
+            out.append(" to ")
+            llvm_type(edit out,m,value)
+        }
+        out.append("\n  store ")
+        llvm_type(edit out,m,value)
+        out.append(if narrow(m,value) { " %c" } else { " %a" })
+        number(edit out,i)
+        out.append(", ptr %p")
+        number(edit out,i)
+        out.append("\n")
+    }
+    out.append("  call void @")
+    bridge_name(edit out,declaration,false)
+    out.append("(")
+    if !empty { out.append("ptr %out") }
+    for i in 0..sig.parameters.count {
+        if !empty || i>0 { out.append(", ") }
+        out.append("ptr %p")
+        number(edit out,i)
+    }
+    out.append(")\n")
+    if empty || result==0 {
+        out.append("  ret void\n}}\n")
+        return
+    }
+    out.append("  %r = load ")
+    llvm_type(edit out,m,result)
+    out.append(", ptr %out\n")
+    if narrow(m,result) {
+        out.append(if signed(m,result,view by) { "  %w = sext " } else { "  %w = zext " })
+        llvm_type(edit out,m,result)
+        out.append(" %r to i32\n")
+    }
+    out.append("  ret ")
+    wasm32_type(edit out,m,result)
+    out.append(if narrow(m,result) { " %w\n}}\n" } else { " %r\n}}\n" })
+}
+/// What cannot cross between Kon and the page, and where it is declared.
+pub struct Refused {
+    line: String
+    span: u64
+}
+func kind_word(kind: ir.TypeKind): str {
+    if kind==ir.TypeKind.StaticText { return "a `str` (a `view str` can be)" }
+    if kind==ir.TypeKind.Function { return "a function" }
+    if ir.slice_kind(kind) { return "a slice" }
+    return "of a type that C does not have"
+}
+func name_text(m: view ir.Module, name: u64): String {
+    var bytes: List<u8> = list[]
+    if name!=0 { for i in 0..m.names[name-1].count { bytes.add(m.bytes[m.names[name-1].start+i]) } }
+    return String.fromBytes(take bytes) ?: String("")
+}
+/// The first function that `llvm_bridge` has no form for in WebAssembly, with its parameter, or none.
+pub func wasm32_refused(m: view ir.Module): Option<Refused> {
+    for i in 0..m.declarations.length {
+        if !adapted(m,i+1) { continue }
+        let d=m.declarations[i]
+        let importing=d.kind==ir.DeclKind.Foreign
+        let sig=m.signatures[d.signature-1]
+        let name=name_text(m,m.symbols[d.symbol-1].name)
+        let rest="Beside a slice or a struct only numbers, `bool`, raw addresses, structs of these and slices of these cross between Kon and the page"
+        for j in 0..sig.parameters.count {
+            let parameter=m.parameters[sig.parameters.start+j]
+            let shape=m.types[parameter.ty-1]
+            let fits=if lent_text(m,parameter.ty) { importing } else if ir.slice_kind(shape.kind) { importing && supported(m,shape.element,0) && m.types[shape.element-1].kind!=ir.TypeKind.Unit } else { supported(m,parameter.ty,0) }
+            if fits { continue }
+            let what=name_text(m,parameter.name)
+            return some(Refused { line: "K2-WASM: `{name}` cannot be called: its parameter `{what}` is {kind_word(shape.kind)}. {rest}", span: parameter.span })
+        }
+        if supported(m,sig.result,0) { continue }
+        return some(Refused { line: "K2-WASM: `{name}` cannot be called: what it gives back is {kind_word(m.types[sig.result-1].kind)}. {rest}", span: d.span })
+    }
+    return none
+}
+
+func c_type(out: edit String, m: view ir.Module, ty: u64) {
+    let t=m.types[ty-1]
+    if t.kind==ir.TypeKind.Unit { out.append("void") }
+    else if t.kind==ir.TypeKind.Bool { out.append("_Bool") }
+    else if t.kind==ir.TypeKind.Integer {
+        if !t.signed { out.append("u") }
+        out.append("int")
+        number(edit out,t.bits as u64)
+        out.append("_t")
+    } else if t.kind==ir.TypeKind.Float {
+        if t.bits==32 { out.append("float") } else { out.append("double") }
+    } else if t.kind==ir.TypeKind.RawPointer { out.append("void *") }
+    else { out.append("k2t")
+        number(edit out,ty)
+    }
+}
+func c_definition(out: edit String, m: view ir.Module, ty: u64, seen: edit List<bool>, by: view Shapes) {
+    if seen[ty-1] { return }
+    seen[ty-1]=true
+    let t=m.types[ty-1]
+    if t.kind==ir.TypeKind.Array {
+        c_definition(edit out,view m,t.element,edit seen,by)
+        out.append("typedef ")
+        c_type(edit out,view m,t.element)
+        out.append(" k2t")
+        number(edit out,ty)
+        out.append("[")
+        number(edit out,count(view m,t))
+        out.append("];\n")
+    } else if t.kind==ir.TypeKind.Struct {
+        for i in 0..t.fields.count { c_definition(edit out,view m,m.fields[t.fields.start+i].ty,edit seen,by) }
+        out.append("typedef struct ")
+        for one in by.table {
+            if one.ty!=ty { continue }
+            if one.packed { out.append("__attribute__((packed)) ") }
+            if one.align!=0 {
+                out.append("__attribute__((aligned(")
+                number(edit out,one.align)
+                out.append("))) ")
+            }
+        }
+        out.append("{{\n")
+        for i in 0..t.fields.count {
+            c_type(edit out,view m,m.fields[t.fields.start+i].ty)
+            out.append(" f")
+            number(edit out,i)
+            out.append(";\n")
+        }
+        out.append("}} k2t")
+        number(edit out,ty)
+        out.append(";\n")
+    }
+}
+func public_name(out: edit String, name: view List<u8>) {
+    out.append("\"")
+    for one in name {
+        let value=one as u64
+        out.append("\\x")
+        let digits:str="0123456789abcdef"
+        out.append(digits.sliceBytes(value/16,value/16+1))
+        out.append(digits.sliceBytes(value%16,value%16+1))
+    }
+    out.append("\"")
+}
+func c_parameters(out: edit String, m: view ir.Module, sig: ir.Signature) {
+    if sig.parameters.count==0 { out.append("void") }
+    for i in 0..sig.parameters.count {
+        if i>0 { out.append(", ") }
+        let ty=m.parameters[sig.parameters.start+i].ty
+        let kind=m.types[ty-1].kind
+        if kind==ir.TypeKind.ViewSlice || lent_text(m,ty) { out.append("const void *") }
+        else if kind==ir.TypeKind.EditSlice { out.append("void *") }
+        else { c_type(edit out,view m,ty) }
+        out.append(" a")
+        number(edit out,i)
+        if spans(m,ty) { out.append(", uint64_t n")
+            number(edit out,i)
+        }
+    }
+}
+pub func c_source(m: view ir.Module, windows: bool, attributes: view List<decl_attrs.Attribute>): String {
+    var out=String("")
+    // Windows x86-64's adapters are LLVM IR (llvm_bridge).
+    if win64(view m) { return take out }
+    let by=shapes(m,attributes)
+    var seen:List<bool> =list[]
+    for i in 0..m.types.length { seen.add(false) }
+    for i in 0..m.declarations.length {
+        let declaration=i+1
+        if adapted(view m,declaration) {
+            if out.byteLength==0 { out.append("#include <stdint.h>\n") }
+            let d=m.declarations[i]
+            let sig=m.signatures[d.signature-1]
+            let result=m.types[sig.result-1].kind!=ir.TypeKind.Unit
+            let importing=d.kind==ir.DeclKind.Foreign
+            c_definition(edit out,view m,sig.result,edit seen,view by)
+            for j in 0..sig.parameters.count { c_definition(edit out,view m,m.parameters[sig.parameters.start+j].ty,edit seen,view by) }
+            if !importing && windows { out.append("__attribute__((dllexport)) ") }
+            c_type(edit out,view m,sig.result)
+            out.append(" k2public")
+            number(edit out,declaration)
+            out.append("(")
+            c_parameters(edit out,view m,sig)
+            out.append(") __asm__(")
+            let name=published(m,declaration,attributes)
+            public_name(edit out,view name)
+            out.append(");\n")
+            if importing { out.append("__attribute__((visibility(\"hidden\"))) void ") }
+            else { out.append("extern __attribute__((visibility(\"hidden\"))) void ") }
+            bridge_name(edit out,declaration,importing)
+            out.append("(")
+            if result { out.append("void *out") }
+            for j in 0..sig.parameters.count {
+                if result || j>0 { out.append(", ") }
+                let ty=m.parameters[sig.parameters.start+j].ty
+                if m.types[ty-1].kind==ir.TypeKind.ViewSlice || lent_text(m,ty) { out.append("const ") }
+                out.append("void *p")
+                number(edit out,j)
+                if spans(m,ty) { out.append(", uint64_t n")
+                    number(edit out,j)
+                }
+            }
+            if !result && sig.parameters.count==0 { out.append("void") }
+            if importing {
+                out.append(") {{\n")
+                if result {
+                    out.append("*(")
+                    c_type(edit out,view m,sig.result)
+                    out.append("*)out = ")
+                }
+                out.append("k2public")
+                number(edit out,declaration)
+                out.append("(")
+                for j in 0..sig.parameters.count {
+                    if j>0 { out.append(", ") }
+                    let ty=m.parameters[sig.parameters.start+j].ty
+                    if spans(m,ty) {
+                        out.append("p")
+                        number(edit out,j)
+                        out.append(", n")
+                        number(edit out,j)
+                    } else {
+                        out.append("*(")
+                        c_type(edit out,view m,ty)
+                        out.append("*)p")
+                        number(edit out,j)
+                    }
+                }
+                out.append(");\n}}\n")
+            } else {
+                out.append(");\n")
+                c_type(edit out,view m,sig.result)
+                out.append(" k2public")
+                number(edit out,declaration)
+                out.append("(")
+                c_parameters(edit out,view m,sig)
+                out.append(") {{\n")
+                if result { c_type(edit out,view m,sig.result)
+                    out.append(" result;\n")
+                }
+                bridge_name(edit out,declaration,false)
+                out.append("(")
+                if result { out.append("&result") }
+                for j in 0..sig.parameters.count {
+                    if result || j>0 { out.append(", ") }
+                    out.append("&a")
+                    number(edit out,j)
+                }
+                out.append(");\n")
+                if result { out.append("return result;\n") }
+                out.append("}}\n")
+            }
+        }
+    }
+    return take out
+}

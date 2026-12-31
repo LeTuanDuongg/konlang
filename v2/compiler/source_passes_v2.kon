@@ -1,0 +1,785 @@
+// The passes around the lowering: what is expanded before it, each in its own pass, and the ways into the frontend.
+import "data_v2.kon" as data
+import "teach_v2.kon" as teaching
+import "parser.kon" as parser
+import "derive_v2.kon" as derive
+import "given_v2.kon" as given
+import "laws_v2.kon" as laws
+import "introspect_v2.kon" as introspect
+import "generators_v2.kon" as generators
+import "async_lower_v2.kon" as async_lower
+import "parallel_pure_v2.kon" as parallel_pure
+import "diff_stub_v2.kon" as diff_stub
+import "tile_stub_v2.kon" as tile_stub
+import "multi_stub_v2.kon" as multi_stub
+import "schedule_stub_v2.kon" as schedule_stub
+import "actor_v2.kon" as actor
+import "macro_v2.kon" as macros
+import "saved_v2.kon" as saved
+import "lower_read_v2.kon" as reads
+import "source_graph_v2.kon" as graph
+import "names_v2.kon" as names
+import "syntax.kon" as syn
+import "tokens.kon" as tok
+import "../ir/model_v2.kon" as ir
+import "../ownership/own_v2.kon" as ownership
+import "ghost_v2.kon" as ghosts
+import "todo_v2.kon" as todos
+import "attributes_v2.kon" as decl_attrs
+import "../ir/sync_types_v2.kon" as sync_types
+import "source_ir_v2.kon" as source_ir
+
+func syntax_error(kind:syn.Error):source_ir.Error {
+    match kind {
+        syn.Error.Semicolon=>{return source_ir.Error.StatementSeparator}
+        syn.Error.Boundary=>{return source_ir.Error.StatementBoundary}
+        _=>{return source_ir.Error.Syntax}
+    }
+}
+func produce_pass(source:ViewSlice<u8>, uri:view str, profile:source_ir.Profile, units:view graph.Graph, concrete:bool, indexing:bool, fold_calls:bool, live:ViewSlice<source_ir.Tweak>, large:bool, scan:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    if !source_ir.present(profile.spec_hash) || !source_ir.present(profile.layout_hash) || (profile.pointer_bits!=32 && profile.pointer_bits!=64) { return err(source_ir.diagnostic(source_ir.Error.Profile,0,0))
+ }
+    var ranges:List<parser.SourceRange> =list[]
+    for i in 0..units.units.length { ranges.add(parser.SourceRange{start:units.units[i].start,end:units.units[i].end}) }
+    let parsed:syn.Output=reads.parse_programs_for(source,ranges.slice(0,ranges.length),large,view units)
+if parsed.root==0 {
+        if (parsed.lexical_errors).length>0 { let error:tok.Diagnostic=(parsed.lexical_errors)[0]
+            var lexical:source_ir.Diagnostic=source_ir.diagnostic(source_ir.Error.Syntax,error.start,error.end)
+            lexical.detail=teaching.lexical_detail(source,error.kind,error.start,error.end)
+            return err(take lexical)
+ }
+        if (parsed.errors).length>0 { let error:syn.Diagnostic=(parsed.errors)[0]
+            let first=teaching.fault_at(source,error.start)
+            var parse_error:source_ir.Diagnostic=source_ir.diagnostic(syntax_error(error.kind),first,if first==error.start { error.end } else { first+4 })
+            parse_error.detail=teaching.parse_detail(source,error.kind,error.expected,error.start,error.end)
+            return err(take parse_error)
+ }
+        return err(source_ir.diagnostic(source_ir.Error.Syntax,0,0))
+
+    }
+    return macro_pass(source,uri,profile,view units,concrete,indexing,take parsed,edit ranges,fold_calls,live,large,scan)
+}
+
+// Spec 26.85: a macro call becomes the macro's text with the arguments in it (macro_v2.kon). What that text needs from the
+// macro's file it reaches by an import that only the passes after this one see.
+func macro_pass(source:ViewSlice<u8>, uri:view str, profile:source_ir.Profile, units:view graph.Graph, concrete:bool, indexing:bool, parsed:syn.Output, ranges:edit List<parser.SourceRange>, fold_calls:bool, live:ViewSlice<source_ir.Tweak>, large:bool, scan:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    var origins:List<derive.Origin> =list[]
+    var removed:List<u64> =list[]
+    var imports:List<u64> =list[]
+    for i in 0..units.links.length {
+        let link=units.links[i]
+        imports.add(link.source)
+        imports.add(link.target)
+        imports.add(link.start)
+        imports.add(link.end)
+    }
+    let expansion=macros.prepare(source,view parsed,edit ranges,view imports,false)
+    if expansion.wrong.length>0 { return err(macro_refused(view expansion)) }
+    if expansion.removed.length==0 {
+        return saved_pass(source,uri,profile,view units,concrete,indexing,take parsed,edit ranges,take origins,take removed,fold_calls,live,large,scan)
+    }
+    for i in 0..expansion.removed.length { removed.add(expansion.removed[i]) }
+    if expansion.bytes.length==0 {
+        var alone=take parsed
+        generators.remove(edit alone,view removed)
+        return saved_pass(source,uri,profile,view units,concrete,indexing,take alone,edit ranges,take origins,take removed,fold_calls,live,large,scan)
+    }
+    let expanded=expansion.bytes.slice(0,expansion.bytes.length)
+    for i in 0..expansion.origins.length { origins.add(expansion.origins[i]) }
+    var tree=reads.parse_programs_for(expanded,ranges.slice(0,ranges.length),large,view units)
+    if tree.root==0 {
+        // An argument that does not fit where the template puts it: a type where a value stands, say.
+        var at=expansion.calls[0]
+        var end=expansion.calls[1]
+        var refused=source_ir.diagnostic(source_ir.Error.Macro,at,end)
+        if tree.errors.length>0 {
+            refused.start=tree.errors[0].start
+            refused.end=tree.errors[0].end
+            // `const` and the like say what they allow; the rest is about how the pieces fit.
+            let said=syntax_error(tree.errors[0].kind)
+            if said!=source_ir.Error.Syntax { refused.kind=said }
+            refused.detail=teaching.parse_detail(expanded,tree.errors[0].kind,tree.errors[0].expected,refused.start,refused.end)
+        }
+        if refused.detail.length==0 && refused.kind==source_ir.Error.Macro { source_ir.add_text(edit refused.detail,"macro: the arguments do not fit where the template puts them") }
+        return err(source_ir.written(view origins,take refused))
+    }
+    generators.remove(edit tree,view removed)
+    if expansion.links.length==0 {
+        return with_uses(saved_pass(expanded,uri,profile,view units,concrete,indexing,take tree,edit ranges,take origins,take removed,fold_calls,live,large,scan),view units,view expansion.calls)
+    }
+    let widened=reads.widen(view units,view expansion.links)
+    return with_uses(saved_pass(expanded,uri,profile,view widened,concrete,indexing,take tree,edit ranges,take origins,take removed,fold_calls,live,large,scan),view units,view expansion.calls)
+}
+func macro_refused(expansion:view macros.Expansion):source_ir.Diagnostic {
+    var refused=source_ir.diagnostic(if expansion.hidden { source_ir.Error.MacroHidden } else { source_ir.Error.Macro },expansion.start,expansion.end)
+    for i in 0..expansion.wrong.length { refused.detail.add(expansion.wrong[i]) }
+    for i in 0..expansion.fix.length { refused.fix.add(expansion.fix[i]) }
+    refused.made=expansion.made
+    return take refused
+}
+func with_uses(given:Result<source_ir.Analysis,source_ir.Diagnostic>, units:view graph.Graph, calls:view List<u64>):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    if given.isErr() { return take given }
+    var analysis=(take given).unwrap()
+    var i:u64=0
+    while i<calls.length {
+        let unit=view units.units[reads.unit_index(view units,calls[i])]
+        var use=source_ir.MacroUse{path:list[],start:calls[i]-unit.start,end:calls[i+1]-unit.start,from:reads.place_text(view units,calls[i+2])}
+        for j in 0..unit.path.length { use.path.add(unit.path[j]) }
+        analysis.uses.add(take use)
+        i+=3
+    }
+    return ok(take analysis)
+}
+// Spec 26.96: `@saved(steps)` checks its chain and writes `keep...` and `open...` (saved_v2.kon).
+func saved_pass(source:ViewSlice<u8>, uri:view str, profile:source_ir.Profile, units:view graph.Graph, concrete:bool, indexing:bool, parsed:syn.Output, ranges:edit List<parser.SourceRange>, prior:List<derive.Origin>, dropped:List<u64>, fold_calls:bool, live:ViewSlice<source_ir.Tweak>, large:bool, scan:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    let expansion=saved.prepare(source,view parsed,edit ranges)
+    if expansion.wrong.length>0 {
+        var refused=source_ir.diagnostic(source_ir.Error.Saved,expansion.start,expansion.end)
+        for i in 0..expansion.wrong.length { refused.detail.add(expansion.wrong[i]) }
+        source_ir.add_text(edit refused.fix,expansion.fix)
+        return err(source_ir.written(view prior,take refused))
+    }
+    if expansion.origins.length==0 { return actor_pass(source,uri,profile,view units,concrete,indexing,take parsed,edit ranges,take prior,take dropped,fold_calls,live,large,scan) }
+    var origins=take prior
+    let expanded=expansion.bytes.slice(0,expansion.bytes.length)
+    var tree=reads.parse_programs_for(expanded,ranges.slice(0,ranges.length),large,view units)
+    if tree.root==0 { return err(source_ir.written(view origins,source_ir.diagnostic(source_ir.Error.Saved,expansion.origins[0].start,expansion.origins[0].end))) }
+    generators.remove(edit tree,view dropped)
+    // The place of the attribute may itself be in a macro's text.
+    for i in 0..expansion.origins.length {
+        var site=expansion.origins[i]
+        let there=derive.place(view origins,site.start,site.end)
+        site.start=there.start
+        site.end=there.end
+        origins.add(site)
+    }
+    return actor_pass(expanded,uri,profile,view units,concrete,indexing,take tree,edit ranges,take origins,take dropped,fold_calls,live,large,scan)
+}
+
+// Spec 26.83: an `actor` becomes the declarations it stands for (actor_v2.kon).
+func actor_pass(source:ViewSlice<u8>, uri:view str, profile:source_ir.Profile, units:view graph.Graph, concrete:bool, indexing:bool, parsed:syn.Output, ranges:edit List<parser.SourceRange>, prior:List<derive.Origin>, dropped:List<u64>, fold_calls:bool, live:ViewSlice<source_ir.Tweak>, large:bool, scan:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    var origins=take prior
+    var removed=take dropped
+    let expansion=actor.prepare(source,view parsed,edit ranges)
+    if expansion.wrong.length>0 {
+        var refused=source_ir.diagnostic(source_ir.Error.Actor,expansion.start,expansion.end)
+        for i in 0..expansion.wrong.length { refused.detail.add(expansion.wrong[i]) }
+        source_ir.add_text(edit refused.fix,expansion.fix)
+        return err(source_ir.written(view origins,take refused))
+    }
+    if expansion.removed.length==0 {
+        return generator_pass(source,uri,profile,view units,concrete,indexing,take parsed,edit ranges,take origins,take removed,fold_calls,live,large,scan)
+    }
+    let expanded=expansion.bytes.slice(0,expansion.bytes.length)
+    var tree=reads.parse_programs_for(expanded,ranges.slice(0,ranges.length),large,view units)
+    if tree.root==0 { return err(source_ir.diagnostic(source_ir.Error.Actor,expansion.removed[0],expansion.removed[0]+5)) }
+    derive.append(edit origins,view expansion.origins)
+    for i in 0..expansion.removed.length { removed.add(expansion.removed[i]) }
+    generators.remove(edit tree,view removed)
+    return generator_pass(expanded,uri,profile,view units,concrete,indexing,take tree,edit ranges,take origins,take removed,fold_calls,live,large,scan)
+}
+
+func generator_pass(source:ViewSlice<u8>, uri:view str, profile:source_ir.Profile, units:view graph.Graph, concrete:bool, indexing:bool, parsed:syn.Output, ranges:edit List<parser.SourceRange>, prior:List<derive.Origin>, dropped:List<u64>, fold_calls:bool, live:ViewSlice<source_ir.Tweak>, large:bool, scan:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    // Carried through the passes for an interface that no longer reads it; hashing megabytes of source would cost more
+    // than lowering a module.
+    let fingerprint=ir.Fingerprint{a:0,b:0,c:0,d:0}
+    // Spec 26.20: user derive generators expand first, so their unrolled methods are ordinary source after them.
+    // Imports as (importing unit, imported unit, alias start, alias end), so fieldsOf<alias.T> finds T in that module.
+    var imports:List<u64> =list[]
+    for i in 0..units.links.length {
+        let link=units.links[i]
+        imports.add(link.source)
+        imports.add(link.target)
+        imports.add(link.start)
+        imports.add(link.end)
+    }
+    let generation=generators.prepare(source,view parsed,edit ranges,view prior,view imports)
+    if generation.rejected!=0 {
+        let item=source_ir.ast(view parsed,generation.rejected)
+        var reason=source_ir.Error.Interface
+        if generation.reason==2 { reason=source_ir.Error.IntrospectionType }
+        if generation.reason==3 { reason=source_ir.Error.IntrospectionValue }
+        if generation.reason==4 { reason=source_ir.Error.ComptimeMetadata }
+        if generation.reason==5 { reason=source_ir.Error.ComptimeAttribute }
+        if generation.reason==6 { reason=source_ir.Error.ComptimeReject }
+        var generator_error:source_ir.Diagnostic=source_ir.diagnostic(reason,item.start,item.end)
+        if generation.reason==6 { generator_error.detail=introspect.reject_detail(view parsed,source,generation.rejected,generation.because) }
+        if generation.reason==1 {
+            var words:List<u8> =list[]
+            source_ir.spell_word(edit words,"interface: a `@generator` struct holds only methods: no fields, type parameters, `implements` or `derive`")
+            generator_error.detail=take words
+        }
+        return err(source_ir.written(view prior,take generator_error))
+    }
+    if generation.removed.length==0 {
+        return introspect_pass(source,uri,profile,view units,concrete,indexing,take parsed,edit ranges,take prior,take dropped,fingerprint,fold_calls,live,large,scan)
+    }
+    let generated_source=generation.bytes.slice(0,generation.bytes.length)
+    var regenerated=reads.parse_programs_for(generated_source,ranges.slice(0,ranges.length),large,view units)
+    if regenerated.root==0 {
+        let first=generation.removed[0]
+        return err(source_ir.diagnostic(source_ir.Error.Interface,first,first+1))
+    }
+    generators.remove(edit regenerated,view generation.removed)
+    generators.remove(edit regenerated,view dropped)
+    var generated_origins=take prior
+    derive.append(edit generated_origins,view generation.origins)
+    var generated_removed=take dropped
+    for i in 0..generation.removed.length { generated_removed.add(generation.removed[i]) }
+    return introspect_pass(generated_source,uri,profile,view units,concrete,indexing,take regenerated,edit ranges,take generated_origins,take generated_removed,fingerprint,fold_calls,live,large,scan)
+}
+
+func introspect_pass(source:ViewSlice<u8>, uri:view str, profile:source_ir.Profile, units:view graph.Graph, concrete:bool, indexing:bool, parsed:syn.Output, ranges:edit List<parser.SourceRange>, prior:List<derive.Origin>, dropped:List<u64>, fingerprint:ir.Fingerprint, fold_calls:bool, live:ViewSlice<source_ir.Tweak>, large:bool, scan:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    // I11: unroll `fieldsOf`/`variantsOf` loops, as a source expansion (introspect_v2.kon).
+    var imports:List<u64> =list[]
+    for i in 0..units.links.length {
+        let link=units.links[i]
+        imports.add(link.source)
+        imports.add(link.target)
+        imports.add(link.start)
+        imports.add(link.end)
+    }
+    let introspection=introspect.prepare(source,view parsed,edit ranges,view prior,view imports)
+    if introspection.rejected!=0 {
+        let item=source_ir.ast(view parsed,introspection.rejected)
+        var reason=source_ir.Error.IntrospectionType
+        if introspection.reason==1 { reason=source_ir.Error.IntrospectionValue }
+        if introspection.reason==3 { reason=source_ir.Error.ComptimeMetadata }
+        if introspection.reason==4 { reason=source_ir.Error.ComptimeAttribute }
+        if introspection.reason==5 { reason=source_ir.Error.ComptimeReject }
+        var introspection_error:source_ir.Diagnostic=source_ir.diagnostic(reason,item.start,item.end)
+        if introspection.reason==5 { introspection_error.detail=introspect.reject_detail(view parsed,source,introspection.rejected,introspection.because) }
+        return err(source_ir.written(view prior,take introspection_error))
+    }
+    if introspection.bytes.length==0 {
+        return diff_pass(source,uri,profile,view units,concrete,indexing,take parsed,edit ranges,take prior,take dropped,fingerprint,fold_calls,live,large,scan)
+    }
+    let unrolled=introspection.bytes.slice(0,introspection.bytes.length)
+    var expanded=reads.parse_programs_for(unrolled,ranges.slice(0,ranges.length),large,view units)
+    if expanded.root==0 {
+        let first=introspection.removed[0]
+        return err(source_ir.diagnostic(source_ir.Error.IntrospectionType,first,first+4))
+    }
+    introspect.remove(edit expanded,view introspection.removed)
+    generators.remove(edit expanded,view dropped)
+    var removed:List<u64> =take dropped
+    for i in 0..introspection.removed.length { removed.add(introspection.removed[i]) }
+    var origins:List<derive.Origin> =take prior
+    derive.append(edit origins,view introspection.origins)
+    return diff_pass(unrolled,uri,profile,view units,concrete,indexing,take expanded,edit ranges,take origins,take removed,fingerprint,fold_calls,live,large,scan)
+}
+
+// X5.2: `@diff` declares `<name>Grad` and its result struct (diff_stub_v2.kon); diff_v2.kon writes the body later.
+// X5.3: `@autotune` declares the shaders of a tile program (tile_stub_v2.kon).
+// X5.4: `@multi` declares the bodies of a loop (multi_stub_v2.kon).
+func diff_pass(source:ViewSlice<u8>, uri:view str, profile:source_ir.Profile, units:view graph.Graph, concrete:bool, indexing:bool, parsed:syn.Output, ranges:edit List<parser.SourceRange>, prior:List<derive.Origin>, dropped:List<u64>, fingerprint:ir.Fingerprint, fold_calls:bool, live:ViewSlice<source_ir.Tweak>, large:bool, scan:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    var tree=take parsed
+    generators.remove(edit tree,view dropped)
+    var declared=diff_stub.prepare(source,view tree,edit ranges)
+    var kind=source_ir.Error.Diff
+    if declared.rejected==0 {
+        kind=source_ir.Error.Attribute
+        tile_stub.add(edit declared,source,view tree,edit ranges)
+        if declared.rejected==0 { multi_stub.add(edit declared,source,view tree,edit ranges) }
+        if declared.rejected==0 {
+            kind=source_ir.Error.Schedule
+            schedule_stub.add(edit declared,source,view tree,edit ranges)
+        }
+    }
+    if declared.rejected!=0 {
+        let item=source_ir.ast(view tree,declared.rejected)
+        var refused=source_ir.diagnostic(kind,item.start,item.end)
+        // What eight lanes cannot do, in multi_stub_v2.kon's words; there is no body to write by hand.
+        if kind==source_ir.Error.Schedule && declared.words.byteLength>8 && declared.words.byte(1)==109 {
+            source_ir.spell_word(edit refused.detail,"@schedule: `vector(...)`: ")
+            for i in 8..declared.words.byteLength {
+                if declared.words.byte(i)==59 { break }
+                refused.detail.add(declared.words.byte(i))
+            }
+        } else { source_ir.spell_word(edit refused.detail,declared.words) }
+        return err(source_ir.written(view prior,take refused))
+    }
+    if declared.bytes.length==0 {
+        return parallel_pass(source,uri,profile,view units,concrete,indexing,take tree,edit ranges,take prior,take dropped,fingerprint,fold_calls,live,large,scan)
+    }
+    let extended=declared.bytes.slice(0,declared.bytes.length)
+    var reparsed=reads.parse_programs_for(extended,ranges.slice(0,ranges.length),large,view units)
+    if reparsed.root==0 { return err(source_ir.diagnostic(kind,declared.origins[0].start,declared.origins[0].end)) }
+    var removed:List<u64> =take dropped
+    for i in 0..declared.removed.length { removed.add(declared.removed[i]) }
+    introspect.remove(edit reparsed,view removed)
+    var origins:List<derive.Origin> =take prior
+    derive.append(edit origins,view declared.origins)
+    return parallel_pass(extended,uri,profile,view units,concrete,indexing,take reparsed,edit ranges,take origins,take removed,fingerprint,fold_calls,live,large,scan)
+}
+
+// X1.6: `@parallel_pure` loops become an `@pure` element function and one parallelFor call (parallel_pure_v2.kon).
+func parallel_pass(source:ViewSlice<u8>, uri:view str, profile:source_ir.Profile, units:view graph.Graph, concrete:bool, indexing:bool, parsed:syn.Output, ranges:edit List<parser.SourceRange>, prior:List<derive.Origin>, dropped:List<u64>, fingerprint:ir.Fingerprint, fold_calls:bool, live:ViewSlice<source_ir.Tweak>, large:bool, scan:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    var tree=take parsed
+    generators.remove(edit tree,view dropped)
+    let rewrite=parallel_pure.prepare(source,view tree,edit ranges)
+    if rewrite.rejected!=0 {
+        let item=source_ir.ast(view tree,rewrite.rejected)
+        var refused=source_ir.diagnostic(source_ir.Error.ParallelPure,item.start,item.end)
+        if rewrite.end>rewrite.start { refused=source_ir.diagnostic(source_ir.Error.ParallelPure,rewrite.start,rewrite.end) }
+        var words:str="@parallel_pure: the body must be one loop, `for edit x in items` or `for i in 0..items.length`, over the list the function edits (`for k in move ix.every<S, N>()` over an `ix.Table<S, N, T>`)"
+        if rewrite.reason==2 { words="@parallel_pure: the first parameter is the list whose elements the loop edits, `items: edit List<T>`" }
+        if rewrite.reason==3 { words="@parallel_pure: the loop uses the list other than as its own element `items[i]` or for its length, so iterations are not independent" }
+        if rewrite.reason==4 { words="@parallel_pure: something else inside the loop has the name of its index, so `items[i]` could mean another element; give it a name of its own" }
+        if rewrite.reason==5 { words="@parallel_pure: `break` or `return` in the loop makes later iterations depend on earlier ones" }
+        if rewrite.reason==6 { words="@parallel_pure: the function must be a plain, non-generic, non-async function that returns nothing" }
+        if rewrite.reason==7 { words="@parallel_pure: after the list come views and values, never an `edit`: only the element may be written" }
+        for i in 0..words.byteLength { refused.detail.add(words.byte(i)) }
+        return err(source_ir.written(view prior,take refused))
+    }
+    if rewrite.bytes.length==0 {
+        return async_pass(source,uri,profile,view units,concrete,indexing,take tree,edit ranges,take prior,take dropped,fingerprint,fold_calls,live,large,scan)
+    }
+    let rewritten=rewrite.bytes.slice(0,rewrite.bytes.length)
+    var reparsed=reads.parse_programs_for(rewritten,ranges.slice(0,ranges.length),large,view units)
+    if reparsed.root==0 { return err(source_ir.diagnostic(source_ir.Error.ParallelPure,rewrite.removed[0],rewrite.removed[0]+1)) }
+    var removed:List<u64> =take dropped
+    for i in 0..rewrite.removed.length { removed.add(rewrite.removed[i]) }
+    introspect.remove(edit reparsed,view removed)
+    var origins:List<derive.Origin> =take prior
+    derive.append(edit origins,view rewrite.origins)
+    return async_pass(rewritten,uri,profile,view units,concrete,indexing,take reparsed,edit ranges,take origins,take removed,fingerprint,fold_calls,live,large,scan)
+}
+
+func async_pass(source:ViewSlice<u8>, uri:view str, profile:source_ir.Profile, units:view graph.Graph, concrete:bool, indexing:bool, parsed:syn.Output, ranges:edit List<parser.SourceRange>, prior:List<derive.Origin>, dropped:List<u64>, fingerprint:ir.Fingerprint, fold_calls:bool, live:ViewSlice<source_ir.Tweak>, large:bool, scan:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    // First-slice async frames are lowered as a source expansion (async_lower_v2.kon).
+    var lowering=async_lower.prepare(source,view parsed,edit ranges,view units)
+    if lowering.rejected!=0 {
+        let item=source_ir.ast(view parsed,lowering.rejected)
+        var reason=source_ir.Error.AsyncPending
+        if lowering.outside { reason=source_ir.Error.AwaitOutsideAsync }
+        if lowering.loan || item.kind==syn.Kind.BorrowType || item.kind==syn.Kind.PointerType { reason=source_ir.Error.Borrow }
+        if item.kind==syn.Kind.Attribute { reason=source_ir.Error.Attribute }
+        if lowering.saved { reason=source_ir.Error.Saved }
+        var refused=source_ir.diagnostic(reason,item.start,item.end)
+        if lowering.retired {
+            let words:str="async: `sequence func` is not in the language; write a struct that holds the values, with a method `resume(edit self, dt: f64)` that runs one step"
+            for i in 0..words.byteLength { refused.detail.add(words.byte(i)) }
+        }
+        if item.kind==syn.Kind.Region {
+            refused=source_ir.diagnostic(source_ir.Error.Region,item.start,item.end)
+            let words:str="a region cannot be opened in an async function yet"
+            for i in 0..words.byteLength { refused.detail.add(words.byte(i)) }
+        }
+        if item.kind==syn.Kind.Transaction {
+            refused=source_ir.diagnostic(source_ir.Error.Transaction,item.start,item.end)
+            source_ir.add_text(edit refused.detail,"transaction: an async function cannot hold a transaction yet; put it in a function of its own and call that")
+        }
+        if item.kind==syn.Kind.Handle {
+            refused=source_ir.diagnostic(source_ir.Error.Handle,item.start,item.end)
+            source_ir.add_text(edit refused.detail,"handle: an async function cannot hold a `handle` yet; name the contexts at each call, as in `clock: view clock`")
+        }
+        if item.kind==syn.Kind.Builder {
+            refused=source_ir.diagnostic(source_ir.Error.Builder,item.start,item.end)
+            source_ir.add_text(edit refused.detail,"builder: an async function cannot hold a block after a call yet; call the closing function yourself")
+        }
+        if lowering.why.length>0 { for i in 0..lowering.why.length { refused.detail.add(lowering.why[i]) } }
+        for i in 0..lowering.fix.length { refused.fix.add(lowering.fix[i]) }
+        return err(source_ir.written(view prior,take refused))
+    }
+    if lowering.bytes.length==0 {
+        return derive_pass(source,uri,profile,view units,concrete,indexing,take parsed,edit ranges,take prior,take dropped,fingerprint,fold_calls,live,large,scan)
+    }
+    var removed=take dropped
+    for i in 0..lowering.removed.length { removed.add(lowering.removed[i]) }
+    var origins=take prior
+    derive.append(edit origins,view lowering.origins)
+    let lowered=lowering.bytes.slice(0,lowering.bytes.length)
+    let reparsed=reads.parse_programs_for(lowered,ranges.slice(0,ranges.length),large,view units)
+    if reparsed.root==0 { return err(source_ir.diagnostic(source_ir.Error.AsyncPending,removed[0],removed[0]+5)) }
+    let derived=derive_pass(lowered,uri,profile,view units,concrete,indexing,take reparsed,edit ranges,take origins,take removed,fingerprint,fold_calls,live,large,scan)
+    if derived.isErr() { return err((take derived).unwrapError()) }
+    var analysis=(take derived).unwrap()
+    analysis.frames=take lowering.frames
+    return ok(take analysis)
+}
+
+// The methods that interfaces give to types (spec 26.108), before the derived ones.
+func given_expansion(source:ViewSlice<u8>, parsed:view syn.Output, ranges:edit List<parser.SourceRange>, prior:view List<derive.Origin>, units:view graph.Graph):given.Expansion {
+    var imports:List<u64> =list[]
+    for i in 0..units.links.length {
+        let link=units.links[i]
+        imports.add(link.source)
+        imports.add(link.target)
+        imports.add(link.start)
+        imports.add(link.end)
+    }
+    return given.prepare(source,parsed,ranges,prior,view imports)
+}
+func derive_pass(source:ViewSlice<u8>, uri:view str, profile:source_ir.Profile, units:view graph.Graph, concrete:bool, indexing:bool, original:syn.Output, ranges:edit List<parser.SourceRange>, lowered:List<derive.Origin>, removed:List<u64>, fingerprint:ir.Fingerprint, fold_calls:bool, live:ViewSlice<source_ir.Tweak>, large:bool, scan:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    // Removed originals (unrolled, lowered or generated over) take no part in deriving.
+    var parsed=take original
+    generators.remove(edit parsed,view removed)
+    var files:List<parser.SourceRange> =list[]
+    for i in 0..units.units.length { files.add(parser.SourceRange{start:units.units[i].start,end:units.units[i].end}) }
+    let written=ranges.length
+    let brought=given_expansion(source,view parsed,edit ranges,view lowered,view units)
+    if brought.wrong.length>0 {
+        var refused=source_ir.diagnostic(source_ir.Error.Bodies,brought.start,brought.end)
+        for i in 0..brought.wrong.length { refused.detail.add(brought.wrong[i]) }
+        for i in 0..brought.fix.length { refused.fix.add(brought.fix[i]) }
+        return err(source_ir.written(view lowered,take refused))
+    }
+    var from=source
+    if brought.bytes.length>0 { from=brought.bytes.slice(0,brought.bytes.length) }
+    let unlawful=laws.problem(view parsed,source,view units)
+    if unlawful.at!=0 {
+        let target=source_ir.ast(view parsed,unlawful.at)
+        var refused=source_ir.diagnostic(source_ir.Error.Law,target.start,target.end)
+        source_ir.add_text(edit refused.detail,unlawful.why)
+        return err(source_ir.written(view lowered,take refused))
+    }
+    var expansion=derive.prepare(from,view parsed,edit ranges,view files)
+    if expansion.rejected!=0 {
+        let target=source_ir.ast(view parsed,expansion.rejected)
+        var refused=source_ir.diagnostic(source_ir.Error.Interface,target.start,target.end)
+        source_ir.add_text(edit refused.detail,expansion.why)
+        source_ir.add_text(edit refused.fix,expansion.fix)
+        return err(source_ir.written(view lowered,take refused))
+    }
+    laws.write(from,view parsed,edit ranges,view units,edit expansion)
+    if expansion.sites.length==0 && brought.bytes.length==0 {
+        var tree=take parsed
+        generators.remove(edit tree,view removed)
+        return source_ir.lower_pass(source,uri,profile,view units,concrete,indexing,take tree,take lowered,fingerprint,fold_calls,live,large,scan)
+    }
+    var sites:List<derive.Site> =list[]
+    for i in 0..brought.sites.length { sites.add(brought.sites[i]) }
+    for i in 0..expansion.sites.length { sites.add(expansion.sites[i]) }
+    var extended=from
+    if expansion.bytes.length>0 { extended=expansion.bytes.slice(0,expansion.bytes.length) }
+    // The expansion only adds ranges after the program's own, whose tokens the first parse already has.
+    var skip:List<bool> =list[]
+    var unit_index:u64=0
+    while unit_index<units.units.length {
+        skip.add(units.units[unit_index].skip)
+        unit_index=unit_index+1
+    }
+    var generated=parser.parse_programs_after(extended,ranges.slice(0,ranges.length),skip.slice(0,skip.length),view parsed,written,large)
+    if generated.root==0 {
+        // Without a derive, it is the program's own text that a method with a body brings where it does not fit.
+        var target=source_ir.ast(view parsed,parsed.root)
+        if sites.length>0 { target=source_ir.ast(view parsed,sites[0].target) }
+        return err(source_ir.written(view lowered,source_ir.diagnostic(source_ir.Error.Contract,target.start,target.end)))
+    }
+    if brought.bytes.length>0 { given.settle(edit generated,extended,view brought) }
+    let derived=derive.attach(edit generated,view sites)
+    generators.remove(edit generated,view removed)
+    var origins=take lowered
+    derive.append(edit origins,view brought.origins)
+    derive.append(edit origins,view derived)
+    return source_ir.lower_pass(extended,uri,profile,view units,concrete,indexing,take generated,take origins,fingerprint,fold_calls,live,large,scan)
+}
+
+func produce_graph(source:ViewSlice<u8>, uri:view str, profile:source_ir.Profile, units:view graph.Graph, indexing:bool, fold_calls:bool, live:ViewSlice<source_ir.Tweak>, large:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    if units.templates_checked { return produce_pass(source,uri,profile,view units,true,indexing,fold_calls,live,large,false) }
+    var template_ghosts:List<ghosts.Range> =list[]
+    var template_todos:List<todos.Left> =list[]
+    if true {
+    let analyzed:Result<source_ir.Analysis,source_ir.Diagnostic> =produce_pass(source,uri,profile,view units,false,indexing,fold_calls,live,large,false)
+if (analyzed).isErr() { return err((take analyzed).unwrapError())
+ }
+    let analysis:source_ir.Analysis=(take analyzed).unwrap()
+let module=view analysis.module
+if module.stage!=ir.Stage.Templates { return ok(take analysis)
+ }
+    var  template_rejected:bool=false
+if true {
+        let view_value:view ir.Module =view module
+var checked:ownership.Outcome=ownership.check(view view_value)
+if large { checked=ownership.check_large(view view_value) }
+
+        // A Copy instantiation cannot authorize an implicit move in an unconstrained body.
+        template_rejected=checked.status==ownership.Status.Rejected
+
+    }
+    if template_rejected { return ok(take analysis)
+ }
+    // A generic body nobody instantiates is lowered only here.
+    for k in 0..analysis.ghosts.length { template_ghosts.add(analysis.ghosts[k]) }
+    template_todos=todos.left(view module)
+    // A file of generic functions alone has no concrete function, and its concrete module is checked all the same.
+    }
+    if template_ghosts.length>0 || template_todos.length>0 {
+        let concrete=produce_pass(source,uri,profile,view units,true,indexing,fold_calls,live,large,false)
+        if concrete.isErr() { return err((take concrete).unwrapError()) }
+        var all=(take concrete).unwrap()
+        for k in 0..template_ghosts.length { all.ghosts.add(template_ghosts[k]) }
+        all.unwritten=take template_todos
+        return ok(take all)
+    }
+return produce_pass(source,uri,profile,view units,true,indexing,fold_calls,live,large,false)
+
+}
+pub func produce(source:ViewSlice<u8>, uri:view str, profile:source_ir.Profile):Result<ir.Module,source_ir.Diagnostic> {
+    let units:graph.Graph=graph.single(source,uri)
+let view_value:view graph.Graph =view units
+let empty_live:List<source_ir.Tweak> =list[]
+let produced=produce_graph(source,uri,profile,view view_value,false,false,empty_live.slice(0,0),false)
+if produced.isErr() { return err((take produced).unwrapError()) }
+let analysis=(take produced).unwrap()
+return ok(take analysis.module)
+
+}
+// The place that the words are about, which may stand before where reading ended.
+func moved(found:edit source_ir.Diagnostic, path:view List<u8>) {
+    let at=reads.graph_syntax_place(path,found.start)
+    if at==found.start { return }
+    found.start=at
+    found.end=at+4
+}
+func map_graph_result(loaded:Result<graph.Graph,graph.Failure>):Result<graph.Graph,source_ir.Diagnostic> {
+if (loaded).isErr() { let failure:graph.Failure=(take loaded).unwrapError()
+match failure.kind { graph.Error.Syntax(start,end) => { var  found:source_ir.Diagnostic=source_ir.diagnostic(source_ir.Error.Syntax,start,end)
+found.detail=reads.graph_syntax_detail(view failure.path)
+moved(edit found,view failure.path)
+found.path=take failure.path
+return err(take found)
+ }graph.Error.StatementSeparator(start,end) => { var  found:source_ir.Diagnostic=source_ir.diagnostic(source_ir.Error.StatementSeparator,start,end)
+found.detail=reads.graph_syntax_detail(view failure.path)
+moved(edit found,view failure.path)
+found.path=take failure.path
+return err(take found)
+ }graph.Error.StatementBoundary(start,end) => { var  found:source_ir.Diagnostic=source_ir.diagnostic(source_ir.Error.StatementBoundary,start,end)
+found.detail=reads.graph_syntax_detail(view failure.path)
+moved(edit found,view failure.path)
+found.path=take failure.path
+return err(take found)
+ }graph.Error.Missing(start,end) => { var found=source_ir.diagnostic(source_ir.Error.Io,start,end)
+let named=names.why(view failure.path,start,end)
+if named.isSome() {
+    let told=(take named).unwrap()
+    for k in 0..told.words.byteLength { found.detail.add(told.words.byte(k)) }
+    for k in 0..told.fix.byteLength { found.fix.add(told.fix.byte(k)) }
+    found.path=take failure.path
+    return err(take found)
+}
+let words:str="cannot find this file to import; a package of kon.toml is there after `kon install`"
+var i:u64=0
+while i<words.byteLength { found.detail.add(words.byte(i))
+i=i+1
+ }
+let way:str="a file goes by its name: `import tools` for one beside this file, `import units.tools` for one in a folder of the project, `import map` for the standard library, `import level.act` for a group of the engine"
+for k in 0..way.byteLength { found.fix.add(way.byte(k)) }
+found.path=take failure.path
+return err(take found)
+ }graph.Error.Data(at,why) => { var found=source_ir.diagnostic(source_ir.Error.DataFile,at,at+1)
+let words=data.words(why)
+for i in 0..words.byteLength { found.detail.add(words.byte(i)) }
+found.path=take failure.path
+return err(take found)
+ }graph.Error.Outside(start,end) => { var found=source_ir.diagnostic(source_ir.Error.DataOutside,start,end)
+found.path=take failure.path
+return err(take found)
+ }graph.Error.Limit => { var found=source_ir.diagnostic(source_ir.Error.Limit,0,0)
+found.path=take failure.path
+return err(take found)
+ }graph.Error.Library => { var found=source_ir.diagnostic(source_ir.Error.Io,0,0)
+let words:str="the standard library beside this compiler, std/std.konlib, is missing, damaged or of another version; install Kon again"
+for i in 0..words.byteLength { found.detail.add(words.byte(i)) }
+return err(take found)
+ }_ => { var found=source_ir.diagnostic(source_ir.Error.Io,0,0)
+source_ir.spell_word(edit found.detail,"cannot read this file: it is not there, is not a `.kon` file, or may not be read")
+found.path=take failure.path
+return err(take found)
+ } } }
+    return ok((take loaded).unwrap())
+}
+pub func load_file(path:view str):Result<graph.Graph,source_ir.Diagnostic> {
+    return map_graph_result(graph.from_file(path))
+}
+pub func load_file_large(path:view str):Result<graph.Graph,source_ir.Diagnostic> {
+    return map_graph_result(graph.from_file_large(path))
+}
+// load_file with these files' bytes in place of what is on disk (KON_SOURCE_OVERLAY, the edit gate of kon mcp).
+pub func load_overlays(path:view str, overlays:view List<graph.Overlay>, large:bool):Result<graph.Graph,source_ir.Diagnostic> {
+    return map_graph_result(graph.from_overlays_mode(path,overlays,large))
+}
+// load_overlays for a build, which leaves out what it cannot reach of a packed library (Graph.partial).
+pub func load_lean(path:view str, overlays:view List<graph.Overlay>, large:bool):Result<graph.Graph,source_ir.Diagnostic> {
+    return map_graph_result(graph.from_overlays_lean(path,overlays,large))
+}
+// load_file_large, reusing what a previous load found in files whose hash is unchanged (unit builds).
+// load_file_known with texts in place of files.
+pub func load_overlays_known(path:view str, overlays:view List<graph.Overlay>, known:List<graph.Known>):Result<graph.Graph,source_ir.Diagnostic> {
+    return map_graph_result(graph.from_overlays_known(path,overlays,true,take known,false))
+}
+pub func load_file_known(path:view str, known:List<graph.Known>):Result<graph.Graph,source_ir.Diagnostic> {
+    return map_graph_result(graph.from_file_known(path,take known))
+}
+pub func from_graph(path:view str, profile:source_ir.Profile, view_value:view graph.Graph):Result<ir.Module,source_ir.Diagnostic> {
+    let result=analyze_graph(path,profile,view_value,false,false,false)
+    if result.isErr() { return err((take result).unwrapError()) }
+    let analysis=(take result).unwrap()
+    return ok(take analysis.module)
+}
+pub func from_graph_for_build(path:view str, profile:source_ir.Profile, view_value:view graph.Graph, fold_calls:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    return analyze_graph(path,profile,view_value,false,fold_calls,false)
+}
+pub func from_graph_for_build_large(path:view str, profile:source_ir.Profile, view_value:view graph.Graph, fold_calls:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    return analyze_graph(path,profile,view_value,false,fold_calls,true)
+}
+pub func analyze(path:view str, profile:source_ir.Profile, view_value:view graph.Graph):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    return analyze_graph(path,profile,view_value,true,false,false)
+}
+// analyze with the limits of a large program (the editor's server, which checks a part of it at a time).
+// The generic bodies of a program alone, looked at as if every type parameter stood for a type that is copied when
+// `view_value.every_copy` says so.
+pub func templates_large(path:view str, profile:source_ir.Profile, view_value:view graph.Graph):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    let empty_live:List<source_ir.Tweak> =list[]
+    return produce_pass(view_value.bytes.slice(0,view_value.bytes.length),path,profile,view_value,false,false,false,empty_live.slice(0,0),true,false)
+}
+pub func analyze_large(path:view str, profile:source_ir.Profile, view_value:view graph.Graph):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    return analyze_graph(path,profile,view_value,true,false,true)
+}
+func analyze_graph(path:view str, profile:source_ir.Profile, view_value:view graph.Graph, indexing:bool, fold_calls:bool, large:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    let empty_live:List<source_ir.Tweak> =list[]
+    return analyze_live(path,profile,view view_value,indexing,fold_calls,empty_live.slice(0,0),large)
+}
+pub func hot_build(path:view str, profile:source_ir.Profile, units:view graph.Graph, fold_calls:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    return hot_build_mode(path,profile,view units,fold_calls,false)
+}
+pub func hot_build_large(path:view str, profile:source_ir.Profile, units:view graph.Graph, fold_calls:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    return hot_build_mode(path,profile,view units,fold_calls,true)
+}
+func hot_build_mode(path:view str, profile:source_ir.Profile, units:view graph.Graph, fold_calls:bool, large:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    // The tweaks are known early in lowering, so a scan that stops there replaces the full first pass. Should
+    // the scan or the live pass fail, the two full passes run as before and report what they always did.
+    let source=units.bytes.slice(0,units.bytes.length)
+    let empty_live:List<source_ir.Tweak> =list[]
+    let scanned=produce_pass(source,path,profile,view units,false,false,fold_calls,empty_live.slice(0,0),large,true)
+    if scanned.isOk() {
+        var found=(take scanned).unwrap()
+        var ready:List<source_ir.Prelowered> =take found.prelowered
+        let frames:List<async_lower.Frame> =take found.frames
+        let tweaks:List<source_ir.Tweak> =take found.tweaks
+        var uses:List<source_ir.MacroUse> =take found.uses
+        // The scan already parsed and expanded the program: lower that tree, with the tweaks live when there are any.
+        // With none, bind_tweaks leaves the tree as the scan parsed it, so this is the pass analyze_graph would make.
+        let popped=ready.pop()
+        if popped.isSome() {
+            let reused=lower_prelowered((take popped).unwrap(),take frames,path,profile,view units,fold_calls,tweaks.slice(0,tweaks.length),large,units.templates_checked)
+            if reused.isOk() {
+                var analysis=(take reused).unwrap()
+                analysis.uses=take uses
+                return ok(take analysis)
+            }
+        }
+        let live=analyze_live(path,profile,view units,false,fold_calls,tweaks.slice(0,tweaks.length),large)
+        if live.isOk() { return take live }
+    }
+    let normal=analyze_graph(path,profile,view units,false,fold_calls,large)
+    if normal.isErr() { return err((take normal).unwrapError()) }
+    let analysis=(take normal).unwrap()
+    if analysis.tweaks.length==0 { return ok(take analysis) }
+    return analyze_live(path,profile,view units,false,fold_calls,analysis.tweaks.slice(0,analysis.tweaks.length),large)
+}
+// produce_graph's first pass from a scan's tree. A program that needs a template pass goes through
+// produce_graph instead, so this covers only the result produce_graph returns after its first pass.
+func lower_prelowered(pre:source_ir.Prelowered, frames:List<async_lower.Frame>, path:view str, profile:source_ir.Profile, units:view graph.Graph, fold_calls:bool, live:ViewSlice<source_ir.Tweak>, large:bool, concrete:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    var opened:source_ir.Prelowered=take pre
+    let bytes:List<u8> =take opened.source
+    let tree:syn.Output=take opened.tree
+    let origins:List<derive.Origin> =take opened.origins
+    let fingerprint:ir.Fingerprint=opened.fingerprint
+    let source=bytes.slice(0,bytes.length)
+    let lowered=source_ir.lower_pass(source,path,profile,view units,concrete,false,take tree,take origins,fingerprint,fold_calls,live,large,false)
+    if lowered.isErr() { return err((take lowered).unwrapError()) }
+    var analysis=(take lowered).unwrap()
+    if analysis.module.stage==ir.Stage.Templates { return err(source_ir.diagnostic(source_ir.Error.Type,0,0)) }
+    analysis.frames=take frames
+    return ok(take analysis)
+}
+func analyze_live(path:view str, profile:source_ir.Profile, view_value:view graph.Graph, indexing:bool, fold_calls:bool, live:ViewSlice<source_ir.Tweak>, large:bool):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    let source=view_value.bytes.slice(0,view_value.bytes.length)
+    let produced:Result<source_ir.Analysis,source_ir.Diagnostic> =produce_graph(source,path,profile,view view_value,indexing,fold_calls,live,large)
+
+    if !(produced).isErr() { return take produced
+ }
+    return err(located((take produced).unwrapError(),view view_value))
+
+}
+// A failure at an offset of the whole program, as one at an offset of its source file.
+func located(given:source_ir.Diagnostic, view_value:view graph.Graph):source_ir.Diagnostic {
+    var  failure:source_ir.Diagnostic=take given
+var  index:u64=0
+
+    while index+1<(view_value.units).length { let next:view graph.Unit =view view_value.units[index+1]
+if next.start>failure.start { break
+ }index=index+1
+ }
+    if failure.made!=0 { failure.from=reads.place_text(view view_value,failure.made) }
+    let unit:view graph.Unit =view view_value.units[index]
+failure.start=failure.start-unit.start
+failure.end=failure.end-unit.start
+
+    var related:edit List<source_ir.Related> =edit failure.related
+    var related_index:u64=0
+    while related_index<(related).length {
+        let item:source_ir.Related=(related)[related_index]
+        if item.start>=unit.start && item.end>=unit.start {
+            (related).set(related_index,source_ir.Related{start:item.start-unit.start,end:item.end-unit.start})
+        }
+        related_index=related_index+1
+    }
+
+    if true { let bytes:edit List<u8> =edit failure.path
+var  i:u64=0
+while i<(unit.path).length { (bytes).add((unit.path)[i])
+i=i+1
+ } }
+    return take failure
+
+}
+// Spec 3.1: the `main` of the program's own file has no parameters and gives nothing or an `i32`. The entry of a shader is
+// another matter: its stage says what it takes, and so is a tile program, whose shaders are made from it. `checked` when all is well.
+pub func with_entry(checked:source_ir.Analysis, units:view graph.Graph):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    for i in 0..checked.module.declarations.length {
+        let entry=checked.module.declarations[i]
+        if entry.kind!=ir.DeclKind.Function || entry.symbol==0 || entry.signature==0 || entry.span==0 { continue }
+        let symbol=checked.module.symbols[entry.symbol-1]
+        if symbol.source!=1 || symbol.name==0 || !sync_types.name_is(view checked.module,symbol.name,"main") { continue }
+        let signature=checked.module.signatures[entry.signature-1]
+        let result=checked.module.types[signature.result-1]
+        let fits=result.kind==ir.TypeKind.Unit || result.kind==ir.TypeKind.Integer && result.bits==32 && result.signed
+        if signature.parameters.count==0 && fits { continue }
+        if decl_attrs.has(view checked.attributes,i+1,"compute") || decl_attrs.has(view checked.attributes,i+1,"vertex") ||
+            decl_attrs.has(view checked.attributes,i+1,"fragment") || decl_attrs.has(view checked.attributes,i+1,"autotune") { continue }
+        let place=checked.module.spans[entry.span-1]
+        var failure=source_ir.diagnostic(source_ir.Error.Type,place.start,place.end)
+        source_ir.spell_word(edit failure.detail,"main: a program starts at `main`, which has no parameters and gives nothing or an `i32`")
+        source_ir.spell_word(edit failure.fix,"write `func main()`, or `func main(): i32` for an exit code")
+        for at in 0..units.units[0].path.length { failure.path.add(units.units[0].path[at]) }
+        return err(take failure)
+    }
+    return ok(take checked)
+}
+// The template pass alone: every generic body as it is written, checked for all its arguments. The module it gives has
+// the stage Templates when the program has generics; its ownership is still to be checked.
+pub func analyze_templates(path:view str, profile:source_ir.Profile, view_value:view graph.Graph):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    let source=view_value.bytes.slice(0,view_value.bytes.length)
+    let empty_live:List<source_ir.Tweak> =list[]
+    let produced:Result<source_ir.Analysis,source_ir.Diagnostic> =produce_pass(source,path,profile,view view_value,false,false,false,empty_live.slice(0,0),false,false)
+    if !(produced).isErr() { return take produced }
+    return err(located((take produced).unwrapError(),view view_value))
+}
+// analyze_templates with the names of the generic bodies indexed, for the units the graph does not skip.
+pub func name_templates(path:view str, profile:source_ir.Profile, view_value:view graph.Graph):Result<source_ir.Analysis,source_ir.Diagnostic> {
+    let source=view_value.bytes.slice(0,view_value.bytes.length)
+    let empty_live:List<source_ir.Tweak> =list[]
+    return produce_pass(source,path,profile,view view_value,false,true,false,empty_live.slice(0,0),true,false)
+}
+pub func from_file(path:view str, profile:source_ir.Profile):Result<ir.Module,source_ir.Diagnostic> {
+    let loaded:Result<graph.Graph,source_ir.Diagnostic> =load_file(path)
+if (loaded).isErr() { return err((take loaded).unwrapError())
+ }
+    let units:graph.Graph=(take loaded).unwrap()
+let view_value:view graph.Graph =view units
+return from_graph(path,profile,view view_value)
+
+}

@@ -1,0 +1,156 @@
+// link: v2/async/identity.c
+// link: v2/async/reactor_win.c
+// link: -lws2_32
+// link: v2/runtime/scoped_thread.c
+// link: v2/runtime/task_scope.c
+// link: v2/runtime/scoped_channel.c
+// driver.kon: a CancelToken reaches async I/O. Three echo frames finish; two frames wait on a 60-second timer and on a
+// receive that never arrives. Cancelling the token drops the two, cancels their operations and drains the reactor, so
+// nothing is outstanding or held afterwards. In the second run the token is cancelled by the coordinating side of a
+// TaskScope when a worker asks by message, while the driver is waiting.
+import "std/future.kon" as future
+import "std/cancel.kon" as cancel
+import "ready.kon" as asyncQueue
+import "reactor.kon" as reactor
+import "io.kon" as io
+import "driver.kon" as driver
+
+func sleep(millis: u32): io.Sleep { return io.sleep(millis) }
+func send(sock: u64, bytes: List<u8>): io.Send { return io.send(sock, take bytes) }
+func recv(sock: u64): io.Recv { return io.recv(sock) }
+
+// Echo frames and idle frames share one frame type, so one driver owns them all.
+async func conversation(client: u64, server: u64, value: u8, idleMillis: u32): i32 {
+    let log: List<u8> = list[value]
+    let slept: bool = await sleep(idleMillis)
+    let sent: u64 = await send(client, list[value, value + 1])
+    let got: List<u8> = await recv(server)
+    if !slept || sent != 2 || got.length != 2 { return -1 }
+    return (got[0] as i32) + (got[1] as i32) + (log.length as i32) - 1
+}
+
+struct Sockets {
+    pairs: List<reactor.Socket>
+    listen: reactor.Socket
+}
+
+func cleanup(sockets: view Sockets): bool {
+    for i in 0..sockets.pairs.length {
+        if !reactor.closeSocket(sockets.pairs[i]) { return false }
+    }
+    return reactor.closeSocket(sockets.listen)
+}
+
+// Echo frames on pairs 0..2, a 60-second sleeper on pair 3, and on pair 4 a frame that sends to the server end but
+// receives on its own client end, where nothing ever arrives. One driver owns one ready queue.
+func start(d: edit driver.Driver<conversationFuture, i32>, queue: edit asyncQueue.ReadyQueue, rx: edit reactor.Reactor): Option<Sockets> {
+    let made = reactor.listen(16)
+    if made.isNone() { return none }
+    let listen = (take made).unwrap()
+    let port = reactor.portOf(listen)
+    var pairs: List<reactor.Socket> = list[]
+    for i in 0..5 as u64 {
+        let c = rx.connect(port)
+        let s = rx.accept(listen)
+        if c.isNone() || s.isNone() { return none }
+        pairs.add(c.unwrap())
+        pairs.add(s.unwrap())
+    }
+    for i in 0..3 as u64 {
+        let value = (10 * (i + 1)) as u8
+        let t = driver.spawn(edit d, edit queue, conversation(pairs[2 * i].id(), pairs[2 * i + 1].id(), value, 2))
+        if t.isNone() { return none }
+    }
+    let sleeper = driver.spawn(edit d, edit queue, conversation(pairs[6].id(), pairs[7].id(), 1, 60000))
+    if sleeper.isNone() { return none }
+    let silent = driver.spawn(edit d, edit queue, conversation(pairs[8].id(), pairs[8].id(), 1, 1))
+    if silent.isNone() { return none }
+    return some(Sockets { pairs: take pairs, listen: listen })
+}
+
+func checkFinished(d: edit driver.Driver<conversationFuture, i32>): bool {
+    let results = driver.results(edit d)
+    if results.length != 3 { return false }
+    var sum: i32 = 0
+    for i in 0..results.length { sum += results[i].value }
+    // 10+11, 20+21, 30+31
+    return sum == 123
+}
+
+// Cancelled by this thread after the echoes went quiet.
+func direct(): i32 {
+    var queue = asyncQueue.readyQueue().unwrap()
+    var rx = reactor.open(view queue, 32).unwrap()
+    var d: driver.Driver<conversationFuture, i32> = driver.driver()
+    let made = start(edit d, edit queue, edit rx)
+    if made.isNone() { return 1 }
+    let sockets = (take made).unwrap()
+    let token = cancel.cancelToken()
+    if driver.run(edit d, edit queue, edit rx, view token, 300) != driver.Outcome.Quiet { return 3 }
+    if d.live() != 2 || rx.outstanding() != 2 { return 5 }
+    if !checkFinished(edit d) { return 6 }
+    token.cancel()
+    if driver.run(edit d, edit queue, edit rx, view token, 300) != driver.Outcome.Cancelled { return 7 }
+    if d.dropped() != 2 || d.live() != 0 || d.drained() != 2 { return 9 }
+    if rx.outstanding() != 0 || rx.held() != 0 || queue.takeReady().isSome() { return 10 }
+    if rx.close() != 0 { return 11 }
+    if !cleanup(view sockets) { return 12 }
+    return 0
+}
+
+// The coordinating side of a TaskScope runs the driver; a worker computes and then asks for the stop by message.
+@wraps
+func scoped(): i32 {
+    let token = cancel.cancelToken()
+    var failure: i32 = 20
+    var body = capture(view token, edit failure) func(scope: view TaskScope) {
+        let control = scope.channel<u64>(1)
+        if control.isNone() { return }
+        let stop = (take control).unwrap()
+        let ask = scope.sender(stop)
+        let worker = capture(take ask) func(): u64 {
+            var mix: u64 = 1
+            for i in 0..2000000 as u64 { mix = mix * 6364136223846793005 + i }
+            let _ = ask.send(mix | 1)
+            return mix
+        }
+        let task = scope.spawn(take worker)
+        let watch = scope.receiver(stop)
+        var queue = asyncQueue.readyQueue().unwrap()
+        var rx = reactor.open(view queue, 32).unwrap()
+        var d: driver.Driver<conversationFuture, i32> = driver.driver()
+        let made = start(edit d, edit queue, edit rx)
+        if made.isNone() { return }
+        let sockets = (take made).unwrap()
+        var outcome = driver.Outcome.Quiet
+        var slices: u64 = 0
+        while outcome == driver.Outcome.Quiet && slices < 3000 {
+            outcome = driver.run(edit d, edit queue, edit rx, view token, 20)
+            if watch.tryReceive().isSome() { token.cancel() }
+            slices += 1
+        }
+        if some(t) = take task { let joined = (take t).join() }
+        failure = 21
+        if outcome != driver.Outcome.Cancelled { return }
+        failure = 22
+        if d.dropped() != 2 || d.live() != 0 || rx.outstanding() != 0 || rx.held() != 0 { return }
+        failure = 23
+        if !checkFinished(edit d) { return }
+        failure = 24
+        if rx.close() != 0 || !cleanup(view sockets) { return }
+        failure = 0
+    }
+    if !scopedTasks(edit body) { return 25 }
+    return failure
+}
+
+func main(): i32 {
+    for repeat in 0..3 {
+        let a = direct()
+        if a != 0 { return a }
+        let b = scoped()
+        if b != 0 { return b }
+    }
+    print("driver: three echoes finished; a 60-second sleeper and a frame waiting on a silent socket were dropped on cancel and the reactor drained to zero; the second time a TaskScope worker asked for the cancel by message")
+    return 0
+}

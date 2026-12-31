@@ -1,0 +1,248 @@
+// KonRender-NG M4 check: GPU-driven geometry and particles on top of the M3 renderer, at 1280 x 720.
+//   - a 16 x 16 field of 2304-triangle spheres (590k triangles) as meshlets, culled on the GPU (frustum, normal cone,
+//     two-pass Hi-Z occlusion) into compacted indexed indirect draws; 131,072 particles (emit, curl noise, gravity,
+//     depth-buffer collision, bitonic sort, back-to-front alpha blend, bloom through the M3 chain);
+//   - GPU and CPU frame times, mean and p99, and the M4 passes' times; the culled ratio and drawn triangles;
+//   - CPU references: the frustum and cone decisions for every meshlet, the late pass's occlusion decisions against
+//     the read-back Hi-Z, one particle update step, and the sort's order.
+// Frames: 120 timed, or the number in target/render_ng/m4_frames.txt.
+// link: v2/gpu/vulkan-1.def
+// link: v2/lib/sys.c
+import "../../gpu/vk_compute.kon" as vk
+import "../../gpu/shader.kon" as s
+import "../../lib/sys.kon" as sys
+import "rhi.kon" as rhi
+import "graph.kon" as g
+import "pbr.kon" as p
+import "renderer.kon" as rn
+import "check.kon" as ck
+import "shaders/meshlet_cull_comp.kon" as cullm
+import "shaders/particle_update_comp.kon" as pupdate
+
+func frames_from_file(): u64 {
+    var bytes: List<u8> = list[]
+    if !sys.readFile("target/render_ng/m4_frames.txt", edit bytes) { return 120 }
+    var n: u64 = 0
+    for i in 0..bytes.length {
+        let b = bytes[i]
+        if b >= 48 && b <= 57 {
+            let digit: u64 = (b as u64) - 48
+            n = n * 10 + digit
+        }
+    }
+    if n == 0 { return 120 }
+    return n
+}
+
+func m4_renderer(gpu: view vk.Gpu, share: bool): rn.Renderer {
+    var r = rn.renderer_with(view gpu, 1280, 720, 43, 96, share, 16, 131072, false)
+    r.flags = rn.FLAG_ALL | rn.FLAG_OCCLUSION | rn.FLAG_PARTICLES_COLLIDE
+    return r
+}
+
+// The Hi-Z pyramid read back as a TextureF's texels (each R32F value as (v, 0, 0, 1)), every level.
+func hiz_texels(gpu: view vk.Gpu, r: edit rn.Renderer): List<f32> {
+    var out: List<f32> = list[]
+    let k = g.physical(view r.graph, r.r_hiz) - 1
+    for level in 0..(r.hiz_levels as u64) {
+        let bytes = rhi.download(view gpu, edit r.graph.images[k], level as u32, rhi.LAYOUT_SHADER_READ)
+        let values = ck.f32s_of(view bytes)
+        for i in 0..values.length {
+            out.add(values[i])
+            out.add(0.0 as f32)
+            out.add(0.0 as f32)
+            out.add(1.0 as f32)
+        }
+    }
+    return take out
+}
+
+func main(): i32 {
+    let opened = vk.open()
+    if opened.isErr() {
+        print("VK_SKIPPED no device")
+        return 0
+    }
+    let gpu = (take opened).unwrap()
+    print("VK_DEVICE {gpu.name}")
+    var r = m4_renderer(view gpu, true)
+    if r.failure != 0 {
+        let f = r.failure
+        print("FAIL renderer setup {f}")
+        return 3
+    }
+    let meshlets = r.meshlet_count
+    let tris = r.meshlet_triangles
+    let particles = r.particle_count
+    let image_mb = (r.graph.image_bytes as f64) / 1048576.0
+    let passes = r.graph.passes.length
+    print("scene: {meshlets} meshlets, {tris} meshlet triangles (+ the M2 scene), {particles} particles; {passes} passes, {image_mb} MiB of images")
+    let pixel_bytes: u64 = 1280 * 720 * 4
+    let readback = rhi.buf(view gpu, pixel_bytes, 2)
+    var failed: i32 = 0
+    // Warm up: the particles fill in and the Hi-Z settles.
+    for i in 0..(60 as u64) { if failed == 0 { failed = ck.frame(view gpu, edit r, (i as f32) / (60.0 as f32), view readback, false) } }
+    let count = frames_from_file()
+    var gpu_total: List<f64> = list[]
+    var cpu_total: List<f64> = list[]
+    var m4_ms: List<f64> = list[]
+    gpu_total.reserve(count)
+    cpu_total.reserve(count)
+    m4_ms.reserve(count)
+    var clock: List<i64> = list[0, 0]
+    for i in 0..count {
+        if failed != 0 { break }
+        let started = rhi.now_ns_in(edit clock)
+        failed = ck.frame(view gpu, edit r, ((i + 60) as f32) / (60.0 as f32), view readback, i + 1 == count)
+        let ended = rhi.now_ns_in(edit clock)
+        cpu_total.add(((ended - started) as f64) / 1000000.0)
+        gpu_total.add(rhi.elapsed_ms(view r.graph.timer, 0, passes as u32))
+        // Meshlet culling, Hi-Z, the second G-buffer pass and the particle passes.
+        var m: f64 = g.pass_ms(view r.graph, r.p_clear) + g.pass_ms(view r.graph, r.p_cull_a) + g.pass_ms(view r.graph, r.p_cull_b)
+        for k in 0..r.p_hiz.length { m += g.pass_ms(view r.graph, r.p_hiz[k]) }
+        m4_ms.add(m)
+    }
+    if failed != 0 {
+        print("FAIL frame {failed}")
+        return 4
+    }
+    let gbuffer_ms = g.pass_ms(view r.graph, r.p_gbuffer) + g.pass_ms(view r.graph, r.p_gbuffer2)
+    let particle_ms = g.pass_ms(view r.graph, r.p_pupdate) + g.pass_ms(view r.graph, r.p_pkeys) + g.pass_ms(view r.graph, r.p_psort) +
+        g.pass_ms(view r.graph, r.p_pgather) + g.pass_ms(view r.graph, r.p_pdraw)
+    let sort_ms = g.pass_ms(view r.graph, r.p_psort)
+    ck.sort(edit gpu_total)
+    ck.sort(edit cpu_total)
+    ck.sort(edit m4_ms)
+    let gm = ck.mean(view gpu_total)
+    let gp = ck.p99(view gpu_total)
+    let cm = ck.mean(view cpu_total)
+    let cp = ck.p99(view cpu_total)
+    let mm = ck.mean(view m4_ms)
+    print("frames {count} at 1280x720: GPU mean {gm} ms p99 {gp} ms; CPU frame mean {cm} ms p99 {cp} ms")
+    print("  culling + Hi-Z mean {mm} ms; last frame: G-buffer A+B {gbuffer_ms} ms, particles {particle_ms} ms (sort {sort_ms} ms)")
+    let shot = rhi.read(view readback, 0, pixel_bytes)
+    let saved = ck.save_png("target/render_ng/m4_frame.png", view shot, 1280, 720)
+    // Culling statistics of the last frame.
+    var c: List<u32> = list[]
+    for i in 0..(8 as u64) { c.add(rhi.read_u32(view r.ml_counters, i)) }
+    let drawn = c[0] + c[2]
+    var drawn_tris: u64 = 0
+    for i in 0..(c[0] as u64) { drawn_tris += (rhi.read_u32(view r.args_a, i * 5) as u64) / 3 }
+    for i in 0..(c[2] as u64) { drawn_tris += (rhi.read_u32(view r.args_b, i * 5) as u64) / 3 }
+    let culled = meshlets - drawn
+    let ratio = (culled as f64) / (meshlets as f64)
+    let c0 = c[0]
+    let c1 = c[1]
+    let c2 = c[2]
+    let c3 = c[3]
+    let c4 = c[4]
+    let c5 = c[5]
+    let c6 = c[6]
+    print("culling: {drawn} of {meshlets} meshlets drawn ({drawn_tris} of {tris} triangles): list A {c0}, candidates {c1}, list B {c2}; culled by frustum {c3}, cone {c4}, Hi-Z {c6} (of {c5} candidates); culled ratio {ratio}")
+    var alive: u64 = 0
+    for i in 0..(particles as u64) {
+        let life = f32.fromBits(rhi.read_u32(view r.particles, i * 8 + 3))
+        if life > (0.0 as f32) { alive += 1 }
+    }
+    var ordered = true
+    var previous: u32 = 0
+    for i in 0..(particles as u64) {
+        let key = rhi.read_u32(view r.keys, i * 2)
+        if key < previous { ordered = false }
+        previous = key
+    }
+    print("particles: {alive} of {particles} alive; sorted back to front: {ordered}")
+    rn.free_renderer(view gpu, view r)
+
+    // CPU references on an instance whose images share nothing.
+    var q = m4_renderer(view gpu, false)
+    for i in 0..(30 as u64) { if failed == 0 { failed = ck.frame(view gpu, edit q, (i as f32) / (60.0 as f32), view readback, false) } }
+    let before = rhi.read(view q.particles, 0, (particles as u64) * 32)
+    failed = failed + ck.frame(view gpu, edit q, 0.5 as f32, view readback, false)
+    let after = rhi.read(view q.particles, 0, (particles as u64) * 32)
+    // Frustum and cone for every meshlet (no occlusion), on the CPU.
+    let records_b = rhi.read(view q.ml_records, 0, (meshlets as u64) * 32)
+    let ranges_b = rhi.read(view q.ml_ranges, 0, (meshlets as u64) * 8)
+    let records = ck.f32s_of(view records_b)
+    let ranges = ck.u32s_of(view ranges_b)
+    let hiz_values = hiz_texels(view gpu, edit q)
+    let hiz_t = s.texturef(view hiz_values, q.hiz_width, q.hiz_height, q.hiz_levels)
+    var cpu_args_a: List<u32> = list[]
+    var cpu_args_b: List<u32> = list[]
+    var cpu_cand: List<u32> = list[]
+    var cpu_counts: List<u32> = list[]
+    for i in 0..((meshlets as u64) * 5 + 8) {
+        cpu_args_a.add(0)
+        cpu_args_b.add(0)
+    }
+    for i in 0..((meshlets as u64) + 4) { cpu_cand.add(0) }
+    for i in 0..(16 as u64) { cpu_counts.add(0) }
+    var push_a = q.cullm_cells[0]
+    push_a.flags = 2 | 4
+    let cam = q.camera[0]
+    for i in 0..(meshlets as u64) {
+        cullm.main(i as u32, records.slice(0, records.length), ranges.slice(0, ranges.length), hiz_t, cam, cpu_args_a.editSlice(0, cpu_args_a.length),
+            cpu_args_b.editSlice(0, cpu_args_b.length), cpu_cand.editSlice(0, cpu_cand.length), cpu_counts.editSlice(0, cpu_counts.length), push_a)
+    }
+    var gc: List<u32> = list[]
+    for i in 0..(8 as u64) { gc.add(rhi.read_u32(view q.ml_counters, i)) }
+    let cpu_frustum = cpu_counts[3]
+    let cpu_cone = cpu_counts[4]
+    let gpu_frustum = gc[3]
+    let gpu_cone = gc[4]
+    let same_frustum = cpu_frustum == gpu_frustum && cpu_cone == gpu_cone
+    print("CPU culling: frustum {cpu_frustum} (GPU {gpu_frustum}), cone {cpu_cone} (GPU {gpu_cone}); equal: {same_frustum}")
+    // The late pass over the GPU's candidates and this frame's Hi-Z, on the CPU.
+    var late_counts: List<u32> = list[]
+    for i in 0..(16 as u64) { late_counts.add(0) }
+    late_counts[1] = gc[1]
+    var gpu_cand: List<u32> = list[]
+    for i in 0..((meshlets as u64) + 4) { gpu_cand.add(rhi.read_u32(view q.candidates, i)) }
+    let push_b = q.cullm_cells[1]
+    for i in 0..(gc[1] as u64) {
+        cullm.main(i as u32, records.slice(0, records.length), ranges.slice(0, ranges.length), hiz_t, cam, cpu_args_a.editSlice(0, cpu_args_a.length),
+            cpu_args_b.editSlice(0, cpu_args_b.length), gpu_cand.editSlice(0, gpu_cand.length), late_counts.editSlice(0, late_counts.length), push_b)
+    }
+    let cpu_late = late_counts[2]
+    let cpu_hidden = late_counts[6]
+    let gpu_late = gc[2]
+    let gpu_hidden = gc[6]
+    let same_late = cpu_late == gpu_late && cpu_hidden == gpu_hidden
+    print("CPU late pass: {cpu_late} drawn, {cpu_hidden} hidden (GPU {gpu_late}, {gpu_hidden}); equal: {same_late}")
+    // One particle step on the CPU from the state before the frame, over this frame's depth and normals.
+    var cpu_particles = ck.f32s_of(view before)
+    let gpu_after = ck.f32s_of(view after)
+    let k_depth = g.physical(view q.graph, q.r_depth) - 1
+    let k_normal = g.physical(view q.graph, q.r_normal) - 1
+    let depth_b = rhi.download(view gpu, edit q.graph.images[k_depth], 0, rhi.LAYOUT_SHADER_READ)
+    let normal_b = rhi.download(view gpu, edit q.graph.images[k_normal], 0, rhi.LAYOUT_SHADER_READ)
+    let depth_f = ck.f32s_of(view depth_b)
+    let normal_f = ck.f32s_of_halves(view normal_b)
+    let depth_t = s.depth_texture(view depth_f, 1280, 720)
+    let normal_t = s.texturef(view normal_f, 1280, 720, 1)
+    let ppc = q.particle_cell[0]
+    let pcam = q.camera[0]
+    for i in 0..(particles as u64) { pupdate.main(i as u32, cpu_particles.editSlice(0, cpu_particles.length), depth_t, normal_t, pcam, ppc) }
+    var close: u64 = 0
+    var worst: f64 = 0.0
+    for i in 0..(particles as u64) {
+        var d: f64 = 0.0
+        for k in 0..(3 as u64) {
+            var e = (cpu_particles[i * 8 + k] - gpu_after[i * 8 + k]) as f64
+            if e < 0.0 { e = 0.0 - e }
+            if e > d { d = e }
+        }
+        if d > worst { worst = d }
+        if d < 0.001 { close += 1 }
+    }
+    print("CPU particles: {close} of {particles} positions within 1 mm of the GPU's after one step (worst {worst})")
+    rhi.free_buf(view gpu, view readback)
+    rn.free_renderer(view gpu, view q)
+    vk.close(take gpu)
+    if failed != 0 || !same_frustum || !same_late || !ordered || close * 100 < (particles as u64) * 99 || ratio < 0.3 {
+        print("M4 CHECK: FAIL")
+        return 1
+    }
+    print("M4 CHECK: PASS")
+    return 0
+}

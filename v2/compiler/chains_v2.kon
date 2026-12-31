@@ -1,0 +1,480 @@
+// `0 <= x < 10`, `x in 0..10` and `x in xs` (spec 26.115).
+//
+// The parser made the first two an `&&` of two comparisons, the second with a `Middle` for the value both have. Where reading that
+// value again changes nothing they stay that `&&`, so narrowing, proofs and bounds checks see what they always saw. Anything
+// else in the middle is worked out once and kept. `x in xs` is a loop over a list, and `xs.contains(x)` for a type with that method.
+import "each_v2.kon" as elementwise
+import "equals_v2.kon" as equals
+import "list_items_v2.kon" as list_items
+import "tree_read_v2.kon" as trees
+import "lower_read_v2.kon" as reads
+import "syntax.kon" as syn
+import "tokens.kon" as tok
+import "../ir/model_v2.kon" as ir
+import "../ir/envelope_v2.kon" as envelope
+import "source_ir_v2.kon" as source_ir
+import "refusals_v2.kon" as refusals
+import "number_words_v2.kon" as number_words
+
+// A name, a field of one, or a literal: reading it again costs nothing and gives the same.
+func still(tree:view syn.Output, id:u64):bool {
+    var value=trees.ast(tree,id)
+    while value.kind==syn.Kind.Group || value.kind==syn.Kind.Member { value=trees.ast(tree,value.a) }
+    return value.kind==syn.Kind.Name || literal(tree,id)
+}
+pub func literal(tree:view syn.Output, id:u64):bool {
+    var value=trees.ast(tree,id)
+    while value.kind==syn.Kind.Group || value.kind==syn.Kind.Unary && value.op==tok.Kind.Minus { value=trees.ast(tree,value.a) }
+    return value.kind==syn.Kind.IntegerLiteral || value.kind==syn.Kind.FloatLiteral || value.kind==syn.Kind.StringLiteral || value.kind==syn.Kind.BooleanLiteral
+}
+// Whether working it out calls nothing.
+pub func calls_nothing(tree:view syn.Output, id:u64):bool {
+    let value=trees.ast(tree,id)
+    if value.kind==syn.Kind.Group || value.kind==syn.Kind.Unary || value.kind==syn.Kind.Cast || value.kind==syn.Kind.Member { return calls_nothing(tree,value.a) }
+    if value.kind==syn.Kind.Binary || value.kind==syn.Kind.Index { return calls_nothing(tree,value.a) && calls_nothing(tree,value.b) }
+    return still(tree,id)
+}
+// Whether another chain stands in `id`. What is inside a node comes before it in the tree.
+func holds_chain(tree:view syn.Output, id:u64):bool {
+    let whole=trees.ast(tree,id)
+    var at=id
+    while at>0 {
+        let value=tree.nodes[at-1]
+        if value.start<whole.start || value.end>whole.end { return false }
+        if value.kind==syn.Kind.Binary && (value.flags==syn.Chained || value.flags==syn.Between) { return true }
+        at-=1
+    }
+    return false
+}
+// The first value in the middle that holds a chain of its own, or 0.
+func knotted(tree:view syn.Output, value:syn.Node):u64 {
+    if value.flags==syn.Between {
+        let middle=trees.ast(tree,value.a).b
+        return if holds_chain(tree,middle) { middle } else { 0 }
+    }
+    var at=value
+    while at.flags==syn.Chained {
+        let middle=syn.left_side(tree,trees.ast(tree,at.b))
+        if holds_chain(tree,middle) { return middle }
+        at=trees.ast(tree,at.a)
+    }
+    return 0
+}
+// Whether both halves of a chain in the condition of a contract may be read on their own.
+pub func apart(tree:view syn.Output, value:syn.Node):bool { return knotted(tree,value)==0 }
+// Whether the `&&` stands as it is. A rule reads only what cannot change, however often; it would read what is in the middle
+// of a middle four times, and so on, so that is refused.
+pub func plain(state:view source_ir.State, tree:view syn.Output, value:syn.Node):bool {
+    if state.predicate!=0 { return knotted(tree,value)==0 }
+    if value.flags==syn.Between {
+        let above=trees.ast(tree,value.a)
+        return still(tree,above.b) && calls_nothing(tree,above.a)
+    }
+    var at=value
+    while at.flags==syn.Chained {
+        if !still(tree,syn.left_side(tree,trees.ast(tree,at.b))) { return false }
+        at=trees.ast(tree,at.a)
+    }
+    return true
+}
+// ---- values kept once -----------------------------------------------------------------------------------------------
+struct Kept implements Copy {
+    made:u64
+    storage:u64
+    parent:u64
+    bindings:u64
+    site:syn.Node
+}
+func keep(state:edit source_ir.State, made:u64, site:syn.Node):Kept {
+    let parent=state.scope
+    let bindings=state.bindings.length
+    let current=source_ir.scope(edit state,site)
+    state.scope=current
+    let word=source_ir.named_word(edit state,"$middle")
+    let location=source_ir.span(edit state,site.start,site.end)
+    let ty=source_ir.node_type(edit state,made)
+    let storage=source_ir.local(edit state,word,ty,false,ir.LocalRole.Local,location)
+    return Kept{made:made,storage:storage,parent:parent,bindings:bindings,site:site}
+}
+pub func leave(state:edit source_ir.State, parent:u64, bindings:u64) {
+    state.scope=parent
+    while state.bindings.length>bindings { state.bindings.pop() }
+}
+func read(state:edit source_ir.State, kept:Kept):u64 {
+    return source_ir.local_node(edit state,kept.storage,state.module.locals[kept.storage-1].ty,0,kept.site)
+}
+// `match made { $middle => answer }`.
+func give(state:edit source_ir.State, kept:Kept, answer:u64, value:syn.Node):u64 {
+    leave(edit state,kept.parent,kept.bindings)
+    if answer==0 || state.error.kind!=source_ir.Error.None { return 0 }
+    let location=source_ir.span(edit state,kept.site.start,kept.site.end)
+    let ty=state.module.locals[kept.storage-1].ty
+    state.module.patterns.add(ir.Pattern{kind:ir.PatternKind.Binding,ty:ty,span:location,a:kept.storage,items:ir.empty_range(),fields:ir.empty_range(),mutable:false})
+    return chosen(edit state,kept.made,2,list[answer],value)
+}
+// A `match` of `from` with one arm, whose pattern was added last and whose body is `children`; the last of them is the answer, of
+// type `ty`.
+pub func chosen(state:edit source_ir.State, from:u64, ty:u64, children:List<u64>, value:syn.Node):u64 {
+    let pattern=state.module.patterns.length
+    let location=source_ir.span(edit state,value.start,value.end)
+    var block=source_ir.node(edit state,ir.NodeKind.Block,ty,value)
+    block.operands=source_ir.inputs(edit state,view children)
+    let body=source_ir.add(edit state,block)
+    let arms=ir.Range{start:state.module.arms.length,count:1}
+    state.module.arms.add(ir.Arm{pattern:pattern,guard:0,body:body,span:location})
+    var out=source_ir.node(edit state,ir.NodeKind.Match,ty,value)
+    out.a=from
+    out.arms=arms
+    return source_ir.add(edit state,out)
+}
+// ---- comparisons ----------------------------------------------------------------------------------------------------
+// What the numbers written out take their type from: the first operand that has one.
+func asked_type(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, links:view List<syn.Node>):u64 {
+    for i in 0..links.length+1 {
+        let id=if i==0 { links[0].a } else { links[i-1].b }
+        let known=source_ir.static_type(edit state,tree,source,id)
+        if known!=0 {
+            let reached=source_ir.base(edit state,known)
+            return source_ir.range_base(view state,reached)
+        }
+    }
+    // A number written out beside a call takes the type that the call gives (spec 26.135).
+    for i in 0..links.length+1 {
+        let number=if i==0 { links[0].a } else { links[i-1].b }
+        if !literal(tree,number) { continue }
+        for k in 0..links.length+1 {
+            let other=if k==0 { links[0].a } else { links[k-1].b }
+            let given:u64=if k==i { 0 } else { number_words.beside(edit state,tree,source,number,other) }
+            if given!=0 { return given }
+        }
+    }
+    return 0
+}
+// One side of a comparison, read as a value.
+func side(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, id:u64, wanted:u64):u64 {
+    let site=trees.ast(tree,id)
+    let made=source_ir.expression(edit state,tree,source,id,wanted)
+    if made==0 { return 0 }
+    var value=source_ir.scalar_read(edit state,made,site)
+    if state.facts.length>0 && site.kind==syn.Kind.Name { value=source_ir.opened(edit state,value,site) }
+    let ty=source_ir.node_type(edit state,value)
+    if source_ir.range_of(view state,ty)==0 { return value }
+    let whole=source_ir.range_base(view state,ty)
+    return source_ir.cast_to(edit state,value,whole,site)
+}
+func compare(state:edit source_ir.State, op:tok.Kind, left:u64, right:u64, site:syn.Node):u64 {
+    if left==0 || right==0 || state.error.kind!=source_ir.Error.None { return 0 }
+    let ty=source_ir.node_type(edit state,left)
+    let other=source_ir.node_type(edit state,right)
+    let kind=state.module.types[ty-1].kind
+    if kind!=ir.TypeKind.Integer && kind!=ir.TypeKind.Float { return refusals.operand_kind_problem(edit state,ty,false,site) }
+    if ty!=other { return source_ir.operand_problem(edit state,ty,other,site) }
+    return source_ir.binary_node(edit state,reads.operator(op),left,right,site)
+}
+pub func both(state:edit source_ir.State, left:u64, right:u64, site:syn.Node):u64 {
+    if left==0 || right==0 { return 0 }
+    return source_ir.binary_node(edit state,ir.Operator.LogicalAnd,left,right,site)
+}
+// A chain or a range with something in the middle that is worked out once.
+pub func chain(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, value:syn.Node):u64 {
+    if state.predicate!=0 {
+        return source_ir.teach_words(edit state,source_ir.Error.ConstForbidden,trees.ast(tree,knotted(tree,value)),"rule: the value in the middle of this chain holds another chain","write the two comparisons with `&&`")
+    }
+    if value.flags==syn.Between { return between(edit state,tree,source,value) }
+    var links:List<syn.Node> =list[]
+    var at=value
+    while at.flags==syn.Chained {
+        links.add(trees.ast(tree,at.b))
+        at=trees.ast(tree,at.a)
+    }
+    links.add(at)
+    var low:u64=0
+    var high=links.length-1
+    while low<high {
+        let first=links[low]
+        links.set(low,links[high])
+        links.set(high,first)
+        low+=1
+        high-=1
+    }
+    let wanted=asked_type(edit state,tree,source,view links)
+    if literal(tree,links[0].a) {
+        let left=side(edit state,tree,source,links[0].a,wanted)
+        return link(edit state,tree,source,view links,0,left,wanted,value)
+    }
+    let made=side(edit state,tree,source,links[0].a,wanted)
+    if made==0 { return 0 }
+    let kept=keep(edit state,made,trees.ast(tree,links[0].a))
+    let left=read(edit state,kept)
+    let rest=link(edit state,tree,source,view links,0,left,wanted,value)
+    return give(edit state,kept,rest,value)
+}
+// The comparisons from `at` on, where `left` is the left side of the first of them.
+func link(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, links:view List<syn.Node>, at:u64, left:u64, wanted:u64, value:syn.Node):u64 {
+    let here=links[at]
+    let made=side(edit state,tree,source,here.b,wanted)
+    if made==0 { return 0 }
+    if at+1==links.length { return compare(edit state,here.op,left,made,here) }
+    let kept=keep(edit state,made,trees.ast(tree,here.b))
+    let right=read(edit state,kept)
+    let first=compare(edit state,here.op,left,right,here)
+    if first==0 { return 0 }
+    let facts=state.facts.length
+    source_ir.learn(edit state,first,true)
+    let next=read(edit state,kept)
+    let rest=link(edit state,tree,source,links,at+1,next,wanted,value)
+    source_ir.forget(edit state,facts)
+    let joined=both(edit state,first,rest,value)
+    return give(edit state,kept,joined,value)
+}
+// `x in lo..hi`: `x` first, then `lo`, and `hi` when `x` is not below `lo`.
+func between(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, value:syn.Node):u64 {
+    let above=trees.ast(tree,value.a)
+    let below=trees.ast(tree,value.b)
+    let links=list[below,above]
+    let wanted=asked_type(edit state,tree,source,view links)
+    let made=side(edit state,tree,source,above.b,wanted)
+    if made==0 { return 0 }
+    let kept=keep(edit state,made,trees.ast(tree,above.b))
+    let low=side(edit state,tree,source,above.a,wanted)
+    let one=read(edit state,kept)
+    let first=compare(edit state,above.op,low,one,above)
+    if first==0 { return 0 }
+    let two=read(edit state,kept)
+    let high=side(edit state,tree,source,below.b,wanted)
+    let second=compare(edit state,below.op,two,high,below)
+    let joined=both(edit state,first,second,value)
+    return give(edit state,kept,joined,value)
+}
+// ---- `x in xs` ------------------------------------------------------------------------------------------------------
+pub func member(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, value:syn.Node):u64 {
+    let known=source_ir.subject_type(edit state,tree,source,value.b)
+    if state.error.kind!=source_ir.Error.None { return 0 }
+    let element=list_items.element_of(edit state,known)
+    let site=trees.bare(tree,value.b)
+    let first=trees.ast(tree,value.a)
+    if first.kind==syn.Kind.Unary && first.op==tok.Kind.Bang {
+        let turned=source_ir.static_type(edit state,tree,source,first.a)
+        if turned!=0 && source_ir.base(edit state,turned)!=2 || literal(tree,first.a) && trees.ast(tree,first.a).kind!=syn.Kind.BooleanLiteral {
+            return source_ir.teach_words(edit state,source_ir.Error.Type,first,"in: this `!` turns the value before `in`, not the answer","put the question in parentheses: `!(x in xs)`")
+        }
+    }
+    if element!=0 && state.predicate!=0 {
+        return source_ir.teach_words(edit state,source_ir.Error.ConstForbidden,value,"rule: `x in xs` goes over the list, and a rule has no loop","ask for it in the body, or give the rule a range, as in `x in 0..10`")
+    }
+    if element!=0 || known==0 && site.kind!=syn.Kind.Name && site.kind!=syn.Kind.Member { return element_in(edit state,tree,source,value,element) }
+    if known!=0 {
+        let held=source_ir.base(edit state,known)
+        let kind=state.module.types[held-1].kind
+        if kind!=ir.TypeKind.Struct && kind!=ir.TypeKind.Enum && kind!=ir.TypeKind.TypeParameter || source_ir.sum_of(edit state,held).isSome() {
+            return nothing_inside(edit state,held,site)
+        }
+    }
+    if !calls_nothing(tree,value.a) && !still(tree,value.b) {
+        return source_ir.teach_words(edit state,source_ir.Error.Type,value,"in: both sides call something, and the right side would be asked first","give one of them a name on the line before")
+    }
+    // As in a call written out, what cannot be copied is lent with `view`.
+    var call=value.c
+    if !literal(tree,value.a) && source_ir.stored(edit state,tree,source,value.a) {
+        let told=source_ir.static_type(edit state,tree,source,value.a)
+        if told!=0 && source_ir.base(edit state,told)==told && !source_ir.type_is_copy(edit state,told,0) { call=value.d }
+    }
+    let answer=source_ir.expression(edit state,tree,source,call,2)
+    if answer==0 {
+        let called=trees.ast(tree,trees.ast(tree,call).a)
+        if state.error.kind==source_ir.Error.Unsupported && state.error.start==called.start {
+            if known==0 { return unknown(edit state,site) }
+            state.error=source_ir.diagnostic(source_ir.Error.None,0,0)
+            let held=source_ir.base(edit state,known)
+            return nothing_inside(edit state,held,site)
+        }
+        return 0
+    }
+    let given=source_ir.node_type(edit state,answer)
+    if given!=2 { return source_ir.type_problem(edit state,2,given,value) }
+    return answer
+}
+func unknown(state:edit source_ir.State, site:syn.Node):u64 {
+    state.error=source_ir.diagnostic(source_ir.Error.None,0,0)
+    return source_ir.teach_words(edit state,source_ir.Error.Type,site,"in: the type of the right side is not known here before it is worked out","give it a name on the line before")
+}
+func nothing_inside(state:edit source_ir.State, ty:u64, site:syn.Node):u64 {
+    var words:List<u8> =list[]
+    source_ir.spell_word(edit words,"in: `x in xs` asks a range, a list, a set, the keys of a map or a type with a method `contains`, and this is `")
+    source_ir.spell_type(edit state,edit words,ty,0)
+    source_ir.spell_word(edit words,"`")
+    var fix:List<u8> =list[]
+    let kind=state.module.types[ty-1].kind
+    if kind==ir.TypeKind.String || kind==ir.TypeKind.StaticText { source_ir.spell_word(edit fix,"`contains(text, part)` of std/text.kon looks for one text in another") }
+    else if kind==ir.TypeKind.Integer { source_ir.spell_word(edit fix,"write both ends of a range, as in `x in 0..n`") }
+    return source_ir.teach(edit state,source_ir.Error.Type,site,take words,take fix)
+}
+// Whether `==` compares two values of `ty`.
+pub func compares(state:view source_ir.State, ty:u64):bool {
+    let kind=state.module.types[ty-1].kind
+    if ty==2 || kind==ir.TypeKind.Integer || kind==ir.TypeKind.Float || kind==ir.TypeKind.String || kind==ir.TypeKind.StaticText { return true }
+    return envelope.tag_enum(view state.module,ty)
+}
+// The value before `in`, kept for the whole loop: text that has a place is lent, and anything else is a value.
+func wanted_value(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, children:edit List<u64>, id:u64, wanted:u64):u64 {
+    let site=trees.ast(tree,id)
+    // A text is looked for as what it is, a `String` or a `str`, whatever the elements are: `==` compares both, and makes none.
+    var hint=wanted
+    if wanted!=0 && source_ir.text_type(view state,wanted) { hint=0 }
+    var known=hint
+    if known==0 {
+        let told=source_ir.static_type(edit state,tree,source,id)
+        known=source_ir.base(edit state,told)
+    }
+    if known!=0 && !source_ir.type_is_copy(edit state,known,0) && !literal(tree,id) && source_ir.stored(edit state,tree,source,id) {
+        let storage=source_ir.place(edit state,tree,source,id)
+        if storage==0 { return 0 }
+        let loan=elementwise.each_loan(edit state,storage,false,site)
+        return elementwise.each_bind(edit state,children,"$wanted",loan,false,site)
+    }
+    let made=side(edit state,tree,source,id,hint)
+    return elementwise.each_bind(edit state,children,"$wanted",made,false,site)
+}
+func element_in(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, value:syn.Node, element:u64):u64 {
+    let parent=state.scope
+    let bindings=state.bindings.length
+    let current=source_ir.scope(edit state,value)
+    state.scope=current
+    var children:List<u64> =list[]
+    let looped=search(edit state,tree,source,value,element,edit children)
+    leave(edit state,parent,bindings)
+    if looped==0 || state.error.kind!=source_ir.Error.None { return 0 }
+    children.add(looped)
+    let location=source_ir.span(edit state,value.start,value.end)
+    let always=source_ir.literal(edit state,2,list[1],value)
+    state.module.patterns.add(ir.Pattern{kind:ir.PatternKind.Wildcard,ty:2,span:location,a:0,items:ir.empty_range(),fields:ir.empty_range(),mutable:false})
+    return chosen(edit state,always,2,take children,value)
+}
+// Whether the elements can be compared with a value of type `given`, when that is known already.
+func fits(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, wanted:u64, given:u64, site:syn.Node, value:syn.Node):bool {
+    if !equals.fits(edit state,tree,source,wanted,0) {
+        var words:List<u8> =list[]
+        source_ir.spell_word(edit words,"in: `==` is not defined for the elements, which are `")
+        source_ir.spell_type(edit state,edit words,wanted,0)
+        source_ir.spell_word(edit words,"`")
+        var fix:List<u8> =list[]
+        let lacks=equals.missing(edit state,wanted)
+        source_ir.spell_word(edit fix,"write `derive(Equal)` behind the name of `")
+        source_ir.spell_type(edit state,edit fix,lacks,0)
+        source_ir.spell_word(edit fix,"`, or compare a field of each in a loop")
+        source_ir.teach(edit state,source_ir.Error.Type,site,take words,take fix)
+        return false
+    }
+    let same=given==0 || given==wanted || source_ir.text_type(view state,given) && source_ir.text_type(view state,wanted)
+    if !same { other_type(edit state,wanted,given,value) }
+    return same
+}
+// Adds the loop to `children`; the result says whether it stopped at an element. `element` is 0 when only the lowered right side
+// says what it holds, as that of a list written out does.
+func search(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, value:syn.Node, element:u64, children:edit List<u64>):u64 {
+    let site=trees.ast(tree,value.b)
+    let first=trees.ast(tree,value.a)
+    var held:u64=0
+    if element!=0 { held=source_ir.base(edit state,element) }
+    var wanted=source_ir.range_base(view state,held)
+    if wanted!=0 && !fits(edit state,tree,source,wanted,0,site,first) { return 0 }
+    let asked=wanted_value(edit state,tree,source,children,value.a,wanted)
+    if asked==0 { return 0 }
+    let given=source_ir.base(edit state,state.module.locals[asked-1].ty)
+    if wanted!=0 && !fits(edit state,tree,source,wanted,given,site,first) { return 0 }
+    var storage:u64=0
+    if source_ir.stored(edit state,tree,source,value.b) { storage=source_ir.place(edit state,tree,source,value.b) }
+    else {
+        var hint:u64=0
+        if wanted==0 { hint=list_items.written(edit state,trees.bare(tree,value.b),given) }
+        let made=source_ir.expression(edit state,tree,source,value.b,hint)
+        if made==0 { return 0 }
+        if wanted==0 {
+            let ty=source_ir.node_type(edit state,made)
+            let one=list_items.element_of(edit state,ty)
+            if one==0 {
+                let kind=state.module.types[source_ir.base(edit state,ty)-1].kind
+                if kind!=ir.TypeKind.Struct && kind!=ir.TypeKind.Enum { return nothing_inside(edit state,ty,site) }
+                return unknown(edit state,site)
+            }
+            held=source_ir.base(edit state,one)
+            wanted=source_ir.range_base(view state,held)
+            if !fits(edit state,tree,source,wanted,given,site,first) { return 0 }
+        }
+        let kept=elementwise.each_bind(edit state,children,"$from",made,false,site)
+        storage=elementwise.each_root(edit state,kept,site)
+    }
+    if storage==0 { return 0 }
+    let lent=elementwise.each_elements(edit state,children,storage,false,site)
+    if lent==0 { return 0 }
+    let counted=elementwise.each_length(edit state,lent,site)
+    let length=elementwise.each_bind(edit state,children,"$length",counted,false,site)
+    let start=elementwise.each_number(edit state,0,site)
+    let index=elementwise.each_bind(edit state,children,"$index",start,true,site)
+    if !compares(view state,wanted) { return search_parts(edit state,tree,source,children,lent,index,length,asked,site) }
+    // while $index < $length && $elements[$index] != $wanted { $index += 1 }
+    let more=before(edit state,index,length,site)
+    let where_=source_ir.local_node(edit state,index,10,0,site)
+    var one=source_ir.node(edit state,ir.NodeKind.Read,wanted,site)
+    if held!=wanted { one.ty=held }
+    one.a=elementwise.each_place(edit state,lent,where_,site)
+    var element_=source_ir.add(edit state,one)
+    if held!=wanted { element_=source_ir.cast_to(edit state,element_,wanted,site) }
+    let kept_as=if source_ir.text_type(view state,given) { given } else { wanted }
+    let sought=source_ir.local_node(edit state,asked,kept_as,0,site)
+    let differs=source_ir.binary_node(edit state,ir.Operator.NotEqual,element_,sought,site)
+    let condition=both(edit state,more,differs,site)
+    let now=source_ir.local_node(edit state,index,10,0,site)
+    let by=elementwise.each_number(edit state,1,site)
+    let after=elementwise.each_binary(edit state,ir.Operator.Add,10,now,by,site)
+    let moved=source_ir.local_node(edit state,index,10,after,site)
+    var out=source_ir.node(edit state,ir.NodeKind.While,1,site)
+    out.a=condition
+    out.b=source_ir.unit_block(edit state,site,list[moved])
+    children.add(source_ir.add(edit state,out))
+    return before(edit state,index,length,site)
+}
+// The same for elements that take steps of their own to compare:
+//     while !$found && $index < $length { $found = $elements[$index] == $wanted; $index += 1 }
+func search_parts(state:edit source_ir.State, tree:view syn.Output, source:ViewSlice<u8>, children:edit List<u64>, lent:u64, index:u64, length:u64, asked:u64, site:syn.Node):u64 {
+    let nothing=source_ir.literal(edit state,2,list[0],site)
+    let found=elementwise.each_bind(edit state,children,"$found",nothing,true,site)
+    var turned=source_ir.node(edit state,ir.NodeKind.Unary,2,site)
+    turned.a=source_ir.local_node(edit state,found,2,0,site)
+    turned.op=ir.Operator.Not
+    let going=source_ir.add(edit state,turned)
+    let more=before(edit state,index,length,site)
+    var out=source_ir.node(edit state,ir.NodeKind.While,1,site)
+    out.a=both(edit state,going,more,site)
+    let at=source_ir.local_node(edit state,index,10,0,site)
+    let one=elementwise.each_place(edit state,lent,at,site)
+    let sought=elementwise.each_root(edit state,asked,site)
+    let same=equals.alike(edit state,tree,source,one,sought,site)
+    if same==0 { return 0 }
+    let told=source_ir.local_node(edit state,found,2,same,site)
+    let now=source_ir.local_node(edit state,index,10,0,site)
+    let by=elementwise.each_number(edit state,1,site)
+    let after=elementwise.each_binary(edit state,ir.Operator.Add,10,now,by,site)
+    let moved=source_ir.local_node(edit state,index,10,after,site)
+    out.b=source_ir.unit_block(edit state,site,list[told,moved])
+    children.add(source_ir.add(edit state,out))
+    return source_ir.local_node(edit state,found,2,0,site)
+}
+func before(state:edit source_ir.State, index:u64, length:u64, site:syn.Node):u64 {
+    let now=source_ir.local_node(edit state,index,10,0,site)
+    let end=source_ir.local_node(edit state,length,10,0,site)
+    return source_ir.binary_node(edit state,ir.Operator.Less,now,end,site)
+}
+func other_type(state:edit source_ir.State, wanted:u64, given:u64, site:syn.Node):u64 {
+    var words:List<u8> =list[]
+    var fix:List<u8> =list[]
+    source_ir.spell_word(edit words,"in: the elements are `")
+    source_ir.spell_type(edit state,edit words,wanted,0)
+    source_ir.spell_word(edit words,"` and the value before `in` is `")
+    source_ir.spell_type(edit state,edit words,given,0)
+    source_ir.spell_word(edit words,"`")
+    let first=state.module.types[wanted-1].kind
+    let second=state.module.types[given-1].kind
+    if (first==ir.TypeKind.Integer || first==ir.TypeKind.Float) && (second==ir.TypeKind.Integer || second==ir.TypeKind.Float) { source_ir.spell_word(edit fix,"convert the value with `as`") }
+    return source_ir.teach(edit state,source_ir.Error.Type,site,take words,take fix)
+}

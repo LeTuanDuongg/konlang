@@ -1,0 +1,232 @@
+// KonRender-AAA M2: hybrid deferred + hardware ray-query lighting.
+//
+// The deferred renderer (renderer.kon, renderer_rt) runs on the ray-tracing device (vk_raytrace.open_rt().gpu). This
+// module gives it what the ray-query passes trace and shade:
+//   - the merged scene mesh in two device-address buffers that are both BLAS build input and storage buffers (the
+//     hit shading reads normals and indices from them);
+//   - one BLAS per distinct index range of the shared buffers (blas_range): each item's range and, for items with
+//     LOD levels (M4), every level's range; primitive indices count from the range's first triangle, and an instance
+//     points at the BLAS of the level its item draws this frame;
+//   - a TLAS of one instance per item (custom index = item index, mask 1 opaque / 2 glass), rebuilt every frame from
+//     the items' model matrices into the same buffers, so moving items (the emissive block, the bobbing glass, the
+//     light markers) are where the raster pass draws them;
+//   - instance records (rt_shared.INSTANCE_FLOATS per item: transform, material, first index), rewritten each frame.
+// FLAG_RT on the renderer picks the ray-query passes (rt/rt_direct, rt_gi, rt_reflect, rt_composite) over the cascaded
+// shadows, SSAO, SSR and voxel GI; frame() records the TLAS rebuild and the renderer's frame. Nothing here allocates
+// per frame.
+import "../../gpu/vk_raytrace.kon" as rt
+import "../../gpu/shader.kon" as s
+import "rhi.kon" as rhi
+import "graph.kon" as g
+import "grain_shared.kon" as gr
+import "mesh.kon" as mh
+import "renderer.kon" as rn
+import "rt_shared.kon" as rs
+import "pbr.kon" as p
+import "rt_dynamic.kon" as dy
+import "records.kon" as rc
+
+pub struct Hybrid {
+    pub vertices: rt.AddrBuf
+    pub indices: rt.AddrBuf
+    pub instances: rt.AddrBuf
+    pub blases: List<rt.Accel>
+    // (first index, index count) of each BLAS.
+    pub ranges: List<u32>
+    pub tlas: rt.Tlas
+    // INSTANCE_FLOATS per item, rewritten each frame; one row-major 3 x 4 transform.
+    pub records: List<f32>
+    pub transform: List<f32>
+    pub triangles: u64
+    // The structures of items whose vertices move, refitted every frame.
+    pub moving: List<dy.Moving>
+    // 0 fine; 1 buffers, 2 acceleration structures, 3 the ray-query pipelines.
+    pub failure: u32
+}
+
+// Builds the scene's acceleration structures and buffers for renderer `r` (made by rn.renderer_rt on dev.gpu) and
+// attaches the ray-query passes to it.
+pub func hybrid(dev: view rt.RtDevice, r: edit rn.Renderer): Hybrid {
+    let items = r.scene.items.length
+    let vertex_floats = r.scene.mesh.vertices.length
+    let index_count = r.scene.mesh.indices.length
+    var h = Hybrid { vertices: rt.addr_buf(view dev.gpu, vertex_floats * 4 + 16, rt.USAGE_AS_INPUT | 32 | 128),
+        indices: rt.addr_buf(view dev.gpu, index_count * 4 + 16, rt.USAGE_AS_INPUT | 32),
+        instances: rt.addr_buf(view dev.gpu, items * (rs.INSTANCE_FLOATS as u64) * 4 + 16, 32), blases: list[], ranges: list[], tlas: rt.tlas(view dev, items as u32),
+        records: list[], transform: list[], triangles: (index_count / 3) as u64, moving: list[], failure: 0 }
+    if h.vertices.mapped == 0 || h.indices.mapped == 0 || h.instances.mapped == 0 {
+        h.failure = 1
+        return h
+    }
+    rt.write_f32s(view h.vertices, 0, view r.scene.mesh.vertices)
+    rt.write_u32s(view h.indices, 0, view r.scene.mesh.indices)
+    for i in 0..(12 as u64) { h.transform.add(0.0 as f32) }
+    for i in 0..(items * (rs.INSTANCE_FLOATS as u64)) { h.records.add(0.0 as f32) }
+    let k = rhi.cmds(view dev.gpu)
+    var sc = rhi.scratch()
+    var status = rhi.begin(edit sc, view k)
+    let vertex_count = mh.vertex_count(view r.scene.mesh)
+    for i in 0..items {
+        let it = r.scene.items[i]
+        // (The rays meet the hair the sun sees.)
+        if it.grain.kind == gr.HAIR { continue }
+        if it.lod_base == 0 { add_range(edit h, it.first, it.count) } else {
+            for level in 0..(it.lods as u64) {
+                let at = ((it.lod_base - 1) as u64 + level) * 2
+                add_range(edit h, r.scene.lod_ranges[at], r.scene.lod_ranges[at + 1])
+            }
+        }
+    }
+    for j in 0..(h.ranges.length / 2) {
+        if moves(view r, h.ranges[j * 2]) {
+            let made = dy.make(view dev, j, view h.vertices, 6, vertex_count, view h.indices, h.ranges[j * 2], h.ranges[j * 2 + 1] / 3)
+            h.blases.add(take made.accel)
+            var follows = take made.moving
+            follows.sparks = r.setup.particles > 0 && r.scene.items[r.spark_item].first == h.ranges[j * 2]
+            h.moving.add(take follows)
+            continue
+        }
+        h.blases.add(rt.blas_range(view dev, k.buffer, view h.vertices, 6, vertex_count, view h.indices, h.ranges[j * 2], h.ranges[j * 2 + 1] / 3))
+    }
+    for j in 0..h.moving.length { dy.record(view dev, edit h.moving[j], k.buffer) }
+    rt.build_barrier(k.buffer)
+    write_instances(edit h, view r)
+    rt.record_build(view dev, edit h.tlas, k.buffer)
+    if status == 0 { status = rhi.submit_wait(edit sc, view dev.gpu, view k) }
+    rhi.free_cmds(view dev.gpu, view k)
+    var built = status == 0 && h.tlas.accel.handle != 0
+    for i in 0..h.blases.length { if h.blases[i].handle == 0 { built = false } }
+    if !built {
+        h.failure = 2
+        return h
+    }
+    rn.attach_rt(edit r, view dev.gpu, h.tlas.accel.handle, h.instances.buffer, h.instances.size, h.indices.buffer, h.indices.size, h.vertices.buffer,
+        h.vertices.size)
+    if !r.rt_ready { h.failure = 3 }
+    // Rasterize from the same vertices the rays meet: an actor's pose is then written once.
+    r.geometry = h.vertices.buffer
+    if !rn.attach_sparks(edit r, view dev.gpu, h.vertices.buffer, vertex_floats * 4) { h.failure = 3 }
+    return h
+}
+
+// Does an item with moving vertices draw the index range from `first`?
+func moves(r: view rn.Renderer, first: u32): bool {
+    for i in 0..r.scene.items.length { if (r.scene.items[i].moving || r.scene.items[i].grain.kind == gr.SHARD) && r.scene.items[i].first == first { return true } }
+    return false
+}
+
+// Records what a frame's rays trace: the actors' poses, the structures that follow them, and the top-level structure. Before
+// rn.record(), in the same command buffer.
+pub func record_geometry(dev: view rt.RtDevice, h: edit Hybrid, r: edit rn.Renderer) {
+    rn.record_skins(edit r)
+    if h.moving.length > 0 {
+        // A picture being path traced stands still: so do its structures.
+        if !r.path_on || r.path_samples == 0 {
+            let sparks = r.fx_alive > 0.0 || r.fx_shown
+            for j in 0..h.moving.length {
+                // (The sparks' mesh costs nothing while none fly.)
+                if h.moving[j].sparks && !sparks { continue }
+                dy.record(view dev, edit h.moving[j], r.cmds.buffer)
+            }
+            rt.build_barrier_in(edit h.tlas.barrier, r.cmds.buffer)
+        }
+    }
+    rt.record_build(view dev, edit h.tlas, r.cmds.buffer)
+}
+
+func add_range(h: edit Hybrid, first: u32, count: u32) {
+    if find(view h, first, count) { return }
+    h.ranges.add(first)
+    h.ranges.add(count)
+}
+
+func find(h: view Hybrid, first: u32, count: u32): bool {
+    for j in 0..(h.ranges.length / 2) { if h.ranges[j * 2] == first && h.ranges[j * 2 + 1] == count { return true } }
+    return false
+}
+
+// The BLAS of index range (first, count).
+pub func blas_of(h: view Hybrid, first: u32, count: u32): u64 {
+    for j in 0..(h.ranges.length / 2) { if h.ranges[j * 2] == first && h.ranges[j * 2 + 1] == count { return j } }
+    return 0
+}
+
+// The TLAS instances and the instance records from the items' current model matrices; allocates nothing.
+pub func write_instances(h: edit Hybrid, r: view rn.Renderer) {
+    for i in 0..r.scene.items.length {
+        let it = r.scene.items[i]
+        let m = it.draw.model
+        h.transform[0] = m.c0.x
+        h.transform[1] = m.c1.x
+        h.transform[2] = m.c2.x
+        h.transform[3] = m.c3.x
+        h.transform[4] = m.c0.y
+        h.transform[5] = m.c1.y
+        h.transform[6] = m.c2.y
+        h.transform[7] = m.c3.y
+        h.transform[8] = m.c0.z
+        h.transform[9] = m.c1.z
+        h.transform[10] = m.c2.z
+        h.transform[11] = m.c3.z
+        let shape = if it.grain.kind == gr.HAIR { 0 } else { blas_of(view h, it.first, it.count) }
+        rt.set_instance(edit h.tlas, i as u32, view h.transform, i as u32, rc.mask_of(it), h.blases[shape].address)
+        rc.write(edit h.records, r, i)
+    }
+    rt.write_f32s(view h.instances, 0, view h.records)
+}
+
+// One frame at `time`: the renderer's update, the instances, the TLAS rebuild and the frame's passes; with `copy`
+// the output is read back into `readback`. 0 on success.
+pub func frame(dev: view rt.RtDevice, r: edit rn.Renderer, h: edit Hybrid, time: f32, readback: view rhi.Buf, copy: bool): i32 {
+    rn.update(edit r, time)
+    rn.prepare_probes(edit r, view dev.gpu)
+    write_instances(edit h, view r)
+    var status = rhi.begin(edit r.graph.scratch, view r.cmds)
+    if status != 0 { return status }
+    record_geometry(view dev, edit h, edit r)
+    rn.record(edit r)
+    if copy {
+        let k = g.physical(view r.graph, r.r_out) - 1
+        rhi.record_readback(r.cmds.buffer, view r.graph.images[k], 0, readback.buffer.buffer)
+    }
+    rn.finish(edit r)
+    status = rhi.submit_wait(edit r.graph.scratch, view dev.gpu, view r.cmds)
+    if status != 0 { return status }
+    let timed = rhi.collect(view dev.gpu, edit r.graph.timer, (r.graph.passes.length as u32) + 1)
+    rn.advance(edit r, timed)
+    return 0
+}
+
+// The scene's world-space triangles for the CPU's ray queries (shader.kon's AccelStruct layout: three corners, the
+// item index, the primitive index within the item, the mask, one unused), at the items' current transforms.
+pub func world_triangles(r: view rn.Renderer, out: edit List<f32>) {
+    out.clear()
+    let mesh = view r.scene.mesh
+    for i in 0..r.scene.items.length {
+        let it = r.scene.items[i]
+        let m = it.draw.model
+        let mask = rc.mask_of(it) as f32
+        var tri: u64 = 0
+        while tri * 3 < (it.count as u64) {
+            for corner in 0..(3 as u64) {
+                let v = (mesh.indices[(it.first as u64) + tri * 3 + corner] as u64) * 6
+                let w = s.transform(m, s.vec4(mesh.vertices[v], mesh.vertices[v + 1], mesh.vertices[v + 2], 1.0 as f32))
+                out.add(w.x)
+                out.add(w.y)
+                out.add(w.z)
+            }
+            out.add(i as f32)
+            out.add(tri as f32)
+            out.add(mask)
+            tri += 1
+        }
+    }
+}
+
+pub func free_hybrid(dev: view rt.RtDevice, h: view Hybrid) {
+    for i in 0..h.blases.length { rt.free_accel(view dev, view h.blases[i]) }
+    rt.free_tlas(view dev, view h.tlas)
+    rt.free_addr_buf(view dev.gpu, view h.vertices)
+    rt.free_addr_buf(view dev.gpu, view h.indices)
+    rt.free_addr_buf(view dev.gpu, view h.instances)
+}

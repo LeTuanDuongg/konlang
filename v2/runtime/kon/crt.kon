@@ -1,0 +1,621 @@
+// The C library a Kon program on Windows x86-64 still names, in Kon (docs/v3/research/PURE_KON_RUNTIME.md §10): what
+// the UCRT gave the runtime and the emitted code. Exit and atexit, stdio on Windows handles, the environment, thread
+// start, the folder and file names. Numbers are in crt_numbers.kon, maths in crt_math.kon, the entry points in
+// crt_start.kon and crt_dll.kon. Only a link with no llvm-mingw takes them (kon-crt.a); a link that uses the UCRT
+// never sees these names.
+//
+// It keeps the UCRT's behaviour where a program can see it:
+// - stdin, stdout and stderr start in text mode: a written LF is CR LF, a read CR LF is LF and Ctrl-Z ends a text
+//   read; _setmode(fd, _O_BINARY) stops that.
+// - stdout to a file or a pipe is buffered (4096 bytes) and written when full, at fflush, at exit; to a console, and
+//   stderr always, it is written at the end of each call. A trap (ud2) or abort writes nothing still held.
+//   KON_PRINT_NOW=1 writes at the end of each call to anything (`kon debug`).
+// - abort ends the process at once with STATUS_STACK_BUFFER_OVERRUN (0xC0000409), as the UCRT's fast fail does.
+// - exit runs the atexit functions, the last registered first, flushes every stream and ends the process; _Exit
+//   does neither.
+// Paths given as bytes are UTF-8 (the UCRT reads them in the ANSI code page: the same for ASCII).
+// A library made with --hot-reload has its own copy of this file: its stdin, stdout and stderr are the program's
+// (`__acrt_iob_func`, which every Kon program exports), so their text stays in order.
+import "win32.kon" as w
+
+extern "C" func ExitProcess(code: u32)
+extern "C" func TerminateProcess(process: u64, code: u32): i32
+extern "C" func CreateThread(security: *u8, stack: u64, start: *u8, argument: *u8, flags: u32, id: *u32): u64
+extern "C" func GetModuleHandleW(name: *u16): u64
+extern "C" func SetFilePointerEx(handle: u64, distance: i64, position: *u64, method: u32): i32
+extern "C" func InitOnceExecuteOnce(once: *u8, callback: Func<*u8, *u8, *u8, i32>, parameter: *u8, context: *u8): i32
+@call_pointer
+extern "C" func call_exit(f: u64)
+@call_pointer
+extern "C" func call_streams(f: u64, index: u32): *u8
+
+// ---------- what the process keeps ----------
+
+const G_ONCE: u64 = 0
+// stdin, stdout, stderr
+const G_STD: u64 = 8
+// Every stream fopen made, by F_NEXT.
+const G_LIST: u64 = 32
+const G_LOCK: u64 = 40
+// The atexit functions: a heap block of addresses, their count and room.
+const G_EXITS: u64 = 48
+const G_EXIT_COUNT: u64 = 56
+const G_EXIT_ROOM: u64 = 64
+// 1 in a library, set by DllMainCRTStartup.
+const G_LIBRARY: u64 = 72
+// The number the next stream gets.
+const G_NUMBER: u64 = 80
+@static_bytes(96)
+extern "C" func crt_state(): *u8
+func g(): *u8 {
+    unsafe { return crt_state() }
+}
+// A byte to write and the counts Windows writes back, one per thread.
+@thread_bytes(16)
+extern "C" func crt_scratch(): *u8
+func scratch(): *u8 {
+    unsafe { return crt_scratch() }
+}
+
+func lock_all() {
+    unsafe { w.AcquireSRWLockExclusive(w.at8(g(), G_LOCK)) }
+}
+func unlock_all() {
+    unsafe { w.ReleaseSRWLockExclusive(w.at8(g(), G_LOCK)) }
+}
+
+// ---------- streams ----------
+
+const F_HANDLE: u64 = 0
+const F_FLAGS: u64 = 8
+const F_BUFFER: u64 = 16
+// Bytes waiting to be written, or read and not yet taken.
+const F_COUNT: u64 = 24
+const F_AT: u64 = 32
+const F_LOCK: u64 = 40
+const F_NEXT: u64 = 48
+const F_NUMBER: u64 = 56
+const F_SIZE: u64 = 64
+const ROOM: u64 = 4096
+
+const TEXT: u64 = 1
+const ERROR: u64 = 2
+const END: u64 = 4
+const READS: u64 = 8
+const WRITES: u64 = 16
+// Its handle is the process's own: never closed.
+const KEEP: u64 = 32
+// Written at the end of each call.
+const DIRECT: u64 = 64
+// One of stdin, stdout and stderr: never freed.
+const STANDARD: u64 = 128
+// Writes go to the end of the file.
+const APPEND: u64 = 256
+
+func flags(f: *u8): u64 { return w.get64(f, F_FLAGS) }
+func set_flags(f: *u8, value: u64) { w.put64(f, F_FLAGS, value) }
+func lock(f: *u8) {
+    unsafe { w.AcquireSRWLockExclusive(w.at8(f, F_LOCK)) }
+}
+func unlock(f: *u8) {
+    unsafe { w.ReleaseSRWLockExclusive(w.at8(f, F_LOCK)) }
+}
+
+// A stream record and its buffer, or null.
+func new_stream(handle: u64, mode: u64, number: u64): *u8 {
+    let f = w.heap(F_SIZE)
+    if w.is_null8(f) { return f }
+    let buffer = w.heap(ROOM)
+    if w.is_null8(buffer) {
+        w.unheap(f)
+        return buffer
+    }
+    w.put64(f, F_HANDLE, handle)
+    w.put64(f, F_FLAGS, mode)
+    w.put64(f, F_BUFFER, w.address8(buffer))
+    w.put64(f, F_NUMBER, number)
+    return f
+}
+
+// Whether KON_PRINT_NOW is set, as `kon debug` does: what is printed has to be there when the program stands still.
+func at_once(): bool {
+    let words = w.heap(16)
+    if w.is_null8(words) { return false }
+    let end = w.put_text(words, 0, "KON_PRINT_NOW")
+    let name = w.wide_text(words)
+    w.unheap(words)
+    if w.is_null16(name) { return false }
+    var size: u32 = 0
+    unsafe { size = w.GetEnvironmentVariableW(name, w.null16(), 0) }
+    w.unheap16(name)
+    return size > 0
+}
+
+// The program's own stdin, stdout and stderr; in a library, the program's when it has them.
+func make_standard(once: *u8, parameter: *u8, context: *u8): i32 {
+    let state = g()
+    w.put64(state, G_NUMBER, 3)
+    if w.get64(state, G_LIBRARY) != 0 {
+        var program: u64 = 0
+        var found: u64 = 0
+        unsafe {
+            program = GetModuleHandleW(w.null16())
+            if program != 0 { found = w.GetProcAddress(program, "__acrt_iob_func") }
+        }
+        if found != 0 {
+            for i in 0..(3 as u64) {
+                var f = w.null8()
+                unsafe { f = call_streams(found, i as u32) }
+                w.put64(state, G_STD + i * 8, w.address8(f))
+            }
+            return 1
+        }
+    }
+    for i in 0..(3 as u64) {
+        var handle: u64 = 0
+        unsafe { handle = w.GetStdHandle((4294967286 - i) as u32) }
+        var mode = KEEP | STANDARD
+        // A line ends with one byte on Linux, in a file as in a text.
+        if !w.on_linux() { mode = mode | TEXT }
+        if i == 0 { mode = mode | READS } else { mode = mode | WRITES }
+        if i == 2 { mode = mode | DIRECT }
+        if i == 1 && handle != 0 && handle != w.INVALID_HANDLE {
+            var kind: u32 = 0
+            unsafe { kind = w.GetFileType(handle) }
+            // FILE_TYPE_CHAR: a console
+            if kind == 2 || at_once() { mode = mode | DIRECT }
+        }
+        let f = new_stream(handle, mode, i)
+        if w.is_null8(f) { abort() }
+        w.put64(state, G_STD + i * 8, w.address8(f))
+    }
+    return 1
+}
+func standard(index: u64): *u8 {
+    let state = g()
+    var done: i32 = 0
+    unsafe { done = InitOnceExecuteOnce(w.at8(state, G_ONCE), make_standard, w.null8(), w.null8()) }
+    if done == 0 { abort() }
+    return w.pointer8(w.get64(state, G_STD + index * 8))
+}
+
+export func __acrt_iob_func(index: u32): *u8 {
+    if index > 2 { return w.null8() }
+    return standard(index as u64)
+}
+
+// Writes what the buffer holds. The stream is locked.
+func flush_locked(f: *u8): i32 {
+    var count = w.get64(f, F_COUNT)
+    if flags(f) & WRITES == 0 || count == 0 { return 0 }
+    let buffer = w.pointer8(w.get64(f, F_BUFFER))
+    if flags(f) & APPEND != 0 { unsafe { let moved = SetFilePointerEx(w.get64(f, F_HANDLE), 0, w.NULL as *u64, 2) } }
+    var at: u64 = 0
+    let done = w.at8(scratch(), 8)
+    while at < count {
+        var good: i32 = 0
+        unsafe { good = w.WriteFile(w.get64(f, F_HANDLE), w.at8(buffer, at), (count - at) as u32, done as *u32, w.null8()) }
+        let wrote = w.get32(done, 0) as u64
+        if good == 0 || wrote == 0 {
+            w.put64(f, F_COUNT, 0)
+            set_flags(f, flags(f) | ERROR)
+            return -1
+        }
+        at += wrote
+    }
+    w.put64(f, F_COUNT, 0)
+    return 0
+}
+func put_locked(f: *u8, c: u8): bool {
+    let buffer = w.pointer8(w.get64(f, F_BUFFER))
+    if flags(f) & TEXT != 0 && c == 10 {
+        if w.get64(f, F_COUNT) + 2 > ROOM && flush_locked(f) != 0 { return false }
+        let at = w.get64(f, F_COUNT)
+        w.put8(buffer, at, 13)
+        w.put8(buffer, at + 1, 10)
+        w.put64(f, F_COUNT, at + 2)
+        return true
+    }
+    if w.get64(f, F_COUNT) + 1 > ROOM && flush_locked(f) != 0 { return false }
+    let at = w.get64(f, F_COUNT)
+    w.put8(buffer, at, c)
+    w.put64(f, F_COUNT, at + 1)
+    return true
+}
+// The bytes written; fewer when writing failed.
+func write_locked(f: *u8, bytes: *u8, length: u64): u64 {
+    if flags(f) & WRITES == 0 {
+        set_flags(f, flags(f) | ERROR)
+        return 0
+    }
+    var i: u64 = 0
+    while i < length {
+        if !put_locked(f, w.get8(bytes, i)) { return i }
+        i += 1
+    }
+    if flags(f) & DIRECT != 0 && flush_locked(f) != 0 { return 0 }
+    return length
+}
+
+export func fwrite(bytes: *u8, size: u64, count: u64, f: *u8): u64 {
+    if size == 0 || count == 0 { return 0 }
+    lock(f)
+    let wrote = write_locked(f, bytes, size * count)
+    unlock(f)
+    return wrote / size
+}
+export func fputc(value: i32, f: *u8): i32 {
+    let room = scratch()
+    w.put8(room, 0, (value & 255) as u8)
+    lock(f)
+    let wrote = write_locked(f, room, 1)
+    unlock(f)
+    if wrote != 1 { return -1 }
+    return value & 255
+}
+export func fputs(text: *u8, f: *u8): i32 {
+    lock(f)
+    let length = w.length8(text)
+    let wrote = write_locked(f, text, length)
+    unlock(f)
+    if wrote != length { return -1 }
+    return 0
+}
+export func _write(number: i32, bytes: *u8, length: u32): i32 {
+    if number < 1 || number > 2 { return -1 }
+    let f = standard(number as u64)
+    lock(f)
+    let wrote = write_locked(f, bytes, length as u64)
+    let flushed = flush_locked(f)
+    unlock(f)
+    if flushed != 0 { return -1 }
+    return wrote as i32
+}
+
+func flush_one(f: *u8): i32 {
+    lock(f)
+    let result = flush_locked(f)
+    unlock(f)
+    return result
+}
+// Every stream: stdin, stdout and stderr, then those fopen made.
+func flush_every(): i32 {
+    var result: i32 = 0
+    for i in 1..(3 as u64) { if flush_one(standard(i)) != 0 { result = -1 } }
+    lock_all()
+    var f = w.pointer8(w.get64(g(), G_LIST))
+    while !w.is_null8(f) {
+        if flush_one(f) != 0 { result = -1 }
+        f = w.pointer8(w.get64(f, F_NEXT))
+    }
+    unlock_all()
+    return result
+}
+export func fflush(f: *u8): i32 {
+    if w.is_null8(f) { return flush_every() }
+    return flush_one(f)
+}
+export func _flushall(): i32 {
+    let flushed = flush_every()
+    return 3
+}
+
+// The next byte, or -1 at the end or on an error. The stream is locked.
+func raw_byte(f: *u8): i32 {
+    var at = w.get64(f, F_AT)
+    if at >= w.get64(f, F_COUNT) {
+        if flags(f) & (END | ERROR) != 0 { return -1 }
+        let buffer = w.pointer8(w.get64(f, F_BUFFER))
+        let got = w.at8(scratch(), 8)
+        var good: i32 = 0
+        unsafe { good = w.ReadFile(w.get64(f, F_HANDLE), buffer, ROOM as u32, got as *u32, w.null8()) }
+        let count = w.get32(got, 0) as u64
+        if good == 0 {
+            var reason: u32 = 0
+            unsafe { reason = w.GetLastError() }
+            // ERROR_BROKEN_PIPE: the writer is gone, which is the end.
+            if reason == 109 { set_flags(f, flags(f) | END) } else { set_flags(f, flags(f) | ERROR) }
+            return -1
+        }
+        if count == 0 {
+            set_flags(f, flags(f) | END)
+            return -1
+        }
+        w.put64(f, F_COUNT, count)
+        at = 0
+    }
+    w.put64(f, F_AT, at + 1)
+    return w.get8(w.pointer8(w.get64(f, F_BUFFER)), at) as i32
+}
+func get_locked(f: *u8): i32 {
+    if flags(f) & READS == 0 {
+        set_flags(f, flags(f) | ERROR)
+        return -1
+    }
+    let c = raw_byte(f)
+    if flags(f) & TEXT == 0 || c < 0 { return c }
+    if c == 26 {
+        // Ctrl-Z ends a text read.
+        set_flags(f, flags(f) | END)
+        w.put64(f, F_AT, w.get64(f, F_COUNT))
+        return -1
+    }
+    if c != 13 { return c }
+    let next = raw_byte(f)
+    if next == 10 { return 10 }
+    if next >= 0 { w.put64(f, F_AT, w.get64(f, F_AT) - 1) }
+    return 13
+}
+export func fgetc(f: *u8): i32 {
+    lock(f)
+    let c = get_locked(f)
+    unlock(f)
+    return c
+}
+export func fread(bytes: *u8, size: u64, count: u64, f: *u8): u64 {
+    if size == 0 || count == 0 { return 0 }
+    lock(f)
+    let total = size * count
+    var i: u64 = 0
+    while i < total {
+        let c = get_locked(f)
+        if c < 0 { break }
+        w.put8(bytes, i, c as u8)
+        i += 1
+    }
+    unlock(f)
+    return i / size
+}
+export func ferror(f: *u8): i32 {
+    if flags(f) & ERROR != 0 { return 1 }
+    return 0
+}
+export func feof(f: *u8): i32 {
+    if flags(f) & END != 0 { return 1 }
+    return 0
+}
+export func _fileno(f: *u8): i32 { return w.get64(f, F_NUMBER) as i32 }
+// _O_TEXT 0x4000, _O_BINARY 0x8000; the mode before.
+export func _setmode(number: i32, mode: i32): i32 {
+    if number < 0 || number > 2 || mode != 16384 && mode != 32768 { return -1 }
+    let f = standard(number as u64)
+    lock(f)
+    let before = flags(f)
+    let flushed = flush_locked(f)
+    if mode == 32768 { set_flags(f, before & (18446744073709551615 - TEXT)) } else { set_flags(f, before | TEXT) }
+    unlock(f)
+    if before & TEXT != 0 { return 16384 }
+    return 32768
+}
+
+// fopen's mode as access, creation and the stream's flags; 0 access when it is not one.
+func open_mode(mode: *u8, access: *u32, creation: *u32): u64 {
+    var stream: u64 = if w.on_linux() { 0 } else { TEXT }
+    let first = w.get8(mode, 0)
+    unsafe {
+        if first == 114 {
+            *access = 2147483648
+            *creation = 3
+            stream = stream | READS
+        } else if first == 119 {
+            *access = 1073741824
+            *creation = 2
+            stream = stream | WRITES
+        } else if first == 97 {
+            *access = 1073741824
+            *creation = 4
+            stream = stream | WRITES | APPEND
+        } else {
+            *access = 0
+            return 0
+        }
+    }
+    var i: u64 = 1
+    while w.get8(mode, i) != 0 {
+        let c = w.get8(mode, i)
+        if c == 98 { stream = stream & (18446744073709551615 - TEXT) }
+        else if c == 43 {
+            unsafe { *access = 3221225472 }
+            stream = stream | READS | WRITES
+        }
+        i += 1
+    }
+    return stream
+}
+func open_handle(path: *u8, mode: *u8, stream: *u64): u64 {
+    let room = w.heap(8)
+    var handle = w.INVALID_HANDLE
+    let modes = open_mode(mode, w.as_u32(room), w.as_u32(w.at8(room, 4)))
+    unsafe { *stream = modes }
+    let wide = w.wide_text(path)
+    if modes != 0 && !w.is_null16(wide) {
+        // Shared for reading and writing, as fopen's.
+        unsafe { handle = w.CreateFileW(wide, w.get32(room, 0), 3, w.null8(), w.get32(room, 4), 128, 0) }
+    }
+    w.unheap16(wide)
+    w.unheap(room)
+    return handle
+}
+export func fopen(path: *u8, mode: *u8): *u8 {
+    let modes = w.heap(8)
+    let handle = open_handle(path, mode, w.as_u64(modes))
+    let stream = w.get64(modes, 0)
+    w.unheap(modes)
+    if handle == w.INVALID_HANDLE { return w.null8() }
+    lock_all()
+    let number = w.get64(g(), G_NUMBER)
+    w.put64(g(), G_NUMBER, number + 1)
+    let f = new_stream(handle, stream, number)
+    if !w.is_null8(f) {
+        w.put64(f, F_NEXT, w.get64(g(), G_LIST))
+        w.put64(g(), G_LIST, w.address8(f))
+    }
+    unlock_all()
+    if w.is_null8(f) { unsafe { let closed = w.CloseHandle(handle) } }
+    return f
+}
+export func fclose(f: *u8): i32 {
+    lock(f)
+    var result = flush_locked(f)
+    let mode = flags(f)
+    if mode & KEEP == 0 {
+        var closed: i32 = 0
+        unsafe { closed = w.CloseHandle(w.get64(f, F_HANDLE)) }
+        if closed == 0 { result = -1 }
+    }
+    set_flags(f, (mode | KEEP) & (18446744073709551615 - READS - WRITES))
+    unlock(f)
+    if mode & STANDARD != 0 { return result }
+    lock_all()
+    var at = w.at8(g(), G_LIST)
+    while w.get64(at, 0) != 0 {
+        if w.get64(at, 0) == w.address8(f) {
+            w.put64(at, 0, w.get64(f, F_NEXT))
+            break
+        }
+        at = w.at8(w.pointer8(w.get64(at, 0)), F_NEXT)
+    }
+    unlock_all()
+    w.unheap(w.pointer8(w.get64(f, F_BUFFER)))
+    w.unheap(f)
+    return result
+}
+export func freopen(path: *u8, mode: *u8, f: *u8): *u8 {
+    lock(f)
+    let flushed = flush_locked(f)
+    if flags(f) & KEEP == 0 { unsafe { let closed = w.CloseHandle(w.get64(f, F_HANDLE)) } }
+    let modes = w.heap(8)
+    let handle = open_handle(path, mode, w.as_u64(modes))
+    let stream = w.get64(modes, 0)
+    w.unheap(modes)
+    w.put64(f, F_HANDLE, handle)
+    w.put64(f, F_COUNT, 0)
+    w.put64(f, F_AT, 0)
+    set_flags(f, stream | flags(f) & STANDARD)
+    unlock(f)
+    if handle == w.INVALID_HANDLE {
+        set_flags(f, KEEP | ERROR | flags(f) & STANDARD)
+        return w.null8()
+    }
+    return f
+}
+
+// ---------- the end of the process ----------
+
+export func atexit(callback: *u8): i32 {
+    lock_all()
+    let state = g()
+    var count = w.get64(state, G_EXIT_COUNT)
+    if count == w.get64(state, G_EXIT_ROOM) {
+        let room = count * 2 + 8
+        let grown = w.reheap(w.pointer8(w.get64(state, G_EXITS)), room * 8)
+        if w.is_null8(grown) {
+            unlock_all()
+            return -1
+        }
+        w.put64(state, G_EXITS, w.address8(grown))
+        w.put64(state, G_EXIT_ROOM, room)
+    }
+    w.put64(w.pointer8(w.get64(state, G_EXITS)), count * 8, w.address8(callback))
+    w.put64(state, G_EXIT_COUNT, count + 1)
+    unlock_all()
+    return 0
+}
+// The atexit functions, each once, the last first; a function may register another, which runs next.
+func run_exits() {
+    while true {
+        lock_all()
+        let state = g()
+        let count = w.get64(state, G_EXIT_COUNT)
+        if count == 0 {
+            unlock_all()
+            return
+        }
+        let f = w.get64(w.pointer8(w.get64(state, G_EXITS)), (count - 1) * 8)
+        w.put64(state, G_EXIT_COUNT, count - 1)
+        unlock_all()
+        unsafe { call_exit(f) }
+    }
+}
+export func exit(code: i32) {
+    run_exits()
+    let flushed = flush_every()
+    unsafe { ExitProcess(code as u32) }
+}
+export func _exit(code: i32) {
+    unsafe { ExitProcess(code as u32) }
+}
+export func _Exit(code: i32) {
+    unsafe { ExitProcess(code as u32) }
+}
+export func abort() {
+    // GetCurrentProcess() is -1.
+    unsafe { let ended = TerminateProcess(w.INVALID_HANDLE, 3221226505) }
+}
+// From DllMainCRTStartup: 1 when the library is loaded, 0 when it goes.
+export func kon_crt_library(reason: u32) {
+    if reason == 1 { w.put64(g(), G_LIBRARY, 1) }
+    if reason == 0 {
+        run_exits()
+        let flushed = flush_every()
+    }
+}
+
+// ---------- the environment, threads, folders ----------
+
+// The value as UTF-8 on the heap, kept for the rest of the process; null when the variable is not set.
+export func getenv(name: *u8): *u8 {
+    let wide = w.wide_text(name)
+    if w.is_null16(wide) { return w.null8() }
+    var size: u32 = 0
+    unsafe {
+        w.SetLastError(0)
+        size = w.GetEnvironmentVariableW(wide, w.null16(), 0)
+    }
+    var reason: u32 = 0
+    unsafe { reason = w.GetLastError() }
+    if size == 0 {
+        w.unheap16(wide)
+        // ERROR_ENVVAR_NOT_FOUND
+        if reason == 203 { return w.null8() }
+        return w.heap(1)
+    }
+    let value = w.heap16(size as u64 + 1)
+    var got: u32 = 0
+    unsafe { got = w.GetEnvironmentVariableW(wide, value, size + 1) }
+    w.unheap16(wide)
+    if got == 0 || got > size {
+        w.unheap16(value)
+        return w.null8()
+    }
+    let length = w.heap(8)
+    let text = w.narrow(value, 0, w.as_u64(length))
+    w.unheap(length)
+    w.unheap16(value)
+    return text
+}
+export func _beginthreadex(security: *u8, stack: u32, start: *u8, argument: *u8, flags_: u32, id: *u32): u64 {
+    unsafe { return CreateThread(security, stack as u64, start, argument, flags_, id) }
+}
+export func _wgetcwd(path: *u16, room: i32): *u16 {
+    if room <= 0 { return w.null16() }
+    var length: u32 = 0
+    unsafe { length = w.GetCurrentDirectoryW(room as u32, path) }
+    if length == 0 || length >= room as u32 { return w.null16() }
+    return path
+}
+export func _wchdir(path: *u16): i32 {
+    var done: i32 = 0
+    unsafe { done = w.SetCurrentDirectoryW(path) }
+    if done == 0 { return -1 }
+    return 0
+}
+export func remove(path: *u8): i32 {
+    let wide = w.wide_text(path)
+    if w.is_null16(wide) { return -1 }
+    var done: i32 = 0
+    unsafe { done = w.DeleteFileW(wide) }
+    w.unheap16(wide)
+    if done == 0 { return -1 }
+    return 0
+}

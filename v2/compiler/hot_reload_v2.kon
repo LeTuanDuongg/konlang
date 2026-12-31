@@ -1,0 +1,606 @@
+// H3: checks a `--hot-reload` game library, describes its state layout, and emits KHSM v1 schema metadata
+// for automatic live state migration across struct/field layout changes.
+// Design and rules: docs/v3/roadmap/TRACK_H_REALTIME.md, "H3 design".
+import "../ir/model_v2.kon" as ir
+import "../ir/lock_types_v2.kon" as lock_types
+import "constant_bytes_v2.kon" as constants
+import "type_layout_v2.kon" as layouts
+import "source_hash_v2.kon" as hash
+import "source_ir_v2.kon" as front
+import "attributes_v2.kon" as attrs
+
+pub struct Plan implements Copy {
+    start: u64
+    step: u64
+    render: u64
+    state: u64
+    onReload: u64
+    save: u64
+    load: u64
+    // `upgradeState`, which `@saved` wrote for the state (saved_v2.kon), or 0.
+    upgrade: u64
+}
+pub struct Failure {
+    message: String
+    span: u64
+}
+
+func nameText(m: view ir.Module, name: u64): String {
+    if name == 0 || name > m.names.length { return String("") }
+    let range = m.names[name - 1]
+    var bytes: List<u8> = list[]
+    for i in 0..range.count { bytes.add(m.bytes[range.start + i]) }
+    return String.fromBytes(take bytes).unwrap()
+}
+
+func named(m: view ir.Module, name: u64, word: str): bool {
+    if name == 0 || name > m.names.length { return false }
+    let range = m.names[name - 1]
+    if range.count != word.byteLength { return false }
+    for i in 0..range.count { if m.bytes[range.start + i] != word.byte(i) { return false } }
+    return true
+}
+
+// The public function `word` declared in the built file itself, or 0.
+func entry(m: view ir.Module, root: u64, word: str): u64 {
+    for i in 0..m.declarations.length {
+        let d = m.declarations[i]
+        if d.kind != ir.DeclKind.Function || d.imported || d.symbol == 0 || d.signature == 0 { continue }
+        let symbol = m.symbols[d.symbol - 1]
+        if symbol.source == root && named(view m, symbol.name, word) { return i + 1 }
+    }
+    return 0
+}
+
+func parameter(m: view ir.Module, declaration: u64, index: u64): u64 {
+    let signature = m.signatures[m.declarations[declaration - 1].signature - 1]
+    return m.parameters[signature.parameters.start + index].ty
+}
+func count(m: view ir.Module, declaration: u64): u64 {
+    return m.signatures[m.declarations[declaration - 1].signature - 1].parameters.count
+}
+func result(m: view ir.Module, declaration: u64): u64 {
+    return m.signatures[m.declarations[declaration - 1].signature - 1].result
+}
+func borrows(m: view ir.Module, ty: u64, state: u64, kind: ir.TypeKind): bool {
+    let t = m.types[ty - 1]
+    return t.kind == kind && t.element == state
+}
+func isByteList(m: view ir.Module, ty: u64): bool {
+    if ty == 0 || ty > m.types.length { return false }
+    let t = m.types[ty - 1]
+    if t.kind != ir.TypeKind.List || t.element == 0 || t.element > m.types.length { return false }
+    let elem = m.types[t.element - 1]
+    return elem.kind == ir.TypeKind.Integer && elem.bits == 8 && !elem.signed
+}
+func borrowsByteList(m: view ir.Module, ty: u64): bool {
+    if ty == 0 || ty > m.types.length { return false }
+    let t = m.types[ty - 1]
+    return t.kind == ir.TypeKind.View && isByteList(view m, t.element)
+}
+
+func missing(word: str, shape: str): Failure {
+    var message = String("a hot-reload library needs `")
+    message.append(shape)
+    message.append("`; there is no `")
+    message.append(word)
+    message.append("` function in this file")
+    return Failure { message: take message, span: 0 }
+}
+func wrong(m: view ir.Module, declaration: u64, shape: str): Failure {
+    var message = String("a hot-reload entry must be `")
+    message.append(shape)
+    message.append("`")
+    return Failure { message: take message, span: m.declarations[declaration - 1].span }
+}
+
+// Why a value of this type cannot live in the state, or "" when the type itself is fine.
+func refusal(m: view ir.Module, ty: u64): str {
+    let t = m.types[ty - 1]
+    if lock_types.kind(view m, ty) != 0 { return "a lock belongs to the running code" }
+    if t.kind == ir.TypeKind.StaticText { return "a `str` points into the library; use String" }
+    if t.kind == ir.TypeKind.Function || t.kind == ir.TypeKind.Closure { return "a function value points into the library" }
+    if t.kind == ir.TypeKind.RawPointer || t.kind == ir.TypeKind.Foreign { return "a raw pointer or foreign handle cannot be checked" }
+    if t.kind == ir.TypeKind.View || t.kind == ir.TypeKind.Edit || t.kind == ir.TypeKind.ViewSlice || t.kind == ir.TypeKind.EditSlice {
+        return "a borrow cannot outlive the call that made it"
+    }
+    if t.kind == ir.TypeKind.Allocator { return "" }
+    if t.drop == ir.DropState.Custom || t.destructor != 0 { return "a custom destructor is not supported" }
+    if t.kind == ir.TypeKind.Unit || t.kind == ir.TypeKind.Bool || t.kind == ir.TypeKind.Integer || t.kind == ir.TypeKind.Float ||
+        t.kind == ir.TypeKind.String || t.kind == ir.TypeKind.List || t.kind == ir.TypeKind.Map || t.kind == ir.TypeKind.Set ||
+        t.kind == ir.TypeKind.Box || t.kind == ir.TypeKind.Array || t.kind == ir.TypeKind.Struct || t.kind == ir.TypeKind.Enum ||
+        t.kind == ir.TypeKind.AllocList { return "" }
+    return "this type is not supported"
+}
+
+// Containers keep their content types as arguments. A struct or enum shows its content in its fields.
+func contents(m: view ir.Module, ty: u64): List<u64> {
+    let t = m.types[ty - 1]
+    var out: List<u64> = list[]
+    if t.element != 0 { out.add(t.element) }
+    if t.kind == ir.TypeKind.Map || t.kind == ir.TypeKind.Set {
+        for i in 0..t.arguments.count { out.add(m.type_inputs[t.arguments.start + i]) }
+    }
+    return take out
+}
+
+/// `bounds` for a state that is read from a file: a range type's bounds are asked there, but its `where` condition is code
+/// that the reader does not have (attack round 6, finding 31). A plain reload hands over what the program made itself.
+pub func unsafeField(m: view ir.Module, bounds: view List<front.ValueBound>, ty: u64, span: u64, name: u64, seen: edit List<bool>): Option<Failure> {
+    if seen[ty - 1] { return none }
+    seen.set(ty - 1, true)
+    var reason = refusal(view m, ty)
+    let bound = boundOf(bounds, ty)
+    if bound != 0 && bounds[bound - 1].holds != 0 { reason = "the `where` condition of its type is not asked when a save is read; keep the plain number, and convert it with `as` where it is used" }
+    if reason.byteLength > 0 {
+        var message = String("the state cannot survive a reload")
+        if name != 0 {
+            let text = nameText(view m, name)
+            message.append(" because of `")
+            message.append(text.sliceBytes(0, text.byteLength))
+            message.append("`")
+        }
+        message.append(": ")
+        message.append(reason)
+        return some(Failure { message: take message, span: span })
+    }
+    let t = m.types[ty - 1]
+    let inner = contents(view m, ty)
+    for i in 0..inner.length {
+        let found = unsafeField(view m, bounds, inner[i], span, name, edit seen)
+        if found.isSome() { return take found }
+    }
+    for i in 0..t.fields.count {
+        let field = m.fields[t.fields.start + i]
+        let found = unsafeField(view m, bounds, field.ty, field.span, field.name, edit seen)
+        if found.isSome() { return take found }
+    }
+    for v in 0..t.variants.count {
+        let variant = m.variants[t.variants.start + v]
+        for i in 0..variant.fields.count {
+            let field = m.fields[variant.fields.start + i]
+            let found = unsafeField(view m, bounds, field.ty, variant.span, variant.name, edit seen)
+            if found.isSome() { return take found }
+        }
+    }
+    return none
+}
+
+/// `root` is the number of the built file in `m.sources`.
+pub func check(m: view ir.Module, root: u64): Result<Plan, Failure> {
+    let start = entry(view m, root, "init")
+    if start == 0 { return err(missing("init", "pub func init(): State")) }
+    let step = entry(view m, root, "step")
+    if step == 0 { return err(missing("step", "pub func step(state: edit State, dt: f64)")) }
+    let render = entry(view m, root, "render")
+    if render == 0 { return err(missing("render", "pub func render(state: view State)")) }
+    let state = result(view m, start)
+    let shape = m.types[state - 1]
+    if count(view m, start) != 0 || shape.kind != ir.TypeKind.Struct || m.declarations[start - 1].generics.count != 0 {
+        return err(wrong(view m, start, "pub func init(): State, where State is a struct"))
+    }
+    var fits = count(view m, step) == 2 && m.types[result(view m, step) - 1].kind == ir.TypeKind.Unit
+    if fits {
+        let time = m.types[parameter(view m, step, 1) - 1]
+        fits = borrows(view m, parameter(view m, step, 0), state, ir.TypeKind.Edit) && time.kind == ir.TypeKind.Float && time.bits == 64
+    }
+    if !fits { return err(wrong(view m, step, "pub func step(state: edit State, dt: f64)")) }
+    fits = count(view m, render) == 1 && m.types[result(view m, render) - 1].kind == ir.TypeKind.Unit
+    if fits { fits = borrows(view m, parameter(view m, render, 0), state, ir.TypeKind.View) }
+    if !fits { return err(wrong(view m, render, "pub func render(state: view State)")) }
+
+    // Optional lifecycle hooks: `onReload`, plus paired `save` / `load` for custom migration (e.g. GPU handles).
+    let onReload = entry(view m, root, "onReload")
+    if onReload != 0 {
+        var good = count(view m, onReload) == 1 && m.types[result(view m, onReload) - 1].kind == ir.TypeKind.Unit &&
+            m.declarations[onReload - 1].generics.count == 0
+        if good { good = borrows(view m, parameter(view m, onReload, 0), state, ir.TypeKind.Edit) }
+        if !good { return err(wrong(view m, onReload, "pub func onReload(state: edit State)")) }
+    }
+    let saveFn = entry(view m, root, "save")
+    let loadFn = entry(view m, root, "load")
+    if (saveFn != 0 && loadFn == 0) || (saveFn == 0 && loadFn != 0) {
+        if saveFn != 0 { return err(wrong(view m, saveFn, "paired `save` and `load` functions")) }
+        return err(wrong(view m, loadFn, "paired `save` and `load` functions"))
+    }
+    if saveFn != 0 {
+        var goodSave = count(view m, saveFn) == 1 && m.declarations[saveFn - 1].generics.count == 0 &&
+            borrows(view m, parameter(view m, saveFn, 0), state, ir.TypeKind.View) &&
+            isByteList(view m, result(view m, saveFn))
+        if !goodSave { return err(wrong(view m, saveFn, "pub func save(state: view State): List<u8>")) }
+        var goodLoad = count(view m, loadFn) == 2 && m.declarations[loadFn - 1].generics.count == 0 &&
+            m.types[result(view m, loadFn) - 1].kind == ir.TypeKind.Unit &&
+            borrows(view m, parameter(view m, loadFn, 0), state, ir.TypeKind.Edit) &&
+            borrowsByteList(view m, parameter(view m, loadFn, 1))
+        if !goodLoad { return err(wrong(view m, loadFn, "pub func load(state: edit State, data: view List<u8>)")) }
+    }
+
+    var seen: List<bool> = list[]
+    for i in 0..m.types.length { seen.add(false) }
+    let unbounded: List<front.ValueBound> = list[]
+    let found = unsafeField(view m, view unbounded, state, m.declarations[start - 1].span, 0, edit seen)
+    if found.isSome() { return err((take found).unwrap()) }
+    return ok(Plan { start: start, step: step, render: render, state: state, onReload: onReload, save: saveFn, load: loadFn, upgrade: upgradeOf(view m, root, state) })
+}
+
+func upgradeOf(m: view ir.Module, root: u64, state: u64): u64 {
+    let symbol = m.types[state - 1].symbol
+    if symbol == 0 { return 0 }
+    var wanted: List<u8> = list[]
+    let word_ = "upgrade"
+    for i in 0..word_.byteLength { wanted.add(word_.byte(i)) }
+    let name = nameText(m, m.symbols[symbol - 1].name)
+    for i in 0..name.byteLength { wanted.add(name.byte(i)) }
+    for i in 0..m.declarations.length {
+        let d = m.declarations[i]
+        if d.kind != ir.DeclKind.Function || d.symbol == 0 || d.signature == 0 || d.generics.count != 0 { continue }
+        let range = m.names[m.symbols[d.symbol - 1].name - 1]
+        if m.symbols[d.symbol - 1].source != m.symbols[symbol - 1].source || range.count != wanted.length { continue }
+        var fits = true
+        for k in 0..wanted.length { if m.bytes[range.start + k] != wanted[k] { fits = false } }
+        // Only the one that was written for it: its shape is no accident.
+        if fits && count(m, i + 1) == 4 && m.types[parameter(m, i + 1, 0) - 1].kind == ir.TypeKind.RawPointer && result(m, i + 1) == 10 { return i + 1 }
+    }
+    return 0
+}
+
+// ---- `@saved` (spec 26.96) ----
+func sameBytes(a: view List<u8>, b: view List<u8>): bool {
+    if a.length != b.length { return false }
+    for i in 0..a.length { if a[i] != b[i] { return false } }
+    return true
+}
+func spanOf(m: view ir.Module, ty: u64): u64 {
+    for i in 0..m.declarations.length { if m.declarations[i].ty == ty && m.declarations[i].kind == ir.DeclKind.Struct { return m.declarations[i].span } }
+    return 0
+}
+func typeName(m: view ir.Module, ty: u64): String {
+    let t = m.types[ty - 1]
+    if t.symbol == 0 { return String("a type") }
+    return nameText(m, m.symbols[t.symbol - 1].name)
+}
+/// `the state cannot survive a reload because of ...`: the same rule, in the words of a save, from `because` or the colon on.
+pub func ofASave(found: view String): String {
+    var message = String("")
+    let known = "the state cannot survive a reload"
+    let rest = found.byteLength
+    var at = known.byteLength
+    let library_ = "points into the library"
+    for k in known.byteLength..rest {
+        if k + library_.byteLength > rest || at > k { continue }
+        var fits = true
+        for b in 0..library_.byteLength { if found.byte(k + b) != library_.byte(b) { fits = false } }
+        if !fits { continue }
+        message.append(found.sliceBytes(at, k))
+        message.append("points into the program")
+        at = k + library_.byteLength
+    }
+    message.append(found.sliceBytes(at, rest))
+    return take message
+}
+/// Writes the table of each type whose table the program asks for (`savedSchema<T>()`) into the text that stands for it,
+/// and looks at what only the finished types show: whether a state can be kept at all, and whether a save can tell its
+/// version from the others.
+pub func fillSaved(m: edit ir.Module, attributes: view List<attrs.Attribute>, table: view List<layouts.Override>, bounds: view List<front.ValueBound>, promises: view List<front.Promise>): Option<Failure> {
+    var digits: List<List<u8>> = list[]
+    var types: List<u64> = list[]
+    for i in 0..attributes.length {
+        if !attrs.named(view attributes[i].name, "$saved_schema") { continue }
+        let constant = attributes[i].integers[0]
+        let ty = attributes[i].integers[1]
+        var at: u64 = 0
+        while at < types.length && types[at] != ty { at += 1 }
+        if at == types.length {
+            let info = m.types[ty - 1]
+            var seen: List<bool> = list[]
+            for k in 0..m.types.length { seen.add(false) }
+            let span = spanOf(view m, ty)
+            let unfit = unsafeField(view m, bounds, ty, span, 0, edit seen)
+            if unfit.isSome() || info.kind == ir.TypeKind.TypeParameter {
+                let name = typeName(view m, ty)
+                var message = "`{name}` cannot be saved"
+                if some(found) = unfit {
+                    let said = ofASave(view found.message)
+                    message.append(said.sliceBytes(0, said.byteLength))
+                }
+                return some(Failure { message: take message, span: span })
+            }
+            // Save files use explicit version steps. A live alias must not change their schema.
+            let no_aliases: List<attrs.Attribute> = list[]
+            let bytes = schema(view m, table, bounds, promises, ty, view no_aliases)
+            var text: List<u8> = list[]
+            for k in 0..bytes.length {
+                text.add(digit((bytes[k] as u64) / 16))
+                text.add(digit((bytes[k] as u64) % 16))
+            }
+            types.add(ty)
+            digits.add(take text)
+        }
+        let start = m.bytes.length
+        for k in 0..digits[at].length { m.bytes.add(digits[at][k]) }
+        var entry = m.constants[constant - 1]
+        entry.bytes = ir.Range { start: start, count: digits[at].length }
+        m.constants[constant - 1] = entry
+    }
+    // The versions of one `@saved`, by their steps.
+    for i in 0..attributes.length {
+        if !attrs.named(view attributes[i].name, "saved") || attributes[i].declaration == 0 { continue }
+        let owner = m.declarations[attributes[i].declaration - 1]
+        var versions: List<u64> = list[]
+        for k in 0..attributes[i].texts.length {
+            for d in 0..m.declarations.length {
+                let f = m.declarations[d]
+                if f.kind != ir.DeclKind.Function || f.symbol == 0 || f.signature == 0 || m.symbols[f.symbol - 1].source != m.symbols[owner.symbol - 1].source { continue }
+                let range = m.names[m.symbols[f.symbol - 1].name - 1]
+                var fits = range.count == attributes[i].texts[k].length
+                for b in 0..range.count { if fits && m.bytes[range.start + b] != attributes[i].texts[k][b] { fits = false } }
+                if fits && count(view m, d + 1) == 1 { versions.add(parameter(view m, d + 1, 0)) }
+            }
+        }
+        versions.add(owner.ty)
+        for a in 0..versions.length {
+            for b in 0..a {
+                var first = digits.length
+                var second = digits.length
+                for k in 0..types.length {
+                    if types[k] == versions[a] { first = k }
+                    if types[k] == versions[b] { second = k }
+                }
+                if first == digits.length || second == digits.length || !sameBytes(view digits[first], view digits[second]) { continue }
+                let older = typeName(view m, versions[b])
+                let newer = typeName(view m, versions[a])
+                let message = "`{older}` and `{newer}` look the same in a save: the same fields with the same names and types. When only the meaning of a field changed, give it a new name"
+                return some(Failure { message: take message, span: spanOf(view m, versions[a]) })
+            }
+        }
+    }
+    return none
+}
+func digit(value: u64): u8 {
+    if value < 10 { return (48 + value) as u8 }
+    return (87 + value) as u8
+}
+
+func word(out: edit List<u8>, value: u64) {
+    for i in 0..(8 as u64) { out.add(((value >> (i * 8)) & 255) as u8) }
+}
+func u32Bytes(out: edit List<u8>, value: u64) {
+    for i in 0..(4 as u64) { out.add(((value >> (i * 8)) & 255) as u8) }
+}
+func nameBytes(out: edit List<u8>, m: view ir.Module, name: u64) {
+    let range = m.names[name - 1]
+    word(edit out, range.count)
+    for i in 0..range.count { out.add(m.bytes[range.start + i]) }
+}
+func schemaName(out: edit List<u8>, m: view ir.Module, name: u64) {
+    if name == 0 || name > m.names.length {
+        u32Bytes(edit out, 0)
+        return
+    }
+    let range = m.names[name - 1]
+    u32Bytes(edit out, range.count)
+    for i in 0..range.count { out.add(m.bytes[range.start + i]) }
+}
+// What the types of the state promise besides their layout: the bounds of range types and the invariants of structs. A
+// state that keeps its layout but breaks a new promise must not go on as it is.
+func boundOf(bounds: view List<front.ValueBound>, ty: u64): u64 {
+    for i in 0..bounds.length { if bounds[i].ty == ty { return i + 1 } }
+    return 0
+}
+// 31 bits, never 0 for a struct with an invariant or a type with a `where` condition.
+func folded(hash: u64): u64 { return ((hash ^ hash >> 32) & 2147483647) | 1073741824 }
+func promiseOf(m: view ir.Module, bounds: view List<front.ValueBound>, promises: view List<front.Promise>, ty: u64): u64 {
+    let t = m.types[ty - 1]
+    let bound = boundOf(bounds, ty)
+    if bound != 0 && bounds[bound - 1].holds != 0 { return folded(bounds[bound - 1].holds) }
+    if t.kind != ir.TypeKind.Struct || t.symbol == 0 { return 0 }
+    for i in 0..promises.length {
+        if promises[i].symbol == t.symbol { return folded(promises[i].hash) }
+    }
+    return 0
+}
+func kindCode(kind: ir.TypeKind): u64 {
+    let kinds: List<ir.TypeKind> = list[ir.TypeKind.Unit, ir.TypeKind.Bool, ir.TypeKind.Integer, ir.TypeKind.Float,
+        ir.TypeKind.String, ir.TypeKind.List, ir.TypeKind.Map, ir.TypeKind.Set, ir.TypeKind.Box, ir.TypeKind.Array,
+        ir.TypeKind.Struct, ir.TypeKind.Enum, ir.TypeKind.Allocator, ir.TypeKind.AllocList]
+    for i in 0..kinds.length { if kinds[i] == kind { return i + 1 } }
+    return 0
+}
+
+// Types are numbered as they are first met, so the text does not depend on type table order.
+// `seen` holds, by type, its place in `order` plus one (0: not described yet).
+func describe(out: edit List<u8>, m: view ir.Module, table: view List<layouts.Override>, bounds: view List<front.ValueBound>, promises: view List<front.Promise>, ty: u64, order: edit List<u64>, seen: edit List<u64>) {
+    if ty != 0 && ty <= seen.length && seen[ty - 1] != 0 {
+        word(edit out, 0)
+        word(edit out, seen[ty - 1] - 1)
+        return
+    }
+    order.add(ty)
+    if ty != 0 && ty <= seen.length { seen.set(ty - 1, order.length) }
+    let t = m.types[ty - 1]
+    let layout = layouts.of_with(view m, table, ty, 0)
+    word(edit out, kindCode(t.kind))
+    word(edit out, layout.size)
+    word(edit out, layout.alignment)
+    var sign: u64 = 0
+    if t.signed { sign = 1 }
+    if layouts.is_arena(view m, ty) { sign = 2 }
+    word(edit out, sign)
+    // Only where there is a promise, so every other state keeps the fingerprint it had.
+    let bound = boundOf(bounds, ty)
+    if bound != 0 {
+        word(edit out, 9001)
+        word(edit out, bounds[bound - 1].low)
+        word(edit out, bounds[bound - 1].last)
+    }
+    let promise = promiseOf(m, bounds, promises, ty)
+    if promise != 0 {
+        word(edit out, 9002)
+        word(edit out, promise)
+    }
+    let inner = contents(view m, ty)
+    word(edit out, inner.length)
+    for i in 0..inner.length { describe(edit out, view m, table, bounds, promises, inner[i], edit order, edit seen) }
+    word(edit out, t.fields.count)
+    let offsets = layouts.field_offsets(view m, table, t.fields, layouts.is_packed(table, ty))
+    for i in 0..t.fields.count {
+        let field = m.fields[t.fields.start + i]
+        nameBytes(edit out, view m, field.name)
+        word(edit out, offsets[i])
+        describe(edit out, view m, table, bounds, promises, field.ty, edit order, edit seen)
+    }
+    word(edit out, t.variants.count)
+    for v in 0..t.variants.count {
+        let variant = m.variants[t.variants.start + v]
+        nameBytes(edit out, view m, variant.name)
+        word(edit out, variant.fields.count)
+        for i in 0..variant.fields.count {
+            let field = m.fields[variant.fields.start + i]
+            if field.name != 0 { nameBytes(edit out, view m, field.name) }
+            describe(edit out, view m, table, bounds, promises, field.ty, edit order, edit seen)
+        }
+    }
+}
+
+/// Two libraries may exchange a state only when these match.
+pub func fingerprint(m: view ir.Module, table: view List<layouts.Override>, bounds: view List<front.ValueBound>, promises: view List<front.Promise>, state: u64): ir.Fingerprint {
+    var bytes: List<u8> = list[]
+    let version: str = "kon-hot-state 1"
+    for i in 0..version.byteLength { bytes.add(version.byte(i)) }
+    nameBytes(edit bytes, view m, m.target.triple)
+    var order: List<u64> = list[]
+    var seen: List<u64> = list[]
+    for i in 0..m.types.length { seen.add(0) }
+    describe(edit bytes, view m, table, bounds, promises, state, edit order, edit seen)
+    return hash.digest(bytes.slice(0, bytes.length))
+}
+
+// `places` holds, by type, its place in the collected order plus one (0: not collected).
+func findIndex(places: view List<u64>, ty: u64): u64 {
+    if ty == 0 || ty > places.length || places[ty - 1] == 0 { return 4294967295 }
+    return places[ty - 1] - 1
+}
+
+func collectTypes(m: view ir.Module, ty: u64, order: edit List<u64>, places: edit List<u64>) {
+    if ty == 0 || ty > m.types.length { return }
+    if findIndex(view places, ty) != 4294967295 { return }
+    order.add(ty)
+    places.set(ty - 1, order.length)
+    let t = m.types[ty - 1]
+    if t.element != 0 { collectTypes(view m, t.element, edit order, edit places) }
+    if t.kind == ir.TypeKind.Struct {
+        for i in 0..t.fields.count {
+            collectTypes(view m, m.fields[t.fields.start + i].ty, edit order, edit places)
+        }
+    }
+    if t.kind == ir.TypeKind.Enum {
+        for v in 0..t.variants.count {
+            let variant = m.variants[t.variants.start + v]
+            for i in 0..variant.fields.count {
+                collectTypes(view m, m.fields[variant.fields.start + i].ty, edit order, edit places)
+            }
+        }
+    }
+}
+
+func arrayCount(m: view ir.Module, t: ir.Type): u64 {
+    if t.kind != ir.TypeKind.Array || t.length == 0 || t.length > m.constants.length { return 0 }
+    let c = m.constants[t.length - 1]
+    if c.kind != ir.ConstantKind.Value || c.bytes.count == 0 { return 0 }
+    let decoded = constants.decode_bits(m.bytes.slice(c.bytes.start, c.bytes.start + c.bytes.count), 64)
+    if decoded.isErr() { return 0 }
+    return (take decoded).unwrap()
+}
+
+/// Emits KHSM v1 flat binary schema table describing `state` and every reachable type for automatic hot migration.
+pub func schema(m: view ir.Module, table: view List<layouts.Override>, bounds: view List<front.ValueBound>, promises: view List<front.Promise>, state: u64, attributes: view List<attrs.Attribute>): List<u8> {
+    var order: List<u64> = list[]
+    var places: List<u64> = list[]
+    for i in 0..m.types.length { places.add(0) }
+    collectTypes(view m, state, edit order, edit places)
+    var out: List<u8> = list[]
+    // Magic "KHSM", version 1, type_count, root_type (0)
+    out.add(75 as u8)
+    out.add(72 as u8)
+    out.add(83 as u8)
+    out.add(77 as u8)
+    u32Bytes(edit out, 1)
+    u32Bytes(edit out, order.length)
+    u32Bytes(edit out, 0)
+    for idx in 0..order.length {
+        let ty = order[idx]
+        let t = m.types[ty - 1]
+        let layout = layouts.of_with(view m, table, ty, 0)
+        out.add(kindCode(t.kind) as u8)
+        var flags: u64 = 0
+        if t.signed { flags = flags | 1 }
+        if t.drop != ir.DropState.Trivial { flags = flags | 2 }
+        out.add(flags as u8)
+        out.add(0 as u8)
+        out.add(0 as u8)
+        u32Bytes(edit out, layout.size)
+        u32Bytes(edit out, layout.alignment)
+        // Only arrays have a count: for a struct there stands what its `@invariant`s are, for a range type its
+        // `where` condition, 0 without any.
+        let promise = promiseOf(m, bounds, promises, ty)
+        if promise != 0 { u32Bytes(edit out, promise) } else { u32Bytes(edit out, arrayCount(view m, t)) }
+        var elemIdx: u64 = 4294967295
+        if t.kind == ir.TypeKind.List || t.kind == ir.TypeKind.Box || t.kind == ir.TypeKind.Array {
+            elemIdx = findIndex(view places, t.element)
+        }
+        u32Bytes(edit out, elemIdx)
+        if t.kind == ir.TypeKind.Struct {
+            u32Bytes(edit out, t.fields.count)
+            let packed = layouts.is_packed(table, ty)
+            let offsets = layouts.field_offsets(view m, table, t.fields, packed)
+            for i in 0..t.fields.count {
+                let field = m.fields[t.fields.start + i]
+                // KHSM v1 names are length-prefixed. A vertical bar cannot occur in an identifier.
+                var alias: u64 = 0
+                for a in 0..attributes.length {
+                    if attrs.named(view attributes[a].name, "$renamed") && attributes[a].integers[1] == field.span { alias = a + 1 }
+                }
+                if alias == 0 { schemaName(edit out, view m, field.name) } else {
+                    let old = view attributes[alias - 1].texts[0]
+                    let range = m.names[field.name - 1]
+                    u32Bytes(edit out, range.count + 1 + old.length)
+                    for j in 0..range.count { out.add(m.bytes[range.start + j]) }
+                    out.add(124)
+                    for j in 0..old.length { out.add(old[j]) }
+                }
+                u32Bytes(edit out, offsets[i])
+                u32Bytes(edit out, findIndex(view places, field.ty))
+            }
+        } else if boundOf(bounds, ty) != 0 {
+            // A range type: its bounds as the name of one field, 16 bytes, which a host that does not know them skips.
+            let bound = bounds[boundOf(bounds, ty) - 1]
+            u32Bytes(edit out, 1)
+            u32Bytes(edit out, 16)
+            u32Bytes(edit out, bound.low & 4294967295)
+            u32Bytes(edit out, bound.low >> 32)
+            u32Bytes(edit out, bound.last & 4294967295)
+            u32Bytes(edit out, bound.last >> 32)
+            u32Bytes(edit out, 0)
+            u32Bytes(edit out, idx)
+        } else {
+            u32Bytes(edit out, 0)
+        }
+        if t.kind == ir.TypeKind.Enum {
+            u32Bytes(edit out, t.variants.count)
+            for v in 0..t.variants.count {
+                let variant = m.variants[t.variants.start + v]
+                schemaName(edit out, view m, variant.name)
+                u32Bytes(edit out, variant.fields.count)
+                let offsets = layouts.field_offsets(view m, table, variant.fields, false)
+                for i in 0..variant.fields.count {
+                    let field = m.fields[variant.fields.start + i]
+                    u32Bytes(edit out, 8 + offsets[i])
+                    u32Bytes(edit out, findIndex(view places, field.ty))
+                }
+            }
+        } else {
+            u32Bytes(edit out, 0)
+        }
+    }
+    return take out
+}

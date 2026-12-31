@@ -1,0 +1,1445 @@
+// Typed IR (v2/ir/model.kon, interface candidate 1) -> ownership CFG (own_ir.kon).
+//
+// This is the one canonical typed CFG the contract assigns to the ownership
+// module. Structured nodes become blocks and edges; places are canonicalized to
+// local + field path (index and dereference projections overlap their parent);
+// every scope exit lowers its cleanup (defers LIFO, then owner drops); calls are
+// elaborated against the callee signature (own_check argument/transfer).
+// Spans in the CFG are typed-IR span ids.
+//
+// The same lowering records execution facts (v2/ir/executable.kon): value and
+// local events interleaved with every ownership instruction, one terminator per
+// canonical block. Forms the first native backend does not support are recorded
+// as unsupported spans, which keep the function from native certification.
+//
+// Bridge implementation: compiled by frozen v1; models canonical v2 semantics.
+import "../ir/model.kon" as ir;
+import "own_ir.kon" as o;
+import "own_check.kon" as k;
+import "own_cleanup.kon" as cl;
+import "own_effects.kon" as ef;
+import "../ir/executable.kon" as exec;
+
+pub struct Loop { scope:u64, head:u64, exit:u64 }
+
+// Per-function lowering state. locals maps typed-IR LocalId-1 -> CFG local (0 = absent).
+pub struct State {
+    function:u64, locals:Vec<u64>, loops:Vec<Loop>, flags:u32, result:u64,
+    // Per DeclarationId-1: inferred origin mask (bit i = parameter i), bit 63 = known.
+    summaries:Vec<u64>,
+    // Inferred field projection of each origin (declaration, parameter) -> field.
+    projections:Vec<Projected>,
+    // Holders created by a loan on a place: holder local, place.
+    lent_holders:Vec<u64>, lent_places:Vec<u64>,
+    // Transitive effect flags per DeclarationId-1 (own_effects).
+    effects:Vec<u64>,
+    // Execution facts under construction: one exec local per canonical local, in
+    // creation order; synced = ownership instructions already placed in events.
+    exec_locals:Vec<exec::Local>, events:Vec<exec::Event>, inputs:Vec<u64>,
+    terminators:Vec<exec::Terminator>, synced:u64,
+    // Value occurrence of the node just lowered, or 0.
+    last_value:u64, place_inputs:Vec<u64>,
+    // Spans of forms execution facts cannot represent yet.
+    unsupported:Vec<u64>
+}
+
+pub struct Lowered { body:o::Body, execution:exec::Function, unsupported:Vec<u64> }
+
+// Sub-place `output` of `declaration`'s result borrows parameter `parameter`
+// through its field `field` (0 = whole).
+pub struct Projected { declaration:u64, output:o::Path, parameter:u64, field:u64 }
+
+fn node(m:Ref<ir::Module>, id:u64)->ir::Node { return get(m.nodes,id-1); }
+
+fn input(m:Ref<ir::Module>, range:ir::Range, i:u64)->u64 { return get(m.node_inputs,range.start+i); }
+
+// ---- Types -------------------------------------------------------------------
+
+pub fn class_of(m:Ref<ir::Module>, ty:u64)->o::Class {
+    if ty==0 || ty>len(m.types) { return o::Class::Owned; }
+    let value:ir::Type=get(m.types,ty-1);
+    if value.kind==ir::TypeKind::View { return o::Class::View; }
+    if value.kind==ir::TypeKind::Edit { return o::Class::Edit; }
+    if value.copy==ir::CopyState::Copy { return o::Class::Copy; }
+    if value.copy==ir::CopyState::Unknown || value.copy==ir::CopyState::Dependent { return o::Class::Owned; }
+    if value.copy==ir::CopyState::Affine { return o::Class::Owned; }
+    return o::Class::Owned;
+}
+
+fn copy(m:Ref<ir::Module>, ty:u64)->bool { return class_of(m,ty)==o::Class::Copy; }
+
+fn borrowed(class:o::Class)->bool { return class==o::Class::View || class==o::Class::Edit; }
+
+// Values of this type can hold loans (views, aggregates or containers of them, closures).
+pub fn holds_borrows(m:Ref<ir::Module>, ty:u64)->bool { return carries(m,ty,0); }
+
+fn carries(m:Ref<ir::Module>, ty:u64, depth:u32)->bool {
+    if ty==0 || ty>len(m.types) || depth>16 { return true; }
+    let value:ir::Type=get(m.types,ty-1);
+    let k:ir::TypeKind=value.kind;
+    if k==ir::TypeKind::View || k==ir::TypeKind::Edit || k==ir::TypeKind::Closure || k==ir::TypeKind::TypeParameter || k==ir::TypeKind::ViewSlice || k==ir::TypeKind::EditSlice { return true; }
+    if k==ir::TypeKind::Struct || k==ir::TypeKind::Enum {
+        let mut i:u64=0;
+        while i<value.fields.count {
+            if carries(m,get(m.fields,value.fields.start+i).ty,depth+1) { return true; }
+            i=i+1;
+        }
+        let mut v:u64=0;
+        while v<value.variants.count {
+            let variant:ir::Variant=get(m.variants,value.variants.start+v);
+            let mut j:u64=0;
+            while j<variant.fields.count {
+                if carries(m,get(m.fields,variant.fields.start+j).ty,depth+1) { return true; }
+                j=j+1;
+            }
+            v=v+1;
+        }
+        return false;
+    }
+    if value.element!=0 { return carries(m,value.element,depth+1); }
+    return false;
+}
+
+// ---- Places ------------------------------------------------------------------
+
+fn local_of(s:Ref<State>, ir_local:u64)->u64 {
+    if ir_local==0 || ir_local>len(s.locals) { return 0; }
+    return get(s.locals,ir_local-1);
+}
+
+// value+1 of an index projection's evaluated constant, or 0 when it has none.
+fn constant_value(m:Ref<ir::Module>, step:ir::Projection)->u64 {
+    if step.kind!=ir::ProjectionKind::Index || step.constant==0 { return 0; }
+    let value:ir::Constant=get(m.constants,step.constant-1);
+    if value.kind!=ir::ConstantKind::Value || value.bytes.count==0 || value.bytes.count>8 { return 0; }
+    let mut result:u64=0;
+    let mut i:u64=value.bytes.count;
+    while i>0 {
+        i=i-1;
+        result=(result<<8) | (get(m.bytes,value.bytes.start+i) as u64);
+    }
+    if result>=o::index_key()-1 { return 0; }
+    return result+1;
+}
+
+// CFG place for typed-IR PlaceId; index expressions are evaluated (read) here.
+fn place(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, id:u64)->u64 {
+    let value:ir::Place=get(m.places,id-1);
+    let root:u64=local_of(s,value.root);
+    if root==0 { return 0; }
+    let mut current:u64=o::root(b,root);let mut indices:Vec<u64>=vec();let mut current_ty:u64=get(m.locals,value.root-1).ty;
+    let mut i:u64=0;
+    while i<value.projections.count {
+        let step:ir::Projection=get(m.projections,value.projections.start+i);
+        let mut owner:ir::Type=get(m.types,current_ty-1);if owner.kind==ir::TypeKind::View || owner.kind==ir::TypeKind::Edit { owner=get(m.types,owner.element-1); }
+        if step.kind==ir::ProjectionKind::Index && owner.kind==ir::TypeKind::ViewSlice {
+            // Indexing uses the stored backing loan as well as the Copy metadata.
+            let data:u64=o::field(b,current,owner.fields.start+1);o::access(b,o::Access::Read,data,step.span,s.flags);
+        }
+        if step.kind==ir::ProjectionKind::Field { current=o::field(b,current,step.field); }
+        else {
+            let mut index:u64=0;if step.index_node!=0 { let ignored:u64=lower(m,b,c,s,step.index_node);index=s.last_value; }
+            let value_plus:u64=constant_value(m,step);
+            if value_plus!=0 {
+                // Equal values alias whatever their ConstantIds; distinct evaluated,
+                // frontend-verified in-bounds values name distinct elements.
+                let owner:u64=o::place_at(b,current).local;
+                current=o::place(b,owner,current,o::index_key()+value_plus-1,false);
+            } else { current=o::index(b,current);if index==0 { unsupported(s,step.span); }push(indices,index); }
+        }
+        current_ty=step.ty;i=i+1;
+    }
+    s.place_inputs=indices;return current;
+}
+fn place_inputs(s:Ref<State>)->Vec<u64> { let mut values:Vec<u64>=vec();let mut i:u64=0;while i<len(s.place_inputs) { push(values,get(s.place_inputs,i));i=i+1; }return values; }
+
+fn place_type(m:Ref<ir::Module>, id:u64)->u64 { return get(m.places,id-1).ty; }
+// A slice is Copy metadata holding a read loan, never a mutable element place.
+fn slice_element(m:Ref<ir::Module>, id:u64)->bool {
+    let p:ir::Place=get(m.places,id-1);let mut ty:u64=get(m.locals,p.root-1).ty;let mut i:u64=0;
+    while i<p.projections.count {
+        let value:ir::Type=get(m.types,ty-1);if value.kind==ir::TypeKind::View || value.kind==ir::TypeKind::Edit { ty=value.element; }
+        let step:ir::Projection=get(m.projections,p.projections.start+i);
+        if step.kind==ir::ProjectionKind::Index && get(m.types,ty-1).kind==ir::TypeKind::ViewSlice { return true; }
+        ty=step.ty;i=i+1;
+    }return false;
+}
+
+// ---- Values ------------------------------------------------------------------
+
+fn unsupported(s:RefMut<State>, span:u64) { push(s.unsupported,span); }
+
+// Fresh checker-created local of `ty` (0 = no execution type: unsupported if used).
+fn fresh(b:RefMut<o::Body>, s:RefMut<State>, class:o::Class, ty:u64, span:u64)->u64 {
+    let id:u64=o::local(b,0,class,false,false,span);
+    push(s.exec_locals,exec::Local{source:0,ty:ty});
+    return id;
+}
+
+fn scalar(m:Ref<ir::Module>, ty:u64)->bool {
+    if ty==0 || ty>len(m.types) { return false; }
+    let k:ir::TypeKind=get(m.types,ty-1).kind;
+    return k==ir::TypeKind::Bool || k==ir::TypeKind::Integer || k==ir::TypeKind::Float;
+}
+
+fn is_unit(m:Ref<ir::Module>, ty:u64)->bool {
+    return ty==0 || ty<=len(m.types) && get(m.types,ty-1).kind==ir::TypeKind::Unit;
+}
+
+// Places every ownership instruction emitted so far into the event order.
+fn sync(b:Ref<o::Body>, s:RefMut<State>) {
+    while s.synced<len(b.insts) {
+        let inst:o::Inst=get(b.insts,s.synced);
+        s.synced=s.synced+1;
+        let id:u64=s.synced;
+        push(s.events,exec::Event{kind:exec::EventKind::Ownership,block:inst.block,node:0,ty:0,inputs:ir::empty_range(),
+            local:0,ownership:id,cleanup:0,place:0,variant:0});
+    }
+}
+
+fn event(b:Ref<o::Body>, s:RefMut<State>, kind:exec::EventKind, node_id:u64, ty:u64, inputs:Vec<u64>, local_id:u64)->u64 {
+    sync(b,s);
+    let mut range:ir::Range=ir::empty_range();
+    if len(inputs)>0 {
+        range=ir::Range{start:len(s.inputs),count:len(inputs)};
+        let mut i:u64=0;
+        while i<len(inputs) { push(s.inputs,get(inputs,i));i=i+1; }
+    }
+    let current:u64=b.current;
+    push(s.events,exec::Event{kind:kind,block:current,node:node_id,ty:ty,inputs:range,local:local_id,ownership:0,cleanup:0,place:0,variant:0});
+    return len(s.events);
+}
+
+// A read, write, address or variant test of a canonical place.
+fn place_event(b:Ref<o::Body>, s:RefMut<State>, kind:exec::EventKind, node_id:u64, ty:u64, inputs:Vec<u64>, place_id:u64, variant:u64)->u64 {
+    let id:u64=event(b,s,kind,node_id,ty,inputs,0);
+    let mut value:exec::Event=get(s.events,id-1);
+    value.place=place_id;value.variant=variant;
+    set(s.events,id-1,value);
+    return id;
+}
+
+fn type_kind(m:Ref<ir::Module>, ty:u64)->ir::TypeKind {
+    if ty==0 || ty>len(m.types) { return ir::TypeKind::Invalid; }
+    return get(m.types,ty-1).kind;
+}
+
+fn element_of(m:Ref<ir::Module>, ty:u64)->u64 {
+    let k:ir::TypeKind=type_kind(m,ty);
+    if k==ir::TypeKind::View || k==ir::TypeKind::Edit { return get(m.types,ty-1).element; }
+    return ty;
+}
+
+// The module's view or edit type of `element`, or 0.
+fn borrowed_type(m:Ref<ir::Module>, element:u64, edit:bool)->u64 {
+    let mut i:u64=0;
+    while i<len(m.types) {
+        let value:ir::Type=get(m.types,i);
+        if value.element==element && (edit && value.kind==ir::TypeKind::Edit || !edit && value.kind==ir::TypeKind::View) { return i+1; }
+        i=i+1;
+    }
+    return 0;
+}
+
+fn bool_type(m:Ref<ir::Module>)->u64 {
+    let mut i:u64=0;
+    while i<len(m.types) {
+        if get(m.types,i).kind==ir::TypeKind::Bool { return i+1; }
+        i=i+1;
+    }
+    return 0;
+}
+
+fn one(value:u64)->Vec<u64> { let mut v:Vec<u64>=vec();push(v,value);return v; }
+
+fn write_local(b:Ref<o::Body>, s:RefMut<State>, node_id:u64, local_id:u64, value:u64) {
+    let written:u64=event(b,s,exec::EventKind::WriteLocal,node_id,0,one(value),local_id);
+}
+
+// Execution storage only: the original holder keeps ownership and loan provenance.
+fn store_operand(b:RefMut<o::Body>, s:RefMut<State>, value:u64, span:u64)->u64 {
+    if value==0 { return 0; }
+    let ty:u64=get(s.events,value-1).ty;let slot:u64=fresh(b,s,o::Class::Copy,ty,span);
+    o::init(b,slot,span,s.flags);write_local(b,s,0,slot,value);return slot;
+}
+
+fn unreachable()->exec::Terminator {
+    return exec::Terminator{kind:exec::ExitKind::Unreachable,node:0,condition:0,yes:0,no:0,value:0};
+}
+
+fn set_exit(s:RefMut<State>, block_id:u64, exit:exec::Terminator) {
+    while len(s.terminators)<block_id { push(s.terminators,unreachable()); }
+    set(s.terminators,block_id-1,exit);
+}
+
+fn jump_to(b:RefMut<o::Body>, s:RefMut<State>, to:u64, node_id:u64) {
+    let from:u64=b.current;
+    o::link(b,from,to);
+    set_exit(s,from,exec::Terminator{kind:exec::ExitKind::Jump,node:node_id,condition:0,yes:to,no:0,value:0});
+}
+
+fn branch_to(b:RefMut<o::Body>, s:RefMut<State>, condition:u64, yes:u64, no:u64, node_id:u64, span:u64) {
+    let from:u64=b.current;
+    o::link(b,from,yes);o::link(b,from,no);
+    if condition==0 { unsupported(s,span); }
+    set_exit(s,from,exec::Terminator{kind:exec::ExitKind::Branch,node:node_id,condition:condition,yes:yes,no:no,value:0});
+}
+
+fn holder_of(b:Ref<o::Body>, p:u64)->u64 {
+    if p==0 { return 0; }
+    return o::place_at(b,p).local;
+}
+
+fn whole(b:RefMut<o::Body>, local_id:u64)->u64 {
+    if local_id==0 { return 0; }
+    return o::root(b,local_id);
+}
+
+fn report(b:RefMut<o::Body>, code:o::Code, span:u64) { o::report(b,code,span,0,0); }
+
+fn loan(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, edit:bool, place_id:u64, ty:u64, span:u64, node_id:u64)->u64 {
+    let p:u64=place(m,b,c,s,place_id);
+    if p==0 { return 0; }
+    let mut class:o::Class=o::Class::View;
+    if edit { class=o::Class::Edit; }
+    let holder:u64=fresh(b,s,class,ty,span);
+    let flags:u32=s.flags;
+    // An implicit edit receiver reserves its place while arguments are evaluated.
+    let mut exclusive:bool=edit;
+    if node_id!=0 && node(m,node_id).flags==2 { exclusive=false; }
+    if edit && !exclusive { o::kill(b,o::root(b,holder),span,flags); }
+    let created:u64=o::lend(b,exclusive,p,holder,span,flags);
+    push(s.lent_holders,holder);push(s.lent_places,p);
+    o::init(b,holder,span,flags);
+    s.last_value=0;
+    let reference:u64=borrowed_type(m,element_of(m,place_type(m,place_id)),edit);
+    if reference==0 { unsupported(s,span); }
+    else { let indices:Vec<u64>=place_inputs(s);let produced_value:u64=place_event(b,s,exec::EventKind::AddressPlace,node_id,reference,indices,p,0);s.last_value=produced_value; }
+    return o::root(b,holder);
+}
+
+// Lowers a node for its value. Returns the CFG place holding the value (and so
+// whatever loans it carries), or 0. s.last_value is its value occurrence, or 0.
+pub fn lower(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, id:u64)->u64 {
+    s.last_value=0;
+    if id==0 { return 0; }
+    let n:ir::Node=node(m,id);
+    let flags:u32=s.flags;
+    if n.kind==ir::NodeKind::Literal {
+        if scalar(m,n.ty) || type_kind(m,n.ty)==ir::TypeKind::StaticText || is_unit(m,n.ty) { { let produced_value:u64=event(b,s,exec::EventKind::Evaluate,id,n.ty,vec(),0);s.last_value=produced_value; } }
+        else { unsupported(s,n.span); }
+        return 0;
+    }
+    if n.kind==ir::NodeKind::Read {
+        let p:u64=place(m,b,c,s,n.a);
+        s.last_value=0;
+        if p==0 { return 0; }
+        o::access(b,o::Access::Read,p,n.span,flags);
+        if o::place_at(b,p).parent==0 && scalar(m,place_type(m,n.a)) {
+            { let produced_value:u64=event(b,s,exec::EventKind::ReadLocal,id,place_type(m,n.a),vec(),holder_of(b,p));s.last_value=produced_value; }
+        } else {
+            let indices:Vec<u64>=place_inputs(s);let produced_value:u64=place_event(b,s,exec::EventKind::ReadPlace,id,n.ty,indices,p,0);s.last_value=produced_value;
+        }
+        if copied_pointee(m,n) { return 0; }
+        // A value whose type cannot hold loans carries none, whatever it was read through.
+        // (A whole borrowed binding still is the borrow, whatever its declared element type.)
+        if !holds_borrows(m,place_type(m,n.a)) && (o::place_at(b,p).parent!=0 || !borrowed(o::local_at(b,holder_of(b,p)).class)) { return 0; }
+        return p;
+    }
+    if n.kind==ir::NodeKind::LoanIntent {
+        if slice_element(m,n.a) {
+            if n.op==ir::Operator::Edit { report(b,o::Code::Borrow002,n.span); }
+            // shortcut: element loans need a canonical route through the backing field.
+            unsupported(s,n.span);s.last_value=0;return 0;
+        }
+        return loan(m,b,c,s,n.op==ir::Operator::Edit,n.a,n.ty,n.span,id);
+    }
+    if n.kind==ir::NodeKind::TransferIntent {
+        if slice_element(m,n.a) && !copy(m,place_type(m,n.a)) { report(b,o::Code::Borrow002,n.span);s.last_value=0;return 0; }
+        let p:u64=place(m,b,c,s,n.a);
+        s.last_value=0;
+        if p==0 { return 0; }
+        let mut kind:o::Access=o::Access::Move;
+        if copy(m,place_type(m,n.a)) { kind=o::Access::Read; }
+        let mut extra:u32=0;
+        if n.flags==1 { extra=o::flag_implicit_return(); }
+        o::access(b,kind,p,n.span,flags | extra);
+        let produced_value:u64=place_event(b,s,exec::EventKind::ReadPlace,id,place_type(m,n.a),vec(),p,0);s.last_value=produced_value;
+        return p;
+    }
+    if n.kind==ir::NodeKind::Call { return call(m,b,c,s,n,id); }
+    let mut result:u64=0;
+    if n.kind==ir::NodeKind::Construct { return construct(m,b,c,s,n,id); }
+    if n.kind==ir::NodeKind::Try { return attempt(m,b,c,s,n,id); }
+    if n.kind==ir::NodeKind::Match { return choose(m,b,c,s,n,id); }
+    if n.kind==ir::NodeKind::Binary && (n.op==ir::Operator::LogicalAnd || n.op==ir::Operator::LogicalOr) { return short_circuit(m,b,c,s,n,id); }
+    if n.kind==ir::NodeKind::Bind { bind(m,b,c,s,n,id); }
+    else if n.kind==ir::NodeKind::Assign { assign(m,b,c,s,n,id); }
+    else if n.kind==ir::NodeKind::Block { block(m,b,c,s,id,cl::ScopeKind::Block); }
+    else if n.kind==ir::NodeKind::Unsafe { block(m,b,c,s,n.a,cl::ScopeKind::Block); }
+    else if n.kind==ir::NodeKind::If { branch(m,b,c,s,n,id); }
+    else if n.kind==ir::NodeKind::While || n.kind==ir::NodeKind::For { repeat(m,b,c,s,n,id); }
+    else if n.kind==ir::NodeKind::Return { leave(m,b,c,s,n,id); }
+    else if n.kind==ir::NodeKind::Break || n.kind==ir::NodeKind::Continue { jump(m,b,c,s,n,id); }
+    else if n.kind==ir::NodeKind::Defer {
+        if !cl::register(c,id,n.span) { report(b,o::Code::Defer001,n.span); }
+    }
+    else if n.kind==ir::NodeKind::Closure { result=closure(m,b,c,s,n);unsupported(s,n.span); }
+    else {
+        // Unary, Binary, Cast, Extract, IndexValue, Dereference, RawStore: operands in order.
+        let first:u64=lower(m,b,c,s,n.a);
+        let mut first_value:u64=s.last_value;
+        if n.kind==ir::NodeKind::Dereference {
+            let source:ir::Type=get(m.types,node(m,n.a).ty-1);
+            if first!=0 && first_value!=0 && (source.kind==ir::TypeKind::View || source.kind==ir::TypeKind::Edit) && source.element==n.ty && scalar(m,n.ty) {
+                o::access(b,o::Access::Read,first,n.span,flags);
+                let produced:u64=event(b,s,exec::EventKind::Evaluate,id,n.ty,one(first_value),0);s.last_value=produced;return 0;
+            }
+            unsupported(s,n.span);s.last_value=0;return 0;
+        }
+        if n.kind==ir::NodeKind::Extract {
+            if first_value!=0 && n.b!=0 && n.b<=len(m.fields) && copy(m,n.ty) && !holds_borrows(m,n.ty) {
+                let field:ir::Field=get(m.fields,n.b-1);let source:ir::Node=node(m,n.a);
+                if field.owner==source.ty && type_kind(m,source.ty)==ir::TypeKind::Struct && field.ty==n.ty {
+                    let produced:u64=event(b,s,exec::EventKind::Evaluate,id,n.ty,one(first_value),0);s.last_value=produced;return 0;
+                }
+            }
+            unsupported(s,n.span);
+            s.last_value=0;
+            if first==0 || n.b==0 { return first; }
+            return o::field(b,first,n.b);
+        }
+        let mut second_value:u64=0;
+        let mut first_slot:u64=0;
+        if n.kind==ir::NodeKind::Binary {
+            let right:ir::Node=node(m,n.b);let mut leaf:bool=right.kind==ir::NodeKind::Literal;
+            if right.kind==ir::NodeKind::Read { leaf=get(m.places,right.a-1).projections.count==0; }
+            // Literal and direct-local reads cannot leave the current block.
+            if !leaf { first_slot=store_operand(b,s,first_value,n.span); }
+        }
+        if n.kind==ir::NodeKind::IndexValue || n.kind==ir::NodeKind::Binary || n.kind==ir::NodeKind::RawStore {
+            let second:u64=lower(m,b,c,s,n.b);
+            second_value=s.last_value;
+        }
+        if first_slot!=0 { let ty:u64=get(s.exec_locals,first_slot-1).ty;first_value=event(b,s,exec::EventKind::ReadLocal,0,ty,vec(),first_slot); }
+        s.last_value=0;
+        let binary:bool=n.kind==ir::NodeKind::Binary;
+        if (binary && first_value!=0 && second_value!=0 ||
+            (n.kind==ir::NodeKind::Unary || n.kind==ir::NodeKind::Cast) && first_value!=0) && (scalar(m,n.ty) || n.kind==ir::NodeKind::Cast && get(m.types,n.ty-1).kind==ir::TypeKind::RawPointer) {
+            let mut inputs:Vec<u64>=one(first_value);
+            if binary { push(inputs,second_value); }
+            { let produced_value:u64=event(b,s,exec::EventKind::Evaluate,id,n.ty,inputs,0);s.last_value=produced_value; }
+        } else { unsupported(s,n.span); }
+        return 0;
+    }
+    s.last_value=0;
+    return result;
+}
+
+// The typed place is a whole `view` binding: reading it copies the view, not an owner.
+fn view_binding(m:Ref<ir::Module>, b:Ref<o::Body>, s:Ref<State>, id:u64)->bool {
+    let value:ir::Place=get(m.places,id-1);
+    let root:u64=local_of(s,value.root);
+    return root!=0 && value.projections.count==0 && o::local_at(b,root).class==o::Class::View;
+}
+
+// Owned destination (binding, assignment, construct field, return value).
+// Bare non-Copy places need `take` (K2-OWN-002); borrows need a borrowed type.
+fn owned_operand(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, id:u64, destination:o::Class)->u64 {
+    if id==0 { return 0; }
+    let n:ir::Node=node(m,id);
+    if borrowed(destination) { return lower(m,b,c,s,id); }
+    if n.kind==ir::NodeKind::Read && !copied_pointee(m,n) && !copy(m,place_type(m,n.a)) && !view_binding(m,b,s,n.a) {
+        report(b,o::Code::Own002,n.span);
+        return lower(m,b,c,s,id);
+    }
+    if n.kind==ir::NodeKind::LoanIntent { report(b,o::Code::Call001,n.span); }
+    return lower(m,b,c,s,id);
+}
+
+fn bind(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, n:ir::Node, id:u64) {
+    let target:u64=local_of(s,n.a);
+    if target==0 { return; }
+    let class:o::Class=o::local_at(b,target).class;
+    let source:u64=owned_operand(m,b,c,s,n.b,class);
+    let produced:u64=s.last_value;
+    if n.b!=0 {
+        let holder:u64=o::root(b,target);
+        o::flow(b,holder,source,n.span,s.flags);
+        o::init(b,target,n.span,s.flags);
+        if produced!=0 { write_local(b,s,id,target,produced); } else { unsupported(s,n.span); }
+        if class==o::Class::Owned { cl::owner(c,target,n.span); }
+    }
+}
+
+fn assign(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, n:ir::Node, id:u64) {
+    if slice_element(m,n.a) { report(b,o::Code::Borrow002,n.span);s.last_value=0;return; }
+    let p:u64=place(m,b,c,s,n.a);
+    let index_values:Vec<u64>=place_inputs(s);
+    if p==0 { return; }
+    let target:u64=o::place_at(b,p).local;
+    let class:o::Class=o::local_at(b,target).class;
+    let whole:bool=o::place_at(b,p).parent==0;
+    let mut destination:o::Class=class;
+    if !whole { destination=class_of(m,place_type(m,n.a)); }
+    let source:u64=owned_operand(m,b,c,s,n.b,destination);
+    let produced:u64=s.last_value;
+    if whole && class==o::Class::View {
+        // Rebinding a view variable: the old loans end, the new ones begin.
+        // (Assigning an edit binding writes through it.)
+        if !o::local_at(b,target).mutable { report(b,o::Code::Borrow002,n.span); }
+        o::kill(b,p,n.span,s.flags);
+        o::init(b,target,n.span,s.flags);
+        o::flow(b,p,source,n.span,s.flags);
+        if produced!=0 && n.op==ir::Operator::Assign { write_local(b,s,id,target,produced); } else { unsupported(s,n.span); }
+        return;
+    }
+    // Assigning over an owner first drops what it holds.
+    if class_of(m,place_type(m,n.a))==o::Class::Owned && !borrowed(class) && n.op==ir::Operator::Assign {
+        o::access(b,o::Access::Drop,p,n.span,s.flags | o::flag_assign_drop());
+    }
+    // A write replaces what the place held; then it holds the new value's loans.
+    o::access(b,o::Access::Write,p,n.span,s.flags);
+    o::flow(b,p,source,n.span,s.flags);
+    let simple_local:bool=whole && !borrowed(class);
+    let stored_ty:u64=element_of(m,place_type(m,n.a));
+    if !simple_local && produced!=0 {
+        // Through a field, an element or a reference: the place form of the same events.
+        let mut stored:u64=produced;
+        if n.op!=ir::Operator::Assign {
+            let mut current_indices:Vec<u64>=vec();let mut i:u64=0;
+            while i<len(index_values) { push(current_indices,get(index_values,i));i=i+1; }
+            let current:u64=place_event(b,s,exec::EventKind::ReadPlace,id,stored_ty,current_indices,p,0);
+            let mut inputs:Vec<u64>=one(current);
+            push(inputs,produced);
+            stored=event(b,s,exec::EventKind::Evaluate,id,stored_ty,inputs,0);
+        }
+        let mut write_inputs:Vec<u64>=one(stored);let mut i:u64=0;
+        while i<len(index_values) { push(write_inputs,get(index_values,i));i=i+1; }
+        let written:u64=place_event(b,s,exec::EventKind::WritePlace,id,0,write_inputs,p,0);
+    }
+    else if whole && n.op==ir::Operator::Assign && produced!=0 { write_local(b,s,id,target,produced); }
+    else if whole && n.op!=ir::Operator::Assign && produced!=0 && class==o::Class::Copy && scalar(m,place_type(m,n.a)) {
+        // One Assign, three attributed events: the current value, the operation on
+        // it and the already evaluated right side, the write (FACTS-PROPOSAL section 1).
+        let ty:u64=place_type(m,n.a);
+        let current:u64=event(b,s,exec::EventKind::ReadLocal,id,ty,vec(),target);
+        let mut inputs:Vec<u64>=one(current);
+        push(inputs,produced);
+        let updated:u64=event(b,s,exec::EventKind::Evaluate,id,ty,inputs,0);
+        write_local(b,s,id,target,updated);
+    }
+    else { unsupported(s,n.span); }
+    if whole && class==o::Class::Owned { cl::owner(c,target,n.span); }
+}
+
+fn construct(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, n:ir::Node, id:u64)->u64 {
+    let result:u64=fresh(b,s,class_of(m,n.ty),n.ty,n.span);
+    let top:u64=o::root(b,result);
+    let mut fields:ir::Range=ir::empty_range();
+    if n.ty!=0 {
+        let ty:ir::Type=get(m.types,n.ty-1);fields=ty.fields;
+        if ty.kind==ir::TypeKind::Enum && n.b!=0 && n.b<=len(m.variants) { fields=get(m.variants,n.b-1).fields; }
+    }
+    let mut values:Vec<u64>=vec();let mut stored:Vec<u64>=vec();
+    let mut complete:bool=true;
+    let mut i:u64=0;
+    while i<n.operands.count {
+        let mut destination:o::Class=o::Class::Owned;
+        // Struct fields keep their own provenance; list and array elements share one
+        // unknown-element place; other aggregates hold it whole.
+        let mut holder:u64=top;
+        if n.ty!=0 {
+            let k:ir::TypeKind=get(m.types,n.ty-1).kind;
+            if k==ir::TypeKind::List || k==ir::TypeKind::Array { holder=o::index(b,top); }
+            if k==ir::TypeKind::Box { destination=class_of(m,get(m.types,n.ty-1).element); }
+        }
+        if i<fields.count {
+            let f:u64=fields.start+i+1;
+            destination=class_of(m,get(m.fields,f-1).ty);
+            holder=o::field(b,top,f);
+        }
+        let source:u64=owned_operand(m,b,c,s,input(m,n.operands,i),destination);
+        if s.last_value==0 { complete=false; }
+        // Later operands can branch. Preserve each evaluated value in execution storage;
+        // ownership and provenance remain represented by the flow into `holder` below.
+        let value:u64=s.last_value;let slot:u64=store_operand(b,s,value,n.span);
+        push(stored,slot);
+        o::flow(b,holder,source,n.span,s.flags);
+        i=i+1;
+    }
+    i=0;while i<len(stored) { let slot:u64=get(stored,i);let mut value:u64=0;if slot!=0 { let ty:u64=get(s.exec_locals,slot-1).ty;value=event(b,s,exec::EventKind::ReadLocal,0,ty,vec(),slot); }push(values,value);i=i+1; }
+    o::init(b,result,n.span,s.flags);
+    s.last_value=0;
+    if complete { let produced_value:u64=event(b,s,exec::EventKind::Evaluate,id,n.ty,values,0);s.last_value=produced_value; }
+    else { drop(values);unsupported(s,n.span); }
+    return top;
+}
+
+// Keep the recovery checker aligned with canonical scalar pointee reads.
+fn copied_pointee(m:Ref<ir::Module>, n:ir::Node)->bool {
+    if n.kind!=ir::NodeKind::Read { return false; }
+    let original:u64=place_type(m,n.a);let ty:ir::Type=get(m.types,original-1);
+    return (ty.kind==ir::TypeKind::View || ty.kind==ir::TypeKind::Edit) && ty.element==n.ty && scalar(m,n.ty);
+}
+fn actual(m:Ref<ir::Module>, id:u64, f:k::Formal)->k::Actual {
+    let n:ir::Node=node(m,id);
+    if n.kind==ir::NodeKind::LoanIntent {
+        if n.op==ir::Operator::Edit { return k::Actual::Edit; }
+        return k::Actual::View;
+    }
+    if n.kind==ir::NodeKind::TransferIntent { return k::Actual::Take; }
+    if n.kind==ir::NodeKind::Read {
+        if f==k::Formal::Owned && copied_pointee(m,n) { return k::Actual::Value; }
+        // An edit formal accepts an existing compatible edit capability (spec 3.4).
+        if f==k::Formal::Edit && class_of(m,place_type(m,n.a))==o::Class::Edit { return k::Actual::Edit; }
+        return k::Actual::Bare;
+    }
+    // A value already of borrowed type supplies that capability; static text has
+    // static storage. Any other temporary has no address to borrow (spec 3.4).
+    if class_of(m,n.ty)==o::Class::View { return k::Actual::View; }
+    if f==k::Formal::View && n.ty!=0 && n.ty<=len(m.types) && get(m.types,n.ty-1).kind==ir::TypeKind::StaticText { return k::Actual::View; }
+    if class_of(m,n.ty)==o::Class::Edit { return k::Actual::Edit; }
+    return k::Actual::Value;
+}
+
+fn formal(capability:ir::Capability)->k::Formal {
+    if capability==ir::Capability::View { return k::Formal::View; }
+    if capability==ir::Capability::Edit { return k::Formal::Edit; }
+    return k::Formal::Owned;
+}
+
+fn receiver_formal(receiver:ir::Receiver)->k::Formal {
+    if receiver==ir::Receiver::View { return k::Formal::View; }
+    if receiver==ir::Receiver::Edit { return k::Formal::Edit; }
+    return k::Formal::Owned;
+}
+
+// One argument against its formal; returns the temporary/holder carrying its loans.
+fn argument(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, id:u64, f:k::Formal)->u64 {
+    let n:ir::Node=node(m,id);
+    let mut argument_copy:bool=false;
+    if n.kind==ir::NodeKind::Read || n.kind==ir::NodeKind::TransferIntent { argument_copy=copy(m,place_type(m,n.a));if copied_pointee(m,n) { argument_copy=true; } }
+    else { argument_copy=copy(m,n.ty); }
+    let result:k::Elaborated=k::argument(f,actual(m,id,f),argument_copy);
+    if result.lower==k::Lower::Reject {
+        report(b,result.code,n.span);
+        return lower(m,b,c,s,id);
+    }
+    // Passing an edit capability reborrows it exclusively for the call.
+    if result.lower==k::Lower::EditLoan && n.kind==ir::NodeKind::Read {
+        return loan(m,b,c,s,true,n.a,n.ty,n.span,0);
+    }
+    // Signature-guided view of a bare place: the only inferred capability.
+    if result.lower==k::Lower::ViewLoan && n.kind==ir::NodeKind::Read {
+        return loan(m,b,c,s,false,n.a,n.ty,n.span,0);
+    }
+    if result.lower==k::Lower::ViewLoan && type_kind(m,n.ty)==ir::TypeKind::StaticText {
+        let ignored:u64=lower(m,b,c,s,id);let value:u64=s.last_value;
+        let reference:u64=borrowed_type(m,n.ty,false);
+        if value==0 || reference==0 { unsupported(s,n.span);s.last_value=0;return 0; }
+        // A str value is static bytes plus a header; its view needs addressable storage.
+        let storage:u64=fresh(b,s,o::Class::Copy,n.ty,n.span);o::init(b,storage,n.span,s.flags);write_local(b,s,0,storage,value);
+        let p:u64=o::root(b,storage);
+        // A temporary str contains static bytes; the by-value text view outlives its header.
+        let produced:u64=place_event(b,s,exec::EventKind::AddressPlace,0,reference,vec(),p,0);s.last_value=produced;
+        return 0;
+    }
+    return lower(m,b,c,s,id);
+}
+
+fn origin_index(m:Ref<ir::Module>, signature:ir::Signature, index:u64)->bool {
+    let mut i:u64=0;
+    while i<signature.origin_bounds.count {
+        let bound:ir::OriginBound=get(m.origin_bounds,signature.origin_bounds.start+i);
+        let mut j:u64=0;
+        while j<bound.roots.count {
+            let rooted:ir::OriginRoot=get(m.origin_roots,bound.roots.start+j);
+            if rooted.kind==ir::OriginRootKind::Parameter && rooted.parameter_index==index { return true; }
+            j=j+1;
+        }
+        i=i+1;
+    }
+    return false;
+}
+
+pub fn known_bit()->u64 { return 9223372036854775808; }
+
+// Whether a call result borrows from argument `index`: the callee's known summary
+// (it lies within any declared bound), else the declared `from` upper bound, else
+// (unknown callee) every borrowed argument.
+fn derives(m:Ref<ir::Module>, s:Ref<State>, callee:u64, signature:ir::Signature, index:u64)->bool {
+    if callee!=0 && callee<=len(s.summaries) {
+        let mask:u64=get(s.summaries,callee-1);
+        if (mask & known_bit())!=0 {
+            if index>=63 { return true; }
+            return (mask & (1<<index))!=0;
+        }
+    }
+    if signature.origin_bounds.count>0 { return origin_index(m,signature,index); }
+    return true;
+}
+
+fn lent_place(s:Ref<State>, holder:u64)->u64 {
+    let mut i:u64=0;
+    while i<len(s.lent_holders) {
+        if get(s.lent_holders,i)==holder { return get(s.lent_places,i); }
+        i=i+1;
+    }
+    return 0;
+}
+
+// The call result borrows from the argument held at place `h`. With the
+// callee's inferred per-output summary, each output field receives exactly the
+// loans of its origin (a narrower loan on the parameter field it projects);
+// otherwise the whole result receives everything `h` holds.
+fn narrow(m:Ref<ir::Module>, b:RefMut<o::Body>, s:RefMut<State>, n:ir::Node, callee:u64, index:u64, h:u64, result:u64) {
+    let source:u64=lent_place(s,holder_of(b,h));
+    let edit:bool=class_of(m,n.ty)==o::Class::Edit;
+    let mut found:bool=false;
+    let mut i:u64=0;
+    while i<len(s.projections) {
+        let value:Projected=get(s.projections,i);
+        if value.declaration==callee && value.parameter==index {
+            found=true;
+            let holder:u64=o::along(b,result,value.output);
+            if value.field!=0 && source!=0 {
+                let narrowed:u64=o::field(b,source,value.field);
+                let created:u64=o::lend_into(b,edit,narrowed,holder,n.span,s.flags);
+            } else if value.field!=0 {
+                let projected:u64=o::field(b,h,value.field);
+                o::flow(b,holder,projected,n.span,s.flags);
+            } else { o::flow(b,holder,h,n.span,s.flags); }
+        }
+        i=i+1;
+    }
+    if !found { o::flow(b,result,h,n.span,s.flags); }
+}
+
+fn no_signature()->ir::Signature {
+    return ir::Signature{parameters:ir::empty_range(),result:0,receiver:ir::Receiver::None,origin_bounds:ir::empty_range()};
+}
+
+// Signature carried by a callable's resolved type.
+fn callable_signature(m:Ref<ir::Module>, ty:u64)->ir::Signature {
+    if ty==0 || ty>len(m.types) { return no_signature(); }
+    let id:u64=get(m.types,ty-1).call_signature;
+    if id==0 || id>len(m.signatures) { return no_signature(); }
+    return get(m.signatures,id-1);
+}
+
+// Invocation through a place is never a transfer: a call-once callable needs an
+// explicit `take` (a Value target), a borrowed one a loan of the place for the call.
+fn place_target(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, n:ir::Node, signature:ir::Signature)->u64 {
+    let ty:u64=place_type(m,n.a);
+    if signature.receiver==ir::Receiver::View { return loan(m,b,c,s,false,n.a,ty,n.span,0); }
+    if signature.receiver==ir::Receiver::Edit { return loan(m,b,c,s,true,n.a,ty,n.span,0); }
+    let p:u64=place(m,b,c,s,n.a);
+    if p==0 { return 0; }
+    if signature.receiver==ir::Receiver::Take { report(b,o::Code::Own002,n.span); }
+    o::access(b,o::Access::Read,p,n.span,s.flags);
+    return p;
+}
+
+fn call(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, n:ir::Node, id:u64)->u64 {
+    let direct:bool=n.call_target==ir::CallTargetKind::Declaration;
+    let mut callee:u64=0;
+    let mut signature:ir::Signature=no_signature();
+    if direct && n.a!=0 && n.a<=len(m.declarations) {
+        callee=n.a;
+        let declaration:ir::Declaration=get(m.declarations,n.a-1);
+        if declaration.signature!=0 { signature=get(m.signatures,declaration.signature-1); }
+    }
+    if n.call_target==ir::CallTargetKind::Place { signature=callable_signature(m,place_type(m,n.a)); }
+    if n.call_target==ir::CallTargetKind::Value { signature=callable_signature(m,node(m,n.a).ty); }
+    // Callee 0 records a dynamic callable (callback effect).
+    push(b.calls,callee);
+    let mut holders:Vec<u64>=vec();
+    let mut indices:Vec<u64>=vec();
+    let mut values:Vec<u64>=vec();
+    let mut offset:u64=0;
+    let mut simple:bool=direct;
+    let mut target:u64=0;
+    if !direct {
+        if n.call_target==ir::CallTargetKind::Place { target=place_target(m,b,c,s,n,signature); }
+        else { target=lower(m,b,c,s,n.a); }
+    } else if n.c!=0 {
+        target=argument(m,b,c,s,n.c,receiver_formal(signature.receiver));
+        if s.last_value==0 { simple=false; }
+        let produced:u64=s.last_value;push(values,store_operand(b,s,produced,n.span));
+    }
+    if !direct || n.c!=0 {
+        if signature.receiver!=ir::Receiver::None || n.c!=0 { offset=1; }
+        push(holders,target);
+        push(indices,0);
+    }
+    let mut i:u64=0;
+    while i<n.operands.count {
+        let mut f:k::Formal=k::Formal::Owned;
+        if offset+i<signature.parameters.count {
+            f=formal(get(m.parameters,signature.parameters.start+offset+i).capability);
+        }
+        push(holders,argument(m,b,c,s,input(m,n.operands,i),f));
+        push(indices,offset+i);
+        if s.last_value==0 { simple=false; }
+        let produced:u64=s.last_value;push(values,store_operand(b,s,produced,n.span));
+        i=i+1;
+    }
+    if direct && n.c!=0 {
+        let receiver:ir::Node=node(m,n.c);
+        if receiver.kind==ir::NodeKind::LoanIntent && receiver.op==ir::Operator::Edit && receiver.flags==2 && target!=0 {
+            let holder:u64=holder_of(b,target);
+            let reserved:u64=lent_place(s,holder);
+            o::use_local(b,holder,receiver.span,s.flags);
+            o::kill(b,target,receiver.span,s.flags);
+            let activated:u64=o::lend_into(b,true,reserved,target,receiver.span,s.flags);
+        }
+    }
+    // The call is the use point of every argument value.
+    let mut j:u64=0;
+    while j<len(holders) {
+        let h:u64=get(holders,j);
+        if h!=0 { o::use_local(b,holder_of(b,h),n.span,s.flags); }
+        j=j+1;
+    }
+    let result:u64=fresh(b,s,class_of(m,n.ty),n.ty,n.span);
+    let top:u64=o::root(b,result);
+    // A result that can hold loans receives those of the arguments it derives from.
+    if holds_borrows(m,n.ty) {
+        let mut j:u64=0;
+        while j<len(holders) {
+            let h:u64=get(holders,j);
+            if h!=0 && derives(m,s,callee,signature,get(indices,j)) {
+                // An inferred per-output summary lies within any declared bound.
+                narrow(m,b,s,n,callee,get(indices,j),h,top);
+            }
+            j=j+1;
+        }
+    }
+    o::init(b,result,n.span,s.flags);
+    s.last_value=0;
+    if simple && n.ty!=0 {
+        let mut i:u64=0;while i<len(values) { let slot:u64=get(values,i);let ty:u64=get(s.exec_locals,slot-1).ty;let loaded:u64=event(b,s,exec::EventKind::ReadLocal,0,ty,vec(),slot);set(values,i,loaded);i=i+1; }
+        { let produced_value:u64=event(b,s,exec::EventKind::Evaluate,id,n.ty,values,0);s.last_value=produced_value; }
+    } else { drop(values);unsupported(s,n.span); }
+    return top;
+}
+
+// Captures land in the environment field named by Capture.field.
+fn closure(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, n:ir::Node)->u64 {
+    let result:u64=fresh(b,s,o::Class::Owned,n.ty,n.span);
+    let top:u64=o::root(b,result);
+    let mut i:u64=0;
+    while i<n.captures.count {
+        let capture:ir::Capture=get(m.captures,n.captures.start+i);
+        let p:u64=place(m,b,c,s,capture.place);
+        if p!=0 {
+            let mut slot:u64=top;
+            if capture.field!=0 { slot=o::field(b,top,capture.field); }
+            let is_copy:bool=copy(m,place_type(m,capture.place));
+            if capture.mode==ir::CaptureMode::Copy {
+                if !is_copy { report(b,o::Code::Own002,capture.span); }
+                o::access(b,o::Access::Read,p,capture.span,s.flags);
+                o::flow(b,slot,p,capture.span,s.flags);
+            } else if capture.mode==ir::CaptureMode::Take {
+                let mut kind:o::Access=o::Access::Move;
+                if is_copy { kind=o::Access::Read; }
+                o::access(b,kind,p,capture.span,s.flags);
+                o::flow(b,slot,p,capture.span,s.flags);
+            } else {
+                let edit:bool=capture.mode==ir::CaptureMode::Edit;
+                let created:u64=o::lend_into(b,edit,p,slot,capture.span,s.flags);
+            }
+        }
+        i=i+1;
+    }
+    o::init(b,result,n.span,s.flags);
+    return top;
+}
+
+// ---- Control flow ---------------------------------------------------------------
+
+// Lowers the cleanup actions of an exit at the current point.
+fn run_exit(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, kind:cl::Exit) {
+    let actions:Vec<cl::Action>=cl::exit(c,kind);
+    let mut i:u64=0;
+    while i<len(actions) {
+        let action:cl::Action=get(actions,i);
+        if action.defer {
+            let saved:u32=s.flags;
+            s.flags=s.flags | o::flag_defer();
+            let n:ir::Node=node(m,action.item);
+            block(m,b,c,s,n.a,cl::ScopeKind::Defer);
+            s.flags=saved;
+        } else { cl::drop_owner(b,action); }
+        i=i+1;
+    }
+}
+
+pub fn block(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, id:u64, kind:cl::ScopeKind) {
+    if id==0 { return; }
+    let n:ir::Node=node(m,id);
+    let scope:u64=cl::open(c,kind);
+    if n.kind!=ir::NodeKind::Block { let value:u64=lower(m,b,c,s,id); }
+    else {
+        let mut i:u64=0;
+        while i<n.operands.count {
+            let value:u64=lower(m,b,c,s,input(m,n.operands,i));
+            i=i+1;
+        }
+    }
+    run_exit(m,b,c,s,cl::Exit::Fallthrough);
+    cl::close(c);
+}
+
+fn branch(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, n:ir::Node, id:u64) {
+    let condition:u64=lower(m,b,c,s,n.a);
+    let tested:u64=s.last_value;
+    sync(b,s);
+    let yes:u64=o::block(b);let no:u64=o::block(b);let join:u64=o::block(b);
+    branch_to(b,s,tested,yes,no,id,n.span);
+    o::enter(b,yes);block(m,b,c,s,n.b,cl::ScopeKind::Block);sync(b,s);jump_to(b,s,join,0);
+    o::enter(b,no);block(m,b,c,s,n.c,cl::ScopeKind::Block);sync(b,s);jump_to(b,s,join,0);
+    o::enter(b,join);
+}
+
+fn repeat(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, n:ir::Node, id:u64) {
+    if n.kind==ir::NodeKind::For && range_iterable(m,n.b) { count_loop(m,b,c,s,n,id);return; }
+    let mut body:u64=n.b;
+    let mut iterable:u64=0;
+    if n.kind==ir::NodeKind::For { body=n.c;iterable=lower(m,b,c,s,n.b); }
+    let head:u64=o::block(b);let inner:u64=o::block(b);let exit:u64=o::block(b);
+    sync(b,s);
+    jump_to(b,s,head,0);
+    o::enter(b,head);
+    if n.kind==ir::NodeKind::While {
+        let condition:u64=lower(m,b,c,s,n.a);
+        let tested:u64=s.last_value;
+        sync(b,s);
+        branch_to(b,s,tested,inner,exit,id,n.span);
+    } else {
+        // For has no execution form yet.
+        unsupported(s,n.span);
+        o::link(b,b.current,inner);o::link(b,b.current,exit);
+    }
+    o::enter(b,inner);
+    let scope:u64=cl::open(c,cl::ScopeKind::Loop);
+    push(s.loops,Loop{scope:scope,head:head,exit:exit});
+    if n.kind==ir::NodeKind::For {
+        // The element binding borrows from (or receives) the iterable each iteration.
+        let element:u64=local_of(s,n.a);
+        if element!=0 {
+            o::init(b,element,n.span,s.flags);
+            let holder:u64=o::root(b,element);
+            o::flow(b,holder,iterable,n.span,s.flags);
+            if iterable!=0 { o::use_local(b,holder_of(b,iterable),n.span,s.flags); }
+            if o::local_at(b,element).class==o::Class::Owned { cl::owner(c,element,n.span); }
+        }
+    }
+    let inner_body:ir::Node=node(m,body);
+    let mut i:u64=0;
+    while i<inner_body.operands.count {
+        let value:u64=lower(m,b,c,s,input(m,inner_body.operands,i));
+        i=i+1;
+    }
+    run_exit(m,b,c,s,cl::Exit::Fallthrough);
+    cl::close(c);
+    let mut kept:Vec<Loop>=vec();
+    let mut l:u64=0;
+    while l+1<len(s.loops) { push(kept,get(s.loops,l));l=l+1; }
+    s.loops=kept;
+    sync(b,s);
+    jump_to(b,s,head,0);
+    o::enter(b,exit);
+}
+
+// `for i in low..high`: a counter and a limit in their own storage, tested at the head,
+// stepped at a latch so that `continue` still advances.
+fn range_iterable(m:Ref<ir::Module>, id:u64)->bool {
+    let n:ir::Node=node(m,id);
+    if n.kind!=ir::NodeKind::Construct || n.a==0 || n.a>len(m.declarations) || n.operands.count!=2 { return false; }
+    let declaration:ir::Declaration=get(m.declarations,n.a-1);
+    if declaration.kind!=ir::DeclKind::Builtin || declaration.symbol==0 { return false; }
+    let name:u64=get(m.symbols,declaration.symbol-1).name;
+    if name==0 { return false; }
+    let range:ir::Range=get(m.names,name-1);
+    let word:StrRef=text_view("range");
+    if range.count!=len(word) { return false; }
+    let mut i:u64=0;
+    while i<range.count {
+        if get(m.bytes,range.start+i)!=get(word,i) { return false; }
+        i=i+1;
+    }
+    return true;
+}
+
+fn count_loop(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, n:ir::Node, id:u64) {
+    let source:ir::Node=node(m,n.b);
+    let low_node:u64=input(m,source.operands,0);
+    let ty:u64=node(m,low_node).ty;
+    let low_place:u64=lower(m,b,c,s,low_node);
+    let low:u64=s.last_value;
+    let high_place:u64=lower(m,b,c,s,input(m,source.operands,1));
+    let high:u64=s.last_value;
+    let counter:u64=fresh(b,s,o::Class::Copy,ty,n.span);
+    let limit:u64=fresh(b,s,o::Class::Copy,ty,n.span);
+    o::init(b,counter,n.span,s.flags);o::init(b,limit,n.span,s.flags);
+    if low==0 || high==0 { unsupported(s,n.span); }
+    else { write_local(b,s,0,counter,low);write_local(b,s,0,limit,high); }
+    sync(b,s);
+    let head:u64=o::block(b);let inner:u64=o::block(b);let latch:u64=o::block(b);let exit:u64=o::block(b);
+    jump_to(b,s,head,0);
+    o::enter(b,head);
+    let current:u64=event(b,s,exec::EventKind::ReadLocal,0,ty,vec(),counter);
+    let bound:u64=event(b,s,exec::EventKind::ReadLocal,0,ty,vec(),limit);
+    let mut pair:Vec<u64>=one(current);
+    push(pair,bound);
+    let test:u64=event(b,s,exec::EventKind::Evaluate,id,bool_type(m),pair,0);
+    sync(b,s);
+    branch_to(b,s,test,inner,exit,id,n.span);
+    o::enter(b,inner);
+    let scope:u64=cl::open(c,cl::ScopeKind::Loop);
+    push(s.loops,Loop{scope:scope,head:latch,exit:exit});
+    let element:u64=local_of(s,n.a);
+    if element!=0 {
+        o::init(b,element,n.span,s.flags);
+        let value:u64=event(b,s,exec::EventKind::ReadLocal,0,ty,vec(),counter);
+        write_local(b,s,id,element,value);
+    }
+    let inner_body:ir::Node=node(m,n.c);
+    let mut i:u64=0;
+    while i<inner_body.operands.count {
+        let value:u64=lower(m,b,c,s,input(m,inner_body.operands,i));
+        i=i+1;
+    }
+    run_exit(m,b,c,s,cl::Exit::Fallthrough);
+    cl::close(c);
+    let mut kept:Vec<Loop>=vec();
+    let mut l:u64=0;
+    while l+1<len(s.loops) { push(kept,get(s.loops,l));l=l+1; }
+    s.loops=kept;
+    sync(b,s);
+    jump_to(b,s,latch,0);
+    o::enter(b,latch);
+    let stepped:u64=event(b,s,exec::EventKind::ReadLocal,0,ty,vec(),counter);
+    let next:u64=event(b,s,exec::EventKind::Evaluate,id,ty,one(stepped),0);
+    write_local(b,s,0,counter,next);
+    sync(b,s);
+    jump_to(b,s,head,0);
+    o::enter(b,exit);
+}
+
+// `a && b`, `a || b`: the right side only on the path that needs it, the value in storage.
+fn short_circuit(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, n:ir::Node, id:u64)->u64 {
+    let left_place:u64=lower(m,b,c,s,n.a);
+    let left:u64=s.last_value;
+    let result:u64=fresh(b,s,o::Class::Copy,n.ty,n.span);
+    o::init(b,result,n.span,s.flags);
+    if left==0 { unsupported(s,n.span); } else { write_local(b,s,0,result,left); }
+    sync(b,s);
+    let right:u64=o::block(b);let join:u64=o::block(b);
+    if n.op==ir::Operator::LogicalAnd { branch_to(b,s,left,right,join,id,n.span); }
+    else { branch_to(b,s,left,join,right,id,n.span); }
+    o::enter(b,right);
+    let right_place:u64=lower(m,b,c,s,n.b);
+    let value:u64=s.last_value;
+    if value==0 { unsupported(s,n.span); } else { write_local(b,s,0,result,value); }
+    sync(b,s);
+    jump_to(b,s,join,0);
+    o::enter(b,join);
+    let produced_value:u64=event(b,s,exec::EventKind::ReadLocal,0,n.ty,vec(),result);s.last_value=produced_value;
+    return 0;
+}
+
+fn jump(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, n:ir::Node, id:u64) {
+    let mut kind:cl::Exit=cl::Exit::Break;
+    if n.kind==ir::NodeKind::Continue { kind=cl::Exit::Continue; }
+    if !cl::allowed(c,kind) || len(s.loops)==0 { report(b,o::Code::Defer001,n.span);return; }
+    run_exit(m,b,c,s,kind);
+    let target:Loop=get(s.loops,len(s.loops)-1);
+    sync(b,s);
+    if kind==cl::Exit::Break { jump_to(b,s,target.exit,id); }
+    else { jump_to(b,s,target.head,id); }
+    let dead:u64=o::block(b);
+    o::enter(b,dead);
+}
+
+fn leave(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, n:ir::Node, id:u64) {
+    if !cl::allowed(c,cl::Exit::Return) { report(b,o::Code::Defer001,n.span);return; }
+    // Safe implicit return move, condition 2: the declared result type is the
+    // owning type of the returned local.
+    if n.a!=0 {
+        let candidate:ir::Node=node(m,n.a);
+        if candidate.kind==ir::NodeKind::TransferIntent && candidate.flags==1 && s.result!=0 &&
+           (place_type(m,candidate.a)!=s.result || class_of(m,s.result)!=o::Class::Owned) {
+            report(b,o::Code::Own004,candidate.span);
+        }
+    }
+    // Evaluate the result first, then defers and drops, then transfer it out.
+    let mut result_ty:u64=s.result;
+    if result_ty==0 { result_ty=n.ty; }
+    let result_class:o::Class=class_of(m,result_ty);
+    let value:u64=fresh(b,s,result_class,result_ty,n.span);
+    let source:u64=owned_operand(m,b,c,s,n.a,result_class);
+    let produced:u64=s.last_value;
+    let holder:u64=o::root(b,value);
+    o::flow(b,holder,source,n.span,s.flags);
+    o::init(b,value,n.span,s.flags);
+    // The result keeps its own storage across defers and drops (a distinct
+    // occurrence after them); a unit result needs none.
+    let carried:bool=n.a!=0 && !is_unit(m,result_ty);
+    if carried {
+        if produced!=0 { write_local(b,s,0,value,produced); } else { unsupported(s,n.span); }
+    }
+    run_exit(m,b,c,s,cl::Exit::Return);
+    let mut returned:u64=0;
+    if carried && produced!=0 { returned=event(b,s,exec::EventKind::ReadLocal,0,result_ty,vec(),value); }
+    o::ret(b,value,n.span);
+    sync(b,s);
+    let from:u64=b.current;
+    set_exit(s,from,exec::Terminator{kind:exec::ExitKind::Return,node:id,condition:0,yes:0,no:0,value:returned});
+    let dead:u64=o::block(b);
+    o::enter(b,dead);
+}
+
+// A `try`: the operand in its own storage, its variant tested. Failure leaves the
+// function through the same cleanup as any return; success yields the payload.
+fn attempt(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, n:ir::Node, id:u64)->u64 {
+    let child:u64=node(m,n.a).ty;
+    let source:u64=lower(m,b,c,s,n.a);
+    let produced:u64=s.last_value;
+    if !cl::allowed(c,cl::Exit::Try) { report(b,o::Code::Defer001,n.span);s.last_value=0;return source; }
+    if type_kind(m,child)!=ir::TypeKind::Enum || get(m.types,child-1).variants.count!=2 {
+        // Not a two-variant result: the graph keeps both outcomes, execution has no form.
+        unsupported(s,n.span);
+        s.last_value=0;
+        let failure_exit:u64=o::block(b);let success_exit:u64=o::block(b);
+        let from_try:u64=b.current;
+        o::link(b,from_try,failure_exit);o::link(b,from_try,success_exit);
+        o::enter(b,failure_exit);
+        run_exit(m,b,c,s,cl::Exit::Try);
+        o::ret(b,0,n.span);
+        o::enter(b,success_exit);
+        return source;
+    }
+    let shape:ir::Type=get(m.types,child-1);
+    let success_variant:ir::Variant=get(m.variants,shape.variants.start);
+    let failure_variant:ir::Variant=get(m.variants,shape.variants.start+1);
+    let temporary:u64=fresh(b,s,class_of(m,child),child,n.span);
+    let top:u64=o::root(b,temporary);
+    o::flow(b,top,source,n.span,s.flags);
+    o::init(b,temporary,n.span,s.flags);
+    if produced==0 { unsupported(s,n.span); } else { write_local(b,s,0,temporary,produced); }
+    let tested:u64=place_event(b,s,exec::EventKind::TestVariant,id,bool_type(m),vec(),top,shape.variants.start+1);
+    sync(b,s);
+    let failure:u64=o::block(b);let success:u64=o::block(b);
+    branch_to(b,s,tested,success,failure,id,n.span);
+    let mut moving:o::Access=o::Access::Read;
+    if class_of(m,child)==o::Class::Owned { moving=o::Access::Move; }
+    o::enter(b,failure);
+    let mut payload:Vec<u64>=vec();
+    let returned_value:u64=o::local(b,0,class_of(m,s.result),false,false,n.span);
+    push(s.exec_locals,exec::Local{source:0,ty:s.result});
+    let returned_top:u64=o::root(b,returned_value);
+    if failure_variant.fields.count==1 {
+        let field_id:u64=failure_variant.fields.start+1;
+        let field_place:u64=o::field(b,top,field_id);
+        o::access(b,moving,field_place,n.span,s.flags);
+        let moved:u64=place_event(b,s,exec::EventKind::ReadPlace,id,get(m.fields,field_id-1).ty,vec(),field_place,0);
+        push(payload,moved);
+        o::flow(b,returned_top,field_place,n.span,s.flags);
+    }
+    o::init(b,returned_value,n.span,s.flags);
+    let rebuilt:u64=event(b,s,exec::EventKind::Evaluate,id,s.result,payload,0);
+    write_local(b,s,0,returned_value,rebuilt);
+    run_exit(m,b,c,s,cl::Exit::Try);
+    let read_back:u64=event(b,s,exec::EventKind::ReadLocal,0,s.result,vec(),returned_value);
+    o::ret(b,returned_value,n.span);
+    sync(b,s);
+    let from:u64=b.current;
+    set_exit(s,from,exec::Terminator{kind:exec::ExitKind::Return,node:id,condition:0,yes:0,no:0,value:read_back});
+    o::enter(b,success);
+    let mut result_place:u64=top;
+    s.last_value=0;
+    if success_variant.fields.count==1 {
+        let field_id:u64=success_variant.fields.start+1;
+        result_place=o::field(b,top,field_id);
+        o::access(b,moving,result_place,n.span,s.flags);
+        let value:u64=place_event(b,s,exec::EventKind::ReadPlace,id,get(m.fields,field_id-1).ty,vec(),result_place,0);
+        s.last_value=value;
+    }
+    return result_place;
+}
+
+// Tests an arm's pattern against a place: on mismatch control goes to `fail`.
+fn pattern_tests(m:Ref<ir::Module>, b:RefMut<o::Body>, s:RefMut<State>, id:u64, p:u64, fail:u64, node_id:u64, span:u64) {
+    if id==0 { return; }
+    let shape:ir::Pattern=get(m.patterns,id-1);
+    if shape.kind==ir::PatternKind::Literal || shape.kind==ir::PatternKind::Array || shape.kind==ir::PatternKind::Record {
+        // No execution form yet; the graph still has both outcomes.
+        unsupported(s,span);
+        sync(b,s);
+        let matched:u64=o::block(b);
+        let from:u64=b.current;
+        o::link(b,from,matched);o::link(b,from,fail);
+        o::enter(b,matched);
+        return;
+    }
+    if shape.kind!=ir::PatternKind::Variant { return; }
+    if shape.a==0 || shape.a>len(m.variants) {
+        unsupported(s,span);
+        sync(b,s);
+        let matched:u64=o::block(b);
+        let from:u64=b.current;
+        o::link(b,from,matched);o::link(b,from,fail);
+        o::enter(b,matched);
+        return;
+    }
+    let tested:u64=place_event(b,s,exec::EventKind::TestVariant,node_id,bool_type(m),vec(),p,shape.a);
+    sync(b,s);
+    let matched:u64=o::block(b);
+    branch_to(b,s,tested,matched,fail,node_id,span);
+    o::enter(b,matched);
+    let item:ir::Variant=get(m.variants,shape.a-1);
+    let mut i:u64=0;
+    while i<shape.items.count && i<item.fields.count {
+        let inner:u64=o::field(b,p,item.fields.start+i+1);
+        pattern_tests(m,b,s,get(m.pattern_inputs,shape.items.start+i),inner,fail,node_id,span);
+        i=i+1;
+    }
+}
+
+// Binds a matched pattern's names from the scrutinee's place. A consuming match moves
+// parts out; otherwise a non-Copy part is viewed, never moved (spec 8.2).
+fn bind_pattern(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, id:u64, p:u64, span:u64, consuming:bool, node_id:u64) {
+    if id==0 { return; }
+    let shape:ir::Pattern=get(m.patterns,id-1);
+    if shape.kind==ir::PatternKind::Binding {
+        let target:u64=local_of(s,shape.a);
+        if target==0 { return; }
+        let ty:u64=get(m.locals,shape.a-1).ty;
+        let value:o::Local=o::local_at(b,target);
+        let holder:u64=o::root(b,target);
+        if !consuming && (value.class==o::Class::View || value.class==o::Class::Edit) {
+            let loaned:u64=o::lend_into(b,value.class==o::Class::Edit,p,holder,span,s.flags);
+            o::init(b,target,span,s.flags);
+            if value.class!=o::Class::Owned {
+                let address:u64=place_event(b,s,exec::EventKind::AddressPlace,node_id,ty,vec(),p,0);
+                write_local(b,s,node_id,target,address);
+            }
+            return;
+        }
+        let mut kind:o::Access=o::Access::Read;
+        if !copy(m,ty) { kind=o::Access::Move; }
+        o::access(b,kind,p,span,s.flags);
+        let moved:u64=place_event(b,s,exec::EventKind::ReadPlace,node_id,ty,vec(),p,0);
+        o::flow(b,holder,p,span,s.flags);
+        o::init(b,target,span,s.flags);
+        write_local(b,s,node_id,target,moved);
+        if o::local_at(b,target).class==o::Class::Owned { cl::owner(c,target,span); }
+        return;
+    }
+    if shape.kind==ir::PatternKind::Variant {
+        // An unknown variant was already reported unsupported; its parts still have ownership.
+        let known:bool=shape.a!=0 && shape.a<=len(m.variants);
+        let mut first:u64=0;
+        if known { first=get(m.variants,shape.a-1).fields.start; }
+        let mut i:u64=0;
+        while i<shape.items.count && (!known || i<get(m.variants,shape.a-1).fields.count) {
+            let inner:u64=o::field(b,p,first+i+1);
+            bind_pattern(m,b,c,s,get(m.pattern_inputs,shape.items.start+i),inner,span,consuming,node_id);
+            i=i+1;
+        }
+    }
+}
+
+// A chain of tests, one arm after another: a failed pattern or guard goes to the next.
+fn choose(m:Ref<ir::Module>, b:RefMut<o::Body>, c:RefMut<cl::Cleanup>, s:RefMut<State>, n:ir::Node, id:u64)->u64 {
+    let target:ir::Node=node(m,n.a);
+    let by_place:bool=target.kind==ir::NodeKind::Read || target.kind==ir::NodeKind::LoanIntent;
+    let mut subject:u64=0;
+    let mut temporary:u64=0;
+    if by_place {
+        subject=place(m,b,c,s,target.a);
+        if subject==0 { return 0; }
+        o::access(b,o::Access::Read,subject,target.span,s.flags);
+    } else {
+        // A fresh value or `match take` owns its parts; it gets storage of its own.
+        let source:u64=lower(m,b,c,s,n.a);
+        let produced:u64=s.last_value;
+        temporary=fresh(b,s,class_of(m,target.ty),target.ty,target.span);
+        subject=o::root(b,temporary);
+        o::flow(b,subject,source,target.span,s.flags);
+        o::init(b,temporary,target.span,s.flags);
+        if produced==0 { unsupported(s,n.span); } else { write_local(b,s,0,temporary,produced); }
+    }
+    let consuming:bool=!by_place;
+    let yields:bool=n.ty!=0 && !is_unit(m,n.ty);
+    let mut result:u64=0;
+    if yields { result=fresh(b,s,class_of(m,n.ty),n.ty,n.span); }
+    sync(b,s);
+    let join:u64=o::block(b);
+    let mut i:u64=0;
+    while i<n.arms.count {
+        let arm:ir::Arm=get(m.arms,n.arms.start+i);
+        let next:u64=o::block(b);
+        pattern_tests(m,b,s,arm.pattern,subject,next,id,arm.span);
+        let scope:u64=cl::open(c,cl::ScopeKind::Block);
+        if temporary!=0 && o::local_at(b,temporary).class==o::Class::Owned { cl::owner(c,temporary,arm.span); }
+        if consuming && arm.guard!=0 { unsupported(s,arm.span); }
+        bind_pattern(m,b,c,s,arm.pattern,subject,arm.span,consuming,id);
+        if arm.guard!=0 {
+            guard(m,b,s,arm.guard);
+            let guard_place:u64=lower(m,b,c,s,arm.guard);
+            let passed:u64=s.last_value;
+            sync(b,s);
+            let body:u64=o::block(b);
+            branch_to(b,s,passed,body,next,id,arm.span);
+            o::enter(b,body);
+        }
+        // An arm's last expression is the match's value when it has one.
+        let arm_body:ir::Node=node(m,arm.body);
+        let mut last_place:u64=0;
+        let mut last_value:u64=0;
+        if arm_body.kind==ir::NodeKind::Block {
+            let mut k:u64=0;
+            while k<arm_body.operands.count {
+                last_place=lower(m,b,c,s,input(m,arm_body.operands,k));
+                last_value=s.last_value;
+                k=k+1;
+            }
+        } else { last_place=lower(m,b,c,s,arm.body);last_value=s.last_value; }
+        if yields {
+            let holder:u64=o::root(b,result);
+            o::flow(b,holder,last_place,arm.span,s.flags);
+            o::init(b,result,arm.span,s.flags);
+            if last_value==0 { unsupported(s,arm.span); } else { write_local(b,s,0,result,last_value); }
+        }
+        run_exit(m,b,c,s,cl::Exit::Fallthrough);
+        cl::close(c);
+        sync(b,s);
+        jump_to(b,s,join,0);
+        o::enter(b,next);
+        i=i+1;
+    }
+    // Exhaustiveness is the frontend's; past the last arm is unreachable. No arms: empty.
+    if n.arms.count==0 { sync(b,s);jump_to(b,s,join,0); }
+    o::enter(b,join);
+    s.last_value=0;
+    if yields {
+        let produced_value:u64=event(b,s,exec::EventKind::ReadLocal,0,n.ty,vec(),result);s.last_value=produced_value;
+        return o::root(b,result);
+    }
+    return 0;
+}
+
+// `when` guards run in a verified read-only, non-escaping effect context.
+fn guard(m:Ref<ir::Module>, b:RefMut<o::Body>, s:RefMut<State>, id:u64) {
+    let mut issues:Vec<ef::Issue>=vec();
+    {
+        let flags:Ref<Vec<u64>>=borrow(s.effects);
+        issues=ef::guard(m,flags,id);
+    }
+    let mut i:u64=0;
+    while i<len(issues) {
+        let value:ef::Issue=get(issues,i);
+        let mut code:o::Code=o::Code::Guard001;
+        if value.code==2 { code=o::Code::Guard002; }
+        if value.code==3 { code=o::Code::Guard003; }
+        if value.code==4 { code=o::Code::Guard004; }
+        report(b,code,value.span);
+        i=i+1;
+    }
+}
+
+// ---- Functions --------------------------------------------------------------------
+
+fn reachable(b:Ref<o::Body>, block_id:u64)->bool {
+    let mut seen:Vec<bool>=vec();
+    let mut i:u64=0;
+    while i<b.blocks { push(seen,false);i=i+1; }
+    set(seen,0,true);
+    let mut changed:bool=true;
+    while changed {
+        changed=false;
+        let mut e:u64=0;
+        while e<len(b.edges) {
+            let edge:o::Edge=get(b.edges,e);
+            if get(seen,edge.from-1) && !get(seen,edge.to-1) { set(seen,edge.to-1,true);changed=true; }
+            e=e+1;
+        }
+    }
+    return get(seen,block_id-1);
+}
+
+// Builds the canonical CFG of typed-IR function `function` (FunctionId).
+pub fn function(m:Ref<ir::Module>, function_id:u64, summaries:Ref<Vec<u64>>, projections:Ref<Vec<Projected>>, effects:Ref<Vec<u64>>)->Lowered {
+    let mut body:o::Body=o::body();
+    let mut cleanup:cl::Cleanup=cl::cleanup();
+    let mut state:State=State{function:function_id,locals:vec(),loops:vec(),flags:0,result:0,summaries:vec(),projections:vec(),lent_holders:vec(),lent_places:vec(),effects:vec(),
+        exec_locals:vec(),events:vec(),inputs:vec(),terminators:vec(),synced:0,last_value:0,place_inputs:vec(),unsupported:vec()};
+    let mut z:u64=0;
+    while z<len(effects) { push(state.effects,get(effects,z));z=z+1; }
+    let mut x:u64=0;
+    while x<len(summaries) { push(state.summaries,get(summaries,x));x=x+1; }
+    let mut y:u64=0;
+    while y<len(projections) { push(state.projections,get(projections,y));y=y+1; }
+    let f:ir::Function=get(m.functions,function_id-1);
+    let declaration:ir::Declaration=get(m.declarations,f.declaration-1);
+    let mut signature:ir::Signature=ir::Signature{parameters:ir::empty_range(),result:0,receiver:ir::Receiver::None,origin_bounds:ir::empty_range()};
+    if declaration.signature!=0 { signature=get(m.signatures,declaration.signature-1); }
+    state.result=signature.result;
+    let mut i:u64=0;
+    while i<len(m.locals) { push(state.locals,0);i=i+1; }
+    {
+        let b:RefMut<o::Body>=borrow_mut(body);
+        let c:RefMut<cl::Cleanup>=borrow_mut(cleanup);
+        let s:RefMut<State>=borrow_mut(state);
+        let scope:u64=cl::open(c,cl::ScopeKind::Function);
+        let mut parameter:u64=0;
+        let mut j:u64=0;
+        while j<f.locals.count {
+            let ir_id:u64=f.locals.start+j+1;
+            let value:ir::Local=get(m.locals,ir_id-1);
+            let mut class:o::Class=class_of(m,value.ty);
+            let is_param:bool=value.role==ir::LocalRole::Parameter;
+            if is_param && parameter<signature.parameters.count {
+                let p:ir::Parameter=get(m.parameters,signature.parameters.start+parameter);
+                if p.capability==ir::Capability::View { class=o::Class::View; }
+                if p.capability==ir::Capability::Edit { class=o::Class::Edit; }
+            }
+            let id:u64=o::local(b,value.name,class,value.mutable,is_param,value.span);
+            push(s.exec_locals,exec::Local{source:ir_id,ty:value.ty});
+            if value.ty!=0 && value.ty<=len(m.types) && get(m.types,value.ty-1).drop==ir::DropState::Custom { push(b.destructors,id); }
+            set(s.locals,ir_id-1,id);
+            if is_param {
+                if origin_index(m,signature,parameter) { push(b.origins,id); }
+                o::init(b,id,value.span,0);
+                if class==o::Class::Owned { cl::owner(c,id,value.span); }
+                parameter=parameter+1;
+            }
+            j=j+1;
+        }
+        let root:ir::Node=node(m,f.body);
+        let mut k:u64=0;
+        while k<root.operands.count {
+            let value:u64=lower(m,b,c,s,input(m,root.operands,k));
+            k=k+1;
+        }
+        run_exit(m,b,c,s,cl::Exit::Return);
+        o::ret(b,0,root.span);
+        sync(b,s);
+        let tail:u64=b.current;
+        if is_unit(m,signature.result) {
+            set_exit(s,tail,exec::Terminator{kind:exec::ExitKind::Return,node:0,condition:0,yes:0,no:0,value:0});
+        } else if reachable(b,tail) {
+            // A non-unit function falling off its end has no value to return.
+            unsupported(s,root.span);
+        }
+        while len(s.terminators)<b.blocks { push(s.terminators,unreachable()); }
+        cl::close(c);
+    }
+    let execution:exec::Function=exec::Function{version:exec::version(),function:function_id,locals:state.exec_locals,
+        events:state.events,inputs:state.inputs,terminators:state.terminators,cleanups:vec()};
+    return Lowered{body:body,execution:execution,unsupported:state.unsupported};
+}

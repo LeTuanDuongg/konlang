@@ -1,0 +1,287 @@
+// KonRender-AAA M3: the denoiser and upscaler of the hybrid renderer.
+//
+// SVGF (spatiotemporal variance-guided filtering, Schied et al. 2017) on the demodulated diffuse light of the
+// ray-query passes (direct + indirect, without the surface colour), at the internal resolution:
+//   temporal  (rt/svgf_temporal_comp): reprojection by the motion vectors, disocclusion by scene item, view depth and
+//             normal, history length up to 32, colour and luminance moments; variance m2 - m1^2 (spatial while the
+//             history is young);
+//   a-trous   (rt/svgf_atrous_comp) x 5: steps 1, 2, 4, 8, 16, edge-stopping on item, depth gradient, normal and
+//             variance-scaled luminance; the variance filtered alongside;
+//             The first one's output is the colour history of the next frame; that, the moments and the depth / normal /
+//             item are pairs of images that change places every frame, so nothing is copied.
+// The reflections and glass have a filter of their own, which the composite takes instead of the raw light:
+//   temporal  (rt/reflect_temporal_comp) over the reflection plus the direct highlight, with the same tests against last
+//             frame's depth / normal / item; its output is the next frame's history;
+//   spatial   (rt/reflect_spatial_comp) x 3: steps 1, 2, 4, as wide as the surface is rough; mirrors are left as they are.
+// The composite then multiplies the filtered light by the surface colour (FLAG_DENOISE off: the raw light).
+// The temporal upscaler (rt/taau_comp) replaces TAA when the internal resolution is below the output: jitter-aware
+// Gaussian reconstruction of the internal samples plus clamped history at the output resolution; bloom, exposure
+// and ACES follow at the output resolution.
+//
+// declare() adds the images and passes to the graph; the renderer makes the steps from the slot lists here and
+// records the passes (renderer.kon). Nothing is allocated per frame.
+import "../../gpu/shader.kon" as s
+import "rhi.kon" as rhi
+import "graph.kon" as g
+import "rt_shared.kon" as rs
+
+pub const ATROUS: u32 = 5
+pub const GLOSS_STEPS: u32 = 3
+
+pub struct Svgf {
+    pub r_color: u32
+    pub r_ping: u32
+    pub r_pong: u32
+    // Pairs, for even and odd frames: one written this frame, the other last frame's. The moments, the view depth / normal /
+    // item (half floats: twice as fast to read in every pass here as full ones; the depth's steps are 1/2000 of it), the colour history (the first a-trous pass's output), and the reflection filter's light and history.
+    pub r_moments: List<u32>
+    pub r_gbuf: List<u32>
+    pub r_hist: List<u32>
+    pub r_gloss: List<u32>
+    // The reflection filter's spatial steps' images; what it makes ends in r_gloss_out.
+    pub r_gloss_ping: u32
+    pub r_gloss_pong: u32
+    pub r_gloss_out: u32
+    pub p_temporal: u32
+    pub p_atrous: List<u32>
+    pub p_gloss_temporal: u32
+    pub p_gloss_spatial: List<u32>
+    // temporal, a-trous 1..5; then the reflection filter's temporal and spatial steps.
+    pub cells: List<rs.SvgfPush>
+    // Frames the history has been valid for (0: none yet).
+    pub frames: u64
+}
+
+pub func empty(): Svgf {
+    return Svgf { r_color: 0, r_ping: 0, r_pong: 0, r_moments: list[], r_gbuf: list[], r_hist: list[], r_gloss: list[], r_gloss_ping: 0, r_gloss_pong: 0, r_gloss_out: 0,
+        p_temporal: 0, p_atrous: list[], p_gloss_temporal: 0, p_gloss_spatial: list[], cells: list[], frames: 0 }
+}
+
+func pair(gr: edit g.Graph, name: str, format: u32, width: u32, height: u32): List<u32> {
+    let even = g.persistent_image(edit gr, name, format, width, height, 1)
+    let odd = g.persistent_image(edit gr, name, format, width, height, 1)
+    return list[even, odd]
+}
+
+func uses_pair(gr: edit g.Graph, pass: u32, images: view List<u32>, kind: u32) { for i in 0..images.length { g.uses(edit gr, pass, images[i], kind) } }
+
+// The SVGF images and passes at width x height over the G-buffer's depth, normal, item ids and motion and the
+// ray-query passes' direct and indirect diffuse light. The filtered light ends in r_ping. The reflection filter over
+// `reflect` (reflection or glass) and `specular` (the direct highlight) ends in r_gloss_out.
+pub func declare(gr: edit g.Graph, width: u32, height: u32, depth: u32, normal: u32, ids: u32, motion: u32, direct: u32, indirect: u32, reflect: u32,
+    specular: u32): Svgf {
+    var sv = empty()
+    sv.r_color = g.image(edit gr, "svgf colour + variance", rhi.FORMAT_RGBA16F, width, height, 1)
+    sv.r_ping = g.image(edit gr, "svgf ping", rhi.FORMAT_RGBA16F, width, height, 1)
+    sv.r_pong = g.image(edit gr, "svgf pong", rhi.FORMAT_RGBA16F, width, height, 1)
+    sv.r_moments = pair(edit gr, "svgf moments", rhi.FORMAT_RGBA16F, width, height)
+    sv.r_gbuf = pair(edit gr, "svgf depth normal item", rhi.FORMAT_RGBA16F, width, height)
+    sv.r_hist = pair(edit gr, "svgf history colour", rhi.FORMAT_RGBA16F, width, height)
+    sv.r_gloss = pair(edit gr, "reflection history", rhi.FORMAT_RGBA16F, width, height)
+    sv.r_gloss_ping = g.image(edit gr, "reflection ping", rhi.FORMAT_RGBA16F, width, height, 1)
+    sv.r_gloss_pong = g.image(edit gr, "reflection pong", rhi.FORMAT_RGBA16F, width, height, 1)
+    sv.r_gloss_out = g.image(edit gr, "reflection filtered", rhi.FORMAT_RGBA16F, width, height, 1)
+    sv.p_temporal = g.pass(edit gr, "svgf temporal", true)
+    let inputs: List<u32> = list[depth, normal, ids, motion, direct, indirect]
+    uses_pair(edit gr, sv.p_temporal, view inputs, g.USE_SAMPLED)
+    // Last frame's of each pair is read in the layout this frame's is written in.
+    uses_pair(edit gr, sv.p_temporal, view sv.r_hist, g.USE_STORAGE_READ)
+    uses_pair(edit gr, sv.p_temporal, view sv.r_moments, g.USE_STORAGE_WRITE)
+    uses_pair(edit gr, sv.p_temporal, view sv.r_gbuf, g.USE_STORAGE_WRITE)
+    g.uses(edit gr, sv.p_temporal, sv.r_color, g.USE_STORAGE_WRITE)
+    sv.p_gloss_temporal = g.pass(edit gr, "reflection temporal", true)
+    let seen: List<u32> = list[normal, motion, reflect, specular, ids]
+    uses_pair(edit gr, sv.p_gloss_temporal, view seen, g.USE_SAMPLED)
+    uses_pair(edit gr, sv.p_gloss_temporal, view sv.r_gbuf, g.USE_SAMPLED)
+    uses_pair(edit gr, sv.p_gloss_temporal, view sv.r_gloss, g.USE_STORAGE_WRITE)
+    for k in 0..(ATROUS as u64) {
+        let pa = g.pass(edit gr, "svgf a-trous", true)
+        uses_pair(edit gr, pa, view sv.r_gbuf, g.USE_SAMPLED)
+        if k == 0 {
+            g.uses(edit gr, pa, sv.r_color, g.USE_SAMPLED)
+            uses_pair(edit gr, pa, view sv.r_hist, g.USE_STORAGE_WRITE)
+        } else {
+            if k == 1 { uses_pair(edit gr, pa, view sv.r_hist, g.USE_SAMPLED) } else { g.uses(edit gr, pa, source_of(view sv, k, 0), g.USE_SAMPLED) }
+            g.uses(edit gr, pa, target_of(view sv, k, 0), g.USE_STORAGE_WRITE)
+        }
+        sv.p_atrous.add(pa)
+    }
+    for k in 0..(GLOSS_STEPS as u64) {
+        let ps = g.pass(edit gr, "reflection spatial", true)
+        uses_pair(edit gr, ps, view sv.r_gbuf, g.USE_SAMPLED)
+        if k == 0 { uses_pair(edit gr, ps, view sv.r_gloss, g.USE_STORAGE_READ) } else { g.uses(edit gr, ps, gloss_source(view sv, k, 0), g.USE_STORAGE_READ) }
+        g.uses(edit gr, ps, gloss_target(view sv, k), g.USE_STORAGE_WRITE)
+        sv.p_gloss_spatial.add(ps)
+    }
+    sv.cells.add(cell(width, height, 0, 3))
+    for k in 0..(ATROUS as u64) { sv.cells.add(cell(width, height, (1 as u32) << (k as u32), 0)) }
+    for k in 0..(GLOSS_STEPS as u64 + 1) {
+        var c = cell(width, height, 0, 0)
+        if k > 0 { c.step = (1 as u32) << ((k - 1) as u32) }
+        // Surfaces up to this rough are mirrors: never blurred.
+        c.sigma_z = 0.04 as f32
+        c.alpha = 0.032 as f32
+        c.sigma_l = 2.5 as f32
+        c.sigma_n = 64.0 as f32
+        c.max_history = 31.0 as f32
+        sv.cells.add(c)
+    }
+    return sv
+}
+
+func cell(width: u32, height: u32, step: u32, flags: u32): rs.SvgfPush {
+    return rs.SvgfPush { width: width, height: height, flags: flags, step: step, alpha: 0.2 as f32, alpha_m: 0.2 as f32, sigma_l: 4.0 as f32,
+        sigma_z: 1.0 as f32, sigma_n: 128.0 as f32, max_history: 32.0 as f32, pad0: 0.0 as f32, pad1: 0.0 as f32 }
+}
+
+// A-trous pass k of an even (odd: 0) or odd (1) frame reads the temporal colour (k = 0), this frame's colour history, then
+// pong and ping alternately; it writes the history (k = 0), pong (k odd) or ping.
+pub func source_of(sv: view Svgf, k: u64, odd: u64): u32 {
+    if k == 0 { return sv.r_color }
+    if k == 1 { return sv.r_hist[odd] }
+    return target_of(sv, k - 1, odd)
+}
+pub func target_of(sv: view Svgf, k: u64, odd: u64): u32 {
+    if k == 0 { return sv.r_hist[odd] }
+    if k % 2 == 1 { return sv.r_pong }
+    return sv.r_ping
+}
+
+// Where the reflection filter's spatial step k reads (its first one the temporal result) and writes.
+func gloss_source(sv: view Svgf, k: u64, odd: u64): u32 {
+    if k == 0 { return sv.r_gloss[odd] }
+    return gloss_target(sv, k - 1)
+}
+func gloss_target(sv: view Svgf, k: u64): u32 {
+    if k == 0 { return sv.r_gloss_ping }
+    if k == 1 { return sv.r_gloss_pong }
+    return sv.r_gloss_out
+}
+
+// The descriptor slots of each pass, for even frames (odd: 0) and odd ones (1): the temporal pass (camera uniform `camera`,
+// nearest sampler `sm`), a-trous pass k, the reflection filter's temporal pass (`instances` the instance records, bound at 6)
+// and its spatial step k.
+pub func temporal_slots(gr: view g.Graph, sv: view Svgf, camera: view rhi.Buf, sm: u64, depth: u32, normal: u32, ids: u32, motion: u32, direct: u32,
+    indirect: u32, odd: u64): List<rhi.Slot> {
+    let last = 1 - odd
+    return list[rhi.uniform_slot(0, view camera), rhi.texture_slot(1, g.all_view(gr, depth), sm), rhi.texture_slot(2, g.all_view(gr, normal), sm),
+        rhi.texture_slot(3, g.all_view(gr, ids), sm), rhi.texture_slot(4, g.all_view(gr, motion), sm), rhi.texture_slot(5, g.all_view(gr, direct), sm),
+        rhi.texture_slot(6, g.all_view(gr, indirect), sm), rhi.image_slot(7, g.level_view(gr, sv.r_hist[last], 0)),
+        rhi.image_slot(8, g.level_view(gr, sv.r_moments[last], 0)), rhi.image_slot(9, g.level_view(gr, sv.r_gbuf[last], 0)),
+        rhi.image_slot(10, g.level_view(gr, sv.r_color, 0)), rhi.image_slot(11, g.level_view(gr, sv.r_moments[odd], 0)),
+        rhi.image_slot(12, g.level_view(gr, sv.r_gbuf[odd], 0))]
+}
+
+pub func atrous_slots(gr: view g.Graph, sv: view Svgf, sm: u64, k: u64, odd: u64): List<rhi.Slot> {
+    return list[rhi.texture_slot(0, g.all_view(gr, sv.r_gbuf[odd]), sm), rhi.texture_slot(1, g.all_view(gr, source_of(sv, k, odd)), sm),
+        rhi.image_slot(2, g.level_view(gr, target_of(sv, k, odd), 0))]
+}
+
+pub func gloss_temporal_slots(gr: view g.Graph, sv: view Svgf, camera: view rhi.Buf, instances: rhi.Slot, sm: u64, normal: u32, motion: u32, reflect: u32,
+    specular: u32, ids: u32, odd: u64): List<rhi.Slot> {
+    let last = 1 - odd
+    return list[rhi.uniform_slot(0, view camera), rhi.texture_slot(1, g.all_view(gr, sv.r_gbuf[odd]), sm), rhi.texture_slot(2, g.all_view(gr, normal), sm),
+        rhi.texture_slot(3, g.all_view(gr, motion), sm), rhi.texture_slot(4, g.all_view(gr, reflect), sm), rhi.texture_slot(5, g.all_view(gr, specular), sm),
+        instances, rhi.texture_slot(7, g.all_view(gr, sv.r_gbuf[last]), sm), rhi.image_slot(8, g.level_view(gr, sv.r_gloss[last], 0)),
+        rhi.image_slot(9, g.level_view(gr, sv.r_gloss[odd], 0)), rhi.texture_slot(10, g.all_view(gr, ids), sm)]
+}
+
+pub func gloss_spatial_slots(gr: view g.Graph, sv: view Svgf, sm: u64, k: u64, odd: u64): List<rhi.Slot> {
+    return list[rhi.texture_slot(0, g.all_view(gr, sv.r_gbuf[odd]), sm), rhi.image_slot(1, g.level_view(gr, gloss_source(sv, k, odd), 0)),
+        rhi.image_slot(2, g.level_view(gr, gloss_target(sv, k), 0))]
+}
+
+// The temporal cell's flags for this frame: history valid when the last frame ran SVGF; spatial variance always.
+pub func update(sv: edit Svgf, running: bool) {
+    if sv.cells.length == 0 { return }
+    var flags: u32 = 2
+    if running && sv.frames > 0 { flags = flags | 1 }
+    sv.cells[0].flags = flags
+    sv.cells[ATROUS as u64 + 1].flags = flags
+}
+
+// After a frame: the history is valid for one more frame when SVGF ran, else gone.
+pub func advance(sv: edit Svgf, ran: bool) {
+    if ran { sv.frames += 1 } else { sv.frames = 0 }
+}
+
+// ---------- numbers for the checks ----------
+
+// Per-pixel running sums of a luminance signal over frames (for temporal variance and the mean as a reference).
+pub struct Stats {
+    pub sum: List<f64>
+    pub sum2: List<f64>
+    pub frames: u64
+}
+
+pub func stats(pixels: u64): Stats {
+    var st = Stats { sum: list[], sum2: list[], frames: 0 }
+    for i in 0..pixels {
+        st.sum.add(0.0)
+        st.sum2.add(0.0)
+    }
+    return st
+}
+
+// Adds one frame's luminance values (only where `mask` is not zero).
+pub func add_frame(st: edit Stats, lum: view List<f32>) {
+    for i in 0..lum.length {
+        let v = lum[i] as f64
+        st.sum[i] = st.sum[i] + v
+        st.sum2[i] = st.sum2[i] + v * v
+    }
+    st.frames += 1
+}
+
+// The mean over pixels of the per-pixel variance over frames, for pixels where `valid` is true.
+pub func mean_variance(st: view Stats, valid: view List<bool>): f64 {
+    var total: f64 = 0.0
+    var n: u64 = 0
+    let f = st.frames as f64
+    for i in 0..st.sum.length {
+        if valid[i] {
+            let mean = st.sum[i] / f
+            var v = st.sum2[i] / f - mean * mean
+            if v < 0.0 { v = 0.0 }
+            total += v
+            n += 1
+        }
+    }
+    if n == 0 { return 0.0 }
+    return total / (n as f64)
+}
+
+// The mean squared error of one frame's luminance against the per-pixel means in `reference` (valid pixels).
+pub func mse(lum: view List<f32>, reference: view Stats, valid: view List<bool>): f64 {
+    var total: f64 = 0.0
+    var n: u64 = 0
+    let f = reference.frames as f64
+    for i in 0..lum.length {
+        if valid[i] {
+            let d = (lum[i] as f64) - reference.sum[i] / f
+            total += d * d
+            n += 1
+        }
+    }
+    if n == 0 { return 0.0 }
+    return total / (n as f64)
+}
+
+// Luminance of RGBA16F bytes (or of the sum of two such images when `other` is not empty).
+pub func luminance_of(halves: view List<u8>, other: view List<u8>, out: edit List<f32>) {
+    out.clear()
+    let n = halves.length / 8
+    for i in 0..n {
+        var lum = 0.0 as f32
+        for k in 0..(3 as u64) {
+            let at = (i * 4 + k) * 2
+            var v = s.half_value(((halves[at] as u32) | ((halves[at + 1] as u32) << 8)) as u16)
+            if other.length > 0 { v = v + s.half_value(((other[at] as u32) | ((other[at + 1] as u32) << 8)) as u16) }
+            var weight = 0.2126 as f32
+            if k == 1 { weight = 0.7152 as f32 }
+            if k == 2 { weight = 0.0722 as f32 }
+            lum = lum + v * weight
+        }
+        out.add(lum)
+    }
+}

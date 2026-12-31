@@ -1,0 +1,205 @@
+import "frames.kon" as frame
+import "upgrade.kon" as upgrade
+import "../http/http1.kon" as http
+import "../http/transport.kon" as transport
+import "../lib/sys.kon" as sys
+
+pub enum Message {
+    Text(String)
+    Binary(List<u8>)
+    Close(List<u8>)
+}
+
+pub struct Session<S> where S: transport.ByteStream {
+    stream: S
+    buffered: List<u8>
+    offset: u64
+    role: frame.Role
+    closed: bool
+    sentClose: bool
+
+    func next(edit self, maxPayload: u64, timeoutMs: u32): Result<frame.Frame, i32> {
+        let start = sys.monotonicMillis()
+        while true {
+            let result = frame.decode(self.buffered, self.offset, self.role, maxPayload)
+            if result.isOk() {
+                let received = (take result).unwrap()
+                self.offset = received.end
+                return ok(take received)
+            }
+            let failure = (take result).unwrapError()
+            if failure != frame.NeedMore { return err(failure) }
+            if self.offset != 0 {
+                var kept: List<u8> = list[]
+                var at = self.offset
+                while at < self.buffered.length {
+                    kept.add(self.buffered[at])
+                    at += 1
+                }
+                self.buffered = take kept
+                self.offset = 0
+            }
+            let expected = self.buffered.length
+            let count = try self.stream.readBytes(edit self.buffered, try transport.timeLeft(start, timeoutMs))
+            if count == 0 { return err(transport.EndOfStream) }
+            if self.buffered.length < expected || self.buffered.length - expected != count {
+                return err(transport.TransportFailure)
+            }
+        }
+        return err(transport.TransportFailure)
+    }
+
+    pub func readFrame(edit self, maxPayload: u64, timeoutMs: u32): Result<frame.Frame, i32> {
+        if self.closed { return err(transport.EndOfStream) }
+        let result = self.next(maxPayload, timeoutMs)
+        if result.isErr() { self.close() }
+        return take result
+    }
+
+    func writeAll(edit self, wire: view List<u8>, timeoutMs: u32): Result<unit, i32> {
+        let start = sys.monotonicMillis()
+        var at: u64 = 0
+        while at < wire.length {
+            let count = try self.stream.writeBytes(wire, at, try transport.timeLeft(start, timeoutMs))
+            if count == 0 || count > wire.length - at { return err(transport.TransportFailure) }
+            at += count
+        }
+        return ok(())
+    }
+
+    pub func writeFrame(edit self, opcode: frame.Opcode, final: bool, payload: view List<u8>,
+                        maxPayload: u64, timeoutMs: u32): Result<unit, i32> {
+        if self.closed || self.sentClose { return err(transport.EndOfStream) }
+        let wire = try frame.encode(opcode, final, payload, self.role, maxPayload)
+        let result = self.writeAll(wire, timeoutMs)
+        if result.isErr() {
+            self.close()
+        } else if opcode == frame.Opcode.Close {
+            self.sentClose = true
+        }
+        return result
+    }
+
+    // Reads one complete message. It handles interleaved control frames within the caller's deadline.
+    pub func readMessage(edit self, maxPayload: u64, timeoutMs: u32): Result<Message, i32> {
+        errdefer { self.close() }
+        let start = sys.monotonicMillis()
+        var maxFrame = maxPayload
+        if maxFrame < 125 { maxFrame = 125 }
+        var initial: Option<frame.Opcode> = none
+        var message: List<u8> = list[]
+        while true {
+            let incoming = try self.readFrame(maxFrame, try transport.timeLeft(start, timeoutMs))
+            if incoming.opcode == frame.Opcode.Close {
+                if !validClose(incoming.payload) { return err(frame.Invalid) }
+                if !self.sentClose {
+                    try self.writeFrame(frame.Opcode.Close, true, incoming.payload, 125,
+                                        try transport.timeLeft(start, timeoutMs))
+                }
+                self.close()
+                return ok(Message.Close(take incoming.payload))
+            }
+            if incoming.opcode == frame.Opcode.Ping {
+                if !self.sentClose {
+                    try self.writeFrame(frame.Opcode.Pong, true, incoming.payload, 125,
+                                        try transport.timeLeft(start, timeoutMs))
+                }
+                continue
+            }
+            if incoming.opcode == frame.Opcode.Pong || self.sentClose { continue }
+            if incoming.opcode == frame.Opcode.Continuation {
+                if initial.isNone() { return err(frame.Invalid) }
+            } else {
+                if initial.isSome() { return err(frame.Invalid) }
+                initial = some(incoming.opcode)
+            }
+            if incoming.payload.length > maxPayload - message.length { return err(frame.Limit) }
+            var at: u64 = 0
+            while at < incoming.payload.length {
+                message.add(incoming.payload[at])
+                at += 1
+            }
+            if incoming.final {
+                if initial.unwrap() == frame.Opcode.Binary { return ok(Message.Binary(take message)) }
+                let text = String.fromBytes(take message)
+                if text.isNone() { return err(frame.Invalid) }
+                return ok(Message.Text((take text).unwrap()))
+            }
+        }
+        return err(transport.TransportFailure)
+    }
+
+    pub func close(edit self) {
+        if !self.closed {
+            self.stream.close()
+            self.closed = true
+        }
+    }
+}
+
+func validClose(bytes: view List<u8>): bool {
+    if bytes.length == 0 { return true }
+    if bytes.length < 2 { return false }
+    let code = ((bytes[0] as u32) << 8) | (bytes[1] as u32)
+    if !((code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) ||
+        (code >= 3000 && code <= 4999)) { return false }
+    var reason = List<u8>.filled(bytes.length - 2, 0 as u8)
+    var at: u64 = 0
+    while at < reason.length {
+        reason[at] = bytes[at + 2]
+        at += 1
+    }
+    return String.fromBytes(take reason).isSome()
+}
+
+pub func fromUpgrade<S>(detached: transport.Detached<S>, role: frame.Role): Session<S> where S: transport.ByteStream {
+    return Session<S> {
+        stream: take detached.stream, buffered: take detached.buffered,
+        offset: detached.offset, role: role, closed: false, sentClose: false
+    }
+}
+
+func copyText(value: view String): String {
+    var bytes = List<u8>.filled(value.byteLength, 0 as u8)
+    var at: u64 = 0
+    while at < bytes.length {
+        bytes[at] = value.byte(at)
+        at += 1
+    }
+    return String.fromBytes(take bytes).unwrap()
+}
+
+pub func request<S>(connection: edit transport.Connection<S>, host: view String, target: view String,
+                    timeoutMs: u32): Result<unit, i32> where S: transport.ByteStream {
+    errdefer { connection.close() }
+    let start = sys.monotonicMillis()
+    let key = try upgrade.newKey()
+    let method = String("GET")
+    let fields: List<http.HeaderField> = list[
+        http.HeaderField { name: String("Host"), value: copyText(host) },
+        http.HeaderField { name: String("Connection"), value: String("Upgrade") },
+        http.HeaderField { name: String("Upgrade"), value: String("websocket") },
+        http.HeaderField { name: String("Sec-WebSocket-Version"), value: String("13") },
+        http.HeaderField { name: String("Sec-WebSocket-Key"), value: copyText(key) }
+    ]
+    let empty: List<u8> = list[]
+    try connection.writeRequest(method, target, fields, empty, try transport.timeLeft(start, timeoutMs))
+    let response = try connection.readResponse(false, false, 0, try transport.timeLeft(start, timeoutMs))
+    return upgrade.verifyResponse(response.head, key)
+}
+
+// The caller reads and routes the HTTP request before accepting the upgrade.
+pub func accept<S>(connection: edit transport.Connection<S>, request: view transport.Message,
+                   timeoutMs: u32): Result<unit, i32> where S: transport.ByteStream {
+    errdefer { connection.close() }
+    if request.body.length != 0 { return err(upgrade.Invalid) }
+    let value = try upgrade.acceptRequest(request.head)
+    let reason = String("Switching Protocols")
+    let fields: List<http.HeaderField> = list[
+        http.HeaderField { name: String("Connection"), value: String("Upgrade") },
+        http.HeaderField { name: String("Upgrade"), value: String("websocket") },
+        http.HeaderField { name: String("Sec-WebSocket-Accept"), value: take value }
+    ]
+    let empty: List<u8> = list[]
+    return connection.writeResponse(101, reason, fields, empty, false, timeoutMs)
+}

@@ -1,0 +1,4079 @@
+// X2.16: what a function costs, as far as the sizes of what it is given say (spec 26.77).
+//
+// A bound is a sum of products: `3 * xs.length * ys.length + 7`. It counts steps, not time: one for each operation of the
+// typed program, and for a built-in operation what it walks over (`clone` its bytes, `remove` what stands behind). The
+// same walk counts the bytes asked of the heap for `@alloc_at_most`.
+//
+// How often a loop runs comes from its shape alone: `for` over a range or a collection, a counter that every round moves
+// towards what the condition compares it with, a value halved or doubled, or `@decreases`, which every build checks as
+// the program runs. A size that nothing bounds makes the whole cost unknown, with the place that says why. A bound is
+// never a guess: `a - b` counts as at most `a` only where the program shows that `b` is not larger, because it wraps.
+//
+// No solver runs here. What this pass cannot see is written in docs/v3/language/COSTS.md.
+import "../ir/model_v2.kon" as ir
+import "../ownership/own_effects_v2.kon" as effects
+import "../ownership/scoped_effects_v2.kon" as scoped
+import "attributes_v2.kon" as decl_attrs
+import "capabilities_v2.kon" as capabilities
+import "constant_bytes_v2.kon" as constants
+import "effect_flow_v2.kon" as flow
+import "type_layout_v2.kon" as layouts
+
+const Huge: u64 = 18446744073709551615
+// A path step into an element of a collection: whichever is largest. A field is its number and one.
+const Element: u64 = 1
+
+// Why a cost is not known. The words are in `reason_text`.
+const Rounds: u64 = 1
+const Wraps: u64 = 2
+const Foreign: u64 = 3
+const Recursion: u64 = 4
+const CalledValue: u64 = 5
+const Contents: u64 = 6
+const Waiting: u64 = 7
+const Terms: u64 = 8
+const Itself: u64 = 9
+const Edited: u64 = 10
+const Iterator: u64 = 11
+const Growing: u64 = 12
+const Drops: u64 = 13
+const SeveralSelf: u64 = 14
+const NoSize: u64 = 15
+
+// What a walk over a function counts.
+const Steps: u64 = 0
+const Bytes: u64 = 1
+const SelfCalls: u64 = 2
+
+// `factor` times the product `power`. Power 0 is the plain number.
+pub struct Part implements Copy {
+    pub power: u64
+    pub factor: u64
+}
+
+pub struct Bound {
+    pub parts: List<Part>
+    // 0 when the bound is known.
+    pub reason: u64
+    // The node that says why it is not, in the function where that is, and the call that led there.
+    pub why: u64
+    pub hop: u64
+}
+
+// A size of what a function is given: parameter `slot` (from 1) and a path into it. `calls` stands for one call of the
+// function that parameter holds.
+pub struct Size implements Copy {
+    pub slot: u64
+    pub calls: bool
+    pub path: u64
+}
+
+// A product of sizes and of logarithms of sizes; a square has its size twice.
+pub struct Power {
+    pub sizes: List<u64>
+    pub logs: List<u64>
+}
+
+struct Link implements Copy {
+    before: u64
+    step: u64
+}
+
+// Open addressing from a number to a number; 0 is no key.
+struct Table {
+    keys: List<u64>
+    values: List<u64>
+    used: u64
+}
+
+// Something that changes a place: what, where, and the value.
+const ToValue: u64 = 1
+const ByOperator: u64 = 2
+const AddsOne: u64 = 3
+const AddsText: u64 = 4
+const InCall: u64 = 5
+const Anything: u64 = 6
+const ToElement: u64 = 7
+struct Write implements Copy {
+    kind: u64
+    root: u64
+    path: u64
+    // The node that does it, and the value it stores.
+    node: u64
+    value: u64
+    // The parameter of the called function that gets the place (InCall).
+    slot: u64
+}
+
+struct Spot implements Copy {
+    root: u64
+    path: u64
+}
+
+// One side of a comparison that holds: the value of a node, or what a place holds.
+struct Side implements Copy {
+    node: u64
+    root: u64
+    path: u64
+}
+struct Fact implements Copy {
+    // `low <= high`, or `low < high`, or `low != high`.
+    low: Side
+    high: Side
+    strict: bool
+    differ: bool
+    // Where it was found out.
+    guard: u64
+}
+
+pub struct Work {
+    pub graph: flow.Graph
+    // For each node: the node around it, its place in the order of the program, the last place inside it, and its function.
+    parent: List<u64>
+    order: List<u64>
+    last: List<u64>
+    owner: List<u64>
+    // For each local: the one value it is bound to, how often it is bound, the loop whose variable it is, and the match
+    // that names it, with the path inside what is matched.
+    bound: List<u64>
+    binds: List<u64>
+    loop_of: List<u64>
+    match_of: List<u64>
+    match_path: List<u64>
+    writes: List<List<Write>>
+    written: List<bool>
+    // The first call edge of each call node, one more than its place in its function's list.
+    edge: List<u64>
+    pub links: List<Link>
+    pub sizes: List<Size>
+    pub powers: List<Power>
+    link_table: Table
+    size_table: Table
+    product_table: Table
+    bounds: List<Bound>
+    // Answers kept, as places in `bounds`: sizes of spots, rounds of loops, and what each function costs, grows and returns.
+    size_answers: Table
+    round_answers: Table
+    cost_answers: Table
+    grow_answers: Table
+    result_answers: Table
+    // The loop outside which a loop's rounds are counted once and for all, or 0.
+    home: Table
+    // Functions being counted now, innermost last, and whether the innermost called itself.
+    active: List<u64>
+    recursed: List<bool>
+    // Questions open now. An answer that ran into one of them is not kept, for it may be better asked from elsewhere.
+    open: u64
+    // Questions about signs and small values that are open now: one asked from within itself is answered "not shown".
+    busy: List<u64>
+    fuel: u64
+    overrides: List<layouts.Override>
+    // What the author of a foreign function promises, for steps and for bytes, as places in `bounds` and one.
+    promised: Table
+}
+
+// ---- numbers and tables ----
+
+func times(a: u64, b: u64): u64 {
+    if a == 0 || b == 0 { return 0 }
+    if a > Huge / b { return Huge }
+    return a * b
+}
+func plus(a: u64, b: u64): u64 {
+    if a > Huge - b { return Huge }
+    return a + b
+}
+
+func table(): Table { return Table { keys: list[], values: list[], used: 0 } }
+@wraps
+func place_in(t: view Table, key: u64): u64 {
+    let mask = t.keys.length - 1
+    var at = ((key ^ (key >> 29)) * 11400714819323198485 >> 20) & mask
+    while t.keys[at] != 0 && t.keys[at] != key { at = (at + 1) & mask }
+    return at
+}
+// The value kept for `key`, or 0.
+func kept(t: view Table, key: u64): u64 {
+    if t.keys.length == 0 { return 0 }
+    let at = place_in(t, key)
+    if t.keys[at] == 0 { return 0 }
+    return t.values[at]
+}
+func keep(t: edit Table, key: u64, value: u64) {
+    if (t.used + 1) * 2 > t.keys.length {
+        var bigger = Table { keys: List<u64>.filled(t.keys.length * 2 + 16, 0), values: List<u64>.filled(t.keys.length * 2 + 16, 0), used: 0 }
+        if t.keys.length == 0 {
+            bigger.keys = List<u64>.filled(16, 0)
+            bigger.values = List<u64>.filled(16, 0)
+        } else {
+            bigger.keys = List<u64>.filled(t.keys.length * 2, 0)
+            bigger.values = List<u64>.filled(t.keys.length * 2, 0)
+        }
+        for i in 0..t.keys.length {
+            if t.keys[i] == 0 { continue }
+            let at = place_in(view bigger, t.keys[i])
+            bigger.keys[at] = t.keys[i]
+            bigger.values[at] = t.values[i]
+        }
+        bigger.used = t.used
+        t.keys = take bigger.keys
+        t.values = take bigger.values
+    }
+    let at = place_in(view t, key)
+    if t.keys[at] == 0 { t.used += 1 }
+    t.keys[at] = key
+    t.values[at] = value
+}
+func pair(a: u64, b: u64): u64 { return (a << 32) + b + 1 }
+
+// ---- paths, sizes and products ----
+
+func step_on(w: edit Work, path: u64, step: u64): u64 {
+    let found = kept(view w.link_table, pair(path, step))
+    if found != 0 { return found }
+    w.links.add(Link { before: path, step: step })
+    keep(edit w.link_table, pair(path, step), w.links.length)
+    return w.links.length
+}
+// Path 0 is empty; path p is links[p - 1].
+pub func steps_of(w: view Work, path: u64): List<u64> {
+    var back: List<u64> = list[]
+    var at = path
+    while at != 0 {
+        back.add(w.links[at - 1].step)
+        at = w.links[at - 1].before
+    }
+    var out: List<u64> = list[]
+    for i in 0..back.length { out.add(back[back.length - 1 - i]) }
+    return take out
+}
+func joined(w: edit Work, first: u64, second: u64): u64 {
+    if second == 0 { return first }
+    let more = steps_of(view w, second)
+    var out = first
+    for i in 0..more.length { out = step_on(edit w, out, more[i]) }
+    return out
+}
+// What is left of `path` behind `front`, one more than it, or 0 when `front` does not begin it.
+func behind(w: edit Work, front: u64, path: u64): u64 {
+    let a = steps_of(view w, front)
+    let b = steps_of(view w, path)
+    if a.length > b.length { return 0 }
+    for i in 0..a.length { if a[i] != b[i] { return 0 } }
+    var out: u64 = 0
+    for i in a.length..b.length { out = step_on(edit w, out, b[i]) }
+    return out + 1
+}
+
+func size_id(w: edit Work, slot: u64, calls: bool, path: u64): u64 {
+    var key = pair(slot * 2, path)
+    if calls { key = pair(slot * 2 + 1, path) }
+    let found = kept(view w.size_table, key)
+    if found != 0 { return found }
+    w.sizes.add(Size { slot: slot, calls: calls, path: path })
+    keep(edit w.size_table, key, w.sizes.length)
+    return w.sizes.length
+}
+
+func power_id(w: edit Work, sizes: List<u64>, logs: List<u64>): u64 {
+    for i in 0..w.powers.length {
+        let p = view w.powers[i]
+        if p.sizes.length != sizes.length || p.logs.length != logs.length { continue }
+        var same = true
+        for k in 0..sizes.length { if p.sizes[k] != sizes[k] { same = false } }
+        for k in 0..logs.length { if p.logs[k] != logs[k] { same = false } }
+        if same { return i }
+    }
+    w.powers.add(Power { sizes: take sizes, logs: take logs })
+    return w.powers.length - 1
+}
+func merged(a: view List<u64>, b: view List<u64>): List<u64> {
+    var out: List<u64> = list[]
+    var i: u64 = 0
+    var k: u64 = 0
+    while i < a.length || k < b.length {
+        if k == b.length || i < a.length && a[i] <= b[k] {
+            out.add(a[i])
+            i += 1
+        } else {
+            out.add(b[k])
+            k += 1
+        }
+    }
+    return take out
+}
+func product(w: edit Work, a: u64, b: u64): u64 {
+    if a == 0 { return b }
+    if b == 0 { return a }
+    let found = kept(view w.product_table, pair(a, b))
+    if found != 0 { return found }
+    let sizes = merged(view w.powers[a].sizes, view w.powers[b].sizes)
+    let logs = merged(view w.powers[a].logs, view w.powers[b].logs)
+    let made = power_id(edit w, take sizes, take logs)
+    keep(edit w.product_table, pair(a, b), made)
+    return made
+}
+
+// ---- bounds ----
+
+func number(value: u64): Bound {
+    if value == 0 { return Bound { parts: list[], reason: 0, why: 0, hop: 0 } }
+    return Bound { parts: list[Part { power: 0, factor: value }], reason: 0, why: 0, hop: 0 }
+}
+func unknown(reason: u64, why: u64): Bound { return Bound { parts: list[], reason: reason, why: why, hop: 0 } }
+func copied(b: view Bound): Bound { return Bound { parts: b.parts.clone(), reason: b.reason, why: b.why, hop: b.hop } }
+func one_size(w: edit Work, size: u64): Bound {
+    let power = power_id(edit w, list[size], list[])
+    return Bound { parts: list[Part { power: power, factor: 1 }], reason: 0, why: 0, hop: 0 }
+}
+func add_part(to: edit Bound, power: u64, factor: u64, why: u64) {
+    if factor == 0 || to.reason != 0 { return }
+    for i in 0..to.parts.length {
+        if to.parts[i].power == power {
+            to.parts[i].factor = plus(to.parts[i].factor, factor)
+            return
+        }
+    }
+    if to.parts.length == 48 {
+        to.parts.clear()
+        to.reason = Terms
+        to.why = why
+        return
+    }
+    to.parts.add(Part { power: power, factor: factor })
+}
+func include(to: edit Bound, more: view Bound, why: u64) {
+    if to.reason != 0 { return }
+    if more.reason != 0 {
+        to.parts.clear()
+        to.reason = more.reason
+        to.why = more.why
+        to.hop = more.hop
+        return
+    }
+    for i in 0..more.parts.length { add_part(edit to, more.parts[i].power, more.parts[i].factor, why) }
+}
+func sum(a: view Bound, b: view Bound, why: u64): Bound {
+    var out = copied(a)
+    include(edit out, b, why)
+    return take out
+}
+// At least both: each product with the larger factor.
+func larger(a: view Bound, b: view Bound, why: u64): Bound {
+    if a.reason != 0 { return copied(a) }
+    if b.reason != 0 { return copied(b) }
+    var out = copied(a)
+    for i in 0..b.parts.length {
+        var had: u64 = 0
+        for k in 0..a.parts.length { if a.parts[k].power == b.parts[i].power { had = a.parts[k].factor } }
+        if b.parts[i].factor > had { add_part(edit out, b.parts[i].power, b.parts[i].factor - had, why) }
+    }
+    return take out
+}
+func is_zero(a: view Bound): bool { return a.reason == 0 && a.parts.length == 0 }
+func scaled(w: edit Work, a: view Bound, b: view Bound, why: u64): Bound {
+    // What never runs costs nothing, whatever it is.
+    if is_zero(a) || is_zero(b) { return number(0) }
+    if a.reason != 0 { return copied(a) }
+    if b.reason != 0 { return copied(b) }
+    var out = number(0)
+    for i in 0..a.parts.length {
+        for k in 0..b.parts.length {
+            let power = product(edit w, a.parts[i].power, b.parts[k].power)
+            add_part(edit out, power, times(a.parts[i].factor, b.parts[k].factor), why)
+        }
+    }
+    return take out
+}
+// The plain number a bound is, or `Huge` when sizes are in it.
+func plain(a: view Bound): u64 {
+    if a.reason != 0 { return Huge }
+    if a.parts.length == 0 { return 0 }
+    if a.parts.length == 1 && a.parts[0].power == 0 { return a.parts[0].factor }
+    return Huge
+}
+func log2(value: u64): u64 {
+    var out: u64 = 0
+    var left = value
+    while left != 0 {
+        out += 1
+        left = left / 2
+    }
+    return out
+}
+// At least the logarithm of `a`: that of a sum is no more than those of its parts and their number.
+func logarithm(w: edit Work, a: view Bound, why: u64): Bound {
+    if a.reason != 0 { return copied(a) }
+    var out = number(1 + log2(a.parts.length))
+    for i in 0..a.parts.length {
+        let p = a.parts[i].power
+        add_part(edit out, 0, log2(a.parts[i].factor), why)
+        let sizes = w.powers[p].sizes.clone()
+        let logs = w.powers[p].logs.clone()
+        for k in 0..sizes.length {
+            let power = power_id(edit w, list[], list[sizes[k]])
+            add_part(edit out, power, 1, why)
+        }
+        for k in 0..logs.length {
+            let power = power_id(edit w, list[], list[logs[k]])
+            add_part(edit out, power, 1, why)
+        }
+    }
+    return take out
+}
+
+// ---- the program's shape ----
+
+pub func begin(m: view ir.Module, attributes: view List<decl_attrs.Attribute>): Work {
+    var w = Work { graph: flow.build(m), parent: list[], order: list[], last: list[], owner: list[], bound: list[], binds: list[],
+        loop_of: list[], match_of: list[], match_path: list[], writes: list[], written: list[], edge: list[], links: list[], sizes: list[],
+        powers: list[Power { sizes: list[], logs: list[] }], link_table: table(), size_table: table(), product_table: table(), bounds: list[],
+        size_answers: table(), round_answers: table(), cost_answers: table(), grow_answers: table(), result_answers: table(), home: table(),
+        active: list[], recursed: list[], open: 0, busy: list[], fuel: 4000000, overrides: decl_attrs.layout_table(m, attributes), promised: table() }
+    for i in 0..m.nodes.length {
+        w.parent.add(0)
+        w.order.add(0)
+        w.last.add(0)
+        w.owner.add(0)
+        w.edge.add(0)
+    }
+    for i in 0..m.locals.length {
+        w.bound.add(0)
+        w.binds.add(0)
+        w.loop_of.add(0)
+        w.match_of.add(0)
+        w.match_path.add(0)
+    }
+    var next: u64 = 1
+    for d in 0..m.declarations.length {
+        w.writes.add(list[])
+        w.written.add(false)
+        if w.graph.bodies[d] != 0 { next = place_nodes(edit w, m, w.graph.bodies[d], 0, d + 1, next) }
+        for k in 0..w.graph.edges[d].length {
+            let node = w.graph.edges[d][k].node
+            if w.edge[node - 1] == 0 { w.edge[node - 1] = k + 1 }
+        }
+    }
+    return take w
+}
+
+func place_nodes(w: edit Work, m: view ir.Module, id: u64, around: u64, d: u64, next: u64): u64 {
+    if w.owner[id - 1] != 0 { return next }
+    w.parent[id - 1] = around
+    w.order[id - 1] = next
+    w.owner[id - 1] = d
+    var after = next + 1
+    let inner = effects.children(m, id)
+    for i in 0..inner.length { after = place_nodes(edit w, m, inner[i], id, d, after) }
+    w.last[id - 1] = after - 1
+    let n = m.nodes[id - 1]
+    if n.kind == ir.NodeKind.Bind && n.a != 0 {
+        w.bound[n.a - 1] = n.b
+        w.binds[n.a - 1] += 1
+    }
+    if n.kind == ir.NodeKind.For && n.a != 0 {
+        w.loop_of[n.a - 1] = id
+        w.binds[n.a - 1] += 1
+    }
+    if n.kind == ir.NodeKind.Match {
+        for k in 0..n.arms.count { name_pattern(edit w, m, m.arms[n.arms.start + k].pattern, id, 0) }
+    }
+    return after
+}
+func name_pattern(w: edit Work, m: view ir.Module, pattern: u64, matched: u64, path: u64) {
+    if pattern == 0 { return }
+    let p = m.patterns[pattern - 1]
+    if p.kind == ir.PatternKind.Binding && p.a != 0 {
+        w.match_of[p.a - 1] = matched
+        w.match_path[p.a - 1] = path
+        w.binds[p.a - 1] += 1
+    }
+    for i in 0..p.items.count {
+        var step = Element
+        if p.kind == ir.PatternKind.Variant && p.a != 0 && i < m.variants[p.a - 1].fields.count { step = m.variants[p.a - 1].fields.start + i + 2 }
+        var on = path
+        if p.kind != ir.PatternKind.Choice { on = step_on(edit w, path, step) }
+        name_pattern(edit w, m, m.pattern_inputs[p.items.start + i], matched, on)
+    }
+    for i in 0..p.fields.count {
+        let f = m.pattern_fields[p.fields.start + i]
+        let on = step_on(edit w, path, f.field + 1)
+        name_pattern(edit w, m, f.pattern, matched, on)
+    }
+}
+
+func inside(w: view Work, inner: u64, outer: u64): bool {
+    return outer != 0 && w.owner[inner - 1] == w.owner[outer - 1] && w.order[inner - 1] >= w.order[outer - 1] && w.order[inner - 1] <= w.last[outer - 1]
+}
+func is_loop(m: view ir.Module, id: u64): bool {
+    let k = m.nodes[id - 1].kind
+    return k == ir.NodeKind.While || k == ir.NodeKind.For
+}
+func stripped(m: view ir.Module, ty: u64): u64 {
+    var id = ty
+    for i in 0..4 {
+        if id == 0 || id > m.types.length { return 0 }
+        let k = m.types[id - 1].kind
+        if k != ir.TypeKind.View && k != ir.TypeKind.Edit { return id }
+        id = m.types[id - 1].element
+    }
+    return id
+}
+func kind_of(m: view ir.Module, ty: u64): ir.TypeKind {
+    let id = stripped(m, ty)
+    if id == 0 { return ir.TypeKind.Invalid }
+    return m.types[id - 1].kind
+}
+func is_text(kind: ir.TypeKind): bool { return kind == ir.TypeKind.String || kind == ir.TypeKind.StaticText }
+func is_row(kind: ir.TypeKind): bool { return kind == ir.TypeKind.List || kind == ir.TypeKind.AllocList || ir.slice_kind(kind) }
+func scalar(m: view ir.Module, ty: u64): bool {
+    let k = kind_of(m, ty)
+    return k == ir.TypeKind.Integer || k == ir.TypeKind.Float || k == ir.TypeKind.Bool || k == ir.TypeKind.Unit || k == ir.TypeKind.RawPointer || k == ir.TypeKind.Function
+}
+func array_length(m: view ir.Module, ty: u64): u64 {
+    let t = m.types[stripped(m, ty) - 1]
+    if t.length == 0 { return Huge }
+    let c = m.constants[t.length - 1]
+    if c.kind != ir.ConstantKind.Value { return Huge }
+    let found = constants.decode_bits(m.bytes.slice(c.bytes.start, c.bytes.start + c.bytes.count), 64)
+    if found.isErr() { return Huge }
+    return (take found).unwrap()
+}
+// The type a path leads to from `ty`, or 0.
+func type_at(w: view Work, m: view ir.Module, ty: u64, path: u64): u64 {
+    let way = steps_of(w, path)
+    var at = stripped(m, ty)
+    for i in 0..way.length {
+        if at == 0 { return 0 }
+        // A box is the value in it.
+        if m.types[at - 1].kind == ir.TypeKind.Box { at = stripped(m, m.types[at - 1].element) }
+        if at == 0 { return 0 }
+        if way[i] == Element { at = stripped(m, m.types[at - 1].element) } else { at = stripped(m, m.fields[way[i] - 2].ty) }
+    }
+    return at
+}
+
+func name_is(m: view ir.Module, name: u64, word: str): bool {
+    if name == 0 { return false }
+    let r = m.names[name - 1]
+    if r.count != word.byteLength { return false }
+    for i in 0..r.count { if m.bytes[r.start + i] != word.byte(i) { return false } }
+    return true
+}
+// `$simd_add` and the others that work on one wide register, and `$atomic_load` and its kind: each a fixed number of
+// instructions with no bytes asked for and no waiting. `waitWhile` of an atomic is the one that waits.
+func one_instruction(m: view ir.Module, d: u64): bool {
+    let name = m.symbols[m.declarations[d - 1].symbol - 1].name
+    if name_is(m, name, "$atomic_wait") { return false }
+    let r = m.names[name - 1]
+    var begins: List<String> = list[String("$simd_"), String("$atomic_")]
+    for i in 0..begins.length {
+        if r.count < begins[i].byteLength { continue }
+        var same_ = true
+        for k in 0..begins[i].byteLength { if m.bytes[r.start + k] != begins[i].byte(k) { same_ = false } }
+        if same_ { return true }
+    }
+    return false
+}
+func called(m: view ir.Module, n: ir.Node, word: str): bool {
+    if n.kind == ir.NodeKind.Call && n.call_target != ir.CallTargetKind.Declaration { return false }
+    if n.kind != ir.NodeKind.Call && n.kind != ir.NodeKind.Construct { return false }
+    if n.a == 0 || m.declarations[n.a - 1].kind != ir.DeclKind.Builtin { return false }
+    return name_is(m, m.symbols[m.declarations[n.a - 1].symbol - 1].name, word)
+}
+func is_length(m: view ir.Module, n: ir.Node): bool { return n.kind == ir.NodeKind.Call && (called(m, n, "length") || called(m, n, "byteLength")) }
+
+func operand(m: view ir.Module, n: ir.Node, index: u64): u64 { return m.node_inputs[n.operands.start + index] }
+// The node given to parameter `slot` (from 1) of a call of a declaration.
+func given(m: view ir.Module, n: ir.Node, slot: u64): u64 {
+    var at = slot
+    if n.c != 0 {
+        if slot == 1 { return n.c }
+        at -= 1
+    }
+    if at == 0 || at > n.operands.count { return 0 }
+    return operand(m, n, at - 1)
+}
+
+// ---- places ----
+
+// The place a node names, seen through names that stand for a borrow. Root 0 when it is none.
+func spot_of(w: edit Work, m: view ir.Module, place: u64, depth: u64): Spot {
+    if place == 0 || depth == 0 { return Spot { root: 0, path: 0 } }
+    let p = m.places[place - 1]
+    var path: u64 = 0
+    for i in 0..p.projections.count {
+        let q = m.projections[p.projections.start + i]
+        if q.kind == ir.ProjectionKind.Field { path = step_on(edit w, path, q.field + 1) }
+        else if q.kind == ir.ProjectionKind.Index || q.kind == ir.ProjectionKind.Dereference { path = step_on(edit w, path, Element) }
+    }
+    return through(edit w, m, p.root, path, depth)
+}
+func through(w: edit Work, m: view ir.Module, root: u64, path: u64, depth: u64): Spot {
+    let plainly = Spot { root: root, path: path }
+    if root == 0 || depth == 0 || w.binds[root - 1] != 1 { return plainly }
+    let binding = m.locals[root - 1]
+    var source: u64 = 0
+    var front: u64 = 0
+    if w.match_of[root - 1] != 0 {
+        source = m.nodes[w.match_of[root - 1] - 1].a
+        front = w.match_path[root - 1]
+    } else if w.loop_of[root - 1] != 0 {
+        source = m.nodes[w.loop_of[root - 1] - 1].b
+        front = step_on(edit w, 0, Element)
+    } else {
+        let kind = m.types[binding.ty - 1].kind
+        // A slice is a borrow too, but of a part: only its own length is asked, and that is a value.
+        if kind != ir.TypeKind.View && kind != ir.TypeKind.Edit { return plainly }
+        source = w.bound[root - 1]
+    }
+    if source == 0 { return plainly }
+    let n = m.nodes[lender(m, source) - 1]
+    if n.kind != ir.NodeKind.Read && n.kind != ir.NodeKind.LoanIntent { return plainly }
+    let on = spot_of(edit w, m, n.a, depth - 1)
+    if on.root == 0 { return plainly }
+    let begun = joined(edit w, on.path, front)
+    return Spot { root: on.root, path: joined(edit w, begun, path) }
+}
+// What lends the text a `view str` shows: a `String` handed over as one is the same text, of the same length (spec 26.133).
+func lender(m: view ir.Module, node: u64): u64 {
+    let n = m.nodes[node - 1]
+    if n.kind == ir.NodeKind.Call && n.c != 0 && called(m, n, "$shown") { return n.c }
+    return node
+}
+// The place a value is read from, or root 0.
+func read_spot(w: edit Work, m: view ir.Module, node: u64): Spot {
+    if node == 0 { return Spot { root: 0, path: 0 } }
+    let n = m.nodes[node - 1]
+    if n.kind == ir.NodeKind.Read || n.kind == ir.NodeKind.LoanIntent || n.kind == ir.NodeKind.TransferIntent { return spot_of(edit w, m, n.a, 8) }
+    return Spot { root: 0, path: 0 }
+}
+func has_element(w: view Work, path: u64): bool {
+    var at = path
+    while at != 0 {
+        if w.links[at - 1].step == Element { return true }
+        at = w.links[at - 1].before
+    }
+    return false
+}
+
+// Everything in function `d` that changes a place.
+func find_writes(w: edit Work, m: view ir.Module, d: u64) {
+    if w.written[d - 1] { return }
+    w.written[d - 1] = true
+    var found: List<Write> = list[]
+    for i in 0..w.graph.nodes[d - 1].length {
+        let id = w.graph.nodes[d - 1][i]
+        let n = m.nodes[id - 1]
+        if n.kind == ir.NodeKind.Bind && n.a != 0 && n.b != 0 {
+            found.add(Write { kind: ToValue, root: n.a, path: 0, node: id, value: n.b, slot: 0 })
+        } else if n.kind == ir.NodeKind.Assign {
+            let on = spot_of(edit w, m, n.a, 8)
+            var kind = ByOperator
+            if n.op == ir.Operator.Assign { kind = ToValue }
+            found.add(Write { kind: kind, root: on.root, path: on.path, node: id, value: n.b, slot: 0 })
+        } else if n.kind == ir.NodeKind.LoanIntent && n.op == ir.Operator.Edit {
+            let on = spot_of(edit w, m, n.a, 8)
+            let around = w.parent[id - 1]
+            var change = Write { kind: Anything, root: on.root, path: on.path, node: id, value: 0, slot: 0 }
+            if around != 0 {
+                let p = m.nodes[around - 1]
+                if p.kind == ir.NodeKind.Bind || p.kind == ir.NodeKind.For && p.b == id || p.kind == ir.NodeKind.Match && p.a == id {
+                    // Another name of the same place; what is done to it is found under that name.
+                    if on.root != 0 { continue }
+                }
+                if p.kind == ir.NodeKind.Call && p.call_target == ir.CallTargetKind.Declaration && p.a != 0 {
+                    change.node = around
+                    let builtin = m.declarations[p.a - 1].kind == ir.DeclKind.Builtin
+                    if builtin && p.c == id {
+                        if called(m, p, "add") {
+                            change.kind = AddsOne
+                            change.value = operand(m, p, 0)
+                        } else if called(m, p, "insert") {
+                            change.kind = AddsOne
+                            change.value = operand(m, p, p.operands.count - 1)
+                        } else if called(m, p, "append") || called(m, p, "addAll") {
+                            change.kind = AddsText
+                            change.value = operand(m, p, 0)
+                        } else if called(m, p, "set") {
+                            change.kind = ToElement
+                            change.value = operand(m, p, p.operands.count - 1)
+                        } else if called(m, p, "pop") || called(m, p, "remove") || called(m, p, "clear") || called(m, p, "truncate") || called(m, p, "reserve") { continue }
+                        // Nothing built in moves the ends of a slice: what it stores in one is not followed.
+                        else if ir.slice_kind(kind_of(m, n.ty)) { change.kind = ToElement }
+                    } else if !builtin && w.graph.bodies[p.a - 1] != 0 {
+                        change.kind = InCall
+                        change.slot = 1
+                        while given(m, p, change.slot) != id { change.slot += 1 }
+                    }
+                }
+            }
+            found.add(change)
+        }
+        for k in 0..n.captures.count {
+            let c = m.captures[n.captures.start + k]
+            if c.mode != ir.CaptureMode.Edit { continue }
+            let on = spot_of(edit w, m, c.place, 8)
+            found.add(Write { kind: Anything, root: on.root, path: on.path, node: id, value: 0, slot: 0 })
+        }
+    }
+    w.writes[d - 1] = take found
+}
+func function_of(m: view ir.Module, local: u64): u64 {
+    let f = m.locals[local - 1].function
+    if f == 0 { return 0 }
+    return m.functions[f - 1].declaration
+}
+// The parameter `local` is, from 1, or 0.
+func slot_of(m: view ir.Module, local: u64): u64 {
+    let binding = m.locals[local - 1]
+    if binding.role != ir.LocalRole.Parameter || binding.function == 0 { return 0 }
+    return local - m.functions[binding.function - 1].locals.start
+}
+
+// ---- values that are known, and facts that hold ----
+
+// A number written in the program that is not negative, or `Huge`.
+func literal(m: view ir.Module, node: u64): u64 {
+    if node == 0 { return Huge }
+    let n = m.nodes[node - 1]
+    if n.kind == ir.NodeKind.Cast {
+        let whole = literal(m, n.a)
+        if whole == Huge || kind_of(m, n.ty) != ir.TypeKind.Integer { return Huge }
+        var room = type_bits(m, n.ty)
+        if !unsigned(m, n.ty) { room -= 1 }
+        if log2(whole) > room { return Huge }
+        return whole
+    }
+    if n.kind != ir.NodeKind.Literal || n.a == 0 { return Huge }
+    let c = m.constants[n.a - 1]
+    if c.kind != ir.ConstantKind.Value || c.ty == 0 { return Huge }
+    let t = m.types[c.ty - 1]
+    if t.kind != ir.TypeKind.Integer { return Huge }
+    let found = constants.decode_bits(m.bytes.slice(c.bytes.start, c.bytes.start + c.bytes.count), t.bits)
+    if found.isErr() { return Huge }
+    let value = (take found).unwrap()
+    if t.signed && (value >> ((t.bits as u64) - 1)) != 0 { return Huge }
+    return value
+}
+func unsigned(m: view ir.Module, ty: u64): bool {
+    let id = stripped(m, ty)
+    return id != 0 && m.types[id - 1].kind == ir.TypeKind.Integer && !m.types[id - 1].signed
+}
+func type_bits(m: view ir.Module, ty: u64): u64 {
+    let id = stripped(m, ty)
+    if id == 0 { return 64 }
+    if m.types[id - 1].kind == ir.TypeKind.Bool { return 1 }
+    if m.types[id - 1].kind != ir.TypeKind.Integer { return 64 }
+    return m.types[id - 1].bits as u64
+}
+
+// Whether a write to (root, path) can change what is read there.
+func touches(w: edit Work, change: Write, on: Spot): bool {
+    if change.root != on.root { return false }
+    if behind(edit w, change.path, on.path) != 0 { return true }
+    return false
+}
+// Whether what `on` holds is the same at `at` as it was at `guard`, which runs before it.
+func holds(w: edit Work, m: view ir.Module, on: Spot, guard: u64, at: u64): bool {
+    if on.root == 0 { return false }
+    let d = w.owner[at - 1]
+    find_writes(edit w, m, d)
+    for i in 0..w.writes[d - 1].length {
+        let change = w.writes[d - 1][i]
+        if !touches(edit w, change, on) { continue }
+        // The variable's own beginning, before the guard could read it.
+        if m.nodes[change.node - 1].kind == ir.NodeKind.Bind && !inside(view w, at, change.node) && w.order[change.node - 1] < w.order[guard - 1] {
+            if !between_rounds(view w, m, change.node, guard, at) { continue }
+        }
+        if w.order[change.node - 1] > w.order[guard - 1] && w.order[change.node - 1] < w.order[at - 1] && !inside(view w, at, change.node) { return false }
+        if between_rounds(view w, m, change.node, guard, at) { return false }
+    }
+    return true
+}
+// Whether a loop around both `change` and `at` leaves `guard` outside, so that `change` may run between the two.
+func between_rounds(w: view Work, m: view ir.Module, change: u64, guard: u64, at: u64): bool {
+    var up = w.parent[at - 1]
+    while up != 0 {
+        if is_loop(m, up) && inside(w, change, up) && !inside(w, guard, up) { return true }
+        up = w.parent[up - 1]
+    }
+    return false
+}
+// Whether every place `node` reads holds from `guard` to `at`.
+func settled(w: edit Work, m: view ir.Module, side: Side, guard: u64, at: u64): bool {
+    if side.node == 0 { return holds(edit w, m, Spot { root: side.root, path: side.path }, guard, at) }
+    let n = m.nodes[side.node - 1]
+    if n.kind == ir.NodeKind.Literal { return true }
+    if n.kind == ir.NodeKind.Read || n.kind == ir.NodeKind.LoanIntent {
+        let on = spot_of(edit w, m, n.a, 8)
+        if has_element(view w, on.path) { return false }
+        return holds(edit w, m, on, guard, at)
+    }
+    if n.kind == ir.NodeKind.Cast || n.kind == ir.NodeKind.Unary { return settled(edit w, m, at_node(n.a), guard, at) }
+    if n.kind == ir.NodeKind.Binary {
+        return settled(edit w, m, at_node(n.a), guard, at) && settled(edit w, m, at_node(n.b), guard, at)
+    }
+    if is_length(m, n) { return settled(edit w, m, at_node(n.c), guard, at) }
+    return false
+}
+
+// Whether two nodes have the same value, read at one moment.
+func same(w: edit Work, m: view ir.Module, a: Side, b: Side, depth: u64): bool {
+    if depth == 0 { return false }
+    if a.node == 0 && b.node == 0 { return a.root == b.root && a.path == b.path && !has_element(view w, a.path) }
+    if a.node == 0 { return same(edit w, m, b, a, depth) }
+    let x = m.nodes[a.node - 1]
+    if b.node == 0 {
+        let on = read_spot(edit w, m, a.node)
+        return on.root == b.root && on.path == b.path && !has_element(view w, on.path)
+    }
+    if a.node == b.node { return true }
+    let y = m.nodes[b.node - 1]
+    let left = literal(m, a.node)
+    if left != Huge { return left == literal(m, b.node) }
+    // Widening keeps the value.
+    if x.kind == ir.NodeKind.Cast && unsigned(m, m.nodes[x.a - 1].ty) && type_bits(m, m.nodes[x.a - 1].ty) <= type_bits(m, x.ty) {
+        return same(edit w, m, at_node(x.a), b, depth - 1)
+    }
+    if y.kind == ir.NodeKind.Cast && unsigned(m, m.nodes[y.a - 1].ty) && type_bits(m, m.nodes[y.a - 1].ty) <= type_bits(m, y.ty) {
+        return same(edit w, m, a, at_node(y.a), depth - 1)
+    }
+    if x.kind == y.kind {
+        if x.kind == ir.NodeKind.Read || x.kind == ir.NodeKind.LoanIntent {
+            let p = spot_of(edit w, m, x.a, 8)
+            let q = spot_of(edit w, m, y.a, 8)
+            if p.root != 0 && p.root == q.root && p.path == q.path && !has_element(view w, p.path) { return true }
+        }
+        if x.kind == ir.NodeKind.Binary && x.op == y.op && same(edit w, m, at_node(x.a), at_node(y.a), depth - 1) &&
+            same(edit w, m, at_node(x.b), at_node(y.b), depth - 1) { return true }
+        if is_length(m, x) && is_length(m, y) { return same(edit w, m, at_node(x.c), at_node(y.c), depth - 1) }
+    }
+    // A name bound once to something that has not changed since.
+    let first = named_value(edit w, m, a.node, b.node)
+    if first != 0 { return same(edit w, m, at_node(first), b, depth - 1) }
+    let second = named_value(edit w, m, b.node, a.node)
+    if second != 0 { return same(edit w, m, a, at_node(second), depth - 1) }
+    return false
+}
+// What the name read at `node` was bound to, when that still has the same value there and at `other`.
+func named_value(w: edit Work, m: view ir.Module, node: u64, other: u64): u64 {
+    let n = m.nodes[node - 1]
+    if n.kind != ir.NodeKind.Read { return 0 }
+    let on = spot_of(edit w, m, n.a, 8)
+    if on.root == 0 || on.path != 0 || m.locals[on.root - 1].mutable || w.binds[on.root - 1] != 1 { return 0 }
+    let value = w.bound[on.root - 1]
+    if value == 0 || w.owner[value - 1] != w.owner[node - 1] { return 0 }
+    var late = node
+    if w.owner[other - 1] == w.owner[node - 1] && w.order[other - 1] > w.order[node - 1] { late = other }
+    if !settled(edit w, m, at_node(value), value, late) { return 0 }
+    return value
+}
+
+// Whether a statement always leaves the block it is in.
+func leaves(m: view ir.Module, id: u64): bool {
+    if id == 0 { return false }
+    let n = m.nodes[id - 1]
+    if n.kind == ir.NodeKind.Return || n.kind == ir.NodeKind.Break || n.kind == ir.NodeKind.Continue { return true }
+    if n.kind == ir.NodeKind.Block {
+        for i in 0..n.operands.count { if leaves(m, operand(m, n, i)) { return true } }
+        return false
+    }
+    if n.kind == ir.NodeKind.If { return leaves(m, n.b) && leaves(m, n.c) }
+    // The end of the report of an `assert`, or a `todo`.
+    return n.kind == ir.NodeKind.Call && (called(m, n, "$assert_fail") || called(m, n, "$todo"))
+}
+// Whether `id` is the report of an `assert` (asserts_v2.kon), which nothing follows.
+func reports(m: view ir.Module, id: u64): bool {
+    if id == 0 || m.nodes[id - 1].kind != ir.NodeKind.Block || m.nodes[id - 1].operands.count == 0 { return false }
+    let last = m.nodes[operand(m, m.nodes[id - 1], m.nodes[id - 1].operands.count - 1) - 1]
+    return last.kind == ir.NodeKind.Call && called(m, last, "$assert_fail")
+}
+// What is known after statement `before`, when what follows it is reached.
+func passed(m: view ir.Module, before: u64, out: edit List<Fact>) {
+    let s = m.nodes[before - 1]
+    if s.kind == ir.NodeKind.If && leaves(m, s.b) && !leaves(m, s.c) { add_condition(m, s.a, false, s.a, edit out) }
+    if s.kind == ir.NodeKind.If && s.c != 0 && leaves(m, s.c) && !leaves(m, s.b) { add_condition(m, s.a, true, s.a, edit out) }
+    if s.kind == ir.NodeKind.Call && called(m, s, "$contract") { add_condition(m, operand(m, s, 0), true, before, edit out) }
+    if s.kind == ir.NodeKind.Block { for i in 0..s.operands.count { passed(m, operand(m, s, i), edit out) } }
+}
+
+func at_node(node: u64): Side { return Side { node: node, root: 0, path: 0 } }
+func add_condition(m: view ir.Module, condition: u64, yes: bool, guard: u64, out: edit List<Fact>) {
+    let n = m.nodes[condition - 1]
+    if n.kind == ir.NodeKind.Unary && n.op == ir.Operator.Not { return add_condition(m, n.a, !yes, guard, edit out) }
+    if n.kind != ir.NodeKind.Binary { return }
+    if n.op == ir.Operator.LogicalAnd && yes || n.op == ir.Operator.LogicalOr && !yes {
+        add_condition(m, n.a, yes, guard, edit out)
+        add_condition(m, n.b, yes, guard, edit out)
+        return
+    }
+    let a = at_node(n.a)
+    let b = at_node(n.b)
+    if n.op == ir.Operator.Equal && yes || n.op == ir.Operator.NotEqual && !yes {
+        out.add(Fact { low: a, high: b, strict: false, differ: false, guard: guard })
+        out.add(Fact { low: b, high: a, strict: false, differ: false, guard: guard })
+        return
+    }
+    if n.op == ir.Operator.Equal || n.op == ir.Operator.NotEqual {
+        out.add(Fact { low: a, high: b, strict: false, differ: true, guard: guard })
+        return
+    }
+    var less = n.op == ir.Operator.Less || n.op == ir.Operator.LessEqual
+    if !less && n.op != ir.Operator.Greater && n.op != ir.Operator.GreaterEqual { return }
+    var strict = n.op == ir.Operator.Less || n.op == ir.Operator.Greater
+    if !yes {
+        less = !less
+        strict = !strict
+    }
+    if less { out.add(Fact { low: a, high: b, strict: strict, differ: false, guard: guard }) }
+    else { out.add(Fact { low: b, high: a, strict: strict, differ: false, guard: guard }) }
+}
+// Comparisons that were answered on every way to `at`. Whether they still hold there is asked when one is used.
+func facts(m: view ir.Module, w: view Work, at: u64): List<Fact> {
+    var out: List<Fact> = list[]
+    var from_ = at
+    var up = w.parent[at - 1]
+    while up != 0 {
+        let n = m.nodes[up - 1]
+        if n.kind == ir.NodeKind.If {
+            if n.b == from_ { add_condition(m, n.a, true, n.a, edit out) }
+            if n.c == from_ { add_condition(m, n.a, false, n.a, edit out) }
+        } else if n.kind == ir.NodeKind.While {
+            if n.b == from_ { add_condition(m, n.a, true, n.a, edit out) }
+        } else if n.kind == ir.NodeKind.Binary {
+            if n.op == ir.Operator.LogicalAnd && n.b == from_ { add_condition(m, n.a, true, n.a, edit out) }
+            if n.op == ir.Operator.LogicalOr && n.b == from_ { add_condition(m, n.a, false, n.a, edit out) }
+        } else if n.kind == ir.NodeKind.For {
+            let over = m.nodes[n.b - 1]
+            if n.c == from_ && called(m, over, "range") {
+                out.add(Fact { low: Side { node: 0, root: n.a, path: 0 }, high: at_node(operand(m, over, 1)), strict: true, differ: false, guard: n.b })
+                out.add(Fact { low: at_node(operand(m, over, 0)), high: Side { node: 0, root: n.a, path: 0 }, strict: false, differ: false, guard: n.b })
+            }
+        } else if n.kind == ir.NodeKind.Block {
+            for i in 0..n.operands.count {
+                let before = operand(m, n, i)
+                if before == from_ { break }
+                passed(m, before, edit out)
+            }
+        }
+        from_ = up
+        up = w.parent[up - 1]
+    }
+    return take out
+}
+func usable(w: edit Work, m: view ir.Module, f: Fact, at: u64): bool {
+    // A loop's own variable is new at each round, and its range was read once.
+    if f.low.node == 0 { return settled(edit w, m, f.high, f.guard, at) }
+    if f.high.node == 0 { return settled(edit w, m, f.low, f.guard, at) }
+    return settled(edit w, m, f.low, f.guard, at) && settled(edit w, m, f.high, f.guard, at)
+}
+
+func not_negative(w: edit Work, m: view ir.Module, side: Side): bool {
+    if side.node != 0 { return at_least_zero(edit w, m, side.node, 6) }
+    return unsigned(m, type_at(view w, m, m.locals[side.root - 1].ty, side.path))
+}
+// Whether `low <= high` (or `low + by <= high`) is shown for the values both have at `at`.
+func at_most(w: edit Work, m: view ir.Module, low: Side, by: u64, high: Side, at: u64, known: view List<Fact>, depth: u64): bool {
+    if w.fuel < 1000 || depth == 0 { return false }
+    w.fuel -= 1
+    if by == 0 && same(edit w, m, low, high, 8) { return true }
+    var a = Huge
+    var b = Huge
+    if low.node != 0 { a = literal(m, low.node) }
+    if high.node != 0 { b = literal(m, high.node) }
+    if a != Huge && plus(a, by) == 0 { return not_negative(edit w, m, high) }
+    if a != Huge && b != Huge { return plus(a, by) <= b }
+    if low.node != 0 && by == 0 {
+        let n = m.nodes[low.node - 1]
+        // What gets smaller from something at most `high`.
+        if n.kind == ir.NodeKind.Binary && unsigned(m, n.ty) {
+            let shrinks = n.op == ir.Operator.Divide || n.op == ir.Operator.Remainder || n.op == ir.Operator.ShiftRight || n.op == ir.Operator.BitAnd
+            if shrinks && at_most(edit w, m, at_node(n.a), 0, high, at, known, depth - 1) { return true }
+            if (n.op == ir.Operator.Remainder || n.op == ir.Operator.BitAnd) && at_most(edit w, m, at_node(n.b), 0, high, at, known, depth - 1) { return true }
+            if n.op == ir.Operator.Subtract && at_most(edit w, m, at_node(n.b), 0, at_node(n.a), at, known, depth - 1) &&
+                at_most(edit w, m, at_node(n.a), 0, high, at, known, depth - 1) { return true }
+        }
+    }
+    if low.node != 0 {
+        let n = m.nodes[low.node - 1]
+        // `a + 3 <= high` with nothing added past the end of the type.
+        if n.kind == ir.NodeKind.Binary && n.op == ir.Operator.Add && bits(edit w, m, n.a, 6) < 62 {
+            let more = literal(m, n.b)
+            if more < 4294967296 && at_most(edit w, m, at_node(n.a), plus(by, more), high, at, known, depth - 1) { return true }
+        }
+    }
+    if high.node != 0 {
+        let n = m.nodes[high.node - 1]
+        if n.kind == ir.NodeKind.Binary && n.op == ir.Operator.Subtract {
+            let less = literal(m, n.b)
+            // `low <= high - 3` when `3 <= high` and `low + 3 <= high`.
+            if less != Huge && at_most(edit w, m, at_node(n.b), 0, at_node(n.a), at, known, depth - 1) &&
+                at_most(edit w, m, low, plus(by, less), at_node(n.a), at, known, depth - 1) { return true }
+        }
+        if n.kind == ir.NodeKind.Binary && n.op == ir.Operator.Add && bits(edit w, m, high.node, 6) < 63 {
+            if at_most(edit w, m, low, by, at_node(n.a), at, known, depth - 1) || at_most(edit w, m, low, by, at_node(n.b), at, known, depth - 1) { return true }
+            let more = literal(m, n.b)
+            if more != Huge && by != 0 && by <= more && at_most(edit w, m, low, 0, at_node(n.a), at, known, depth - 1) { return true }
+        }
+        let value = named_value(edit w, m, high.node, at)
+        if value != 0 && at_most(edit w, m, low, by, at_node(value), at, known, depth - 1) { return true }
+    }
+    for i in 0..known.length {
+        let f = known[i]
+        if f.differ {
+            // Different from nothing is at least one.
+            if a == Huge || plus(a, by) > 1 { continue }
+            if f.high.node != 0 && literal(m, f.high.node) == 0 && not_negative(edit w, m, high) && same(edit w, m, f.low, high, 8) && usable(edit w, m, f, at) { return true }
+            continue
+        }
+        var room: u64 = 0
+        if f.strict { room = 1 }
+        // low + by <= f.low + room <= high
+        if !same(edit w, m, f.high, high, 8) { continue }
+        if !usable(edit w, m, f, at) { continue }
+        if by <= room && same(edit w, m, low, f.low, 8) { return true }
+        if f.low.node != 0 && a != Huge {
+            let floor = literal(m, f.low.node)
+            if floor != Huge && plus(a, by) <= plus(floor, room) { return true }
+        }
+        if a != Huge && plus(a, by) <= room && not_negative(edit w, m, f.low) { return true }
+        if by <= room && f.low.node != low.node && at_most(edit w, m, low, 0, f.low, at, known, depth - 1) { return true }
+        if f.low.node != 0 && by != 0 {
+            // `i + 1 < n` says i + 2 <= n.
+            let n = m.nodes[f.low.node - 1]
+            if n.kind == ir.NodeKind.Binary && n.op == ir.Operator.Add && bits(edit w, m, n.a, 6) < 62 {
+                let more = literal(m, n.b)
+                if more != Huge && by <= plus(more, room) && same(edit w, m, low, at_node(n.a), 8) { return true }
+            }
+        }
+    }
+    return false
+}
+// Whether `a - b` cannot go below zero where `node` computes it.
+func stays_above(w: edit Work, m: view ir.Module, a: u64, b: u64, at: u64): bool {
+    if is_busy(view w, at * 8) { return false }
+    w.busy.add(at * 8)
+    let known = facts(m, view w, at)
+    let found = at_most(edit w, m, at_node(b), 0, at_node(a), at, view known, 6)
+    let gone = w.busy.pop()
+    return found
+}
+func is_busy(w: view Work, question: u64): bool {
+    for i in 0..w.busy.length { if w.busy[i] == question { return true } }
+    return false
+}
+
+// How many bits hold the value of `node`, whatever the program is given; 64 says nothing. A length has fewer than 2^48
+// elements, since they stand in memory; a list of `()` has none there, so its length says nothing.
+func bits(w: edit Work, m: view ir.Module, node: u64, depth: u64): u64 {
+    if node == 0 || depth == 0 || w.fuel < 1000 { return 64 }
+    w.fuel -= 1
+    let n = m.nodes[node - 1]
+    var most = type_bits(m, n.ty)
+    if !unsigned(m, n.ty) && most > 0 && kind_of(m, n.ty) == ir.TypeKind.Integer && !at_least_zero(edit w, m, node, depth) { return 64 }
+    let value = literal(m, node)
+    if value != Huge { return log2(value) }
+    var found: u64 = 64
+    if is_length(m, n) {
+        let row = stripped(m, m.nodes[n.c - 1].ty)
+        if row != 0 && kind_of(m, m.types[row - 1].element) != ir.TypeKind.Unit { found = 48 }
+    } else if n.kind == ir.NodeKind.Cast { found = bits(edit w, m, n.a, depth - 1) }
+    else if n.kind == ir.NodeKind.Binary {
+        if n.op == ir.Operator.Divide || n.op == ir.Operator.ShiftRight { found = bits(edit w, m, n.a, depth - 1) }
+        else if n.op == ir.Operator.Remainder || n.op == ir.Operator.BitAnd {
+            let x = bits(edit w, m, n.a, depth - 1)
+            let y = bits(edit w, m, n.b, depth - 1)
+            found = x
+            if y < x { found = y }
+        } else if n.op == ir.Operator.Add || n.op == ir.Operator.BitOr || n.op == ir.Operator.BitXor {
+            let x = bits(edit w, m, n.a, depth - 1)
+            let y = bits(edit w, m, n.b, depth - 1)
+            found = x + 1
+            if y > x { found = y + 1 }
+        } else if n.op == ir.Operator.Multiply { found = bits(edit w, m, n.a, depth - 1) + bits(edit w, m, n.b, depth - 1) }
+        else if n.op == ir.Operator.Subtract && stays_above(edit w, m, n.a, n.b, node) { found = bits(edit w, m, n.a, depth - 1) }
+    } else if n.kind == ir.NodeKind.Read {
+        let on = spot_of(edit w, m, n.a, 8)
+        if on.root != 0 && on.path == 0 {
+            if w.loop_of[on.root - 1] != 0 {
+                let over = m.nodes[m.nodes[w.loop_of[on.root - 1] - 1].b - 1]
+                if called(m, over, "range") { found = bits(edit w, m, operand(m, over, 1), depth - 1) }
+            } else if m.locals[on.root - 1].role == ir.LocalRole.Local { found = counter_bits(edit w, m, on, depth - 1) }
+        }
+        if found >= 62 {
+            // `@requires(n < 1000)` or a guard says it.
+            let known = facts(m, view w, node)
+            for i in 0..known.length {
+                let f = known[i]
+                if f.differ || f.high.node == 0 || !same(edit w, m, f.low, at_node(node), 4) || !usable(edit w, m, f, node) { continue }
+                let end = literal(m, f.high.node)
+                if end != Huge && log2(end) < found { found = log2(end) }
+                else if end == Huge && is_length(m, m.nodes[f.high.node - 1]) && found > 48 { found = 48 }
+            }
+        }
+    }
+    if found > most { return most }
+    return found
+}
+// The bits of a local that is set to small values and otherwise only counted up below something small.
+func counter_bits(w: edit Work, m: view ir.Module, on: Spot, depth: u64): u64 {
+    if is_busy(view w, on.root * 8 + 1) { return 64 }
+    w.busy.add(on.root * 8 + 1)
+    let found = counter_bits_asked(edit w, m, on, depth)
+    let gone = w.busy.pop()
+    return found
+}
+func counter_bits_asked(w: edit Work, m: view ir.Module, on: Spot, depth: u64): u64 {
+    let d = function_of(m, on.root)
+    if d == 0 { return 64 }
+    find_writes(edit w, m, d)
+    var most: u64 = 0
+    var added: u64 = 0
+    let count = w.writes[d - 1].length
+    for i in 0..count {
+        let change = w.writes[d - 1][i]
+        if change.root != on.root { continue }
+        if change.path != on.path || change.kind != ToValue && change.kind != ByOperator { return 64 }
+        let more = increment(edit w, m, change, on)
+        if more != 0 {
+            let limit = guarding_loop(edit w, m, change.node, on)
+            var here: u64 = 0
+            // Outside every loop it is added once.
+            if limit != 0 { here = bits(edit w, m, limit, depth) } else if in_loop(view w, m, change.node) { return 64 }
+            let by = bits(edit w, m, more, depth)
+            if here > 60 || by > 56 { return 64 }
+            if here > most { most = here }
+            if by > most { most = by }
+            added += 1
+            continue
+        }
+        if shrinks(edit w, m, change, on) { continue }
+        if change.kind != ToValue { return 64 }
+        let here = bits(edit w, m, change.value, depth)
+        if here > most { most = here }
+    }
+    if added > 30 { return 64 }
+    if added != 0 { most += log2(added) + 1 }
+    return most
+}
+func in_loop(w: view Work, m: view ir.Module, node: u64): bool {
+    var up = w.parent[node - 1]
+    while up != 0 {
+        if is_loop(m, up) { return true }
+        up = w.parent[up - 1]
+    }
+    return false
+}
+// Whether a value with a sign is never below zero.
+func at_least_zero(w: edit Work, m: view ir.Module, node: u64, depth: u64): bool {
+    if node == 0 || depth == 0 { return false }
+    let n = m.nodes[node - 1]
+    if unsigned(m, n.ty) || kind_of(m, n.ty) == ir.TypeKind.Bool || literal(m, node) != Huge { return true }
+    if n.kind == ir.NodeKind.Cast {
+        let from_ = m.nodes[n.a - 1]
+        if unsigned(m, from_.ty) { return bits(edit w, m, n.a, depth - 1) < type_bits(m, n.ty) }
+        return at_least_zero(edit w, m, n.a, depth - 1) && type_bits(m, from_.ty) <= type_bits(m, n.ty)
+    }
+    if n.kind == ir.NodeKind.Binary {
+        if n.op == ir.Operator.Subtract { return stays_above(edit w, m, n.a, n.b, node) && at_least_zero(edit w, m, n.a, depth - 1) && at_least_zero(edit w, m, n.b, depth - 1) }
+        if n.op == ir.Operator.Divide || n.op == ir.Operator.Remainder || n.op == ir.Operator.ShiftRight {
+            return at_least_zero(edit w, m, n.a, depth - 1) && at_least_zero(edit w, m, n.b, depth - 1)
+        }
+        return false
+    }
+    if n.kind != ir.NodeKind.Read { return false }
+    let on = spot_of(edit w, m, n.a, 8)
+    if shown_not_negative(edit w, m, node, depth) { return true }
+    if on.root == 0 || on.path != 0 { return false }
+    if w.loop_of[on.root - 1] != 0 {
+        let over = m.nodes[m.nodes[w.loop_of[on.root - 1] - 1].b - 1]
+        return called(m, over, "range") && at_least_zero(edit w, m, operand(m, over, 0), depth - 1)
+    }
+    if m.locals[on.root - 1].role != ir.LocalRole.Local || w.match_of[on.root - 1] != 0 { return false }
+    if is_busy(view w, on.root * 8 + 6) { return false }
+    w.busy.add(on.root * 8 + 6)
+    let found = never_negative(edit w, m, on, depth)
+    let gone = w.busy.pop()
+    return found
+}
+// `if value < 0 { return }` on the way to `node`.
+func shown_not_negative(w: edit Work, m: view ir.Module, node: u64, depth: u64): bool {
+    if is_busy(view w, node * 8 + 2) { return false }
+    let known = facts(m, view w, node)
+    w.busy.add(node * 8 + 2)
+    var found = false
+    for i in 0..known.length {
+        let f = known[i]
+        if f.differ || f.low.node == 0 || literal(m, f.low.node) == Huge || !same(edit w, m, f.high, at_node(node), 4) { continue }
+        if usable(edit w, m, f, node) {
+            found = true
+            break
+        }
+    }
+    let gone = w.busy.pop()
+    return found
+}
+func never_negative(w: edit Work, m: view ir.Module, on: Spot, depth: u64): bool {
+    // Set to nothing negative, and counted up only below a limit, which one step cannot pass the end of the type from.
+    let d = function_of(m, on.root)
+    find_writes(edit w, m, d)
+    let count = w.writes[d - 1].length
+    for i in 0..count {
+        let change = w.writes[d - 1][i]
+        if change.root != on.root { continue }
+        if change.kind != ToValue && change.kind != ByOperator { return false }
+        let more = increment(edit w, m, change, on)
+        if more != 0 {
+            if literal(m, more) != 1 || guarding_loop(edit w, m, change.node, on) == 0 { return false }
+            let near = guarding(edit w, m, change.node, on)
+            if writes_inside(edit w, m, on, near) != 1 { return false }
+            continue
+        }
+        if change.kind != ToValue || !at_least_zero(edit w, m, change.value, depth - 1) { return false }
+    }
+    return true
+}
+
+// What a write adds to the place itself (`i += k`, `i = i + k`), or 0 when it does something else.
+func increment(w: edit Work, m: view ir.Module, change: Write, on: Spot): u64 {
+    if change.path != on.path || change.root != on.root { return 0 }
+    let n = m.nodes[change.node - 1]
+    if change.kind == ByOperator {
+        if n.op == ir.Operator.AddAssign { return change.value }
+        return 0
+    }
+    if change.kind != ToValue { return 0 }
+    let v = m.nodes[change.value - 1]
+    if v.kind != ir.NodeKind.Binary || v.op != ir.Operator.Add { return 0 }
+    let left = read_spot(edit w, m, v.a)
+    if left.root == on.root && left.path == on.path { return v.b }
+    let right = read_spot(edit w, m, v.b)
+    if right.root == on.root && right.path == on.path { return v.a }
+    return 0
+}
+// The operator and right side of `i = i op k` or `i op= k`.
+struct Change implements Copy {
+    op: ir.Operator
+    by: u64
+}
+func own_change(w: edit Work, m: view ir.Module, change: Write, on: Spot): Change {
+    let none_ = Change { op: ir.Operator.Invalid, by: 0 }
+    if change.path != on.path || change.root != on.root { return none_ }
+    let n = m.nodes[change.node - 1]
+    if change.kind == ByOperator {
+        if n.op == ir.Operator.SubtractAssign { return Change { op: ir.Operator.Subtract, by: change.value } }
+        if n.op == ir.Operator.MultiplyAssign { return Change { op: ir.Operator.Multiply, by: change.value } }
+        if n.op == ir.Operator.DivideAssign { return Change { op: ir.Operator.Divide, by: change.value } }
+        if n.op == ir.Operator.RemainderAssign { return Change { op: ir.Operator.Remainder, by: change.value } }
+        if n.op == ir.Operator.AndAssign { return Change { op: ir.Operator.BitAnd, by: change.value } }
+        if n.op == ir.Operator.AddAssign { return Change { op: ir.Operator.Add, by: change.value } }
+        if n.op == ir.Operator.ShiftLeftAssign { return Change { op: ir.Operator.ShiftLeft, by: change.value } }
+        if n.op == ir.Operator.ShiftRightAssign { return Change { op: ir.Operator.ShiftRight, by: change.value } }
+        return none_
+    }
+    if change.kind != ToValue { return none_ }
+    let v = m.nodes[change.value - 1]
+    if v.kind != ir.NodeKind.Binary { return none_ }
+    let left = read_spot(edit w, m, v.a)
+    if left.root == on.root && left.path == on.path { return Change { op: v.op, by: v.b } }
+    return none_
+}
+// Whether a write leaves a value without a sign no larger than it was.
+func shrinks(w: edit Work, m: view ir.Module, change: Write, on: Spot): bool {
+    let how = own_change(edit w, m, change, on)
+    if how.op == ir.Operator.Invalid { return false }
+    if how.op == ir.Operator.Subtract {
+        if !at_least_zero(edit w, m, how.by, 6) { return false }
+        let known = facts(m, view w, change.node)
+        return at_most(edit w, m, at_node(how.by), 0, own_read(m, change, on), change.node, view known, 6)
+    }
+    if how.op == ir.Operator.Divide || how.op == ir.Operator.Remainder || how.op == ir.Operator.ShiftRight { return unsigned(m, m.nodes[how.by - 1].ty) || literal(m, how.by) != Huge }
+    if how.op == ir.Operator.BitAnd { return unsigned(m, m.nodes[how.by - 1].ty) }
+    return false
+}
+// What a write reads of the place it changes.
+func own_read(m: view ir.Module, change: Write, on: Spot): Side {
+    if change.kind == ToValue { return at_node(m.nodes[change.value - 1].a) }
+    return Side { node: 0, root: on.root, path: on.path }
+}
+
+// The conditions a loop asks before each round.
+func conjuncts(m: view ir.Module, condition: u64, out: edit List<u64>) {
+    let n = m.nodes[condition - 1]
+    if n.kind == ir.NodeKind.Binary && n.op == ir.Operator.LogicalAnd {
+        conjuncts(m, n.a, edit out)
+        conjuncts(m, n.b, edit out)
+        return
+    }
+    out.add(condition)
+}
+// What a condition keeps the place `on` below (`i < e`, `i <= e`, `i + 8 <= e`), or 0. `plus_one` says `<=`.
+struct Limit implements Copy {
+    node: u64
+    inclusive: bool
+    // The number added to the place in the condition.
+    ahead: u64
+}
+func limit_in(w: edit Work, m: view ir.Module, condition: u64, on: Spot): Limit {
+    let nothing = Limit { node: 0, inclusive: false, ahead: 0 }
+    let n = m.nodes[condition - 1]
+    if n.kind != ir.NodeKind.Binary { return nothing }
+    var low = n.a
+    var high = n.b
+    var inclusive = n.op == ir.Operator.LessEqual
+    if n.op == ir.Operator.Greater || n.op == ir.Operator.GreaterEqual {
+        low = n.b
+        high = n.a
+        inclusive = n.op == ir.Operator.GreaterEqual
+    } else if n.op != ir.Operator.Less && n.op != ir.Operator.LessEqual { return nothing }
+    let direct = read_spot(edit w, m, low)
+    if direct.root == on.root && direct.path == on.path && on.root != 0 { return Limit { node: high, inclusive: inclusive, ahead: 0 } }
+    let x = m.nodes[low - 1]
+    if x.kind == ir.NodeKind.Binary && x.op == ir.Operator.Add {
+        let first = read_spot(edit w, m, x.a)
+        let more = literal(m, x.b)
+        if first.root == on.root && first.path == on.path && on.root != 0 && more < 4294967296 { return Limit { node: high, inclusive: inclusive, ahead: more } }
+    }
+    return nothing
+}
+// The nearest loop around `node` that keeps `on` below something, and what that is.
+func guarding(w: edit Work, m: view ir.Module, node: u64, on: Spot): u64 {
+    var up = w.parent[node - 1]
+    while up != 0 {
+        let n = m.nodes[up - 1]
+        if n.kind == ir.NodeKind.While && inside(view w, node, n.b) {
+            var parts: List<u64> = list[]
+            conjuncts(m, n.a, edit parts)
+            for i in 0..parts.length { if limit_in(edit w, m, parts[i], on).node != 0 { return up } }
+            return 0
+        }
+        if n.kind == ir.NodeKind.For { return 0 }
+        up = w.parent[up - 1]
+    }
+    return 0
+}
+func guarding_loop(w: edit Work, m: view ir.Module, node: u64, on: Spot): u64 {
+    let loop = guarding(edit w, m, node, on)
+    if loop == 0 { return 0 }
+    var parts: List<u64> = list[]
+    conjuncts(m, m.nodes[loop - 1].a, edit parts)
+    for i in 0..parts.length {
+        let found = limit_in(edit w, m, parts[i], on)
+        if found.node != 0 { return found.node }
+    }
+    return 0
+}
+func writes_inside(w: edit Work, m: view ir.Module, on: Spot, loop: u64): u64 {
+    if loop == 0 { return Huge }
+    let d = w.owner[loop - 1]
+    find_writes(edit w, m, d)
+    var out: u64 = 0
+    let count = w.writes[d - 1].length
+    for i in 0..count {
+        let change = w.writes[d - 1][i]
+        if touches(edit w, change, on) && inside(view w, change.node, loop) { out += 1 }
+    }
+    return out
+}
+
+// ---- how large a value or a collection can be ----
+
+// The bound kept as answer `at - 2`; 1 marks a question still open.
+func remember(w: edit Work, found: view Bound): u64 {
+    w.bounds.add(copied(found))
+    return w.bounds.length + 1
+}
+// Whether an answer may be kept: one that only failed because it was asked from within itself may come out better elsewhere.
+func lasting(w: view Work, found: view Bound): bool { return w.open == 0 || found.reason != Itself }
+
+// At least the value of the number at `on`, or the length of the collection there, at any time in its function, in the
+// sizes that function is given.
+func size_at(w: edit Work, m: view ir.Module, on: Spot, why: u64): Bound {
+    if on.root == 0 { return unknown(Contents, why) }
+    let ty = type_at(view w, m, m.locals[on.root - 1].ty, on.path)
+    let kind = kind_of(m, ty)
+    if kind == ir.TypeKind.Array {
+        let length = array_length(m, ty)
+        if length != Huge { return number(length) }
+    }
+    if kind == ir.TypeKind.Bool { return number(1) }
+    let key = pair(on.root, on.path)
+    let had = kept(view w.size_answers, key)
+    if had == 1 { return unknown(Itself, why) }
+    if had != 0 { return copied(view w.bounds[had - 2]) }
+    if w.fuel < 1000 { return unknown(Terms, why) }
+    w.fuel -= 1
+    keep(edit w.size_answers, key, 1)
+    w.open += 1
+    var found = size_asked(edit w, m, on, ty, kind, why)
+    w.open -= 1
+    // A byte is at most 255, whoever wrote it.
+    if found.reason != 0 && kind == ir.TypeKind.Integer && type_bits(m, ty) == 8 { found = number(255) }
+    var place: u64 = 0
+    if lasting(view w, view found) { place = remember(edit w, view found) }
+    keep(edit w.size_answers, key, place)
+    return take found
+}
+func size_asked(w: edit Work, m: view ir.Module, on: Spot, ty: u64, kind: ir.TypeKind, why: u64): Bound {
+    if kind != ir.TypeKind.Integer && !is_text(kind) && !is_row(kind) { return unknown(NoSize, why) }
+    let binding = m.locals[on.root - 1]
+    if w.loop_of[on.root - 1] != 0 {
+        let loop = m.nodes[w.loop_of[on.root - 1] - 1]
+        if called(m, m.nodes[loop.b - 1], "range") { return size_of(edit w, m, operand(m, m.nodes[loop.b - 1], 1), 0) }
+        let front = step_on(edit w, 0, Element)
+        let whole = joined(edit w, front, on.path)
+        return size_of(edit w, m, loop.b, whole)
+    }
+    if w.match_of[on.root - 1] != 0 {
+        if w.binds[on.root - 1] != 1 { return unknown(Contents, why) }
+        let whole = joined(edit w, w.match_path[on.root - 1], on.path)
+        let matched = m.nodes[w.match_of[on.root - 1] - 1].a
+        return size_of(edit w, m, matched, whole)
+    }
+    if binding.role != ir.LocalRole.Parameter && binding.role != ir.LocalRole.Local && binding.role != ir.LocalRole.Temporary { return unknown(Contents, why) }
+    var out = number(0)
+    let slot = slot_of(m, on.root)
+    if slot != 0 {
+        let size = size_id(edit w, slot, false, on.path)
+        out = one_size(edit w, size)
+    }
+    let more = grown(edit w, m, on, why)
+    include(edit out, view more, why)
+    return take out
+}
+// What the writes of its function add to what a place began with.
+func grown(w: edit Work, m: view ir.Module, on: Spot, why: u64): Bound {
+    let d = function_of(m, on.root)
+    if d == 0 { return unknown(Contents, why) }
+    find_writes(edit w, m, d)
+    var out = number(0)
+    let count = w.writes[d - 1].length
+    for i in 0..count {
+        let change = w.writes[d - 1][i]
+        if change.root != on.root { continue }
+        let left = behind(edit w, change.path, on.path)
+        if left == 0 { continue }
+        let more = added(edit w, m, change, on, left - 1)
+        include(edit out, view more, change.node)
+        if out.reason != 0 { return take out }
+    }
+    return take out
+}
+// What one write adds at `rest`, the way from the place it changes to the place that is asked for.
+func added(w: edit Work, m: view ir.Module, change: Write, on: Spot, rest: u64): Bound {
+    let node = change.node
+    if change.kind == Anything || change.root == 0 { return unknown(Edited, node) }
+    if change.kind == AddsOne || change.kind == ToElement {
+        let way = steps_of(view w, rest)
+        if way.length == 0 {
+            if change.kind == ToElement { return number(0) }
+            return times_run(edit w, m, node, on.root)
+        }
+        if way[0] != Element { return unknown(Contents, node) }
+        let one = step_on(edit w, 0, Element)
+        let rest = behind(edit w, one, rest)
+        return size_of(edit w, m, change.value, rest - 1)
+    }
+    if change.kind == AddsText {
+        if rest != 0 {
+            // `addAll` of a slice or of a whole list: its elements are the new ones.
+            let from = kind_of(m, m.nodes[change.value - 1].ty)
+            if !ir.slice_kind(from) && from != ir.TypeKind.List { return unknown(Contents, node) }
+            return size_of(edit w, m, change.value, rest)
+        }
+        let runs = times_run(edit w, m, node, on.root)
+        let each = size_of(edit w, m, change.value, 0)
+        return scaled(edit w, view runs, view each, node)
+    }
+    if change.kind == InCall {
+        let grows = growth(edit w, m, m.nodes[node - 1].a, change.slot, rest, node)
+        if is_zero(view grows) { return number(0) }
+        let here = given_to(edit w, m, view grows, node)
+        let runs = times_run(edit w, m, node, on.root)
+        return scaled(edit w, view runs, view here, node)
+    }
+    if rest == 0 && kind_of(m, type_at(view w, m, m.locals[on.root - 1].ty, on.path)) == ir.TypeKind.Integer {
+        let by = increment(edit w, m, change, on)
+        if by != 0 { return counted(edit w, m, node, by, on) }
+        if shrinks(edit w, m, change, on) || goes_to_half(edit w, m, change, on) { return number(0) }
+        if change.kind == ByOperator {
+            let n = m.nodes[node - 1]
+            if n.op == ir.Operator.OrAssign || n.op == ir.Operator.XorAssign { return counted(edit w, m, node, change.value, on) }
+        }
+        let how = own_change(edit w, m, change, on)
+        if how.op == ir.Operator.Subtract { return unknown(Wraps, node) }
+        if how.op == ir.Operator.Multiply || how.op == ir.Operator.ShiftLeft {
+            // `i *= 2` below a limit passes it once at most.
+            let limit = guarding_loop(edit w, m, node, on)
+            var factor = literal(m, how.by)
+            if how.op == ir.Operator.ShiftLeft && factor < 32 { factor = (1 as u64) << factor }
+            let near = guarding(edit w, m, node, on)
+            if limit == 0 || factor > 4294967296 || writes_inside(edit w, m, on, near) != 1 { return unknown(Growing, node) }
+            let most = size_of(edit w, m, limit, 0)
+            let times_by = number(factor)
+            return scaled(edit w, view most, view times_by, node)
+        }
+        // The middle of a search, or one more, is no larger than its end.
+        let middle = searched(edit w, m, change.value)
+        if middle.high.root == on.root && middle.high.path == on.path && on.root != 0 && !middle.apart { return number(0) }
+        if middle.high.root != 0 && !middle.apart { return size_at(edit w, m, middle.high, node) }
+    }
+    if change.kind == ToValue { return size_of(edit w, m, change.value, rest) }
+    return unknown(Growing, node)
+}
+// What `i += by` adds: below a limit, that limit and the last step past it; anywhere else, once for each run.
+func counted(w: edit Work, m: view ir.Module, node: u64, by: u64, on: Spot): Bound {
+    let each = size_of(edit w, m, by, 0)
+    if each.reason != 0 { return take each }
+    let loop = guarding(edit w, m, node, on)
+    if loop == 0 {
+        let runs = times_run(edit w, m, node, on.root)
+        return scaled(edit w, view runs, view each, node)
+    }
+    let limit = guarding_loop(edit w, m, node, on)
+    let most = size_of(edit w, m, limit, 0)
+    let one = number(1)
+    let round = sum(view each, view one, node)
+    return sum(view most, view round, node)
+}
+
+// `low + (high - low) / 2` or `(low + high) / 2`, itself or plus one: the two places.
+struct Middle implements Copy {
+    low: Spot
+    high: Spot
+    after: bool
+    // Known from `high - low > 1`, which says nothing where `low` is above `high`.
+    apart: bool
+}
+func searched(w: edit Work, m: view ir.Module, node: u64): Middle {
+    let nowhere = Spot { root: 0, path: 0 }
+    var out = Middle { low: nowhere, high: nowhere, after: false, apart: false }
+    var at = node
+    let n = m.nodes[at - 1]
+    if n.kind == ir.NodeKind.Binary && n.op == ir.Operator.Add && literal(m, n.b) == 1 {
+        out.after = true
+        at = n.a
+    }
+    let on = read_spot(edit w, m, at)
+    if on.root != 0 && on.path == 0 && w.binds[on.root - 1] == 1 && !m.locals[on.root - 1].mutable && w.bound[on.root - 1] != 0 { at = w.bound[on.root - 1] }
+    let v = m.nodes[at - 1]
+    if v.kind != ir.NodeKind.Binary || !unsigned(m, v.ty) { return out }
+    if v.op == ir.Operator.Add {
+        let half = m.nodes[v.b - 1]
+        if !halves(m, half) { return out }
+        let gap = m.nodes[half.a - 1]
+        if gap.kind != ir.NodeKind.Binary || gap.op != ir.Operator.Subtract { return out }
+        let low = read_spot(edit w, m, v.a)
+        let low2 = read_spot(edit w, m, gap.b)
+        if low.root == 0 || low.root != low2.root || low.path != low2.path { return out }
+        out.low = low
+        out.high = read_spot(edit w, m, gap.a)
+    } else if halves(m, v) {
+        let both = m.nodes[v.a - 1]
+        if both.kind != ir.NodeKind.Binary || both.op != ir.Operator.Add || bits(edit w, m, both.b, 4) > 60 { return out }
+        out.low = read_spot(edit w, m, both.a)
+        out.high = read_spot(edit w, m, both.b)
+    } else { return out }
+    // It is between the two only where the one is below the other: in a loop that asks that, before either moves.
+    let known = facts(m, view w, at)
+    for i in 0..known.length {
+        let f = known[i]
+        if !f.strict || f.low.node == 0 || f.high.node == 0 { continue }
+        var a = read_spot(edit w, m, f.low.node)
+        var b = read_spot(edit w, m, f.high.node)
+        let gap = m.nodes[f.high.node - 1]
+        // `1 < high - low`: the caller asks that `low` was below `high` to begin with.
+        if literal(m, f.low.node) != Huge && literal(m, f.low.node) != 0 && gap.kind == ir.NodeKind.Binary && gap.op == ir.Operator.Subtract {
+            a = read_spot(edit w, m, gap.b)
+            b = read_spot(edit w, m, gap.a)
+            out.apart = true
+        }
+        if a.root == out.low.root && a.path == out.low.path && b.root == out.high.root && b.path == out.high.path && usable(edit w, m, f, at) { return out }
+    }
+    return Middle { low: nowhere, high: nowhere, after: false, apart: false }
+}
+func halves(m: view ir.Module, n: ir.Node): bool {
+    if n.kind != ir.NodeKind.Binary { return false }
+    return n.op == ir.Operator.Divide && literal(m, n.b) == 2 || n.op == ir.Operator.ShiftRight && literal(m, n.b) == 1
+}
+
+// At least the number a node gives, or the length of the collection it gives, at `path` in it.
+func size_of(w: edit Work, m: view ir.Module, node: u64, path: u64): Bound {
+    if node == 0 { return unknown(Contents, 0) }
+    if w.fuel < 1000 { return unknown(Terms, node) }
+    w.fuel -= 1
+    let n = m.nodes[node - 1]
+    if path == 0 {
+        let value = literal(m, node)
+        if value != Huge { return number(value) }
+    }
+    let k = n.kind
+    if k == ir.NodeKind.Read || k == ir.NodeKind.LoanIntent || k == ir.NodeKind.TransferIntent {
+        let on = spot_of(edit w, m, n.a, 8)
+        if on.root == 0 { return unknown(Contents, node) }
+        let whole = joined(edit w, on.path, path)
+        let found = size_at(edit w, m, Spot { root: on.root, path: whole }, node)
+        if found.reason == 0 || path != 0 || kind_of(m, n.ty) != ir.TypeKind.Integer { return take found }
+        let below = size_below(edit w, m, node)
+        if below.reason == 0 { return take below }
+        return take found
+    }
+    if k == ir.NodeKind.Literal {
+        if n.a == 0 { return number(0) }
+        let c = m.constants[n.a - 1]
+        if kind_of(m, n.ty) == ir.TypeKind.StaticText && c.kind == ir.ConstantKind.Value { return number(c.bytes.count) }
+        if kind_of(m, n.ty) == ir.TypeKind.Array && path == 0 && array_length(m, n.ty) != Huge { return number(array_length(m, n.ty)) }
+        // A negative number is no size; a count of rounds stops at zero.
+        if kind_of(m, n.ty) == ir.TypeKind.Integer && c.kind == ir.ConstantKind.Value { return number(0) }
+        return unknown(Contents, node)
+    }
+    if k == ir.NodeKind.Block {
+        if n.operands.count == 0 { return unknown(Contents, node) }
+        return size_of(edit w, m, operand(m, n, n.operands.count - 1), path)
+    }
+    if k == ir.NodeKind.If {
+        if n.c == 0 { return unknown(Contents, node) }
+        let yes = size_or_left(edit w, m, n.b, path)
+        let no = size_or_left(edit w, m, n.c, path)
+        return larger(view yes, view no, node)
+    }
+    if k == ir.NodeKind.Match {
+        var out = number(0)
+        for i in 0..n.arms.count {
+            let other = size_or_left(edit w, m, m.arms[n.arms.start + i].body, path)
+            out = larger(view out, view other, node)
+        }
+        return take out
+    }
+    if k == ir.NodeKind.Try {
+        let result = stripped(m, m.nodes[n.a - 1].ty)
+        if result == 0 || m.types[result - 1].variants.count == 0 { return unknown(Contents, node) }
+        let good = m.variants[m.types[result - 1].variants.start]
+        if good.fields.count == 0 { return unknown(Contents, node) }
+        let front = step_on(edit w, 0, good.fields.start + 2)
+        let whole = joined(edit w, front, path)
+        return size_of(edit w, m, n.a, whole)
+    }
+    if k == ir.NodeKind.Extract {
+        let front = step_on(edit w, 0, n.b + 1)
+        let whole = joined(edit w, front, path)
+        return size_of(edit w, m, n.a, whole)
+    }
+    if k == ir.NodeKind.IndexValue {
+        let front = step_on(edit w, 0, Element)
+        let whole = joined(edit w, front, path)
+        return size_of(edit w, m, n.a, whole)
+    }
+    if k == ir.NodeKind.Construct { return size_made(edit w, m, node, path) }
+    if k == ir.NodeKind.Call { return size_called(edit w, m, node, path) }
+    if path != 0 || kind_of(m, n.ty) != ir.TypeKind.Integer { return unknown(Contents, node) }
+    let found = size_computed(edit w, m, node)
+    if found.reason != 0 && type_bits(m, n.ty) == 8 { return number(255) }
+    return take found
+}
+// At least the number read at `node`, from a comparison that was answered on the way there: `if count > left { return }`.
+func size_below(w: edit Work, m: view ir.Module, node: u64): Bound {
+    if is_busy(view w, node * 8 + 3) { return unknown(Itself, node) }
+    w.busy.add(node * 8 + 3)
+    let known = facts(m, view w, node)
+    var out = unknown(Contents, node)
+    for i in 0..known.length {
+        let f = known[i]
+        if f.differ || f.high.node == 0 || !same(edit w, m, f.low, at_node(node), 4) || !usable(edit w, m, f, node) { continue }
+        let one = size_of(edit w, m, f.high.node, 0)
+        if one.reason != 0 { continue }
+        out = take one
+        break
+    }
+    let gone = w.busy.pop()
+    return take out
+}
+// A branch that leaves gives no value.
+func size_or_left(w: edit Work, m: view ir.Module, node: u64, path: u64): Bound {
+    if leaves(m, node) { return number(0) }
+    return size_of(edit w, m, node, path)
+}
+func size_computed(w: edit Work, m: view ir.Module, node: u64): Bound {
+    let n = m.nodes[node - 1]
+    if n.kind == ir.NodeKind.Cast {
+        let from_ = m.nodes[n.a - 1]
+        if kind_of(m, from_.ty) == ir.TypeKind.Bool { return number(1) }
+        if kind_of(m, from_.ty) != ir.TypeKind.Integer { return unknown(Contents, node) }
+        // A negative number read without its sign is a huge one.
+        if !unsigned(m, from_.ty) && !at_least_zero(edit w, m, n.a, 6) { return unknown(Wraps, node) }
+        return size_of(edit w, m, n.a, 0)
+    }
+    if n.kind != ir.NodeKind.Binary { return unknown(Contents, node) }
+    if n.op == ir.Operator.Subtract {
+        if !stays_above(edit w, m, n.a, n.b, node) { return unknown(Wraps, node) }
+        if !unsigned(m, n.ty) && !at_least_zero(edit w, m, n.b, 6) { return unknown(Wraps, node) }
+        return size_of(edit w, m, n.a, 0)
+    }
+    let signless = unsigned(m, n.ty) || at_least_zero(edit w, m, n.a, 6) && at_least_zero(edit w, m, n.b, 6)
+    if !signless { return unknown(Wraps, node) }
+    if n.op == ir.Operator.Divide || n.op == ir.Operator.ShiftRight { return size_of(edit w, m, n.a, 0) }
+    if n.op == ir.Operator.Remainder || n.op == ir.Operator.BitAnd {
+        let right = size_of(edit w, m, n.b, 0)
+        if plain(view right) != Huge { return take right }
+        let left = size_of(edit w, m, n.a, 0)
+        if left.reason != 0 { return take right }
+        return take left
+    }
+    let left = size_of(edit w, m, n.a, 0)
+    if left.reason != 0 { return take left }
+    if n.op == ir.Operator.ShiftLeft {
+        let by = literal(m, n.b)
+        if by > 62 { return unknown(Growing, node) }
+        let power = number((1 as u64) << by)
+        return scaled(edit w, view left, view power, node)
+    }
+    let right = size_of(edit w, m, n.b, 0)
+    if n.op == ir.Operator.Add || n.op == ir.Operator.BitOr || n.op == ir.Operator.BitXor { return sum(view left, view right, node) }
+    if n.op == ir.Operator.Multiply { return scaled(edit w, view left, view right, node) }
+    return unknown(Contents, node)
+}
+func size_made(w: edit Work, m: view ir.Module, node: u64, path: u64): Bound {
+    let n = m.nodes[node - 1]
+    let kind = kind_of(m, n.ty)
+    let way = steps_of(view w, path)
+    if called(m, n, "slice") {
+        // A part of a row: no longer than the row, and no longer than where it ends.
+        if path != 0 { return size_of(edit w, m, operand(m, n, 0), path) }
+        let end = size_of(edit w, m, operand(m, n, 2), 0)
+        if plain(view end) != Huge { return take end }
+        return size_of(edit w, m, operand(m, n, 0), 0)
+    }
+    if kind == ir.TypeKind.String {
+        if path != 0 || n.operands.count != 1 { return unknown(Contents, node) }
+        return size_of(edit w, m, operand(m, n, 0), 0)
+    }
+    if is_row(kind) || kind == ir.TypeKind.Array {
+        if way.length == 0 { return number(n.operands.count) }
+        if way[0] != Element { return unknown(Contents, node) }
+        let front = step_on(edit w, 0, Element)
+        let rest = behind(edit w, front, path) - 1
+        var out = number(0)
+        for i in 0..n.operands.count {
+            let other = size_of(edit w, m, operand(m, n, i), rest)
+            out = larger(view out, view other, node)
+        }
+        return take out
+    }
+    if kind == ir.TypeKind.Box && n.operands.count == 1 { return size_of(edit w, m, operand(m, n, 0), path) }
+    if way.length == 0 || way[0] < 2 { return unknown(Contents, node) }
+    let front = step_on(edit w, 0, way[0])
+    let rest = behind(edit w, front, path) - 1
+    let field = m.fields[way[0] - 2]
+    if kind == ir.TypeKind.Enum && n.b != 0 {
+        // Another variant has no such field.
+        let fields = m.variants[n.b - 1].fields
+        if way[0] - 2 < fields.start || way[0] - 2 >= fields.start + fields.count { return number(0) }
+    }
+    if field.ordinal >= n.operands.count { return unknown(Contents, node) }
+    return size_of(edit w, m, operand(m, n, field.ordinal), rest)
+}
+func size_called(w: edit Work, m: view ir.Module, node: u64, path: u64): Bound {
+    let n = m.nodes[node - 1]
+    if n.call_target != ir.CallTargetKind.Declaration || n.a == 0 { return unknown(CalledValue, node) }
+    let way = steps_of(view w, path)
+    if m.declarations[n.a - 1].kind == ir.DeclKind.Builtin {
+        if is_length(m, n) { return size_of(edit w, m, n.c, 0) }
+        if called(m, n, "clone") || called(m, n, "list_clone") || called(m, n, "$shown") { return size_of(edit w, m, n.c, path) }
+        if called(m, n, "sliceBytes") {
+            let end = size_of(edit w, m, operand(m, n, n.operands.count - 1), 0)
+            if plain(view end) != Huge { return take end }
+            return size_of(edit w, m, n.c, 0)
+        }
+        if called(m, n, "list_filled") {
+            if way.length == 0 { return size_of(edit w, m, operand(m, n, 0), 0) }
+            let front = step_on(edit w, 0, Element)
+            let rest = behind(edit w, front, path)
+            return size_of(edit w, m, operand(m, n, 1), rest - 1)
+        }
+        if called(m, n, "String") && path == 0 && n.operands.count == 1 { return size_of(edit w, m, operand(m, n, 0), 0) }
+        if called(m, n, "byte") { return number(255) }
+        if called(m, n, "fromBytes") && way.length != 0 {
+            let first = step_on(edit w, 0, way[0])
+            let rest = behind(edit w, first, path) - 1
+            return size_of(edit w, m, operand(m, n, 0), rest)
+        }
+        if called(m, n, "remove") {
+            let front = step_on(edit w, 0, Element)
+            let whole = joined(edit w, front, path)
+            return size_of(edit w, m, n.c, whole)
+        }
+        if called(m, n, "pop") && way.length != 0 {
+            let first = step_on(edit w, 0, way[0])
+            let front = step_on(edit w, 0, Element)
+            let rest = behind(edit w, first, path)
+            let whole = joined(edit w, front, rest - 1)
+            return size_of(edit w, m, n.c, whole)
+        }
+        if called(m, n, "unwrap") {
+            let result = stripped(m, m.nodes[n.c - 1].ty)
+            if result == 0 || m.types[result - 1].variants.count == 0 { return unknown(Contents, node) }
+            let good = m.variants[m.types[result - 1].variants.start]
+            if good.fields.count == 0 { return unknown(Contents, node) }
+            let front = step_on(edit w, 0, good.fields.start + 2)
+            let whole = joined(edit w, front, path)
+            return size_of(edit w, m, n.c, whole)
+        }
+        if called(m, n, "$interpolate") && path == 0 { return written_out(edit w, m, n, node) }
+        return unknown(Contents, node)
+    }
+    if w.graph.bodies[n.a - 1] == 0 { return unknown(Contents, node) }
+    let found = result(edit w, m, n.a, path, node)
+    return given_to(edit w, m, view found, node)
+}
+// The bytes of a text made by `"{a} and {b}"`: a number is no longer than the 64 bytes it is written in.
+func written_out(w: edit Work, m: view ir.Module, n: ir.Node, node: u64): Bound {
+    var out = number(0)
+    if n.c != 0 {
+        let high = shown_size(edit w, m, n.c)
+        include(edit out, view high, node)
+    }
+    for i in 0..n.operands.count {
+        let high = shown_size(edit w, m, operand(m, n, i))
+        include(edit out, view high, node)
+    }
+    return take out
+}
+func shown_size(w: edit Work, m: view ir.Module, node: u64): Bound {
+    let ty = m.nodes[node - 1].ty
+    if is_text(kind_of(m, ty)) { return size_of(edit w, m, node, 0) }
+    if scalar(m, ty) { return number(64) }
+    return unknown(Contents, node)
+}
+
+// ---- functions, seen from where they are called ----
+
+// A bound in the sizes of a called function, in those of the function that calls it.
+func given_to(w: edit Work, m: view ir.Module, found: view Bound, call: u64): Bound {
+    if found.reason != 0 {
+        var out = copied(found)
+        if out.reason != Itself { out.hop = call }
+        return take out
+    }
+    var out = number(0)
+    for i in 0..found.parts.length {
+        var one = number(found.parts[i].factor)
+        let sizes = w.powers[found.parts[i].power].sizes.clone()
+        let logs = w.powers[found.parts[i].power].logs.clone()
+        for k in 0..sizes.length {
+            let here = size_given(edit w, m, sizes[k], call)
+            one = scaled(edit w, view one, view here, call)
+        }
+        for k in 0..logs.length {
+            let here = size_given(edit w, m, logs[k], call)
+            var low = logarithm(edit w, view here, call)
+            // Whatever a number or a length is, it has no more than 64 bits.
+            if here.reason != 0 && here.reason != Itself { low = number(65) }
+            one = scaled(edit w, view one, view low, call)
+        }
+        include(edit out, view one, call)
+    }
+    return take out
+}
+func size_given(w: edit Work, m: view ir.Module, id: u64, call: u64): Bound {
+    let size = w.sizes[id - 1]
+    let n = m.nodes[call - 1]
+    if n.call_target == ir.CallTargetKind.Declaration {
+        let node = given(m, n, size.slot)
+        if node == 0 { return unknown(Contents, call) }
+        if size.calls { return callable_cost(edit w, m, call, size.slot, node) }
+        return size_of(edit w, m, node, size.path)
+    }
+    // A closure: its first parameter is what it took with it.
+    let actual = edge_of(view w, call)
+    if actual.count == 0 { return unknown(CalledValue, call) }
+    let hidden = actual.count - n.operands.count
+    if size.slot > hidden {
+        if size.calls { return unknown(CalledValue, call) }
+        return size_of(edit w, m, operand(m, n, size.slot - hidden - 1), size.path)
+    }
+    if n.call_target != ir.CallTargetKind.Place || n.a == 0 { return unknown(CalledValue, call) }
+    return captured(edit w, m, m.places[n.a - 1].ty, size.path, call)
+}
+func edge_of(w: view Work, call: u64): ir.Range {
+    let d = w.owner[call - 1]
+    let at = w.edge[call - 1]
+    if d == 0 || at == 0 { return ir.empty_range() }
+    return w.graph.edges[d - 1][at - 1].actuals
+}
+// The size of something a closure took, where it was made; that has to be the function that uses it.
+func captured(w: edit Work, m: view ir.Module, ty: u64, path: u64, call: u64): Bound {
+    let wanted = stripped(m, ty)
+    let way = steps_of(view w, path)
+    if way.length == 0 || way[0] < 2 { return unknown(CalledValue, call) }
+    let d = w.owner[call - 1]
+    for i in 0..w.graph.nodes[d - 1].length {
+        let id = w.graph.nodes[d - 1][i]
+        let n = m.nodes[id - 1]
+        if n.kind != ir.NodeKind.Closure || stripped(m, n.ty) != wanted { continue }
+        for k in 0..n.captures.count {
+            let c = m.captures[n.captures.start + k]
+            if c.field + 1 != way[0] { continue }
+            let on = spot_of(edit w, m, c.place, 8)
+            let first = step_on(edit w, 0, way[0])
+            let rest = behind(edit w, first, path) - 1
+            let whole = joined(edit w, on.path, rest)
+            return size_at(edit w, m, Spot { root: on.root, path: whole }, call)
+        }
+    }
+    return unknown(CalledValue, call)
+}
+// One call of the function handed over as argument `slot` of a call.
+func callable_cost(w: edit Work, m: view ir.Module, call: u64, slot: u64, node: u64): Bound {
+    let actuals = edge_of(view w, call)
+    if slot > actuals.count { return unknown(CalledValue, call) }
+    return value_cost(edit w, m, w.graph.actuals[actuals.start + slot - 1], node)
+}
+func value_cost(w: edit Work, m: view ir.Module, c: flow.Callable, node: u64): Bound {
+    if c.known != 0 { return alone(edit w, m, c.known, c.ty, node) }
+    if c.slot != 0 {
+        let size = size_id(edit w, c.slot, true, 0)
+        return one_size(edit w, size)
+    }
+    // Any function of this type that the program ever takes the value of.
+    for k in 0..w.graph.loose_types.length {
+        if w.graph.loose_types[k] != c.ty { continue }
+        if w.graph.loose_reach[k].length == 0 { return unknown(CalledValue, node) }
+        var out = number(0)
+        for i in 0..w.graph.loose_reach[k].length {
+            let d = w.graph.loose_reach[k][i]
+            let other = alone(edit w, m, d, 0, node)
+            out = larger(view out, view other, node)
+        }
+        return take out
+    }
+    return unknown(CalledValue, node)
+}
+// The steps of a function whose arguments nobody here knows: a plain number, or what its closure took with it.
+func alone(w: edit Work, m: view ir.Module, d: u64, ty: u64, node: u64): Bound {
+    let found = cost(edit w, m, d, Steps, node)
+    if found.reason != 0 {
+        var out = copied(view found)
+        if out.hop == 0 && w.owner[out.why - 1] != w.owner[node - 1] { out.hop = node }
+        return take out
+    }
+    var out = number(0)
+    for i in 0..found.parts.length {
+        var one = number(found.parts[i].factor)
+        let p = found.parts[i].power
+        if w.powers[p].logs.length != 0 { return unknown(CalledValue, node) }
+        let sizes = w.powers[p].sizes.clone()
+        for k in 0..sizes.length {
+            let size = w.sizes[sizes[k] - 1]
+            if ty == 0 || m.types[ty - 1].kind != ir.TypeKind.Closure || size.slot != 1 || size.calls { return unknown(CalledValue, node) }
+            let here = captured(edit w, m, ty, size.path, node)
+            one = scaled(edit w, view one, view here, node)
+        }
+        include(edit out, view one, node)
+    }
+    return take out
+}
+
+// How much a function adds to what parameter `slot` had at `path`, in its own sizes.
+func growth(w: edit Work, m: view ir.Module, d: u64, slot: u64, path: u64, why: u64): Bound {
+    let key = pair(d * 64 + slot, path)
+    let had = kept(view w.grow_answers, key)
+    if had == 1 { return unknown(Itself, why) }
+    if had != 0 { return copied(view w.bounds[had - 2]) }
+    if slot > 60 { return unknown(Edited, why) }
+    keep(edit w.grow_answers, key, 1)
+    w.open += 1
+    let f = function_with(m, d)
+    var found = unknown(Edited, why)
+    if f != 0 { found = grown(edit w, m, Spot { root: m.functions[f - 1].locals.start + slot, path: path }, why) }
+    w.open -= 1
+    var place: u64 = 0
+    if lasting(view w, view found) { place = remember(edit w, view found) }
+    keep(edit w.grow_answers, key, place)
+    return take found
+}
+func function_with(m: view ir.Module, d: u64): u64 {
+    for f in 0..m.functions.length { if m.functions[f].declaration == d { return (f as u64) + 1 } }
+    return 0
+}
+// The size of what a function returns, at `path`, in its own sizes.
+func result(w: edit Work, m: view ir.Module, d: u64, path: u64, why: u64): Bound {
+    let key = pair(d, path)
+    let had = kept(view w.result_answers, key)
+    if had == 1 { return unknown(Itself, why) }
+    if had != 0 { return copied(view w.bounds[had - 2]) }
+    keep(edit w.result_answers, key, 1)
+    w.open += 1
+    var found = number(0)
+    for i in 0..w.graph.nodes[d - 1].length {
+        let id = w.graph.nodes[d - 1][i]
+        let n = m.nodes[id - 1]
+        if n.kind != ir.NodeKind.Return || n.a == 0 { continue }
+        let one = size_of(edit w, m, n.a, path)
+        found = larger(view found, view one, id)
+        if found.reason != 0 { break }
+    }
+    w.open -= 1
+    var place: u64 = 0
+    if lasting(view w, view found) { place = remember(edit w, view found) }
+    keep(edit w.result_answers, key, place)
+    return take found
+}
+
+// ---- how often ----
+
+// How often a node runs in one call of its function; for a local that is new at each round of a loop, in one round.
+func times_run(w: edit Work, m: view ir.Module, node: u64, local: u64): Bound {
+    var begun: u64 = 0
+    if local != 0 && m.locals[local - 1].role == ir.LocalRole.Local && w.binds[local - 1] == 1 && w.bound[local - 1] != 0 { begun = w.parent[w.bound[local - 1] - 1] }
+    var out = number(1)
+    var from_ = node
+    var up = w.parent[node - 1]
+    while up != 0 {
+        if is_loop(m, up) {
+            if begun != 0 && inside(view w, begun, up) { return take out }
+            let body = m.nodes[up - 1]
+            var inner = body.b
+            if body.kind == ir.NodeKind.For { inner = body.c }
+            var runs = rounds(edit w, m, up)
+            if from_ == inner {
+                let outer = kept(view w.home, up)
+                if outer != 0 && runs.reason == 0 {
+                    // Its rounds are counted over all rounds of the loop `outer`.
+                    out = scaled(edit w, view out, view runs, up)
+                    if begun != 0 && inside(view w, begun, outer) { return take out }
+                    from_ = outer
+                    up = w.parent[outer - 1]
+                    continue
+                }
+            } else if body.kind == ir.NodeKind.For { runs = number(1) }
+            else {
+                let one = number(1)
+                runs = sum(view runs, view one, up)
+            }
+            out = scaled(edit w, view out, view runs, up)
+            if out.reason != 0 { return take out }
+        }
+        from_ = up
+        up = w.parent[up - 1]
+    }
+    return take out
+}
+
+// How often the body of a loop runs each time the loop is reached; with `home`, in one run of that loop.
+func rounds(w: edit Work, m: view ir.Module, loop: u64): Bound {
+    let had = kept(view w.round_answers, loop)
+    if had == 1 { return unknown(Itself, loop) }
+    if had != 0 { return copied(view w.bounds[had - 2]) }
+    keep(edit w.round_answers, loop, 1)
+    w.open += 1
+    let n = m.nodes[loop - 1]
+    var found = number(0)
+    if n.kind == ir.NodeKind.For { found = rounds_over(edit w, m, loop) } else { found = rounds_while(edit w, m, loop) }
+    w.open -= 1
+    var place: u64 = 0
+    if lasting(view w, view found) { place = remember(edit w, view found) }
+    keep(edit w.round_answers, loop, place)
+    return take found
+}
+func rounds_over(w: edit Work, m: view ir.Module, loop: u64): Bound {
+    let over = m.nodes[loop - 1].b
+    let n = m.nodes[over - 1]
+    if called(m, n, "range") {
+        let low = operand(m, n, 0)
+        let high = operand(m, n, 1)
+        if !unsigned(m, m.nodes[low - 1].ty) && !at_least_zero(edit w, m, low, 6) { return unknown(Wraps, loop) }
+        let a = literal(m, low)
+        let b = literal(m, high)
+        if a != Huge && b != Huge {
+            if a >= b { return number(0) }
+            return number(b - a)
+        }
+        return size_of(edit w, m, high, 0)
+    }
+    let kind = kind_of(m, n.ty)
+    if !is_row(kind) && kind != ir.TypeKind.Array { return unknown(Iterator, loop) }
+    if kind == ir.TypeKind.Array && array_length(m, n.ty) != Huge { return number(array_length(m, n.ty)) }
+    return size_of(edit w, m, over, 0)
+}
+
+// A counter a loop moves: up below `limit`, or down (`limit` 0).
+struct Counter implements Copy {
+    on: Spot
+    limit: u64
+    inclusive: bool
+    // Halved or doubled at each step.
+    folds: bool
+    // The length of the collection at `on`, which every round adds to or takes from.
+    length: bool
+    // The rounds themselves, where they are a plain number.
+    fixed: u64
+}
+func rounds_while(w: edit Work, m: view ir.Module, loop: u64): Bound {
+    let n = m.nodes[loop - 1]
+    if n.a != 0 && m.nodes[n.a - 1].kind == ir.NodeKind.Literal {
+        // `while false`, and `while true`, which only `@decreases` bounds.
+        return measured(edit w, m, loop)
+    }
+    var parts: List<u64> = list[]
+    conjuncts(m, n.a, edit parts)
+    let halved = halving_search(edit w, m, loop, view parts)
+    if halved.reason == 0 && !is_zero(view halved) { return take halved }
+    var counters: List<Counter> = list[]
+    for i in 0..parts.length { find_counter(edit w, m, loop, parts[i], edit counters) }
+    // One counter that every round moves.
+    var best = unknown(Rounds, loop)
+    for i in 0..counters.length {
+        var alone_: List<Counter> = list[counters[i]]
+        if !always_moves(edit w, m, n.b, view alone_, loop) { continue }
+        let found = counter_rounds(edit w, m, counters[i], loop)
+        if found.reason != 0 {
+            if best.reason != 0 { best = take found }
+            continue
+        }
+        if !counters[i].folds && !counters[i].length && counters[i].fixed == 0 && counters[i].limit != 0 { find_home(edit w, m, loop, counters[i]) }
+        return take found
+    }
+    // Several, of which every round moves one: their steps together.
+    if counters.length > 1 && always_moves(edit w, m, n.b, view counters, loop) {
+        var out = number(0)
+        for i in 0..counters.length {
+            let one = counter_rounds(edit w, m, counters[i], loop)
+            include(edit out, view one, loop)
+        }
+        if out.reason == 0 { return take out }
+        best = take out
+    }
+    let stated = measured(edit w, m, loop)
+    if stated.reason == 0 || stated.reason != Rounds { return take stated }
+    return take best
+}
+func counter_rounds(w: edit Work, m: view ir.Module, c: Counter, loop: u64): Bound {
+    if c.fixed != 0 { return number(c.fixed) }
+    if c.limit == 0 {
+        let begun = size_at(edit w, m, c.on, loop)
+        if !c.folds { return take begun }
+        // A number halved is gone after as many steps as it has bits.
+        if begun.reason != 0 { return number(65) }
+        return logarithm(edit w, view begun, loop)
+    }
+    let most = size_of(edit w, m, c.limit, 0)
+    if c.folds {
+        let low = logarithm(edit w, view most, loop)
+        let one = number(1)
+        return sum(view low, view one, loop)
+    }
+    if c.inclusive {
+        let one = number(1)
+        return sum(view most, view one, loop)
+    }
+    return take most
+}
+
+func find_counter(w: edit Work, m: view ir.Module, loop: u64, condition: u64, out: edit List<Counter>) {
+    let n = m.nodes[condition - 1]
+    if n.kind != ir.NodeKind.Binary { return }
+    if n.a != 0 && kind_of(m, m.nodes[n.a - 1].ty) == ir.TypeKind.Float {
+        let steps = float_rounds(edit w, m, loop, n)
+        if steps.fixed != 0 { out.add(steps) }
+        return
+    }
+    let gap = closing_gap(edit w, m, loop, n)
+    if gap.limit != 0 {
+        out.add(gap)
+        return
+    }
+    var sides: List<u64> = list[n.a, n.b]
+    for i in 0..sides.length {
+        let counted_ = length_counter(edit w, m, loop, n, i)
+        if counted_.length {
+            out.add(counted_)
+            continue
+        }
+        var at = sides[i]
+        let x = m.nodes[at - 1]
+        if x.kind == ir.NodeKind.Binary && x.op == ir.Operator.Add && literal(m, x.b) != Huge { at = x.a }
+        let on = read_spot(edit w, m, at)
+        if on.root == 0 || has_element(view w, on.path) || kind_of(m, m.nodes[at - 1].ty) != ir.TypeKind.Integer { continue }
+        // `i < e`: up.
+        let limit = limit_in(edit w, m, condition, on)
+        if limit.node != 0 && at_most_one_side(m, condition, sides[i]) {
+            let how = goes_up(edit w, m, loop, on, limit)
+            if how != 0 { out.add(Counter { on: on, limit: limit.node, inclusive: limit.inclusive, folds: how == 2, length: false, fixed: 0 }) }
+            continue
+        }
+        // `i > 0`, `i != 0`, `i >= 8`: down.
+        let other = sides[1 - i]
+        var down = false
+        if n.op == ir.Operator.NotEqual && literal(m, other) == 0 { down = true }
+        if i == 0 && (n.op == ir.Operator.Greater || n.op == ir.Operator.GreaterEqual) { down = true }
+        if i == 1 && (n.op == ir.Operator.Less || n.op == ir.Operator.LessEqual) { down = true }
+        if !down || at != sides[i] { continue }
+        let floor = n.op == ir.Operator.Greater || n.op == ir.Operator.Less || n.op == ir.Operator.NotEqual
+        // `i >= 0` is always so, and a limit below zero lets it go on past it.
+        if !floor && (literal(m, other) == Huge || literal(m, other) == 0) { continue }
+        if floor && !at_least_zero(edit w, m, other, 6) { continue }
+        let how = goes_down(edit w, m, loop, on)
+        // Unlike i > 0, i != 0 admits negative inputs. A signed shift can
+        // stick at -1, and log(i) does not bound division of a negative i.
+        if how != 0 && n.op == ir.Operator.NotEqual && !unsigned(m, m.nodes[at - 1].ty) &&
+            !begins_nonnegative(edit w, m, on, loop) { continue }
+        if how != 0 { out.add(Counter { on: on, limit: 0, inclusive: false, folds: how == 2, length: false, fixed: 0 }) }
+    }
+}
+func no_counter(): Counter { return Counter { on: Spot { root: 0, path: 0 }, limit: 0, inclusive: false, folds: false, length: false, fixed: 0 } }
+// `while xs.length > 0` that only takes from `xs`, and `while xs.length < n` that only adds one at a time.
+func length_counter(w: edit Work, m: view ir.Module, loop: u64, n: ir.Node, side: u64): Counter {
+    var out = no_counter()
+    var at = n.a
+    var other = n.b
+    if side == 1 {
+        at = n.b
+        other = n.a
+    }
+    while m.nodes[at - 1].kind == ir.NodeKind.Cast && type_bits(m, m.nodes[at - 1].ty) >= 32 { at = m.nodes[at - 1].a }
+    let x = m.nodes[at - 1]
+    if !is_length(m, x) || !called(m, x, "length") { return out }
+    let on = read_spot(edit w, m, x.c)
+    if on.root == 0 || has_element(view w, on.path) { return out }
+    let up = side == 0 && n.op == ir.Operator.Less || side == 1 && n.op == ir.Operator.Greater
+    var down = side == 0 && (n.op == ir.Operator.Greater || n.op == ir.Operator.NotEqual) || side == 1 && n.op == ir.Operator.Less
+    if n.op == ir.Operator.NotEqual && literal(m, other) != 0 { down = false }
+    if !up && !down { return out }
+    if m.nodes[at - 1].ty != m.nodes[n.a - 1].ty && down { return out }
+    let d = w.owner[loop - 1]
+    find_writes(edit w, m, d)
+    let count = w.writes[d - 1].length
+    for i in 0..count {
+        let change = w.writes[d - 1][i]
+        if !inside(view w, change.node, loop) || change.root != on.root { continue }
+        if behind(edit w, change.path, on.path) == 0 { continue }
+        if change.path == on.path && change.kind == ToElement { continue }
+        if down || change.path != on.path || change.kind != AddsOne { return out }
+    }
+    if up {
+        // What is taken away inside would have to be added again.
+        let all = effects.subtree(m, m.nodes[loop - 1].b)
+        for i in 0..all.length {
+            let y = m.nodes[all[i] - 1]
+            if y.kind != ir.NodeKind.Call || !called(m, y, "pop") && !called(m, y, "remove") && !called(m, y, "clear") && !called(m, y, "truncate") { continue }
+            let taken = read_spot(edit w, m, y.c)
+            if taken.root == on.root || taken.root == 0 { return out }
+        }
+        out.limit = other
+    }
+    out.on = on
+    out.length = true
+    return out
+}
+// `while x < 40.0` with `x += 2.0`: whole numbers below 2^40, which a float counts without rounding.
+func float_rounds(w: edit Work, m: view ir.Module, loop: u64, n: ir.Node): Counter {
+    var out = no_counter()
+    if n.op != ir.Operator.Less && n.op != ir.Operator.LessEqual { return out }
+    let on = read_spot(edit w, m, n.a)
+    let limit = whole_float(m, n.b)
+    if on.root == 0 || on.path != 0 || limit == Huge || m.locals[on.root - 1].role != ir.LocalRole.Local { return out }
+    let d = w.owner[loop - 1]
+    find_writes(edit w, m, d)
+    let count = w.writes[d - 1].length
+    var step: u64 = 0
+    var begun = Huge
+    for i in 0..count {
+        let change = w.writes[d - 1][i]
+        if change.root != on.root { continue }
+        let by = increment(edit w, m, change, on)
+        if by != 0 {
+            if step != 0 || !inside(view w, change.node, loop) { return no_counter() }
+            step = whole_float(m, by)
+            if step == Huge || step == 0 { return no_counter() }
+            continue
+        }
+        if change.kind != ToValue || inside(view w, change.node, loop) || whole_float(m, change.value) == Huge { return no_counter() }
+        if whole_float(m, change.value) < begun { begun = whole_float(m, change.value) }
+    }
+    if step == 0 || begun == Huge { return no_counter() }
+    out.on = on
+    out.fixed = 1
+    if limit >= begun { out.fixed = (limit - begun) / step + 1 }
+    return out
+}
+// A float written in the program that is a whole number from 0 to 2^20, or `Huge`: exact in 32 bits too.
+func whole_float(m: view ir.Module, node: u64): u64 {
+    let n = m.nodes[node - 1]
+    if n.kind != ir.NodeKind.Literal || n.a == 0 { return Huge }
+    let c = m.constants[n.a - 1]
+    if c.kind != ir.ConstantKind.Value || c.ty == 0 || m.types[c.ty - 1].kind != ir.TypeKind.Float { return Huge }
+    let wide = m.types[c.ty - 1].bits
+    let found = constants.decode_bits(m.bytes.slice(c.bytes.start, c.bytes.start + c.bytes.count), wide)
+    if found.isErr() { return Huge }
+    let raw = (take found).unwrap()
+    if raw == 0 { return 0 }
+    var fraction: u64 = 52
+    var bias: u64 = 1023
+    if wide == 32 {
+        fraction = 23
+        bias = 127
+    } else if wide != 64 { return Huge }
+    // A sign bit makes the exponent too large here.
+    let exponent = raw >> fraction
+    if exponent < bias || exponent > bias + 20 { return Huge }
+    let one = (1 as u64) << fraction
+    let shift = fraction - (exponent - bias)
+    let whole = (raw & (one - 1)) | one
+    if whole & (((1 as u64) << shift) - 1) != 0 { return Huge }
+    return whole >> shift
+}
+// `while n - at >= 16` with `at += 16`: `at` begins no larger than `n`, and no step takes it past.
+func closing_gap(w: edit Work, m: view ir.Module, loop: u64, n: ir.Node): Counter {
+    let none_ = no_counter()
+    if n.op != ir.Operator.GreaterEqual && n.op != ir.Operator.Greater { return none_ }
+    let gap = m.nodes[n.a - 1]
+    var least = literal(m, n.b)
+    if gap.kind != ir.NodeKind.Binary || gap.op != ir.Operator.Subtract || !unsigned(m, gap.ty) || least == Huge { return none_ }
+    if n.op == ir.Operator.Greater { least += 1 }
+    let on = read_spot(edit w, m, gap.b)
+    if on.root == 0 || on.path != 0 || m.locals[on.root - 1].role != ir.LocalRole.Local { return none_ }
+    // What it runs towards stays as it is from before the loop to its end.
+    if !settled(edit w, m, at_node(gap.a), loop, gap.a) { return none_ }
+    let d = w.owner[loop - 1]
+    find_writes(edit w, m, d)
+    let count = w.writes[d - 1].length
+    var moved: u64 = 0
+    var begins: List<u64> = list[]
+    var later: List<u64> = list[]
+    for i in 0..count {
+        let change = w.writes[d - 1][i]
+        if change.root != on.root { continue }
+        if inside(view w, change.node, loop) {
+            let by = increment(edit w, m, change, on)
+            if by == 0 || literal(m, by) > least || moved != 0 { return none_ }
+            // Once a round: not in a loop within.
+            var up = w.parent[change.node - 1]
+            while up != loop {
+                if is_loop(m, up) { return none_ }
+                up = w.parent[up - 1]
+            }
+            moved = change.node
+            continue
+        }
+        if w.order[change.node - 1] > w.order[loop - 1] {
+            later.add(change.node)
+            continue
+        }
+        if change.kind != ToValue { return none_ }
+        begins.add(change.node)
+        // It begins anew each time the loop is reached, and what it runs towards has not changed since.
+        let around = w.parent[change.node - 1]
+        if around == 0 || m.nodes[around - 1].kind != ir.NodeKind.Block || !inside(view w, loop, around) { return none_ }
+        if !settled(edit w, m, at_node(gap.a), change.node, loop) { return none_ }
+        let begun = literal(m, change.value)
+        let known = facts(m, view w, loop)
+        if begun == Huge || begun != 0 && !at_most(edit w, m, at_node(change.value), 0, at_node(gap.a), loop, view known, 6) { return none_ }
+    }
+    if moved == 0 { return none_ }
+    // What is done to it behind the loop is gone when the loop is reached again.
+    for i in 0..later.length { for k in 0..begins.length { if between_rounds(view w, m, later[i], begins[k], loop) { return none_ } } }
+    return Counter { on: on, limit: gap.a, inclusive: false, folds: false, length: false, fixed: 0 }
+}
+func at_most_one_side(m: view ir.Module, condition: u64, side: u64): bool {
+    let n = m.nodes[condition - 1]
+    let low_first = n.op == ir.Operator.Less || n.op == ir.Operator.LessEqual
+    return low_first && n.a == side || !low_first && n.b == side
+}
+// 1 when every write in the loop adds something to the place and none can pass the end of its type; 2 when each doubles it.
+func goes_up(w: edit Work, m: view ir.Module, loop: u64, on: Spot, limit: Limit): u64 {
+    // From below zero it is further to the limit than the limit says.
+    if !unsigned(m, type_at(view w, m, m.locals[on.root - 1].ty, on.path)) {
+        if on.path != 0 || m.locals[on.root - 1].role != ir.LocalRole.Local || w.match_of[on.root - 1] != 0 { return 0 }
+        if is_busy(view w, on.root * 8 + 6) { return 0 }
+        w.busy.add(on.root * 8 + 6)
+        let above = never_negative(edit w, m, on, 6)
+        let gone = w.busy.pop()
+        if !above { return 0 }
+    }
+    let d = w.owner[loop - 1]
+    find_writes(edit w, m, d)
+    let count = w.writes[d - 1].length
+    var ups: u64 = 0
+    var folds: u64 = 0
+    var single = true
+    // The binary digits that one doubling adds.
+    var grown: u64 = 0
+    for i in 0..count {
+        let change = w.writes[d - 1][i]
+        if !touches(edit w, change, on) || !inside(view w, change.node, loop) { continue }
+        let by = increment(edit w, m, change, on)
+        if by == 0 {
+            let how = own_change(edit w, m, change, on)
+            let factor = literal(m, how.by)
+            if how.by == 0 || how.op != ir.Operator.Multiply && how.op != ir.Operator.ShiftLeft || factor == Huge || factor == 0 { return 0 }
+            if how.op == ir.Operator.Multiply && factor < 2 || factor > 16 { return 0 }
+            // A loop within that does not ask for the limit could go on doubling past the end of the type, to zero.
+            if guarding(edit w, m, change.node, on) != loop { return 0 }
+            grown = factor
+            if how.op == ir.Operator.Multiply { grown = log2(factor - 1) }
+            folds += 1
+            continue
+        }
+        ups += 1
+        if literal(m, by) != 1 || guarding(edit w, m, change.node, on) != loop { single = false }
+        if bits(edit w, m, by, 6) > 56 { single = false }
+    }
+    if ups + folds == 0 || ups != 0 && folds != 0 { return 0 }
+    let room = bits(edit w, m, limit.node, 8)
+    var wide = type_bits(m, type_at(view w, m, m.locals[on.root - 1].ty, on.path))
+    if !unsigned(m, type_at(view w, m, m.locals[on.root - 1].ty, on.path)) { wide -= 1 }
+    if folds != 0 {
+        // Doubling gets nowhere from zero, and must pass the limit before the end of the type.
+        if folds != 1 || room + grown > wide || limit.ahead != 0 || !begins_above(edit w, m, on, loop) { return 0 }
+        return 2
+    }
+    // One step of one at a time, taken only below the limit, ends at the limit.
+    if ups == 1 && single && !limit.inclusive && limit.ahead == 0 { return 1 }
+    // Each step is taken below something small, so the place never gets near the end of its type.
+    var most = room
+    if ups > 30 { return 0 }
+    for i in 0..count {
+        let change = w.writes[d - 1][i]
+        if !touches(edit w, change, on) || !inside(view w, change.node, loop) { continue }
+        let by = increment(edit w, m, change, on)
+        let here = bits(edit w, m, by, 6)
+        if here > most { most = here }
+        // In a loop within, the place has to be kept below something small there too.
+        let near = guarding(edit w, m, change.node, on)
+        if near == 0 { return 0 }
+        let below = guarding_loop(edit w, m, change.node, on)
+        let there = bits(edit w, m, below, 8)
+        if there > most { most = there }
+    }
+    if most + log2(ups) + 2 > wide { return 0 }
+    if limit.ahead != 0 && !begins_small(edit w, m, on, loop) { return 0 }
+    return 1
+}
+func begins_nonnegative(w: edit Work, m: view ir.Module, on: Spot, loop: u64): bool {
+    if m.locals[on.root - 1].role != ir.LocalRole.Local || on.path != 0 { return false }
+    let d = w.owner[loop - 1]
+    for i in 0..w.writes[d - 1].length {
+        let change = w.writes[d - 1][i]
+        if change.root != on.root || inside(view w, change.node, loop) { continue }
+        if change.kind != ToValue || !at_least_zero(edit w, m, change.value, 6) { return false }
+    }
+    return true
+}
+func begins_above(w: edit Work, m: view ir.Module, on: Spot, loop: u64): bool {
+    if m.locals[on.root - 1].role != ir.LocalRole.Local || on.path != 0 { return false }
+    let d = w.owner[loop - 1]
+    for i in 0..w.writes[d - 1].length {
+        let change = w.writes[d - 1][i]
+        if change.root != on.root || inside(view w, change.node, loop) { continue }
+        if change.kind != ToValue || literal(m, change.value) == Huge || literal(m, change.value) == 0 { return false }
+    }
+    return true
+}
+func begins_small(w: edit Work, m: view ir.Module, on: Spot, loop: u64): bool {
+    if m.locals[on.root - 1].role != ir.LocalRole.Local || on.path != 0 { return false }
+    return counter_bits(edit w, m, on, 8) < 62
+}
+// 1 when every write in the loop takes something away and none can go below zero; 2 when each divides it.
+func goes_down(w: edit Work, m: view ir.Module, loop: u64, on: Spot): u64 {
+    let d = w.owner[loop - 1]
+    find_writes(edit w, m, d)
+    let count = w.writes[d - 1].length
+    var folds = true
+    var any = false
+    for i in 0..count {
+        let change = w.writes[d - 1][i]
+        if !touches(edit w, change, on) || !inside(view w, change.node, loop) { continue }
+        any = true
+        if goes_to_half(edit w, m, change, on) { continue }
+        let how = own_change(edit w, m, change, on)
+        if how.op == ir.Operator.Invalid { return 0 }
+        let by = literal(m, how.by)
+        if how.op == ir.Operator.Subtract {
+            folds = false
+            if !shrinks(edit w, m, change, on) { return 0 }
+        } else if how.op == ir.Operator.Divide || how.op == ir.Operator.ShiftRight {
+            if by == Huge || by == 0 || how.op == ir.Operator.Divide && by < 2 { return 0 }
+            // A shift takes its amount modulo the width of the type: `>> 32` leaves a `u32` as it is.
+            if how.op == ir.Operator.ShiftRight && by >= type_bits(m, type_at(view w, m, m.locals[on.root - 1].ty, on.path)) { return 0 }
+        } else { return 0 }
+    }
+    if !any { return 0 }
+    if folds { return 2 }
+    return 1
+}
+// `at = parent` where `parent` is `(at - 1) / 2`: the way up in a heap.
+func goes_to_half(w: edit Work, m: view ir.Module, change: Write, on: Spot): bool {
+    if change.kind != ToValue || change.path != on.path || change.root != on.root { return false }
+    var value = change.value
+    let named_ = named_value(edit w, m, value, value)
+    if named_ != 0 { value = named_ }
+    let v = m.nodes[value - 1]
+    if !halves(m, v) || !unsigned(m, v.ty) { return false }
+    var from_ = v.a
+    let less = m.nodes[from_ - 1]
+    if less.kind == ir.NodeKind.Binary && less.op == ir.Operator.Subtract {
+        if literal(m, less.b) == Huge || !stays_above(edit w, m, less.a, less.b, from_) { return false }
+        from_ = less.a
+    }
+    let source = read_spot(edit w, m, from_)
+    return source.root == on.root && source.path == on.path
+}
+// Whether a write moves its counter by at least one.
+func moves(w: edit Work, m: view ir.Module, node: u64, counters: view List<Counter>): bool {
+    let d = w.owner[node - 1]
+    let count = w.writes[d - 1].length
+    for i in 0..count {
+        let change = w.writes[d - 1][i]
+        if change.node != node { continue }
+        for k in 0..counters.length {
+            if change.root != counters[k].on.root || change.path != counters[k].on.path { continue }
+            let by = increment(edit w, m, change, counters[k].on)
+            if by != 0 {
+                if counters[k].fixed != 0 || positive(edit w, m, by) { return true }
+                continue
+            }
+            if goes_to_half(edit w, m, change, counters[k].on) { return true }
+            let how = own_change(edit w, m, change, counters[k].on)
+            if how.op == ir.Operator.Subtract && !positive(edit w, m, how.by) { continue }
+            if how.op != ir.Operator.Invalid { return true }
+        }
+    }
+    return false
+}
+func moves_length(w: edit Work, m: view ir.Module, n: ir.Node, counters: view List<Counter>): bool {
+    let takes = called(m, n, "pop") || called(m, n, "remove") || called(m, n, "clear")
+    let adds = called(m, n, "add") || called(m, n, "insert")
+    if !takes && !adds { return false }
+    let on = read_spot(edit w, m, n.c)
+    for i in 0..counters.length {
+        let c = counters[i]
+        if c.length && c.on.root == on.root && c.on.path == on.path && adds == (c.limit != 0) { return true }
+    }
+    return false
+}
+func positive(w: edit Work, m: view ir.Module, node: u64): bool {
+    let value = literal(m, node)
+    if value != Huge { return value != 0 }
+    let n = m.nodes[node - 1]
+    if n.kind == ir.NodeKind.Binary && n.op == ir.Operator.Add && bits(edit w, m, node, 6) < 62 { return positive(edit w, m, n.a) || positive(edit w, m, n.b) }
+    let known = facts(m, view w, node)
+    return at_most(edit w, m, Side { node: 0, root: 0, path: 0 }, 1, at_node(node), node, view known, 4) && node == 0
+}
+
+// What a statement does on its ways through: whether some way reaches its end, or the next round, with no counter moved.
+struct Ways implements Copy {
+    through: bool
+    round: bool
+}
+func ways(w: edit Work, m: view ir.Module, node: u64, counters: view List<Counter>, loop: u64): Ways {
+    let onward = Ways { through: true, round: false }
+    if node == 0 { return onward }
+    let n = m.nodes[node - 1]
+    if n.kind == ir.NodeKind.Assign && moves(edit w, m, node, counters) { return Ways { through: false, round: false } }
+    if n.kind == ir.NodeKind.Call && moves_length(edit w, m, n, counters) { return Ways { through: false, round: false } }
+    if n.kind == ir.NodeKind.Return || n.kind == ir.NodeKind.Break { return Ways { through: false, round: false } }
+    if n.kind == ir.NodeKind.Continue { return Ways { through: false, round: n.a == m.nodes[loop - 1].scope } }
+    if n.kind == ir.NodeKind.If {
+        let asked = ways(edit w, m, n.a, counters, loop)
+        if !asked.through { return asked }
+        let yes = ways(edit w, m, n.b, counters, loop)
+        let no = ways(edit w, m, n.c, counters, loop)
+        return Ways { through: yes.through || no.through, round: asked.round || yes.round || no.round }
+    }
+    if n.kind == ir.NodeKind.Match {
+        let asked = ways(edit w, m, n.a, counters, loop)
+        if !asked.through { return asked }
+        var out = Ways { through: false, round: asked.round }
+        for i in 0..n.arms.count {
+            let one = ways(edit w, m, m.arms[n.arms.start + i].body, counters, loop)
+            if one.through { out.through = true }
+            if one.round { out.round = true }
+        }
+        return out
+    }
+    let inner = effects.children(m, node)
+    var out = onward
+    // The body of a loop within may not run at all, and a break in it only leaves that loop.
+    let within = is_loop(m, node)
+    for i in 0..inner.length {
+        let one = ways(edit w, m, inner[i], counters, loop)
+        if one.round { out.round = true }
+        if within || n.kind == ir.NodeKind.Defer { continue }
+        if !one.through { return Ways { through: false, round: out.round } }
+    }
+    return out
+}
+func always_moves(w: edit Work, m: view ir.Module, body: u64, counters: view List<Counter>, loop: u64): bool {
+    let found = ways(edit w, m, body, counters, loop)
+    return !found.through && !found.round
+}
+
+// The rounds that `@decreases(expr)` allows: `expr` as the loop first asks it, since every build stops one that does not fall.
+func measured(w: edit Work, m: view ir.Module, loop: u64): Bound {
+    let n = m.nodes[loop - 1]
+    if n.b == 0 { return unknown(Rounds, loop) }
+    let body = m.nodes[n.b - 1]
+    if body.kind != ir.NodeKind.Block || body.operands.count != 2 { return unknown(Rounds, loop) }
+    let first = m.nodes[operand(m, body, 0) - 1]
+    if first.kind != ir.NodeKind.Block || first.operands.count != 4 { return unknown(Rounds, loop) }
+    let check = m.nodes[operand(m, first, 1) - 1]
+    if !called(m, check, "$decreases") { return unknown(Rounds, loop) }
+    return measure(edit w, m, m.nodes[operand(m, first, 0) - 1].b, loop)
+}
+func measure(w: edit Work, m: view ir.Module, node: u64, why: u64): Bound {
+    if !unsigned(m, m.nodes[node - 1].ty) { return unknown(Wraps, node) }
+    let begun = size_of(edit w, m, node, 0)
+    let one = number(1)
+    return sum(view begun, view one, why)
+}
+
+// `while low < high` that every round halves: `low = middle + 1` or `high = middle`.
+func halving_search(w: edit Work, m: view ir.Module, loop: u64, parts: view List<u64>): Bound {
+    let d = w.owner[loop - 1]
+    find_writes(edit w, m, d)
+    for i in 0..parts.length {
+        let n = m.nodes[parts[i] - 1]
+        if n.kind != ir.NodeKind.Binary { continue }
+        var low_node = n.a
+        var high_node = n.b
+        // `while high - low > 1`, which keeps both ends in: `low = middle` or `high = middle`.
+        var apart = false
+        if n.op == ir.Operator.Greater && literal(m, n.b) != Huge && literal(m, n.b) != 0 {
+            let gap = m.nodes[n.a - 1]
+            if gap.kind != ir.NodeKind.Binary || gap.op != ir.Operator.Subtract || !unsigned(m, gap.ty) { continue }
+            low_node = gap.b
+            high_node = gap.a
+            apart = true
+        } else if n.op != ir.Operator.Less { continue }
+        let low = read_spot(edit w, m, low_node)
+        let high = read_spot(edit w, m, high_node)
+        if low.root == 0 || high.root == 0 || has_element(view w, low.path) || has_element(view w, high.path) { continue }
+        var counters: List<Counter> = list[]
+        var fits = true
+        var steps: u64 = 0
+        let count = w.writes[d - 1].length
+        for k in 0..count {
+            let change = w.writes[d - 1][k]
+            if !inside(view w, change.node, loop) {
+                // Nothing is between the two unless the lower one begins at zero.
+                if apart && touches(edit w, change, low) && (change.kind != ToValue || literal(m, change.value) != 0) { fits = false }
+                continue
+            }
+            let to_low = touches(edit w, change, low)
+            let to_high = touches(edit w, change, high)
+            if !to_low && !to_high { continue }
+            steps += 1
+            if change.kind != ToValue {
+                fits = false
+                break
+            }
+            let middle = searched(edit w, m, change.value)
+            if middle.low.root != low.root || middle.low.path != low.path || middle.high.root != high.root || middle.high.path != high.path || middle.after != (to_low && !apart) || middle.apart != apart {
+                fits = false
+                break
+            }
+        }
+        if apart && slot_of(m, low.root) != 0 { fits = false }
+        if !fits || steps == 0 || !always_sets(edit w, m, m.nodes[loop - 1].b, low, high, loop) { continue }
+        let most = size_at(edit w, m, high, loop)
+        if most.reason != 0 { return number(65) }
+        return logarithm(edit w, view most, loop)
+    }
+    return unknown(Rounds, loop)
+}
+// Whether every way through a round assigns one of two places.
+func always_sets(w: edit Work, m: view ir.Module, node: u64, low: Spot, high: Spot, loop: u64): bool {
+    if node == 0 { return false }
+    let n = m.nodes[node - 1]
+    if n.kind == ir.NodeKind.Assign {
+        let on = spot_of(edit w, m, n.a, 8)
+        return on.root == low.root && on.path == low.path || on.root == high.root && on.path == high.path
+    }
+    if n.kind == ir.NodeKind.Return || n.kind == ir.NodeKind.Break { return true }
+    if n.kind == ir.NodeKind.If { return always_sets(edit w, m, n.b, low, high, loop) && always_sets(edit w, m, n.c, low, high, loop) }
+    if n.kind == ir.NodeKind.Block {
+        for i in 0..n.operands.count {
+            let one = operand(m, n, i)
+            if contains_continue(view w, m, one) { return false }
+            if always_sets(edit w, m, one, low, high, loop) { return true }
+        }
+    }
+    return false
+}
+func contains_continue(w: view Work, m: view ir.Module, node: u64): bool {
+    let all = effects.subtree(m, node)
+    for i in 0..all.length { if m.nodes[all[i] - 1].kind == ir.NodeKind.Continue { return true } }
+    return false
+}
+
+// The outermost loop in which a counter only ever goes up: over all rounds of that loop the inner one still takes no more
+// steps than its limit, as in a reader that skips spaces with the same index it walks the text with.
+func find_home(w: edit Work, m: view ir.Module, loop: u64, c: Counter) {
+    let d = w.owner[loop - 1]
+    var best: u64 = 0
+    var up = w.parent[loop - 1]
+    while up != 0 {
+        if is_loop(m, up) {
+            var fine = true
+            let count = w.writes[d - 1].length
+            for i in 0..count {
+                let change = w.writes[d - 1][i]
+                if !touches(edit w, change, c.on) || !inside(view w, change.node, up) { continue }
+                let by = increment(edit w, m, change, c.on)
+                if by == 0 {
+                    fine = false
+                    break
+                }
+                // Each step is taken below a small limit, or is the only one there and of one: it never starts again from zero.
+                let near = guarding(edit w, m, change.node, c.on)
+                let limit = guarding_loop(edit w, m, change.node, c.on)
+                if near == 0 || !(bits(edit w, m, limit, 8) <= 60 && bits(edit w, m, by, 6) <= 56) && !(literal(m, by) == 1 && writes_inside(edit w, m, c.on, near) == 1) {
+                    fine = false
+                    break
+                }
+            }
+            if !fine { break }
+            best = up
+        }
+        up = w.parent[up - 1]
+    }
+    if best != 0 { keep(edit w.home, loop, best) }
+}
+
+// ---- counting a function ----
+
+// What one call of declaration `d` costs, in the sizes it is given.
+pub func cost(w: edit Work, m: view ir.Module, d: u64, what: u64, why: u64): Bound {
+    if w.active.length == 0 && w.open == 0 { w.fuel = 4000000 }
+    let promise = kept(view w.promised, d * 2 + what)
+    if promise != 0 { return copied(view w.bounds[promise - 1]) }
+    let key = d * 2 + what
+    let had = kept(view w.cost_answers, key)
+    if had == 1 {
+        if w.active.length != 0 && w.active[w.active.length - 1] == key {
+            // It calls itself: counted once here, and as often as `@decreases` allows below.
+            w.recursed[w.recursed.length - 1] = true
+            if what == Steps { return number(1) }
+            return number(0)
+        }
+        return unknown(Recursion, why)
+    }
+    if had != 0 { return copied(view w.bounds[had - 2]) }
+    keep(edit w.cost_answers, key, 1)
+    w.active.add(key)
+    w.recursed.add(false)
+    var found = body_cost(edit w, m, d, what, why)
+    let again = w.recursed[w.recursed.length - 1]
+    let gone = w.active.pop()
+    let went = w.recursed.pop()
+    if again && found.reason == 0 { found = repeated(edit w, m, d, view found, why) }
+    var place: u64 = 0
+    if (w.active.length == 0 || found.reason != Recursion) && lasting(view w, view found) { place = remember(edit w, view found) }
+    keep(edit w.cost_answers, key, place)
+    return take found
+}
+func body_cost(w: edit Work, m: view ir.Module, d: u64, what: u64, why: u64): Bound {
+    let body = w.graph.bodies[d - 1]
+    if body == 0 {
+        // The processor's square root: one instruction.
+        if scoped.square_root(m, d) {
+            if what == Bytes { return number(0) }
+            return number(1)
+        }
+        // A method called through `dyn`: the dearest of those it can be, whose own fields nobody here can name.
+        if m.declarations[d - 1].kind != ir.DeclKind.Method || w.graph.stands[d - 1].length == 0 { return unknown(Foreign, why) }
+        var out = number(0)
+        for i in 0..w.graph.stands[d - 1].length {
+            let one = cost(edit w, m, w.graph.stands[d - 1][i], what, why)
+            if one.reason == 0 && names_receiver(view w, view one) { return unknown(CalledValue, why) }
+            out = larger(view out, view one, why)
+        }
+        return take out
+    }
+    if what == Steps {
+        let freed = drops(edit w, m, d)
+        if freed != 0 { return unknown(Drops, freed) }
+    }
+    var out = number(1)
+    if what != Steps { out = number(0) }
+    count_into(edit w, m, body, what, edit out)
+    if what == Bytes && out.reason == 0 { grown_from(edit w, m, d, edit out) }
+    return take out
+}
+func names_receiver(w: view Work, found: view Bound): bool {
+    for i in 0..found.parts.length {
+        let p = view w.powers[found.parts[i].power]
+        for k in 0..p.sizes.length { if w.sizes[p.sizes[k] - 1].slot == 1 { return true } }
+        for k in 0..p.logs.length { if w.sizes[p.logs[k] - 1].slot == 1 { return true } }
+    }
+    return false
+}
+// A function that calls itself once on each way, with nothing larger than it was given: as often as its measure allows.
+func repeated(w: edit Work, m: view ir.Module, d: u64, once: view Bound, why: u64): Bound {
+    var measure_node: u64 = 0
+    var calls: List<u64> = list[]
+    for i in 0..w.graph.nodes[d - 1].length {
+        let id = w.graph.nodes[d - 1][i]
+        let n = m.nodes[id - 1]
+        if n.kind == ir.NodeKind.Bind && n.a != 0 && name_is(m, m.locals[n.a - 1].name, "$measure") { measure_node = n.b }
+        if n.kind == ir.NodeKind.Call && n.call_target == ir.CallTargetKind.Declaration && n.a == d { calls.add(id) }
+    }
+    if calls.length == 0 { return unknown(Recursion, why) }
+    if measure_node == 0 { return unknown(Recursion, calls[0]) }
+    var often = number(0)
+    count_into(edit w, m, w.graph.bodies[d - 1], SelfCalls, edit often)
+    if plain(view often) != 1 { return unknown(SeveralSelf, calls[calls.length - 1]) }
+    for i in 0..once.parts.length {
+        let sizes = merged(view w.powers[once.parts[i].power].sizes, view w.powers[once.parts[i].power].logs)
+        for k in 0..sizes.length {
+            let size = w.sizes[sizes[k] - 1]
+            let itself = power_id(edit w, list[sizes[k]], list[])
+            for c in 0..calls.length {
+                if size.calls {
+                    // The same function handed on.
+                    let on = read_spot(edit w, m, given(m, m.nodes[calls[c] - 1], size.slot))
+                    if on.root == 0 || on.path != 0 || slot_of(m, on.root) != size.slot { return unknown(Growing, calls[c]) }
+                    continue
+                }
+                let next = size_of(edit w, m, given(m, m.nodes[calls[c] - 1], size.slot), size.path)
+                if next.reason != 0 { return take next }
+                for p in 0..next.parts.length { if next.parts[p].power != itself || next.parts[p].factor != 1 { return unknown(Growing, calls[c]) } }
+            }
+        }
+    }
+    let depth = measure(edit w, m, measure_node, measure_node)
+    let one = number(1)
+    let levels = sum(view depth, view one, why)
+    return scaled(edit w, once, view levels, why)
+}
+// The first value in a function whose own `drop` runs for longer than a fixed number of steps, or 0.
+func drops(w: edit Work, m: view ir.Module, d: u64): u64 {
+    for i in 0..w.graph.nodes[d - 1].length {
+        let id = w.graph.nodes[d - 1][i]
+        let n = m.nodes[id - 1]
+        if n.kind != ir.NodeKind.Construct && n.kind != ir.NodeKind.Call && n.kind != ir.NodeKind.TransferIntent { continue }
+        if n.ty == 0 || !drop_known(edit w, m, n.ty, id, 0) { return id }
+    }
+    return 0
+}
+func drop_known(w: edit Work, m: view ir.Module, ty: u64, why: u64, depth: u64): bool {
+    if ty == 0 || depth > 12 { return true }
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.View || t.kind == ir.TypeKind.Edit || t.kind == ir.TypeKind.RawPointer || t.kind == ir.TypeKind.Integer { return true }
+    if t.copy == ir.CopyState.Copy { return true }
+    if t.destructor != 0 {
+        let found = cost(edit w, m, t.destructor, Steps, why)
+        if plain(view found) == Huge { return false }
+    }
+    if t.element != 0 && !drop_known(edit w, m, t.element, why, depth + 1) { return false }
+    if t.kind == ir.TypeKind.Struct || t.kind == ir.TypeKind.Closure {
+        for i in 0..t.fields.count { if !drop_known(edit w, m, m.fields[t.fields.start + i].ty, why, depth + 1) { return false } }
+    }
+    if t.kind == ir.TypeKind.Enum {
+        for v in 0..t.variants.count {
+            let fields = m.variants[t.variants.start + v].fields
+            for i in 0..fields.count { if !drop_known(edit w, m, m.fields[fields.start + i].ty, why, depth + 1) { return false } }
+        }
+    }
+    return true
+}
+
+func count_into(w: edit Work, m: view ir.Module, node: u64, what: u64, out: edit Bound) {
+    if node == 0 || out.reason != 0 { return }
+    let n = m.nodes[node - 1]
+    if n.kind == ir.NodeKind.If {
+        if what == Steps { add_part(edit out, 0, 1, node) }
+        count_into(edit w, m, n.a, what, edit out)
+        // A run that an `assert` stops has no cost to keep.
+        if n.c == 0 && reports(m, n.b) { return }
+        var yes = number(0)
+        count_into(edit w, m, n.b, what, edit yes)
+        var no = number(0)
+        count_into(edit w, m, n.c, what, edit no)
+        let more = larger(view yes, view no, node)
+        include(edit out, view more, node)
+        return
+    }
+    if n.kind == ir.NodeKind.Match {
+        if what == Steps { add_part(edit out, 0, 1 + n.arms.count, node) }
+        count_into(edit w, m, n.a, what, edit out)
+        var most = number(0)
+        for i in 0..n.arms.count {
+            let arm = m.arms[n.arms.start + i]
+            count_into(edit w, m, arm.guard, what, edit out)
+            var one = number(0)
+            count_into(edit w, m, arm.body, what, edit one)
+            most = larger(view most, view one, node)
+        }
+        include(edit out, view most, node)
+        return
+    }
+    if is_loop(m, node) {
+        if kept(view w.home, node) == 0 {
+            // A loop without a home, or whose rounds were not asked yet.
+            let asked = rounds(edit w, m, node)
+        }
+        count_loop(edit w, m, node, what, edit out)
+        return
+    }
+    if n.kind == ir.NodeKind.Defer && what == Steps { add_part(edit out, 0, 1, node) }
+    let inner = effects.children(m, node)
+    for i in 0..inner.length { count_into(edit w, m, inner[i], what, edit out) }
+    if out.reason != 0 { return }
+    weigh(edit w, m, node, what, edit out)
+}
+func count_loop(w: edit Work, m: view ir.Module, node: u64, what: u64, out: edit Bound) {
+    let n = m.nodes[node - 1]
+    var asked = number(0)
+    var body = n.b
+    if n.kind == ir.NodeKind.For {
+        body = n.c
+        count_into(edit w, m, n.b, what, edit out)
+        if what == Steps { add_part(edit asked, 0, 2, node) }
+    } else {
+        count_into(edit w, m, n.a, what, edit asked)
+        if what == Steps { add_part(edit asked, 0, 1, node) }
+    }
+    // The question that ends it.
+    include(edit out, view asked, node)
+    if kept(view w.home, node) != 0 { return }
+    var once = number(0)
+    count_into(edit w, m, body, what, edit once)
+    include(edit once, view asked, node)
+    if is_zero(view once) { return }
+    let often = rounds(edit w, m, node)
+    let more = scaled(edit w, view often, view once, node)
+    include(edit out, view more, node)
+    // Loops within whose rounds are counted over the whole of this one.
+    let d = w.owner[node - 1]
+    for i in 0..w.graph.nodes[d - 1].length {
+        let inner = w.graph.nodes[d - 1][i]
+        if !is_loop(m, inner) || inner == node || kept(view w.home, inner) != node { continue }
+        let x = m.nodes[inner - 1]
+        var one = number(0)
+        count_into(edit w, m, x.a, what, edit one)
+        if what == Steps { add_part(edit one, 0, 1, inner) }
+        count_into(edit w, m, x.b, what, edit one)
+        let times_ = rounds(edit w, m, inner)
+        let more = scaled(edit w, view times_, view one, inner)
+        include(edit out, view more, inner)
+    }
+}
+
+// What a node does by itself.
+func weigh(w: edit Work, m: view ir.Module, node: u64, what: u64, out: edit Bound) {
+    let n = m.nodes[node - 1]
+    if what == SelfCalls {
+        if n.kind == ir.NodeKind.Call && n.call_target == ir.CallTargetKind.Declaration && n.a == w.owner[node - 1] { add_part(edit out, 0, 1, node) }
+        return
+    }
+    if what == Steps && n.kind != ir.NodeKind.Block && n.kind != ir.NodeKind.Literal { add_part(edit out, 0, 1, node) }
+    if n.kind == ir.NodeKind.Call || n.kind == ir.NodeKind.Construct {
+        weigh_call(edit w, m, node, what, edit out)
+        return
+    }
+    if what == Bytes && (n.kind == ir.NodeKind.Bind || n.kind == ir.NodeKind.Assign && n.op == ir.Operator.Assign) {
+        // A collection that is made with something in it and grows afterwards copies that too.
+        var on = Spot { root: n.a, path: 0 }
+        if n.kind == ir.NodeKind.Assign { on = spot_of(edit w, m, n.a, 8) }
+        if on.root != 0 { regrown(edit w, m, w.owner[node - 1], on, n.b, edit out) }
+        return
+    }
+    if what == Steps && n.kind == ir.NodeKind.Binary && (n.op == ir.Operator.Equal || n.op == ir.Operator.NotEqual) {
+        let more = compared(edit w, m, n.a, n.b, node)
+        include(edit out, view more, node)
+    }
+}
+// What comparing two values walks over: nothing for numbers, the shorter of two texts.
+func compared(w: edit Work, m: view ir.Module, a: u64, b: u64, node: u64): Bound {
+    let ty = m.nodes[a - 1].ty
+    if scalar(m, ty) || fixed_size(m, ty, 0) { return number(0) }
+    if !is_text(kind_of(m, ty)) { return unknown(Contents, node) }
+    let left = size_of(edit w, m, a, 0)
+    if plain(view left) != Huge { return take left }
+    let right = size_of(edit w, m, b, 0)
+    if right.reason == 0 && (left.reason != 0 || plain(view right) != Huge) { return take right }
+    return take left
+}
+// Whether a value of this type has no text and no collection in it.
+func fixed_size(m: view ir.Module, ty: u64, depth: u64): bool {
+    let id = stripped(m, ty)
+    if id == 0 || depth > 12 { return false }
+    if scalar(m, id) { return true }
+    let t = m.types[id - 1]
+    if t.kind == ir.TypeKind.Array { return fixed_size(m, t.element, depth + 1) }
+    if t.kind == ir.TypeKind.Struct {
+        for i in 0..t.fields.count { if !fixed_size(m, m.fields[t.fields.start + i].ty, depth + 1) { return false } }
+        return true
+    }
+    if t.kind == ir.TypeKind.Enum {
+        for v in 0..t.variants.count {
+            let fields = m.variants[t.variants.start + v].fields
+            for i in 0..fields.count { if !fixed_size(m, m.fields[fields.start + i].ty, depth + 1) { return false } }
+        }
+        return true
+    }
+    return false
+}
+func stride(w: view Work, m: view ir.Module, ty: u64): u64 {
+    let id = stripped(m, ty)
+    if id == 0 { return Huge }
+    let found = layouts.of_with(m, view w.overrides, id, 0)
+    if !found.valid { return Huge }
+    return found.size
+}
+func element_size(w: view Work, m: view ir.Module, ty: u64): u64 {
+    let id = stripped(m, ty)
+    if id == 0 { return Huge }
+    if m.types[id - 1].kind == ir.TypeKind.String { return 1 }
+    return stride(w, m, m.types[id - 1].element)
+}
+func include_times(w: edit Work, count: Bound, each: u64, node: u64, out: edit Bound) {
+    if each == Huge {
+        let more = unknown(Contents, node)
+        include(edit out, view more, node)
+        return
+    }
+    let width = number(each)
+    let more = scaled(edit w, view count, view width, node)
+    include(edit out, view more, node)
+}
+
+func weigh_call(w: edit Work, m: view ir.Module, node: u64, what: u64, out: edit Bound) {
+    let n = m.nodes[node - 1]
+    if n.kind == ir.NodeKind.Construct || n.call_target == ir.CallTargetKind.Declaration && n.a != 0 && m.declarations[n.a - 1].kind == ir.DeclKind.Builtin {
+        if what == Steps { builtin_steps(edit w, m, node, edit out) } else { builtin_bytes(edit w, m, node, edit out) }
+        return
+    }
+    if n.call_target == ir.CallTargetKind.Declaration {
+        let found = cost(edit w, m, n.a, what, node)
+        if found.reason != 0 && w.owner[found.why - 1] == w.owner[node - 1] && found.hop == 0 {
+            include(edit out, view found, node)
+            return
+        }
+        let more = given_to(edit w, m, view found, node)
+        include(edit out, view more, node)
+        return
+    }
+    let actuals = edge_of(view w, node)
+    if actuals.count == 0 {
+        let more = unknown(CalledValue, node)
+        include(edit out, view more, node)
+        return
+    }
+    let d = w.owner[node - 1]
+    let edge = w.graph.edges[d - 1][w.edge[node - 1] - 1]
+    if edge.callee != 0 {
+        let found = cost(edit w, m, edge.callee, what, node)
+        let more = given_to(edit w, m, view found, node)
+        include(edit out, view more, node)
+        return
+    }
+    let c = w.graph.actuals[edge.actuals.start]
+    if what == Bytes {
+        // The bytes of a function that is only a value here are not known.
+        if c.known == 0 {
+            let more = unknown(CalledValue, node)
+            include(edit out, view more, node)
+            return
+        }
+        let more = cost(edit w, m, c.known, Bytes, node)
+        include(edit out, view more, node)
+        return
+    }
+    let more = value_cost(edit w, m, c, node)
+    include(edit out, view more, node)
+}
+
+func builtin_steps(w: edit Work, m: view ir.Module, node: u64, out: edit Bound) {
+    let n = m.nodes[node - 1]
+    if n.kind == ir.NodeKind.Construct {
+        if kind_of(m, n.ty) == ir.TypeKind.String {
+            for i in 0..n.operands.count {
+                let more = size_of(edit w, m, operand(m, n, i), 0)
+                include(edit out, view more, node)
+            }
+        }
+        return
+    }
+    // `add` moves the whole list now and then, but over many of them each costs a fixed number.
+    let short = list["length", "capacity", "byteLength", "byte", "add", "pop", "set", "data", "unwrap", "isSome", "isNone", "isOk", "isErr", "unwrapError",
+        "sliceBytes", "slice", "$tuple", "$range", "$contract", "$postcondition", "$decreases", "$mul_high", "$order_compare", "float_bits",
+        "float_from_bits", "Box", "unbox", "clear", "truncate", "intoRawParts", "box_into_raw", "box_from_raw", "$raw_load", "$raw_lend", "$raw_show", "$raw_store", "$edit_slice_index", "$ghost", "$rule", "$rule_begin", "$rule_end", "$assert_open",
+        "$assert_value", "$assert_piece", "$assert_close", "$assert_fail", "$todo", "$shown"]
+    for i in 0..short.length { if called(m, n, short[i]) { return } }
+    if called(m, n, "clone") || called(m, n, "list_clone") || called(m, n, "insert") || called(m, n, "remove") || called(m, n, "reserve") {
+        let more = size_of(edit w, m, n.c, 0)
+        include(edit out, view more, node)
+        return
+    }
+    if called(m, n, "append") || called(m, n, "addAll") || called(m, n, "String") || called(m, n, "fromBytes") || called(m, n, "list_filled") {
+        let more = size_of(edit w, m, operand(m, n, 0), 0)
+        include(edit out, view more, node)
+        return
+    }
+    if called(m, n, "print") || called(m, n, "$interpolate") {
+        let more = written_out(edit w, m, n, node)
+        include(edit out, view more, node)
+        return
+    }
+    if called(m, n, "$key_hash") || called(m, n, "$hash_key") || called(m, n, "$key_equals") || called(m, n, "$key_compare") || called(m, n, "$equal_equals") {
+        var first = n.c
+        if first == 0 && n.operands.count != 0 { first = operand(m, n, 0) }
+        if first == 0 || fixed_size(m, m.nodes[first - 1].ty, 0) { return }
+        if is_text(kind_of(m, m.nodes[first - 1].ty)) {
+            let more = size_of(edit w, m, first, 0)
+            include(edit out, view more, node)
+            return
+        }
+        let more = unknown(Contents, node)
+        include(edit out, view more, node)
+        return
+    }
+    if one_instruction(m, n.a) || called(m, n, "sizeOf") || called(m, n, "alignOf") { return }
+    let more = unknown(Waiting, node)
+    include(edit out, view more, node)
+}
+// The bytes an operation asks the heap for. A list that is full asks for twice its length, and a text for twice its room,
+// so all requests together stay below four times what it ends with (llvm_native_v2.kon, @listgrow).
+func builtin_bytes(w: edit Work, m: view ir.Module, node: u64, out: edit Bound) {
+    let n = m.nodes[node - 1]
+    let kind = kind_of(m, n.ty)
+    if n.kind == ir.NodeKind.Construct {
+        if called(m, n, "range") || called(m, n, "slice") { return }
+        if kind == ir.TypeKind.String {
+            if n.operands.count != 1 { return }
+            let size = size_of(edit w, m, operand(m, n, 0), 0)
+            let one = number(1)
+            let more = sum(view size, view one, node)
+            include(edit out, view more, node)
+        } else if kind == ir.TypeKind.List {
+            let each = element_size(view w, m, n.ty)
+            include_times(edit w, number(n.operands.count), each, node, edit out)
+        } else if kind == ir.TypeKind.Box { add_part(edit out, 0, element_box(view w, m, n.ty), node) }
+        else if kind != ir.TypeKind.Struct && kind != ir.TypeKind.Enum && kind != ir.TypeKind.Array && kind != ir.TypeKind.Closure && !scalar(m, n.ty) && !ir.slice_kind(kind) {
+            let more = unknown(Contents, node)
+            include(edit out, view more, node)
+        }
+        return
+    }
+    let none_ = list["length", "capacity", "byteLength", "byte", "pop", "set", "data", "unwrap", "isSome", "isNone", "isOk", "isErr", "unwrapError", "sliceBytes", "slice", "splitAt", "$split_given", "$edit_part",
+        "$tuple", "$range", "$contract", "$postcondition", "$decreases", "$mul_high", "$order_compare", "float_bits", "float_from_bits", "unbox", "clear", "truncate",
+        "remove", "intoRawParts", "box_into_raw", "box_from_raw", "$raw_load", "$raw_lend", "$raw_show", "$raw_store", "$edit_slice_index", "$key_hash", "$hash_key", "$key_equals",
+        "$key_compare", "$equal_equals", "print", "$ghost", "$rule", "$rule_begin", "$rule_end", "$assert_open",
+        "$assert_value", "$assert_piece", "$assert_close", "$assert_fail", "$todo", "$shown"]
+    for i in 0..none_.length { if called(m, n, none_[i]) { return } }
+    if called(m, n, "add") || called(m, n, "insert") {
+        if kind_of(m, m.nodes[n.c - 1].ty) != ir.TypeKind.List {
+            let more = unknown(Contents, node)
+            include(edit out, view more, node)
+            return
+        }
+        let each = element_size(view w, m, m.nodes[n.c - 1].ty)
+        if each == 0 || has_room(edit w, m, node) { return }
+        include_times(edit w, number(4), each, node, edit out)
+        return
+    }
+    if called(m, n, "append") || called(m, n, "addAll") {
+        let each = element_size(view w, m, m.nodes[n.c - 1].ty)
+        if each == 0 || called(m, n, "addAll") && has_room(edit w, m, node) { return }
+        let count = size_of(edit w, m, operand(m, n, 0), 0)
+        include_times(edit w, take count, times(4, each), node, edit out)
+        return
+    }
+    if called(m, n, "reserve") {
+        let each = element_size(view w, m, m.nodes[n.c - 1].ty)
+        let had = size_of(edit w, m, n.c, 0)
+        let more = size_of(edit w, m, operand(m, n, 0), 0)
+        if fresh_reserve(edit w, m, node) { include_times(edit w, take more, each, node, edit out) }
+        else { include_times(edit w, sum(view had, view more, node), each, node, edit out) }
+        return
+    }
+    if called(m, n, "clone") {
+        let size = size_of(edit w, m, n.c, 0)
+        let one = number(1)
+        let more = sum(view size, view one, node)
+        include(edit out, view more, node)
+        return
+    }
+    if called(m, n, "list_clone") {
+        let count = size_of(edit w, m, n.c, 0)
+        let each = element_size(view w, m, m.nodes[n.c - 1].ty)
+        include_times(edit w, take count, each, node, edit out)
+        return
+    }
+    if called(m, n, "list_filled") {
+        let count = size_of(edit w, m, operand(m, n, 0), 0)
+        let each = element_size(view w, m, n.ty)
+        include_times(edit w, take count, each, node, edit out)
+        return
+    }
+    if called(m, n, "String") {
+        let size = size_of(edit w, m, operand(m, n, 0), 0)
+        let one = number(1)
+        let more = sum(view size, view one, node)
+        include(edit out, view more, node)
+        return
+    }
+    if called(m, n, "Box") {
+        add_part(edit out, 0, element_box(view w, m, n.ty), node)
+        return
+    }
+    if called(m, n, "$interpolate") {
+        let size = written_out(edit w, m, n, node)
+        let one = number(1)
+        let more = sum(view size, view one, node)
+        include(edit out, view more, node)
+        return
+    }
+    if one_instruction(m, n.a) || called(m, n, "sizeOf") || called(m, n, "alignOf") { return }
+    if called(m, n, "fromBytes") {
+        // The list's own memory, moved once when it has no room for the zero behind the text.
+        let length = size_of(edit w, m, operand(m, n, 0), 0)
+        include(edit out, view length, node)
+        add_part(edit out, 0, 1, node)
+        return
+    }
+    let more = unknown(Waiting, node)
+    include(edit out, view more, node)
+}
+func element_box(w: view Work, m: view ir.Module, ty: u64): u64 {
+    let id = stripped(m, ty)
+    if id == 0 { return Huge }
+    return stride(w, m, m.types[id - 1].element)
+}
+// Whether a list was empty when `reserve` made room in it: a local bound to `list[]`, with nothing added before.
+func fresh_reserve(w: edit Work, m: view ir.Module, node: u64): bool {
+    let on = read_spot(edit w, m, m.nodes[node - 1].c)
+    if on.root == 0 || on.path != 0 || w.binds[on.root - 1] != 1 || w.bound[on.root - 1] == 0 { return false }
+    let first = m.nodes[w.bound[on.root - 1] - 1]
+    if first.kind != ir.NodeKind.Construct || kind_of(m, first.ty) != ir.TypeKind.List || first.operands.count != 0 { return false }
+    let d = w.owner[node - 1]
+    find_writes(edit w, m, d)
+    let bind = w.parent[w.bound[on.root - 1] - 1]
+    if between_rounds(view w, m, node, bind, node) { return false }
+    let count = w.writes[d - 1].length
+    for i in 0..count {
+        let change = w.writes[d - 1][i]
+        if change.root == on.root && change.node != bind && w.order[change.node - 1] < w.order[node - 1] { return false }
+    }
+    return true
+}
+// Whether the program asked right before an `add` or `insert` that the list has room, `xs.length < xs.capacity`, with nothing done to it since.
+func asked_room(w: edit Work, m: view ir.Module, node: u64, on: Spot): bool {
+    if called(m, m.nodes[node - 1], "addAll") || has_element(view w, on.path) { return false }
+    let known = facts(m, view w, node)
+    for f in known {
+        if !f.strict || f.low.node == 0 || f.high.node == 0 { continue }
+        let length = m.nodes[f.low.node - 1]
+        let room = m.nodes[f.high.node - 1]
+        if length.kind != ir.NodeKind.Call || room.kind != ir.NodeKind.Call || !called(m, length, "length") || !called(m, room, "capacity") { continue }
+        let one = read_spot(edit w, m, length.c)
+        let other = read_spot(edit w, m, room.c)
+        if one.root == on.root && one.path == on.path && other.root == on.root && other.path == on.path && holds(edit w, m, on, f.guard, node) { return true }
+    }
+    return false
+}
+// Whether the list an `add` puts something in was given room for all of them: `reserve(n)` on the empty list, `n` read
+// from what does not change, and no more adds than that; or it was asked for room.
+func has_room(w: edit Work, m: view ir.Module, node: u64): bool {
+    let on = read_spot(edit w, m, m.nodes[node - 1].c)
+    if on.root == 0 { return false }
+    if asked_room(edit w, m, node, on) { return true }
+    if on.path != 0 { return false }
+    let d = w.owner[node - 1]
+    var made: u64 = 0
+    for i in 0..w.graph.nodes[d - 1].length {
+        let id = w.graph.nodes[d - 1][i]
+        let n = m.nodes[id - 1]
+        if n.kind != ir.NodeKind.Call || !called(m, n, "reserve") { continue }
+        let other = read_spot(edit w, m, n.c)
+        if other.root != on.root { continue }
+        if made != 0 { return false }
+        made = id
+    }
+    if made == 0 || !fresh_reserve(edit w, m, made) { return false }
+    // It has to run on the way to the add: a statement of a block around it.
+    if !inside(view w, node, w.parent[made - 1]) || m.nodes[w.parent[made - 1] - 1].kind != ir.NodeKind.Block || w.order[made - 1] > w.order[node - 1] { return false }
+    let wanted = operand(m, m.nodes[made - 1], 0)
+    if !exact(edit w, m, wanted, 6) { return false }
+    let room = size_of(edit w, m, wanted, 0)
+    let most = size_at(edit w, m, on, node)
+    if room.reason != 0 || most.reason != 0 { return false }
+    return covers(view room, view most)
+}
+// Whether `size_of` gives the very value of a number, and not only something at least as large.
+func exact(w: edit Work, m: view ir.Module, node: u64, depth: u64): bool {
+    if depth == 0 { return false }
+    if literal(m, node) != Huge { return true }
+    let n = m.nodes[node - 1]
+    if is_length(m, n) || n.kind == ir.NodeKind.Read {
+        var on = Spot { root: 0, path: 0 }
+        if is_length(m, n) { on = read_spot(edit w, m, n.c) } else { on = read_spot(edit w, m, node) }
+        if on.root == 0 || has_element(view w, on.path) || slot_of(m, on.root) == 0 {
+            if n.kind != ir.NodeKind.Read { return false }
+            let value = named_value(edit w, m, node, node)
+            return value != 0 && exact(edit w, m, value, depth - 1)
+        }
+        let more = grown(edit w, m, on, node)
+        return is_zero(view more)
+    }
+    if n.kind == ir.NodeKind.Binary && (n.op == ir.Operator.Add || n.op == ir.Operator.Multiply) {
+        return bits(edit w, m, node, 6) < 63 && exact(edit w, m, n.a, depth - 1) && exact(edit w, m, n.b, depth - 1)
+    }
+    return false
+}
+func covers(large_: view Bound, small: view Bound): bool {
+    for i in 0..small.parts.length {
+        var fits = false
+        for k in 0..large_.parts.length { if large_.parts[k].power == small.parts[i].power && large_.parts[k].factor >= small.parts[i].factor { fits = true } }
+        if !fits { return false }
+    }
+    return true
+}
+// A list or text that begins with something and is added to: the copies of what it began with, as in `builtin_bytes`.
+func regrown(w: edit Work, m: view ir.Module, d: u64, on: Spot, value: u64, out: edit Bound) {
+    find_writes(edit w, m, d)
+    let count = w.writes[d - 1].length
+    var seen: List<u64> = list[]
+    for i in 0..count {
+        let change = w.writes[d - 1][i]
+        if change.root != on.root || change.kind != AddsOne && change.kind != AddsText { continue }
+        let left = behind(edit w, on.path, change.path)
+        if left == 0 { continue }
+        if change.kind == AddsOne && m.nodes[change.node - 1].kind == ir.NodeKind.Call {
+            // It was asked for room, so nothing is copied here.
+            let of = read_spot(edit w, m, m.nodes[change.node - 1].c)
+            if of.root != 0 && asked_room(edit w, m, change.node, of) { continue }
+        }
+        var had = false
+        for k in 0..seen.length { if seen[k] == left { had = true } }
+        if had { continue }
+        seen.add(left)
+        let ty = type_at(view w, m, m.locals[on.root - 1].ty, change.path)
+        var began = number(0)
+        if value != 0 { began = size_of(edit w, m, value, left - 1) }
+        else {
+            let size = size_id(edit w, slot_of(m, on.root), false, change.path)
+            began = one_size(edit w, size)
+        }
+        if is_text(kind_of(m, ty)) {
+            let one = number(1)
+            began = sum(view began, view one, change.node)
+        }
+        if has_element(view w, left - 1) && !is_zero(view began) {
+            // Each of many: how many there are is not asked here.
+            let more = unknown(Contents, change.node)
+            include(edit out, view more, change.node)
+            return
+        }
+        let each = element_size(view w, m, ty)
+        include_times(edit w, take began, times(4, each), change.node, edit out)
+    }
+}
+func grown_from(w: edit Work, m: view ir.Module, d: u64, out: edit Bound) {
+    let f = function_with(m, d)
+    if f == 0 { return }
+    let signature = m.declarations[d - 1].signature
+    if signature == 0 { return }
+    for i in 0..m.signatures[signature - 1].parameters.count {
+        let local = m.functions[f - 1].locals.start + i + 1
+        regrown(edit w, m, d, Spot { root: local, path: 0 }, 0, edit out)
+    }
+}
+
+// ---- what a function states ----
+
+// `@cost(...)` and `@alloc_at_most(...)` are a bound written by hand. Size 0 in it is `n`, all there is to be given.
+struct Reader {
+    text: List<u8>
+    at: u64
+    function: u64
+    failed: bool
+}
+// A size as it is written, before `.length` ends it: the parameter, the way into it, and the type there.
+struct Written implements Copy {
+    slot: u64
+    path: u64
+    ty: u64
+    length: bool
+}
+
+func total_size(w: edit Work): u64 { return size_id(edit w, 0, false, 0) }
+func skip_blank(r: edit Reader) { while r.at < r.text.length && (r.text[r.at] == 32 || r.text[r.at] == 10 || r.text[r.at] == 13 || r.text[r.at] == 9) { r.at += 1 } }
+func accept(r: edit Reader, byte: u8): bool {
+    skip_blank(edit r)
+    if r.at < r.text.length && r.text[r.at] == byte {
+        r.at += 1
+        return true
+    }
+    return false
+}
+func is_letter(byte: u8): bool { return byte >= 97 && byte <= 122 || byte >= 65 && byte <= 90 || byte == 95 }
+func is_digit(byte: u8): bool { return byte >= 48 && byte <= 57 }
+func word(r: edit Reader): String {
+    skip_blank(edit r)
+    var bytes: List<u8> = list[]
+    while r.at < r.text.length && (is_letter(r.text[r.at]) || is_digit(r.text[r.at])) {
+        bytes.add(r.text[r.at])
+        r.at += 1
+    }
+    if bytes.length == 0 { r.failed = true }
+    let made = String.fromBytes(take bytes)
+    match take made {
+        some(value) => { return take value }
+        none => { return String("") }
+    }
+}
+func is_named(m: view ir.Module, name: u64, text: view String): bool {
+    if name == 0 || m.names[name - 1].count != text.byteLength { return false }
+    for i in 0..text.byteLength { if m.bytes[m.names[name - 1].start + i] != text.byte(i) { return false } }
+    return true
+}
+func slot_named(m: view ir.Module, d: u64, name: view String): u64 {
+    let signature = m.declarations[d - 1].signature
+    if signature == 0 { return 0 }
+    for i in 0..m.signatures[signature - 1].parameters.count {
+        if is_named(m, parameter_of(m, d, i + 1).name, name) { return i + 1 }
+    }
+    return 0
+}
+
+func read_sum(w: edit Work, m: view ir.Module, r: edit Reader): Bound {
+    var out = read_product(edit w, m, edit r)
+    while !r.failed && accept(edit r, 43) {
+        let more = read_product(edit w, m, edit r)
+        include(edit out, view more, 0)
+    }
+    return take out
+}
+func read_product(w: edit Work, m: view ir.Module, r: edit Reader): Bound {
+    var out = read_factor(edit w, m, edit r)
+    while !r.failed && accept(edit r, 42) {
+        let more = read_factor(edit w, m, edit r)
+        out = scaled(edit w, view out, view more, 0)
+    }
+    return take out
+}
+func read_factor(w: edit Work, m: view ir.Module, r: edit Reader): Bound {
+    if accept(edit r, 40) {
+        let inner = read_sum(edit w, m, edit r)
+        if !accept(edit r, 41) { r.failed = true }
+        return take inner
+    }
+    skip_blank(edit r)
+    if r.at < r.text.length && is_digit(r.text[r.at]) {
+        var value: u64 = 0
+        while r.at < r.text.length && (is_digit(r.text[r.at]) || r.text[r.at] == 95) {
+            if r.text[r.at] != 95 { value = plus(times(value, 10), (r.text[r.at] - 48) as u64) }
+            r.at += 1
+        }
+        if r.at < r.text.length && is_letter(r.text[r.at]) || value == Huge { r.failed = true }
+        return number(value)
+    }
+    let begun = r.at
+    let name = word(edit r)
+    if name == "log" && accept(edit r, 40) {
+        let size = read_size(edit w, m, edit r)
+        if !accept(edit r, 41) { r.failed = true }
+        if r.failed { return number(0) }
+        let power = power_id(edit w, list[], list[size])
+        return Bound { parts: list[Part { power: power, factor: 1 }], reason: 0, why: 0, hop: 0 }
+    }
+    if name == "calls" && accept(edit r, 40) {
+        let called_ = word(edit r)
+        let slot = slot_named(m, r.function, view called_)
+        if slot == 0 || !accept(edit r, 41) || kind_of(m, parameter_of(m, r.function, slot).ty) != ir.TypeKind.Function { r.failed = true }
+        if r.failed { return number(0) }
+        let size = size_id(edit w, slot, true, 0)
+        return one_size(edit w, size)
+    }
+    r.at = begun
+    let size = read_size(edit w, m, edit r)
+    if r.failed { return number(0) }
+    return one_size(edit w, size)
+}
+func read_size(w: edit Work, m: view ir.Module, r: edit Reader): u64 {
+    let found = read_way(edit w, m, edit r, 0)
+    if r.failed { return 1 }
+    if found.slot == 0 { return total_size(edit w) }
+    let kind = kind_of(m, found.ty)
+    // A collection is as large as its `.length`; a number is as large as it is.
+    if found.length != (is_row(kind) || is_text(kind)) || !found.length && kind != ir.TypeKind.Integer { r.failed = true }
+    return size_id(edit w, found.slot, false, found.path)
+}
+func read_way(w: edit Work, m: view ir.Module, r: edit Reader, depth: u64): Written {
+    var out = Written { slot: 0, path: 0, ty: 0, length: false }
+    let name = word(edit r)
+    if r.failed || depth > 8 {
+        r.failed = true
+        return out
+    }
+    out.slot = slot_named(m, r.function, view name)
+    if out.slot != 0 { out.ty = stripped(m, parameter_of(m, r.function, out.slot).ty) }
+    else if name == "each" && accept(edit r, 40) {
+        out = read_way(edit w, m, edit r, depth + 1)
+        if r.failed || out.slot == 0 || out.length || !accept(edit r, 41) {
+            r.failed = true
+            return out
+        }
+        let kind = kind_of(m, out.ty)
+        if !is_row(kind) && kind != ir.TypeKind.Array {
+            r.failed = true
+            return out
+        }
+        out.path = step_on(edit w, out.path, Element)
+        out.ty = stripped(m, m.types[out.ty - 1].element)
+    } else {
+        // `n` where nothing is called that.
+        if depth != 0 || !(name == "n") { r.failed = true }
+        return out
+    }
+    while !r.failed && accept(edit r, 46) {
+        let field = word(edit r)
+        if out.length || out.ty == 0 {
+            r.failed = true
+            return out
+        }
+        if m.types[out.ty - 1].kind == ir.TypeKind.Box { out.ty = stripped(m, m.types[out.ty - 1].element) }
+        let t = m.types[out.ty - 1]
+        if (field == "length" || field == "byteLength") && (is_row(t.kind) || is_text(t.kind)) {
+            out.length = true
+            continue
+        }
+        var fits = false
+        if t.kind == ir.TypeKind.Struct {
+            for i in 0..t.fields.count {
+                let f = m.fields[t.fields.start + i]
+                if fits || !is_named(m, f.name, view field) { continue }
+                fits = true
+                out.path = step_on(edit w, out.path, t.fields.start + i + 2)
+                out.ty = stripped(m, f.ty)
+            }
+        }
+        if !fits { r.failed = true }
+    }
+    return out
+}
+// The bound that the words of an attribute of function `d` say, or none when they say nothing this pass can read.
+func read_stated(w: edit Work, m: view ir.Module, d: u64, words: view List<u8>): Option<Bound> {
+    var r = Reader { text: words.clone(), at: 0, function: d, failed: false }
+    let found = read_sum(edit w, m, edit r)
+    skip_blank(edit r)
+    if r.failed || r.at != r.text.length || found.reason != 0 { return none }
+    return some(take found)
+}
+
+// Whether one product of `stated` is at least `power`, up to a fixed factor and with every size at least one.
+func covers_steps(w: edit Work, stated: view Bound, power: u64): bool {
+    let total = total_size(edit w)
+    for i in 0..stated.parts.length {
+        var sizes = w.powers[stated.parts[i].power].sizes.clone()
+        var logs = w.powers[stated.parts[i].power].logs.clone()
+        var fits = true
+        for k in 0..w.powers[power].sizes.length {
+            let size = w.powers[power].sizes[k]
+            if taken(edit sizes, size) { continue }
+            // One call of a function that is handed over counts as a step here, and in full where it is handed over.
+            if w.sizes[size - 1].calls { continue }
+            if !taken(edit sizes, total) { fits = false }
+        }
+        for k in 0..w.powers[power].logs.length {
+            let size = w.powers[power].logs[k]
+            if taken(edit logs, size) || taken(edit logs, total) || taken(edit sizes, size) || taken(edit sizes, total) { continue }
+            fits = false
+        }
+        if fits { return true }
+    }
+    // Nothing but calls of what was handed over.
+    if w.powers[power].logs.length != 0 { return false }
+    for k in 0..w.powers[power].sizes.length { if !w.sizes[w.powers[power].sizes[k] - 1].calls { return false } }
+    return true
+}
+func taken(from_: edit List<u64>, value: u64): bool {
+    for i in 0..from_.length {
+        if from_[i] == value {
+            let gone = from_.remove(i)
+            return true
+        }
+    }
+    return false
+}
+// The first product of `found` that `stated` leaves out, and one, or 0. Bytes are compared to the last one.
+func left_out(w: edit Work, stated: view Bound, found: view Bound, what: u64): u64 {
+    if what == Steps {
+        for i in 0..found.parts.length { if !covers_steps(edit w, stated, found.parts[i].power) { return found.parts[i].power + 1 } }
+        return 0
+    }
+    let total = total_size(edit w)
+    var rest = number(0)
+    var first: u64 = 0
+    // A logarithm that is not stated is at most 64.
+    for i in 0..found.parts.length {
+        let part = found.parts[i]
+        if factor_of(stated, part.power) >= part.factor || w.powers[part.power].logs.length == 0 {
+            add_part(edit rest, part.power, part.factor, 0)
+            continue
+        }
+        var factor = part.factor
+        for k in 0..w.powers[part.power].logs.length { factor = times(factor, 65) }
+        let sizes = w.powers[part.power].sizes.clone()
+        let plain_ = power_id(edit w, take sizes, list[])
+        add_part(edit rest, plain_, factor, 0)
+    }
+    for i in 0..rest.parts.length {
+        let part = rest.parts[i]
+        let had = factor_of(stated, part.power)
+        if had >= part.factor { continue }
+        // `n` times `n` holds each product of two sizes at least once.
+        var all: List<u64> = list[]
+        for k in 0..w.powers[part.power].sizes.length { all.add(total) }
+        let logs = w.powers[part.power].logs.clone()
+        let whole = power_id(edit w, take all, take logs)
+        if whole != part.power && factor_of(stated, whole) >= part.factor - had { continue }
+        return part.power + 1
+    }
+    return 0
+}
+func factor_of(b: view Bound, power: u64): u64 {
+    for i in 0..b.parts.length { if b.parts[i].power == power { return b.parts[i].factor } }
+    return 0
+}
+
+pub const Broken: u64 = 1
+pub const NotKnown: u64 = 2
+pub const Unread: u64 = 3
+
+pub struct Finding {
+    pub kind: u64
+    pub declaration: u64
+    // 0 for steps, 1 for bytes.
+    pub what: u64
+    // The words between the parentheses, and what was found instead.
+    pub stated: List<u8>
+    pub found: String
+    pub reason: u64
+    // The loop, call or operation to blame, or 0; the calls that lead there, outermost first; and the loops around it.
+    pub place: u64
+    pub calls: List<u64>
+    pub loops: List<u64>
+}
+struct Frame {
+    call: u64
+    runs: Bound
+}
+
+func attribute_word(what: u64): str {
+    if what == Steps { return "cost" }
+    return "alloc_at_most"
+}
+pub func states_cost(attributes: view List<decl_attrs.Attribute>): bool { return decl_attrs.any(attributes, "cost") || decl_attrs.any(attributes, "alloc_at_most") }
+
+// The attribute that states `what` of declaration `d`, and one, or 0: its own, or that of the generic it was made from.
+func stating(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, d: u64, what: u64): u64 {
+    let own = m.declarations[d - 1].span
+    for i in 0..attributes.length {
+        if !decl_attrs.named(view attributes[i].name, attribute_word(what)) { continue }
+        let target = attributes[i].declaration
+        if target == d { return i + 1 }
+        if target == 0 || target > m.declarations.length || own == 0 || m.declarations[target - 1].span == 0 { continue }
+        let a = m.spans[own - 1]
+        let b = m.spans[m.declarations[target - 1].span - 1]
+        if a.source == b.source && a.start == b.start && a.end == b.end { return i + 1 }
+    }
+    return 0
+}
+func words_of(attributes: view List<decl_attrs.Attribute>, at: u64): List<u8> {
+    if attributes[at - 1].texts.length != 1 { return list[] }
+    return attributes[at - 1].texts[0].clone()
+}
+
+// Every `@cost` and `@alloc_at_most` of the program that does not hold, or that cannot be shown to.
+pub func check(m: view ir.Module, attributes: view List<decl_attrs.Attribute>): List<Finding> {
+    var out: List<Finding> = list[]
+    if !states_cost(attributes) { return take out }
+    var w = begin(m, attributes)
+    promises(edit w, m, attributes, edit out)
+    for i in 0..m.declarations.length {
+        let kind = m.declarations[i].kind
+        if kind != ir.DeclKind.Function && kind != ir.DeclKind.Method { continue }
+        // A generic's own declaration has no body; what is made from it is judged.
+        if w.graph.bodies[i] == 0 && w.graph.stands[i].length == 0 { continue }
+        for what in Steps..Bytes + 1 {
+            let at = stating(m, attributes, i + 1, what)
+            if at != 0 { judge(edit w, m, i + 1, what, words_of(attributes, at), edit out) }
+        }
+    }
+    return take out
+}
+// What the author of a foreign function says of it is taken for true: nothing here can look inside.
+pub func promises(w: edit Work, m: view ir.Module, attributes: view List<decl_attrs.Attribute>, out: edit List<Finding>) {
+    for i in 0..attributes.length {
+        let d = attributes[i].declaration
+        if d == 0 || d > m.declarations.length || m.declarations[d - 1].kind != ir.DeclKind.Foreign { continue }
+        for what in Steps..Bytes + 1 {
+            if !decl_attrs.named(view attributes[i].name, attribute_word(what)) { continue }
+            let words = words_of(attributes, i + 1)
+            let said = read_stated(edit w, m, d, view words)
+            match take said {
+                some(bound) => {
+                    let real = spread(edit w, m, d, view bound)
+                    w.bounds.add(take real)
+                    keep(edit w.promised, d * 2 + what, w.bounds.length)
+                }
+                none => { out.add(unread(d, what, view words)) }
+            }
+        }
+    }
+}
+func unread(d: u64, what: u64, words: view List<u8>): Finding {
+    return Finding { kind: Unread, declaration: d, what: what, stated: words.clone(), found: String(""), reason: 0, place: 0, calls: list[], loops: list[] }
+}
+// `n` as the sum of the sizes of the parameters themselves.
+func spread(w: edit Work, m: view ir.Module, d: u64, stated: view Bound): Bound {
+    let total = total_size(edit w)
+    var all = number(0)
+    let signature = m.declarations[d - 1].signature
+    for i in 0..m.signatures[signature - 1].parameters.count {
+        let kind = kind_of(m, parameter_of(m, d, i + 1).ty)
+        if kind != ir.TypeKind.Integer && !is_row(kind) && !is_text(kind) { continue }
+        let size = size_id(edit w, i + 1, false, 0)
+        let one = one_size(edit w, size)
+        include(edit all, view one, 0)
+    }
+    var out = number(0)
+    for i in 0..stated.parts.length {
+        var one = number(stated.parts[i].factor)
+        let sizes = w.powers[stated.parts[i].power].sizes.clone()
+        let logs = w.powers[stated.parts[i].power].logs.clone()
+        for k in 0..sizes.length {
+            var here = copied(view all)
+            if sizes[k] != total { here = one_size(edit w, sizes[k]) }
+            one = scaled(edit w, view one, view here, 0)
+        }
+        for k in 0..logs.length {
+            var here = copied(view all)
+            if logs[k] != total { here = one_size(edit w, logs[k]) }
+            let low = logarithm(edit w, view here, 0)
+            one = scaled(edit w, view one, view low, 0)
+        }
+        include(edit out, view one, 0)
+    }
+    return take out
+}
+
+func judge(w: edit Work, m: view ir.Module, d: u64, what: u64, words: List<u8>, out: edit List<Finding>) {
+    let said = read_stated(edit w, m, d, view words)
+    if said.isNone() {
+        out.add(unread(d, what, view words))
+        return
+    }
+    let stated = (take said).unwrap()
+    let found = cost(edit w, m, d, what, w.graph.bodies[d - 1])
+    var one = unread(d, what, view words)
+    if found.reason != 0 {
+        one.kind = NotKnown
+        one.reason = found.reason
+        one.place = found.why
+        if found.hop != 0 && found.hop != found.why { one.calls.add(found.hop) }
+        out.add(take one)
+        return
+    }
+    let missed = left_out(edit w, view stated, view found, what)
+    if missed == 0 { return }
+    one.kind = Broken
+    one.found = bound_text(view w, m, d, view found)
+    var frames: List<Frame> = list[]
+    one.place = blame(edit w, m, d, what, view stated, edit frames)
+    if one.place == 0 && what == Bytes { one.place = largest(edit w, m, d, missed - 1) }
+    for i in 0..frames.length { one.calls.add(frames[i].call) }
+    // The loops around it, and around each call on the way, innermost first.
+    var from_ = one.place
+    for i in 0..frames.length + 1 {
+        if i != 0 { from_ = frames[frames.length - i].call }
+        if from_ == 0 { continue }
+        var up = w.parent[from_ - 1]
+        while up != 0 {
+            if is_loop(m, up) { one.loops.add(up) }
+            up = w.parent[up - 1]
+        }
+    }
+    out.add(take one)
+}
+// A bound of the innermost function in `frames`, for the whole of one call of the outermost.
+func lifted(w: edit Work, m: view ir.Module, b: view Bound, frames: view List<Frame>): Bound {
+    var out = copied(b)
+    for i in 0..frames.length {
+        let f = view frames[frames.length - 1 - i]
+        let here = given_to(edit w, m, view out, f.call)
+        out = scaled(edit w, view here, view f.runs, f.call)
+    }
+    return take out
+}
+func exceeds(w: edit Work, m: view ir.Module, b: view Bound, frames: view List<Frame>, stated: view Bound, what: u64): bool {
+    let whole = lifted(edit w, m, b, frames)
+    return whole.reason == 0 && left_out(edit w, stated, view whole, what) != 0
+}
+// The first place, from the outside in, whose own share is more than what is stated: a loop by how often it runs, any
+// other by what it does. `frames` gets the calls that lead there.
+func blame(w: edit Work, m: view ir.Module, d: u64, what: u64, stated: view Bound, frames: edit List<Frame>): u64 {
+    let body = w.graph.bodies[d - 1]
+    if body == 0 { return 0 }
+    let start = w.order[body - 1]
+    var ordered = List<u64>.filled(w.last[body - 1] + 1 - start, 0)
+    for i in 0..w.graph.nodes[d - 1].length {
+        let id = w.graph.nodes[d - 1][i]
+        if w.order[id - 1] >= start && w.order[id - 1] <= w.last[body - 1] { ordered[w.order[id - 1] - start] = id }
+    }
+    for i in 0..ordered.length {
+        let id = ordered[i]
+        if id == 0 { continue }
+        let n = m.nodes[id - 1]
+        if is_loop(m, id) {
+            var inner = n.b
+            if n.kind == ir.NodeKind.For { inner = n.c }
+            if what != Steps || inner == 0 { continue }
+            let runs = times_run(edit w, m, inner, 0)
+            if exceeds(edit w, m, view runs, view frames, stated, what) { return id }
+            continue
+        }
+        // What it calls itself for is counted by its measure, not here.
+        if n.kind == ir.NodeKind.Call && n.call_target == ir.CallTargetKind.Declaration && n.a == d { continue }
+        var own = number(0)
+        weigh(edit w, m, id, what, edit own)
+        if own.reason != 0 || is_zero(view own) || what == Steps && plain(view own) != Huge { continue }
+        let runs = times_run(edit w, m, id, 0)
+        let share = scaled(edit w, view runs, view own, id)
+        if !exceeds(edit w, m, view share, view frames, stated, what) { continue }
+        var callee: u64 = 0
+        if n.kind == ir.NodeKind.Call && w.edge[id - 1] != 0 { callee = w.graph.edges[d - 1][w.edge[id - 1] - 1].callee }
+        if callee == 0 || callee == d || frames.length > 12 || w.graph.bodies[callee - 1] == 0 { return id }
+        frames.add(Frame { call: id, runs: take runs })
+        let within = blame(edit w, m, callee, what, stated, edit frames)
+        if within != 0 { return within }
+        let gone = frames.pop()
+        return id
+    }
+    return 0
+}
+// The place that asks for the most of the bytes that are too many, when no single one does alone.
+func largest(w: edit Work, m: view ir.Module, d: u64, power: u64): u64 {
+    var best: u64 = 0
+    var most: u64 = 0
+    for i in 0..w.graph.nodes[d - 1].length {
+        let id = w.graph.nodes[d - 1][i]
+        if is_loop(m, id) { continue }
+        var own = number(0)
+        weigh(edit w, m, id, Bytes, edit own)
+        if own.reason != 0 || is_zero(view own) { continue }
+        let runs = times_run(edit w, m, id, 0)
+        let share = scaled(edit w, view runs, view own, id)
+        if share.reason == 0 && factor_of(view share, power) > most {
+            most = factor_of(view share, power)
+            best = id
+        }
+    }
+    return best
+}
+
+// ---- in words ----
+
+func add_name(out: edit String, m: view ir.Module, name: u64) {
+    if name == 0 { return }
+    let r = m.names[name - 1]
+    var bytes: List<u8> = list[]
+    for i in 0..r.count { bytes.add(m.bytes[r.start + i]) }
+    let text = String.fromBytes(take bytes)
+    if text.isNone() { return }
+    let good = (take text).unwrap()
+    out.append(good.sliceBytes(0, good.byteLength))
+}
+func add_text(out: edit String, more: view String) { out.append(more.sliceBytes(0, more.byteLength)) }
+func parameter_of(m: view ir.Module, d: u64, slot: u64): ir.Parameter {
+    let s = m.declarations[d - 1].signature
+    return m.parameters[m.signatures[s - 1].parameters.start + slot - 1]
+}
+// `bag.items.length`, `each(names).length`, `n`, or `calls(f)`.
+pub func size_text(w: view Work, m: view ir.Module, d: u64, id: u64): String {
+    let size = w.sizes[id - 1]
+    let p = parameter_of(m, d, size.slot)
+    var out = String("")
+    if size.calls { out.append("calls(") }
+    add_name(edit out, m, p.name)
+    let way = steps_of(w, size.path)
+    for i in 0..way.length {
+        if way[i] == Element {
+            var around = String("each(")
+            add_text(edit around, view out)
+            around.append(")")
+            out = take around
+            continue
+        }
+        let field = m.fields[way[i] - 2]
+        out.append(".")
+        add_name(edit out, m, field.name)
+    }
+    if size.calls {
+        out.append(")")
+        return take out
+    }
+    let ty = type_at(w, m, p.ty, size.path)
+    let kind = kind_of(m, ty)
+    if is_text(kind) || is_row(kind) { out.append(".length") }
+    return take out
+}
+pub func bound_text(w: view Work, m: view ir.Module, d: u64, found: view Bound): String {
+    if found.reason != 0 { return String("unknown") }
+    if found.parts.length == 0 { return String("0") }
+    var out = String("")
+    var left = found.parts.clone()
+    // The products of most sizes first, the plain number last.
+    while left.length != 0 {
+        var best: u64 = 0
+        for i in 1..left.length { if weight(w, left[i].power) > weight(w, left[best].power) { best = i } }
+        let part = left.remove(best)
+        if out.byteLength != 0 { out.append(" + ") }
+        let p = view w.powers[part.power]
+        let value = part.factor
+        var written = false
+        if value != 1 || part.power == 0 {
+            if value == Huge { out.append("(very many)") } else {
+                let digits = "{value}"
+                add_text(edit out, view digits)
+            }
+            written = true
+        }
+        for k in 0..p.sizes.length {
+            if written { out.append(" * ") }
+            let one = size_text(w, m, d, p.sizes[k])
+            add_text(edit out, view one)
+            written = true
+        }
+        for k in 0..p.logs.length {
+            if written { out.append(" * ") }
+            out.append("log(")
+            let one = size_text(w, m, d, p.logs[k])
+            add_text(edit out, view one)
+            out.append(")")
+            written = true
+        }
+    }
+    return take out
+}
+func weight(w: view Work, power: u64): u64 { return w.powers[power].sizes.length * 16 + w.powers[power].logs.length }
+
+pub func reason_text(reason: u64): str {
+    if reason == Rounds { return "nothing here says how often this loop runs" }
+    if reason == Wraps { return "this may wrap past zero, so nothing bounds it" }
+    if reason == Foreign { return "the program does not hold the body of what is called here" }
+    if reason == Recursion { return "this call can come back to a function that is still running, with no `@decreases` that counts it" }
+    if reason == CalledValue { return "which function this calls, or what that one took with it, is not known here" }
+    if reason == Contents { return "the size of this value is not known" }
+    if reason == Waiting { return "this waits, or works outside the program" }
+    if reason == Terms { return "there are too many different sizes to add up" }
+    if reason == Itself { return "this size depends on itself" }
+    if reason == Edited { return "this place is changed in a way that is not followed" }
+    if reason == Iterator { return "how many values this gives is not known" }
+    if reason == Growing { return "this can grow at every step" }
+    if reason == Drops { return "freeing this value runs its own `drop`, whose cost is not a fixed number" }
+    if reason == SeveralSelf { return "it calls itself more than once on one way through" }
+    return "this has no size"
+}
+
+// What is wrong with a stated cost, in one line.
+pub func sentence(m: view ir.Module, found: view Finding): String {
+    var out = String("")
+    add_name(edit out, m, m.symbols[m.declarations[found.declaration - 1].symbol - 1].name)
+    out.append(" is marked @")
+    out.append(attribute_word(found.what))
+    out.append("(")
+    let words = String.fromBytes(found.stated.clone())
+    match take words {
+        some(value) => { add_text(edit out, view value) }
+        none => { }
+    }
+    out.append(")")
+    var unit_ = String(" steps")
+    if found.what == Bytes { unit_ = String(" bytes") }
+    if found.kind == Unread {
+        out.append(", which is not a cost that can be read")
+        return take out
+    }
+    if found.kind == NotKnown {
+        out.append(", but its")
+        add_text(edit out, view unit_)
+        out.append(" are not known: ")
+        out.append(reason_text(found.reason))
+        return take out
+    }
+    out.append(", but this makes it up to ")
+    add_text(edit out, view found.found)
+    add_text(edit out, view unit_)
+    return take out
+}
+
+pub struct Row {
+    pub declaration: u64
+    pub name: String
+    pub steps: String
+    pub steps_reason: u64
+    pub steps_place: u64
+    pub bytes: String
+    pub bytes_reason: u64
+    pub bytes_place: u64
+}
+// Whether a declaration is written in the standard library that comes with the compiler, and not in `source` itself.
+func from_library(m: view ir.Module, d: u64, source: view str): bool {
+    let span = m.declarations[d - 1].span
+    if span == 0 { return true }
+    let uri = m.sources[m.spans[span - 1].source - 1].uri
+    if uri == 0 { return true }
+    let r = m.names[uri - 1]
+    // The folder of the file is called std.
+    var end = r.start + r.count
+    while end > r.start && m.bytes[end - 1] != 47 && m.bytes[end - 1] != 92 { end -= 1 }
+    let name = r.start + r.count - end
+    if name <= source.byteLength {
+        var asked = true
+        for i in 0..name { if m.bytes[end + i] != source.byte(source.byteLength - name + i) { asked = false } }
+        if asked { return false }
+    }
+    if end < r.start + 5 { return false }
+    let before = m.bytes[end - 5]
+    return m.bytes[end - 4] == 115 && m.bytes[end - 3] == 116 && m.bytes[end - 2] == 100 && (before == 47 || before == 92)
+}
+// What each function of the program takes. The standard library is left out, but for `source` when that is in it.
+pub func inventory(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, source: view str): List<Row> {
+    var out: List<Row> = list[]
+    var w = begin(m, attributes)
+    var ignored: List<Finding> = list[]
+    promises(edit w, m, attributes, edit ignored)
+    for i in 0..m.declarations.length {
+        let d = i + 1
+        let kind = m.declarations[i].kind
+        if w.graph.bodies[i] == 0 || kind != ir.DeclKind.Function && kind != ir.DeclKind.Method || from_library(m, d, source) { continue }
+        var name = String("")
+        add_name(edit name, m, m.symbols[m.declarations[i].symbol - 1].name)
+        // The body of a closure is named by the compiler.
+        if name.byteLength > 0 && name.byte(0) == 36 { continue }
+        let body = w.graph.bodies[i]
+        let steps = cost(edit w, m, d, Steps, body)
+        let bytes = cost(edit w, m, d, Bytes, body)
+        let said = bound_text(view w, m, d, view steps)
+        let asked = bound_text(view w, m, d, view bytes)
+        // Two instances of one generic often cost the same.
+        var had = false
+        for k in 0..out.length {
+            if m.declarations[out[k].declaration - 1].span != 0 && same_span(m, out[k].declaration, d) && out[k].steps == said && out[k].bytes == asked { had = true }
+        }
+        if had { continue }
+        out.add(Row { declaration: d, name: take name, steps: take said, steps_reason: steps.reason, steps_place: steps.why, bytes: take asked, bytes_reason: bytes.reason, bytes_place: bytes.why })
+    }
+    return take out
+}
+func same_span(m: view ir.Module, a: u64, b: u64): bool {
+    let x = m.spans[m.declarations[a - 1].span - 1]
+    let y = m.spans[m.declarations[b - 1].span - 1]
+    return x.source == y.source && x.start == y.start && x.end == y.end
+}

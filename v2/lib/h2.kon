@@ -1,0 +1,798 @@
+// HTTP/2 (RFC 9113), both sides, with no network in it: give it the bytes that came with `receive`, take what must be sent with `output`. Streams side by side on one connection, flow control both
+// ways, headers by hpack.kon. What breaks the protocol ends the connection with GOAWAY, or one stream with RST_STREAM; limits hold against the known floods (resets, endless headers, pings).
+//
+//     var c = h2.server(h2.limits())
+//     for event in h2.receive(edit c, view bytes) {
+//         if event.kind == h2.MESSAGE { h2.respond(edit c, event.stream, view answer) }
+//     }
+//     socket.writeAll(h2.output(edit c))
+//
+// There is no TLS here, and no push: a browser asks for TLS, so put this on this machine or behind a proxy that adds it.
+import "hpack.kon" as hpack
+import "http.kon" as http
+import "text.kon" as text
+
+/// What the client says first.
+pub const PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+// Frame types.
+const DATA: u8 = 0
+const HEADERS: u8 = 1
+const PRIORITY: u8 = 2
+const RST_STREAM: u8 = 3
+const SETTINGS: u8 = 4
+const PUSH_PROMISE: u8 = 5
+const PING: u8 = 6
+const GOAWAY: u8 = 7
+const WINDOW_UPDATE: u8 = 8
+const CONTINUATION: u8 = 9
+
+const END_STREAM: u8 = 1
+const ACK: u8 = 1
+const END_HEADERS: u8 = 4
+const PADDED: u8 = 8
+const PRIORITY_FLAG: u8 = 32
+
+// Error codes.
+pub const NO_ERROR: u32 = 0
+pub const PROTOCOL_ERROR: u32 = 1
+pub const FLOW_CONTROL_ERROR: u32 = 3
+pub const STREAM_CLOSED: u32 = 5
+pub const FRAME_SIZE_ERROR: u32 = 6
+pub const REFUSED_STREAM: u32 = 7
+pub const CANCEL: u32 = 8
+pub const COMPRESSION_ERROR: u32 = 9
+pub const ENHANCE_YOUR_CALM: u32 = 11
+
+/// The most a window may hold.
+const MOST_WINDOW: i64 = 2147483647
+/// The largest frame taken, the least the standard allows, and what is sent at most.
+const FRAME: u64 = 16384
+
+/// A whole request (server) or response (client) is here.
+pub const MESSAGE: u8 = 1
+/// The other side ended this stream; `code` says why.
+pub const RESET: u8 = 2
+/// The other side will take no more streams; `code` says why.
+pub const AWAY: u8 = 3
+
+pub struct Limits derive(Copy) {
+    /// Bytes of one header block, and of its headers once read; how many headers.
+    pub head: u64
+    pub headers: u64
+    /// Bytes of a body.
+    pub body: u64
+    /// Bytes of all bodies that are coming in at once.
+    pub held: u64
+    /// Streams the other side may have open at once.
+    pub streams: u64
+    /// Streams the other side may reset, more than it lets finish, before the connection ends.
+    pub resets: u64
+}
+pub func limits(): Limits { return Limits { head: 16384, headers: 100, body: 1048576, held: 4194304, streams: 100, resets: 100 } }
+
+pub struct Event {
+    pub kind: u8
+    pub stream: u32
+    pub code: u32
+    /// Of a request: `method`, `target`, the headers (the host as `host`) and the body.
+    pub request: http.HttpRequest
+    /// Of a response: `status`, the headers and the body.
+    pub response: http.HttpResponse
+}
+
+struct Stream {
+    id: u32
+    /// The other side has sent all, and this side has.
+    heard: bool
+    said: bool
+    /// What may still be sent on it, and what may still come.
+    send: i64
+    take_: i64
+    /// The message coming in.
+    headers: List<http.HttpHeader>
+    body: List<u8>
+    started: bool
+    /// Asked with HEAD: the answer tells a length and has no body.
+    headOnly: bool
+    /// The body still to be sent, from `sent`.
+    out: List<u8>
+    sent: u64
+}
+
+pub struct Conn {
+    client: bool
+    limits: Limits
+    held: List<u8>
+    out: List<u8>
+    greeted: bool
+    settled: bool
+    streams: List<Stream>
+    /// The highest stream the other side began, and the next this side begins.
+    highest: u32
+    next: u32
+    reading: hpack.Table
+    writing: hpack.Table
+    /// What the other side allows.
+    theirFrame: u64
+    theirWindow: i64
+    theirStreams: u64
+    theirTable: u64
+    /// What may still be sent, and what may still come, over all streams.
+    send: i64
+    take_: i64
+    /// A header block in pieces: its stream, whether it ends the stream, and what has come.
+    blockStream: u32
+    blockEnds: bool
+    block: List<u8>
+    resets: u64
+    finished: u64
+    ended: bool
+    away: bool
+}
+
+func connection(client: bool, limits: Limits): Conn {
+    return Conn { client: client, limits: limits, held: list[], out: list[], greeted: client, settled: false, streams: list[], highest: 0, next: 1, reading: hpack.table(4096), writing: hpack.table(4096),
+        theirFrame: FRAME, theirWindow: 65535, theirStreams: 100, theirTable: 4096, send: 65535, take_: 65535, blockStream: 0, blockEnds: false, block: list[], resets: 0, finished: 0, ended: false,
+        away: false }
+}
+
+/// The server's side of a new connection.
+pub func server(limits: Limits): Conn {
+    var c = connection(false, limits)
+    hello(edit c)
+    return take c
+}
+
+/// The client's side of a new connection.
+pub func client(limits: Limits): Conn {
+    var c = connection(true, limits)
+    for i in 0..PREFACE.byteLength { c.out.add(PREFACE.byte(i)) }
+    hello(edit c)
+    return take c
+}
+
+/// Whether the connection is at an end: send what is left of `output`, then close it.
+pub func ended(c: view Conn): bool { return c.ended }
+pub func openStreams(c: view Conn): u64 { return c.streams.length }
+
+/// What must be sent now.
+pub func output(c: edit Conn): List<u8> {
+    let out = c.out.clone()
+    c.out.clear()
+    return out
+}
+
+// ---------- writing ----------
+
+func put32(out: edit List<u8>, value: u32) {
+    out.add((value >> 24) as u8)
+    out.add(((value >> 16) & 255) as u8)
+    out.add(((value >> 8) & 255) as u8)
+    out.add((value & 255) as u8)
+}
+
+func frameHead(c: edit Conn, length: u64, kind: u8, flags: u8, stream: u32) {
+    c.out.add(((length >> 16) & 255) as u8)
+    c.out.add(((length >> 8) & 255) as u8)
+    c.out.add((length & 255) as u8)
+    c.out.add(kind)
+    c.out.add(flags)
+    put32(edit c.out, stream)
+}
+
+func setting(out: edit List<u8>, key: u32, value: u64) {
+    out.add(0)
+    out.add(key as u8)
+    put32(out, value as u32)
+}
+
+func hello(c: edit Conn) {
+    var body: List<u8> = list[]
+    if c.client { setting(edit body, 2, 0) }
+    setting(edit body, 3, c.limits.streams)
+    setting(edit body, 6, c.limits.head)
+    frameHead(c, body.length, SETTINGS, 0, 0)
+    c.out.addAll(body.slice(0, body.length))
+}
+
+func one32(c: edit Conn, kind: u8, stream: u32, value: u32) {
+    frameHead(c, 4, kind, 0, stream)
+    put32(edit c.out, value)
+}
+
+/// Ends the connection for what the other side did.
+func goaway(c: edit Conn, code: u32) {
+    if c.ended { return }
+    frameHead(c, 8, GOAWAY, 0, 0)
+    put32(edit c.out, c.highest)
+    put32(edit c.out, code)
+    c.ended = true
+    c.streams.clear()
+}
+
+/// Ends the connection in good order: nothing new is taken.
+pub func shutdown(c: edit Conn) { goaway(c, NO_ERROR) }
+
+func streamAt(c: view Conn, id: u32): Option<u64> {
+    for i, s in c.streams { if s.id == id { return some(i) } }
+    return none
+}
+
+/// Ends one stream for what the other side did there.
+func reset(c: edit Conn, id: u32, code: u32) {
+    one32(c, RST_STREAM, id, code)
+    match streamAt(c, id) { some(at) => { let gone = c.streams.remove(at) } none => { } }
+}
+
+/// Gives a stream up: the other side is told, and nothing more of it comes.
+pub func cancel(c: edit Conn, stream: u32) { if streamAt(c, stream).isSome() { reset(c, stream, CANCEL) } }
+
+func drop(c: edit Conn, at: u64) {
+    let gone = c.streams.remove(at)
+    c.finished += 1
+}
+
+/// Sends what the windows allow of the bodies waiting.
+func pump(c: edit Conn) {
+    var at: u64 = 0
+    while at < c.streams.length && !c.ended {
+        if c.streams[at].out.length == 0 || c.streams[at].said {
+            at += 1
+            continue
+        }
+        while c.streams[at].sent < c.streams[at].out.length && c.send > 0 && c.streams[at].send > 0 {
+            var size = c.streams[at].out.length - c.streams[at].sent
+            if size > c.theirFrame { size = c.theirFrame }
+            if size > FRAME { size = FRAME }
+            if size > c.send as u64 { size = c.send as u64 }
+            if size > c.streams[at].send as u64 { size = c.streams[at].send as u64 }
+            let last = c.streams[at].sent + size == c.streams[at].out.length
+            let id = c.streams[at].id
+            frameHead(c, size, DATA, if last { END_STREAM } else { 0 }, id)
+            c.out.addAll(c.streams[at].out.slice(c.streams[at].sent, c.streams[at].sent + size))
+            c.streams[at].sent += size
+            c.send -= size as i64
+            c.streams[at].send -= size as i64
+        }
+        if c.streams[at].sent == c.streams[at].out.length {
+            c.streams[at].said = true
+            c.streams[at].out.clear()
+            if c.streams[at].heard {
+                drop(c, at)
+                continue
+            }
+        }
+        at += 1
+    }
+}
+
+/// A header block, cut into HEADERS and CONTINUATION as the other side's frames allow.
+func sendHeaders(c: edit Conn, id: u32, headers: view List<http.HttpHeader>, ends: bool) {
+    let block = hpack.encode(edit c.writing, headers)
+    var from: u64 = 0
+    var first = true
+    while first || from < block.length {
+        var size = block.length - from
+        if size > c.theirFrame { size = c.theirFrame }
+        var flags: u8 = if from + size == block.length { END_HEADERS } else { 0 }
+        if first && ends { flags |= END_STREAM }
+        frameHead(c, size, if first { HEADERS } else { CONTINUATION }, flags, id)
+        c.out.addAll(block.slice(from, from + size))
+        from += size
+        first = false
+    }
+}
+
+/// Whether a header must not be in HTTP/2: what belongs to one connection of HTTP/1.
+func ofTheConnection(name: view String): bool { return name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "transfer-encoding" || name == "upgrade" }
+
+func lowered(name: view String): String {
+    var out: List<u8> = list[]
+    for i in 0..name.byteLength {
+        var b = name.byte(i)
+        if 65 <= b <= 90 { b += 32 }
+        out.add(b)
+    }
+    return text.fromBytes(view out) ?: String("")
+}
+
+func addPlain(out: edit List<http.HttpHeader>, headers: view List<http.HttpHeader>) {
+    for h in headers {
+        let name = lowered(view h.name)
+        if ofTheConnection(view name) || name == "host" { continue }
+        out.add(http.HttpHeader { name: take name, value: h.value.clone() })
+    }
+}
+
+func header(name: view str, value: String): http.HttpHeader { return http.HttpHeader { name: String(name), value: take value } }
+
+func begin(c: edit Conn, id: u32) {
+    c.streams.add(Stream { id: id, heard: false, said: false, send: c.theirWindow, take_: 65535, headers: list[], body: list[], started: false, headOnly: false, out: list[], sent: 0 })
+}
+
+func sendMessage(c: edit Conn, at: u64, headers: view List<http.HttpHeader>, body: view List<u8>) {
+    let id = c.streams[at].id
+    sendHeaders(c, id, headers, body.length == 0)
+    if body.length == 0 {
+        c.streams[at].said = true
+        if c.streams[at].heard { drop(c, at) }
+    } else {
+        c.streams[at].out = body.clone()
+        c.streams[at].sent = 0
+        pump(c)
+    }
+}
+
+/// The fields of an answer, as HTTP/2 and HTTP/3 say them.
+pub func answerFields(answer: view http.HttpResponse): List<http.HttpHeader> {
+    var headers: List<http.HttpHeader> = list[header(":status", "{answer.status}")]
+    addPlain(edit headers, view answer.headers)
+    var length = false
+    for h in headers { if h.name == "content-length" { length = true } }
+    if !length { headers.add(header("content-length", "{answer.body.length}")) }
+    return take headers
+}
+/// The fields of a request.
+pub func askFields(ask: view http.HttpRequest, scheme: view str): List<http.HttpHeader> {
+    let host = ask.getHeader("host") ?: String("localhost")
+    var headers: List<http.HttpHeader> = list[header(":method", ask.method.clone()), header(":scheme", String(scheme)), header(":authority", take host), header(":path", ask.target.clone())]
+    addPlain(edit headers, view ask.headers)
+    return take headers
+}
+
+/// Answers the request of `stream`. False when the stream is gone or was answered.
+pub func respond(c: edit Conn, stream: u32, answer: view http.HttpResponse): bool {
+    if c.client || c.ended { return false }
+    let at = streamAt(c, stream) ?: return false
+    if !c.streams[at].heard || c.streams[at].said || c.streams[at].out.length > 0 { return false }
+    let headers = answerFields(answer)
+    // HEAD is answered with the headers alone.
+    var head = false
+    for h in c.streams[at].headers { if h.name == ":method" && h.value == "HEAD" { head = true } }
+    let nothing: List<u8> = list[]
+    if head { sendMessage(c, at, view headers, view nothing) } else { sendMessage(c, at, view headers, view answer.body) }
+    return true
+}
+
+/// Sends a request and gives its stream; none when no more streams can be begun now.
+pub func request(c: edit Conn, ask: view http.HttpRequest): Option<u32> {
+    if !c.client || c.ended || c.away || c.streams.length >= c.theirStreams || c.next >= 2147483647 { return none }
+    let id = c.next
+    c.next += 2
+    let headers = askFields(ask, "http")
+    begin(c, id)
+    let at = c.streams.length - 1
+    c.streams[at].headOnly = ask.method == "HEAD"
+    sendMessage(c, at, view headers, view ask.body)
+    return some(id)
+}
+
+// ---------- reading ----------
+
+func get32(b: view List<u8>, at: u64): u32 { return (b[at] as u32 << 24) | (b[at + 1] as u32 << 16) | (b[at + 2] as u32 << 8) | b[at + 3] as u32 }
+
+pub func nothingEvent(kind: u8, stream: u32, code: u32): Event {
+    return Event { kind: kind, stream: stream, code: code, request: http.HttpRequest { method: String(""), target: String(""), headers: list[], body: list[] },
+        response: http.HttpResponse { status: 0, reason: String(""), headers: list[], body: list[] } }
+}
+
+/// Takes the bytes that came and gives what they brought.
+pub func receive(c: edit Conn, bytes: view List<u8>): List<Event> {
+    var events: List<Event> = list[]
+    if c.ended { return take events }
+    c.held.addAll(bytes.slice(0, bytes.length))
+    var at: u64 = 0
+    if !c.greeted {
+        var i: u64 = 0
+        while i < c.held.length && i < PREFACE.byteLength {
+            if c.held[i] != PREFACE.byte(i) {
+                goaway(c, PROTOCOL_ERROR)
+                return take events
+            }
+            i += 1
+        }
+        if i < PREFACE.byteLength { return take events }
+        at = i
+        c.greeted = true
+    }
+    while !c.ended && c.held.length - at >= 9 {
+        let length = (c.held[at] as u64 << 16) | (c.held[at + 1] as u64 << 8) | c.held[at + 2] as u64
+        if length > FRAME {
+            goaway(c, FRAME_SIZE_ERROR)
+            break
+        }
+        if c.held.length - at - 9 < length { break }
+        let kind = c.held[at + 3]
+        let flags = c.held[at + 4]
+        let stream = get32(view c.held, at + 5) & 2147483647
+        var body: List<u8> = list[]
+        body.addAll(c.held.slice(at + 9, at + 9 + length))
+        at += 9 + length
+        frame(c, kind, flags, stream, view body, edit events)
+        // What is waiting to go out grows only when the other side does not read what it asks for.
+        if c.out.length > 4 * 1048576 { goaway(c, ENHANCE_YOUR_CALM) }
+    }
+    var rest: List<u8> = list[]
+    if !c.ended { rest.addAll(c.held.slice(at, c.held.length)) }
+    c.held = take rest
+    pump(c)
+    return take events
+}
+
+func frame(c: edit Conn, kind: u8, flags: u8, stream: u32, body: view List<u8>, events: edit List<Event>) {
+    // The first frame of each side is its settings; while a header block is open, nothing but its rest may come.
+    if !c.settled && (kind != SETTINGS || (flags & ACK) != 0) {
+        goaway(c, PROTOCOL_ERROR)
+        return
+    }
+    if c.blockStream != 0 {
+        if kind != CONTINUATION || stream != c.blockStream {
+            goaway(c, PROTOCOL_ERROR)
+            return
+        }
+        more(c, flags, body, events)
+        return
+    }
+    if kind == DATA { data(c, flags, stream, body, events) }
+    else if kind == HEADERS { headersFrame(c, flags, stream, body, events) }
+    else if kind == SETTINGS { settings(c, flags, stream, body) }
+    else if kind == PING {
+        if stream != 0 { goaway(c, PROTOCOL_ERROR) }
+        else if body.length != 8 { goaway(c, FRAME_SIZE_ERROR) }
+        else if (flags & ACK) == 0 {
+            frameHead(c, 8, PING, ACK, 0)
+            c.out.addAll(body.slice(0, 8))
+        }
+    } else if kind == WINDOW_UPDATE { window(c, stream, body) }
+    else if kind == RST_STREAM {
+        if stream == 0 || idle(c, stream) { goaway(c, PROTOCOL_ERROR) }
+        else if body.length != 4 { goaway(c, FRAME_SIZE_ERROR) }
+        else {
+            match streamAt(c, stream) {
+                some(at) => {
+                    let gone = c.streams.remove(at)
+                    events.add(nothingEvent(RESET, stream, get32(body, 0)))
+                    // Streams begun only to be given up cost the server work for nothing.
+                    c.resets += 1
+                    if !c.client && c.resets > c.limits.resets + c.finished { goaway(c, ENHANCE_YOUR_CALM) }
+                }
+                none => { }
+            }
+        }
+    } else if kind == GOAWAY {
+        if stream != 0 { goaway(c, PROTOCOL_ERROR) }
+        else if body.length < 8 { goaway(c, FRAME_SIZE_ERROR) }
+        else {
+            c.away = true
+            events.add(nothingEvent(AWAY, get32(body, 0) & 2147483647, get32(body, 4)))
+        }
+    } else if kind == PRIORITY {
+        if stream == 0 { goaway(c, PROTOCOL_ERROR) }
+        else if body.length != 5 { reset(c, stream, FRAME_SIZE_ERROR) }
+    } else if kind == PUSH_PROMISE || kind == CONTINUATION { goaway(c, PROTOCOL_ERROR) }
+}
+
+/// Whether a stream has not been begun.
+func idle(c: view Conn, id: u32): bool {
+    if c.client { return id % 2 == 0 || id >= c.next }
+    return id % 2 == 0 || id > c.highest
+}
+
+/// Whether the padding of a frame leaves room for itself.
+func padsWell(flags: u8, body: view List<u8>): bool { return (flags & PADDED) == 0 || (body.length > 0 && (body[0] as u64) < body.length) }
+
+/// The bytes of a frame without its padding: from where, to where.
+func unpadded(flags: u8, body: view List<u8>): (u64, u64) {
+    if (flags & PADDED) == 0 { return (0, body.length) }
+    return (1, body.length - body[0] as u64)
+}
+
+func data(c: edit Conn, flags: u8, stream: u32, body: view List<u8>, events: edit List<Event>) {
+    if stream == 0 || idle(c, stream) {
+        goaway(c, PROTOCOL_ERROR)
+        return
+    }
+    // The whole frame counts, padding too, even on a stream that is gone.
+    let size = body.length as i64
+    if size > c.take_ {
+        goaway(c, FLOW_CONTROL_ERROR)
+        return
+    }
+    c.take_ -= size
+    if c.take_ < 32768 {
+        let more = (65535 - c.take_) as u32
+        one32(c, WINDOW_UPDATE, 0, more)
+        c.take_ = 65535
+    }
+    if streamAt(c, stream).isNone() {
+        one32(c, RST_STREAM, stream, STREAM_CLOSED)
+        return
+    }
+    let at = streamAt(c, stream) ?: return
+    if c.streams[at].heard {
+        reset(c, stream, STREAM_CLOSED)
+        return
+    }
+    if !c.streams[at].started {
+        reset(c, stream, PROTOCOL_ERROR)
+        return
+    }
+    if size > c.streams[at].take_ {
+        reset(c, stream, FLOW_CONTROL_ERROR)
+        return
+    }
+    c.streams[at].take_ -= size
+    if !padsWell(flags, body) {
+        goaway(c, PROTOCOL_ERROR)
+        return
+    }
+    let (from, to) = unpadded(flags, body)
+    if c.streams[at].body.length + (to - from) > c.limits.body {
+        reset(c, stream, CANCEL)
+        return
+    }
+    var all = to - from
+    for s in c.streams { all += s.body.length }
+    if all > c.limits.held {
+        reset(c, stream, ENHANCE_YOUR_CALM)
+        return
+    }
+    c.streams[at].body.addAll(body.slice(from, to))
+    if (flags & END_STREAM) != 0 { complete(c, at, events) }
+    else if c.streams[at].take_ < 32768 {
+        let more = (65535 - c.streams[at].take_) as u32
+        one32(c, WINDOW_UPDATE, stream, more)
+        c.streams[at].take_ = 65535
+    }
+}
+
+func headersFrame(c: edit Conn, flags: u8, stream: u32, body: view List<u8>, events: edit List<Event>) {
+    if stream == 0 {
+        goaway(c, PROTOCOL_ERROR)
+        return
+    }
+    if !padsWell(flags, body) {
+        goaway(c, PROTOCOL_ERROR)
+        return
+    }
+    let (start, to) = unpadded(flags, body)
+    var from = start
+    if (flags & PRIORITY_FLAG) != 0 {
+        if to - from < 5 {
+            goaway(c, PROTOCOL_ERROR)
+            return
+        }
+        from += 5
+    }
+    // A stream the other side begins has a number above all before it; only the client begins them.
+    if streamAt(c, stream).isNone() && (c.client || stream % 2 == 0 || stream <= c.highest) {
+        let code = if !c.client && stream % 2 == 1 && stream <= c.highest { STREAM_CLOSED } else { PROTOCOL_ERROR }
+        goaway(c, code)
+        return
+    }
+    c.blockStream = stream
+    c.blockEnds = (flags & END_STREAM) != 0
+    c.block.clear()
+    var piece: List<u8> = list[]
+    piece.addAll(body.slice(from, to))
+    more(c, flags, view piece, events)
+}
+
+/// A piece of the header block; the whole of it is read when the last is here.
+func more(c: edit Conn, flags: u8, body: view List<u8>, events: edit List<Event>) {
+    if c.block.length + body.length > c.limits.head || (body.length == 0 && (flags & END_HEADERS) == 0) {
+        goaway(c, ENHANCE_YOUR_CALM)
+        return
+    }
+    c.block.addAll(body.slice(0, body.length))
+    if (flags & END_HEADERS) == 0 { return }
+    let id = c.blockStream
+    let ends = c.blockEnds
+    c.blockStream = 0
+    // The block is read whether the stream is taken or not: the table has to follow.
+    let found = hpack.decode(edit c.reading, view c.block, c.limits.headers, c.limits.head)
+    c.block.clear()
+    match take found {
+        err(why) => { goaway(c, COMPRESSION_ERROR) }
+        ok(headers) => { block(c, id, ends, take headers, events) }
+    }
+}
+
+func block(c: edit Conn, id: u32, ends: bool, headers: List<http.HttpHeader>, events: edit List<Event>) {
+    let known = streamAt(c, id)
+    if known.isNone() {
+        c.highest = id
+        if c.streams.length >= c.limits.streams {
+            one32(c, RST_STREAM, id, REFUSED_STREAM)
+            return
+        }
+        begin(c, id)
+    }
+    let at = streamAt(c, id) ?: return
+    if c.streams[at].heard {
+        reset(c, id, STREAM_CLOSED)
+        return
+    }
+    if c.streams[at].started {
+        // Trailers: they end the stream and name nothing of the message.
+        var fine = ends
+        for h in headers { if h.name.byteLength == 0 || h.name.byte(0) == 58 { fine = false } }
+        if !fine {
+            reset(c, id, PROTOCOL_ERROR)
+            return
+        }
+        complete(c, at, events)
+        return
+    }
+    if !wellFormed(view headers, c.client) {
+        reset(c, id, PROTOCOL_ERROR)
+        return
+    }
+    // A response of 1xx only says to wait.
+    if c.client && headers[0].value.byteLength == 3 && headers[0].value.byte(0) == 49 {
+        if ends { reset(c, id, PROTOCOL_ERROR) }
+        return
+    }
+    c.streams[at].headers = take headers
+    c.streams[at].started = true
+    if ends { complete(c, at, events) }
+}
+
+/// Whether the headers of a message are as section 8 asks: the names with a colon first and each once, small letters only, nothing of one connection.
+pub func wellFormed(headers: view List<http.HttpHeader>, response: bool): bool {
+    var method = false
+    var scheme = false
+    var path = false
+    var authority = false
+    var status = false
+    var plain = false
+    for h in headers {
+        let name = view h.name
+        if name.byteLength == 0 { return false }
+        for i in 0..name.byteLength {
+            let b = name.byte(i)
+            if b <= 32 || b >= 127 || 65 <= b <= 90 || (b == 58 && i > 0) { return false }
+        }
+        if name.byte(0) != 58 {
+            plain = true
+            if ofTheConnection(name) || (name == "te" && h.value != "trailers") { return false }
+            continue
+        }
+        if plain { return false }
+        if response {
+            if name != ":status" || status || h.value.byteLength != 3 { return false }
+            for i in 0..3 as u64 { if !(48 <= h.value.byte(i) <= 57) { return false } }
+            status = true
+        } else if name == ":method" && !method && h.value.byteLength > 0 { method = true }
+        else if name == ":scheme" && !scheme { scheme = true }
+        else if name == ":path" && !path && h.value.byteLength > 0 { path = true }
+        else if name == ":authority" && !authority { authority = true }
+        else { return false }
+    }
+    return if response { status } else { method && scheme && path }
+}
+
+/// All of a message has come.
+func complete(c: edit Conn, at: u64, events: edit List<Event>) {
+    let id = c.streams[at].id
+    c.streams[at].heard = true
+    if !fits(view c.streams[at].headers, c.streams[at].body.length, c.streams[at].headOnly) {
+        reset(c, id, PROTOCOL_ERROR)
+        return
+    }
+    let body = c.streams[at].body.clone()
+    c.streams[at].body.clear()
+    events.add(messageOf(id, view c.streams[at].headers, take body, c.client))
+    if c.client && c.streams[at].said { drop(c, at) }
+}
+
+/// Whether a body is as long as its fields say; the answer to HEAD tells a length and has none.
+pub func fits(headers: view List<http.HttpHeader>, length: u64, headOnly: bool): bool {
+    for h in headers {
+        if h.name != "content-length" || (headOnly && length == 0) { continue }
+        let said = text.parseUint(view h.value)
+        if said.isNone() || (said ?: 0) != length { return false }
+    }
+    return true
+}
+/// The whole message from its fields and its body: what a client hears is a response.
+pub func messageOf(id: u32, headers: view List<http.HttpHeader>, body: List<u8>, client: bool): Event {
+    var event = nothingEvent(MESSAGE, id, 0)
+    for h in headers {
+        if h.name == ":method" { event.request.method = h.value.clone() }
+        else if h.name == ":path" { event.request.target = h.value.clone() }
+        else if h.name == ":authority" { event.request.headers.add(header("host", h.value.clone())) }
+        else if h.name == ":status" { event.response.status = (text.parseUint(view h.value) ?: 0) as u16 }
+        else if h.name != ":scheme" {
+            let copy = http.HttpHeader { name: h.name.clone(), value: h.value.clone() }
+            if client { event.response.headers.add(take copy) } else { event.request.headers.add(take copy) }
+        }
+    }
+    if client { event.response.body = take body } else { event.request.body = take body }
+    return take event
+}
+
+func settings(c: edit Conn, flags: u8, stream: u32, body: view List<u8>) {
+    if stream != 0 {
+        goaway(c, PROTOCOL_ERROR)
+        return
+    }
+    if (flags & ACK) != 0 {
+        if body.length != 0 { goaway(c, FRAME_SIZE_ERROR) }
+        return
+    }
+    if body.length % 6 != 0 {
+        goaway(c, FRAME_SIZE_ERROR)
+        return
+    }
+    var at: u64 = 0
+    while at < body.length {
+        let key = (body[at] as u32 << 8) | body[at + 1] as u32
+        let value = get32(body, at + 2) as u64
+        at += 6
+        if key == 1 {
+            // More than the usual is not needed here.
+            let size = if value > 4096 { 4096 as u64 } else { value }
+            if size != c.theirTable {
+                c.theirTable = size
+                hpack.resize(edit c.writing, size)
+            }
+        } else if key == 2 {
+            if value > 1 || (c.client && value != 0) {
+                goaway(c, PROTOCOL_ERROR)
+                return
+            }
+        } else if key == 3 { c.theirStreams = value }
+        else if key == 4 {
+            if value > MOST_WINDOW as u64 {
+                goaway(c, FLOW_CONTROL_ERROR)
+                return
+            }
+            // The windows of open streams move by the difference.
+            let by = value as i64 - c.theirWindow
+            c.theirWindow = value as i64
+            for i in 0..c.streams.length {
+                c.streams[i].send += by
+                if c.streams[i].send > MOST_WINDOW {
+                    goaway(c, FLOW_CONTROL_ERROR)
+                    return
+                }
+            }
+        } else if key == 5 {
+            if value < FRAME || value > 16777215 {
+                goaway(c, PROTOCOL_ERROR)
+                return
+            }
+            c.theirFrame = value
+        }
+    }
+    c.settled = true
+    frameHead(c, 0, SETTINGS, ACK, 0)
+}
+
+func window(c: edit Conn, stream: u32, body: view List<u8>) {
+    if body.length != 4 {
+        goaway(c, FRAME_SIZE_ERROR)
+        return
+    }
+    let by = (get32(body, 0) & 2147483647) as i64
+    if stream == 0 {
+        if by == 0 || c.send + by > MOST_WINDOW {
+            goaway(c, if by == 0 { PROTOCOL_ERROR } else { FLOW_CONTROL_ERROR })
+            return
+        }
+        c.send += by
+        return
+    }
+    if idle(c, stream) {
+        goaway(c, PROTOCOL_ERROR)
+        return
+    }
+    let at = streamAt(c, stream) ?: return
+    if by == 0 || c.streams[at].send + by > MOST_WINDOW {
+        reset(c, stream, if by == 0 { PROTOCOL_ERROR } else { FLOW_CONTROL_ERROR })
+        return
+    }
+    c.streams[at].send += by
+}

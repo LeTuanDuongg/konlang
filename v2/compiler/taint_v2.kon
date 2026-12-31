@@ -1,0 +1,1011 @@
+// Track L (T1 + T2): Compile-time data-flow taint analysis over ir.Module (`--strict-taint`).
+// Tracks untrusted inputs from external sources (CLI args, env, file reads, network recv, FFI sources)
+// through local bindings, struct fields, string/list mutations, and multi-hop function calls/returns,
+// clearing taint only at `@sanitize`-annotated functions and rejecting tainted sinks with K2-TAINT-001.
+// Zero changes to ir.Module, exec.Function, or own.certified_for.
+import "../ir/model_v2.kon" as ir
+import "../ir/lock_types_v2.kon" as lock_types
+import "../ir/sync_types_v2.kon" as sync_types
+import "../ownership/own_effects_v2.kon" as effects
+import "../ownership/own_lower_v2.kon" as loans
+import "attributes_v2.kon" as decl_attrs
+import "capabilities_v2.kon" as caps
+
+pub struct TaintHop derive(Copy) {
+    pub span: u64
+    pub decl: u64
+}
+
+pub struct TaintViolation {
+    pub sinkSpan: u64
+    pub sinkDecl: u64
+    pub sourceSpan: u64
+    pub hops: List<TaintHop>
+}
+
+struct DeclSummary derive(Copy) {
+    isSource: bool
+    isSink: bool
+    isSanitizer: bool
+    returnsTaint: bool
+    taintsEditArg: bool
+    paramToReturn: u64
+    paramToEdit: u64
+    paramToSink: u64
+    sourceSpan: u64
+    sinkSpan: u64
+}
+
+func startsWith(bytes: view List<u8>, prefix: str): bool {
+    if bytes.length < prefix.byteLength {
+        return false
+    }
+    for i in 0..prefix.byteLength {
+        if bytes[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    return true
+}
+
+func eqName(bytes: view List<u8>, word: str): bool {
+    return bytes.length == word.byteLength && startsWith(bytes, word)
+}
+
+func hasSanitizeAttr(attrs: view List<decl_attrs.Attribute>, declId: u64): bool {
+    for i in 0..attrs.length {
+        if attrs[i].declaration == declId && decl_attrs.named(view attrs[i].name, "sanitize") {
+            return true
+        }
+    }
+    return false
+}
+
+// The bridge returns outside data through its data buffer (environment, file and directory contents), so the calls
+// that copy that buffer out are sources too, not only the calls that fill it (attack finding F).
+func isForeignSource(name: view List<u8>): bool {
+    return startsWith(name, "kon_sys_arg") ||
+        eqName(name, "kon_sys_env") ||
+        startsWith(name, "kon_sys_read") ||
+        startsWith(name, "kon_sys_data_copy") ||
+        startsWith(name, "kon_sys_data_byte") ||
+        startsWith(name, "kon_sys_entry_byte") ||
+        startsWith(name, "kon_sys_run_byte") ||
+        startsWith(name, "kon_net_recv") ||
+        startsWith(name, "kon_taint_source")
+}
+
+func isSafeRuntimeForeign(name: view List<u8>): bool {
+    return startsWith(name, "kon_cli_") ||
+        startsWith(name, "kon_bootstrap_") ||
+        startsWith(name, "kon_v2_") ||
+        startsWith(name, "kon_alloc") ||
+        startsWith(name, "kon_tweak_") ||
+        startsWith(name, "kon_hot_") ||
+        startsWith(name, "kon_profile_") ||
+        startsWith(name, "kon_engine_") ||
+        startsWith(name, "kon_gl_") ||
+        startsWith(name, "kon_studio_") ||
+        startsWith(name, "kon_sys_monotonic") ||
+        startsWith(name, "kon_sys_unix") ||
+        startsWith(name, "kon_sys_sleep") ||
+        startsWith(name, "kon_sys_float") ||
+        eqName(name, "kon_sys_is_windows") ||
+        startsWith(name, "kon_sys_data_") ||
+        startsWith(name, "kon_sys_path_") ||
+        eqName(name, "kon_sys_write_begin") ||
+        eqName(name, "kon_sys_write_byte") ||
+        isForeignSource(name)
+}
+
+func isForeignSink(name: view List<u8>): bool {
+    // A path reaches remove, rename, make-folder, open and the rest through the bridge's path buffer, so filling
+    // it is the sink: those calls themselves take no argument (attack finding F).
+    if startsWith(name, "kon_sys_run") ||
+        startsWith(name, "kon_sys_path_buffer") ||
+        startsWith(name, "kon_sys_path_byte") ||
+        startsWith(name, "kon_sys_path_text") ||
+        startsWith(name, "kon_sys_open") ||
+        startsWith(name, "kon_sys_write_file") ||
+        startsWith(name, "kon_sys_remove") ||
+        startsWith(name, "kon_taint_sink") {
+        return true
+    }
+    // Fail-closed: any other non-runtime external C FFI boundary is treated as a sensitive sink.
+    return !isSafeRuntimeForeign(name)
+}
+
+func isMutatingMethodName(name: view List<u8>): bool {
+    return eqName(name, "append") ||
+        eqName(name, "add") ||
+        eqName(name, "push") ||
+        eqName(name, "set") ||
+        eqName(name, "insert")
+}
+
+func placeRoot(m: view ir.Module, placeId: u64): u64 {
+    if placeId == 0 || placeId > m.places.length {
+        return 0
+    }
+    return m.places[placeId - 1].root
+}
+
+func argRootLocal(m: view ir.Module, nodeId: u64): u64 {
+    if nodeId == 0 || nodeId > m.nodes.length {
+        return 0
+    }
+    let n = m.nodes[nodeId - 1]
+    if n.kind == ir.NodeKind.Read || n.kind == ir.NodeKind.LoanIntent || n.kind == ir.NodeKind.TransferIntent {
+        return placeRoot(m, n.a)
+    }
+    return 0
+}
+
+// The local a raw pointer argument writes into: `x` for `x.data()` and for a plain read of x.
+func pointerRoot(m: view ir.Module, nodeId: u64): u64 {
+    if nodeId == 0 || nodeId > m.nodes.length {
+        return 0
+    }
+    let n = m.nodes[nodeId - 1]
+    if n.ty == 0 || n.ty > m.types.length || m.types[n.ty - 1].kind != ir.TypeKind.RawPointer {
+        return 0
+    }
+    if n.kind == ir.NodeKind.Call && n.c != 0 {
+        return argRootLocal(m, n.c)
+    }
+    return argRootLocal(m, nodeId)
+}
+
+func bitForParam(idx: u64): u64 {
+    if idx >= 63 {
+        return 0
+    }
+    return (1 as u64) << idx
+}
+
+// Whether something of type `ty` can be written through a `view` of it: a lock and its guards, an atomic number, a channel and
+// whatever else is a raw pointer inside (attack round 7, g06).
+func shares(m: view ir.Module, ty: u64): bool {
+    var seen: List<u64> = list[]
+    return shared_part(m, ty, edit seen)
+}
+func shared_part(m: view ir.Module, ty: u64, seen: edit List<u64>): bool {
+    if ty == 0 || ty > m.types.length || ty in seen { return false }
+    seen.add(ty)
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.RawPointer || t.kind == ir.TypeKind.Shared || t.kind == ir.TypeKind.Foreign { return true }
+    if lock_types.kind(m, ty) != 0 || sync_types.atomic_element(m, ty) != 0 { return true }
+    if t.element != 0 && shared_part(m, t.element, edit seen) { return true }
+    for i in 0..t.fields.count { if shared_part(m, m.fields[t.fields.start + i].ty, edit seen) { return true } }
+    for v in 0..t.variants.count {
+        let fields = m.variants[t.variants.start + v].fields
+        for i in 0..fields.count { if shared_part(m, m.fields[fields.start + i].ty, edit seen) { return true } }
+    }
+    return false
+}
+
+// `holds`: by type, whether a value of it can write to someone else's (an `edit` reference, also inside a struct).
+func isEditParam(m: view ir.Module, holds: view List<bool>, declId: u64, paramIdx: u64): bool {
+    if declId == 0 || declId > m.declarations.length {
+        return false
+    }
+    let sigId = m.declarations[declId - 1].signature
+    if sigId == 0 || sigId > m.signatures.length {
+        return false
+    }
+    let sig = m.signatures[sigId - 1]
+    if paramIdx >= sig.parameters.count {
+        return false
+    }
+    // `edit self` is parameter 0 of a method: its capability is on the receiver, not in its type.
+    if paramIdx == 0 && sig.receiver == ir.Receiver.Edit {
+        return true
+    }
+    let parameter = m.parameters[sig.parameters.start + paramIdx]
+    if parameter.capability == ir.Capability.Edit {
+        return true
+    }
+    let tyId = parameter.ty
+    if tyId == 0 || tyId > m.types.length {
+        return false
+    }
+    return holds[tyId]
+}
+
+// What `edit` references inside this value write to: the places lent for it, and the locals that brought such references.
+func lentRoots(m: view ir.Module, holds: view List<bool>, nodeId: u64, out: edit List<u64>) {
+    if nodeId == 0 || nodeId > m.nodes.length { return }
+    for nid in effects.subtree(m, nodeId) {
+        if nid == 0 || nid > m.nodes.length { continue }
+        let n = m.nodes[nid - 1]
+        if n.kind == ir.NodeKind.Closure {
+            for k in 0..n.captures.count {
+                let taken = m.captures[n.captures.start + k]
+                let root = placeRoot(m, taken.place)
+                if root != 0 && root <= m.locals.length && (taken.mode == ir.CaptureMode.Edit || holds[m.locals[root - 1].ty]) { out.add(root) }
+            }
+            continue
+        }
+        let place = n.kind == ir.NodeKind.Read || n.kind == ir.NodeKind.LoanIntent || n.kind == ir.NodeKind.TransferIntent
+        if !place || !(n.kind == ir.NodeKind.LoanIntent && n.op == ir.Operator.Edit) && !holds[n.ty] { continue }
+        let root = placeRoot(m, n.a)
+        if root != 0 && root <= m.locals.length { out.add(root) }
+    }
+}
+// The locals a call writes into through this argument.
+func argRoots(m: view ir.Module, holds: view List<bool>, nodeId: u64): List<u64> {
+    var out: List<u64> = list[]
+    let root = argRootLocal(m, nodeId)
+    if root != 0 { out.add(root) } else { lentRoots(m, holds, nodeId, edit out) }
+    return take out
+}
+
+// The taint of a call's arguments without the one that is written into: what that one holds already is no news to the
+// places its `edit` references write to.
+func othersTaint(m: view ir.Module, n: ir.Node, nodeMask: view List<u64>, except: u64): u64 {
+    var mask: u64 = 0
+    if n.c > 0 && n.c < nodeMask.length && n.c != except { mask = nodeMask[n.c] }
+    for k in 0..n.operands.count {
+        let given = m.node_inputs[n.operands.start + k]
+        if given > 0 && given < nodeMask.length && given != except { mask = mask | nodeMask[given] }
+    }
+    return mask
+}
+
+// The arguments of a call to a declaration in parameter order. A method call keeps its receiver in `c` and the other
+// arguments in `operands`, and the receiver is parameter 0; reading `operands` alone shifted every parameter of a
+// method by one and lost what `edit self` methods store (attack finding J, `args.valueOr`).
+func callArguments(m: view ir.Module, n: ir.Node): List<u64> {
+    var out: List<u64> = list[]
+    if n.call_target == ir.CallTargetKind.Declaration && n.c != 0 {
+        out.add(n.c)
+    }
+    for k in 0..n.operands.count {
+        out.add(m.node_inputs[n.operands.start + k])
+    }
+    return take out
+}
+
+// The locals a pattern binds, at any depth.
+func patternLocals(m: view ir.Module, id: u64, out: edit List<u64>, depth: u64) {
+    if id == 0 || id > m.patterns.length || depth > 64 {
+        return
+    }
+    let shape = m.patterns[id - 1]
+    if shape.kind == ir.PatternKind.Binding {
+        out.add(shape.a)
+        return
+    }
+    for i in 0..shape.items.count {
+        patternLocals(m, m.pattern_inputs[shape.items.start + i], edit out, depth + 1)
+    }
+    for i in 0..shape.fields.count {
+        patternLocals(m, m.pattern_fields[shape.fields.start + i].pattern, edit out, depth + 1)
+    }
+}
+
+// Adds `bits` to a local's taint; true when it grew.
+func taintLocal(localMask: edit List<u64>, localOrigin: edit List<u64>, local: u64, bits: u64, origin: u64, span: u64): bool {
+    let prev = localMask[local]
+    let next = prev | bits
+    if next == prev {
+        return false
+    }
+    localMask[local] = next
+    if localOrigin[local] == 0 {
+        if origin != 0 {
+            localOrigin[local] = origin
+        } else {
+            localOrigin[local] = span
+        }
+    }
+    return true
+}
+
+// The same for what is written into a local, which also reaches what the local's `edit` references write to.
+func taintWrite(localMask: edit List<u64>, localOrigin: edit List<u64>, written: edit List<u64>, local: u64, bits: u64, origin: u64, span: u64): bool {
+    let grew = taintLocal(edit localMask, edit localOrigin, local, bits, origin, span)
+    let next = written[local] | bits
+    if next == written[local] { return grew }
+    written[local] = next
+    return true
+}
+
+// The functions an indirect call may reach (third attack 2026-12-21, finding P): the one a local was bound to (a
+// function value, or a closure, whose captures are its parameter 0), else every function whose value the program
+// takes. `envs` says, per target, whether its parameter 0 is a closure's captures.
+func indirectTargets(m: view ir.Module, n: ir.Node, calleeDecl: view List<u64>, calleeEnv: view List<bool>,
+    takenDecl: view List<u64>, takenEnv: view List<bool>, decls: edit List<u64>, envs: edit List<bool>) {
+    var root: u64 = 0
+    if n.call_target == ir.CallTargetKind.Place { root = placeRoot(m, n.a) }
+    // A function-typed local is called through a read of it.
+    if n.call_target == ir.CallTargetKind.Value { root = argRootLocal(m, n.a) }
+    if root > 0 && root < calleeDecl.length && calleeDecl[root] != 0 {
+        decls.add(calleeDecl[root])
+        envs.add(calleeEnv[root])
+        return
+    }
+    for i in 0..takenDecl.length {
+        decls.add(takenDecl[i])
+        envs.add(takenEnv[i])
+    }
+}
+
+// The taint of an indirect call's callee value: what a closure captured.
+func calleeTaint(m: view ir.Module, n: ir.Node, localMask: view List<u64>, nodeMask: view List<u64>): u64 {
+    if n.call_target == ir.CallTargetKind.Place {
+        let root = placeRoot(m, n.a)
+        if root > 0 && root < localMask.length { return localMask[root] }
+        return 0
+    }
+    if n.call_target == ir.CallTargetKind.Value && n.a > 0 && n.a < nodeMask.length { return nodeMask[n.a] }
+    return 0
+}
+
+/// Runs compile-time taint tracking over `m` and returns the first violation (if any).
+pub func check(m: view ir.Module, attrs: view List<decl_attrs.Attribute>): Option<TaintViolation> { return reaching(m, attrs, 0) }
+
+/// The same with one sink, the function `only` (its first parameter), in place of the usual ones; 0 for the usual ones.
+pub func reaching(m: view ir.Module, attrs: view List<decl_attrs.Attribute>, only: u64): Option<TaintViolation> {
+    let declCount = m.declarations.length
+    var summaries: List<DeclSummary> = list[]
+    for d in 0..declCount {
+        let declId = d + 1
+        let decl = m.declarations[d]
+        let name = decl_attrs.linked_name(m, attrs, declId)
+        let san = hasSanitizeAttr(attrs, declId)
+        var src = false
+        var snk = false
+        if decl.kind == ir.DeclKind.Foreign {
+            src = isForeignSource(view name)
+            snk = only == 0 && !san && (isForeignSink(view name) || decl_attrs.own_code(attrs, declId))
+        }
+        var sunk: u64 = 0
+        if declId == only { sunk = 1 }
+        summaries.add(DeclSummary {
+            isSource: src,
+            isSink: snk,
+            isSanitizer: san,
+            returnsTaint: src && !san,
+            taintsEditArg: src && !san,
+            paramToReturn: 0,
+            paramToEdit: 0,
+            paramToSink: sunk,
+            sourceSpan: decl.span,
+            sinkSpan: decl.span
+        })
+    }
+
+    // Track per-local taint bitmask:
+    // bit 63 = tainted by a concrete external source; bits 0..62 = tainted by parameter index p of the enclosing function.
+    let SRC_BIT: u64 = (1 as u64) << 63
+    let localCount = m.locals.length
+    let nodeCount = m.nodes.length
+    var localMask = List<u64>.filled(localCount + 1, 0)
+    var localOrigin = List<u64>.filled(localCount + 1, 0)
+    var nodeMask = List<u64>.filled(nodeCount + 1, 0)
+    var nodeOrigin = List<u64>.filled(nodeCount + 1, 0)
+    // What was written into a local, and not only what it was made of: this goes on to the places that the local's `edit`
+    // references write to (attack round 6, finding 27). `lender` and `lentTo` are the pairs of such a local and a place.
+    var written = List<u64>.filled(localCount + 1, 0)
+    var holds = List<bool>.filled(m.types.length + 1, false)
+    for ty in 1..m.types.length + 1 { holds[ty] = loans.holds_edits(m, ty) || shares(m, ty) }
+    var lender: List<u64> = list[]
+    var lentTo: List<u64> = list[]
+    for i in 0..nodeCount {
+        let v = m.nodes[i]
+        var into: List<u64> = list[]
+        var from: List<u64> = list[]
+        if (v.kind == ir.NodeKind.Bind || v.kind == ir.NodeKind.For) && v.a > 0 && v.a <= localCount {
+            into.add(v.a)
+            from.add(v.b)
+        } else if v.kind == ir.NodeKind.Assign && v.b > 0 && v.b <= nodeCount && holds[m.nodes[v.b - 1].ty] {
+            into.add(placeRoot(m, v.a))
+            from.add(v.b)
+        } else if v.kind == ir.NodeKind.Match {
+            for k in 0..v.arms.count { patternLocals(m, m.arms[v.arms.start + k].pattern, edit into, 0) }
+            from.add(v.a)
+        } else if v.kind == ir.NodeKind.Call {
+            // A call may store the references of one argument in another.
+            if v.c != 0 { from.add(v.c) }
+            for k in 0..v.operands.count { from.add(m.node_inputs[v.operands.start + k]) }
+            if from.length > 1 { for k in 0..from.length { into.add(argRootLocal(m, from[k])) } }
+        }
+        for k in 0..into.length {
+            if into[k] == 0 || into[k] > localCount || !holds[m.locals[into[k] - 1].ty] { continue }
+            var roots: List<u64> = list[]
+            for j in 0..from.length { lentRoots(m, view holds, from[j], edit roots) }
+            for root in roots {
+                if root == into[k] { continue }
+                lender.add(into[k])
+                lentTo.add(root)
+            }
+        }
+    }
+    // Function values and closures: what each local was bound to, and every function whose value is taken.
+    var calleeDecl = List<u64>.filled(localCount + 1, 0)
+    var calleeEnv = List<bool>.filled(localCount + 1, false)
+    var takenDecl: List<u64> = list[]
+    var takenEnv: List<bool> = list[]
+    // What closures capture by `edit`, as (closure function's declaration, captured local) pairs: a call of the closure
+    // writes there what its summary writes into its parameter 0 (attack round 4, finding 07).
+    var editCapDecl: List<u64> = list[]
+    var editCapRoot: List<u64> = list[]
+    for i in 0..nodeCount {
+        let v = m.nodes[i]
+        var target: u64 = 0
+        var env = false
+        if v.kind == ir.NodeKind.FunctionValue && v.a > 0 && v.a <= declCount { target = v.a }
+        if v.kind == ir.NodeKind.Closure && v.a > 0 && v.a <= m.functions.length {
+            target = m.functions[v.a - 1].declaration
+            env = v.captures.count > 0
+            for k in 0..v.captures.count {
+                let taken_capture = m.captures[v.captures.start + k]
+                let root = placeRoot(m, taken_capture.place)
+                if taken_capture.mode != ir.CaptureMode.Edit && (root == 0 || root > localCount || !holds[m.locals[root - 1].ty]) { continue }
+                if root > 0 && root <= localCount && target > 0 {
+                    editCapDecl.add(target)
+                    editCapRoot.add(root)
+                }
+            }
+        }
+        if target == 0 || target > declCount { continue }
+        var seen = false
+        for j in 0..takenDecl.length { if takenDecl[j] == target { seen = true } }
+        if !seen {
+            takenDecl.add(target)
+            takenEnv.add(env)
+        }
+    }
+    for i in 0..nodeCount {
+        let v = m.nodes[i]
+        if v.kind != ir.NodeKind.Bind || v.a == 0 || v.a > localCount || v.b == 0 || v.b > nodeCount { continue }
+        // Only a `let` keeps what it was bound to: a `var` may be assigned or lent `edit` another function later, so
+        // its call may reach any function whose value is taken (attack round 4, finding 06).
+        if m.locals[v.a - 1].mutable { continue }
+        let bound = m.nodes[v.b - 1]
+        if bound.kind == ir.NodeKind.FunctionValue && bound.a > 0 && bound.a <= declCount { calleeDecl[v.a] = bound.a }
+        if bound.kind == ir.NodeKind.Closure && bound.a > 0 && bound.a <= m.functions.length {
+            calleeDecl[v.a] = m.functions[bound.a - 1].declaration
+            calleeEnv[v.a] = bound.captures.count > 0
+        }
+    }
+
+    // Pre-seed parameter locals with their own parameter bit (0..62).
+    for fIdx in 0..m.functions.length {
+        let funcItem = m.functions[fIdx]
+        var pIdx: u64 = 0
+        for lOff in 0..funcItem.locals.count {
+            let localId = funcItem.locals.start + lOff + 1
+            if localId <= localCount && m.locals[localId - 1].role == ir.LocalRole.Parameter {
+                localMask[localId] = bitForParam(pIdx)
+                localOrigin[localId] = m.locals[localId - 1].span
+                pIdx += 1
+            }
+        }
+    }
+
+    // Inter-procedural & intra-procedural fixpoint. Every mask only gains bits, so it ends; a fixed bound on the
+    // rounds would stop a long chain of calls early and miss its taint.
+    // A call through `dyn` names the interface's method, which has no body and so no summary of its own: it takes
+    // what every method of that name with a body does (third attack 2026-12-21, finding P). `stand` lists, per
+    // bodiless method, the methods it stands for.
+    var bodied = List<bool>.filled(declCount + 1, false)
+    for fIdx in 0..m.functions.length {
+        let owner = m.functions[fIdx].declaration
+        if m.functions[fIdx].body != 0 && owner > 0 && owner <= declCount { bodied[owner] = true }
+    }
+    var abstractDecls: List<u64> = list[]
+    var standFor: List<u64> = list[]
+    for d in 0..declCount {
+        if m.declarations[d].kind != ir.DeclKind.Method || bodied[d + 1] { continue }
+        let wanted = caps.declaration_name(m, d + 1)
+        if wanted.length == 0 { continue }
+        for e in 0..declCount {
+            if e == d || m.declarations[e].kind != ir.DeclKind.Method || !bodied[e + 1] { continue }
+            let other = caps.declaration_name(m, e + 1)
+            if other.length != wanted.length { continue }
+            var same = true
+            for i in 0..wanted.length { if wanted[i] != other[i] { same = false } }
+            if same {
+                abstractDecls.add(d + 1)
+                standFor.add(e + 1)
+            }
+        }
+    }
+    var converged = false
+    while !converged {
+        var changed = false
+        for s in 0..abstractDecls.length {
+            let into = summaries[abstractDecls[s] - 1]
+            let from = summaries[standFor[s] - 1]
+            var merged = into
+            merged.isSink = into.isSink || from.isSink
+            merged.returnsTaint = into.returnsTaint || from.returnsTaint
+            merged.taintsEditArg = into.taintsEditArg || from.taintsEditArg
+            merged.paramToReturn = into.paramToReturn | from.paramToReturn
+            merged.paramToEdit = into.paramToEdit | from.paramToEdit
+            merged.paramToSink = into.paramToSink | from.paramToSink
+            if merged.isSink != into.isSink || merged.returnsTaint != into.returnsTaint || merged.taintsEditArg != into.taintsEditArg ||
+                merged.paramToReturn != into.paramToReturn || merged.paramToEdit != into.paramToEdit || merged.paramToSink != into.paramToSink {
+                summaries[abstractDecls[s] - 1] = merged
+                changed = true
+            }
+        }
+        for fIdx in 0..m.functions.length {
+            let funcItem = m.functions[fIdx]
+            if funcItem.body == 0 || funcItem.declaration == 0 || funcItem.declaration > declCount {
+                continue
+            }
+            let declId = funcItem.declaration
+            var sum = summaries[declId - 1]
+            let sub = effects.subtree(m, funcItem.body)
+
+            // Propagate bottom-up & across statements (2 passes per round handles nested expressions cleanly).
+            for pass in 0..(2 as u64) {
+                var idx = sub.length
+                while idx > 0 {
+                    idx -= 1
+                    let nid = sub[idx]
+                    if nid == 0 || nid > nodeCount {
+                        continue
+                    }
+                    let n = m.nodes[nid - 1]
+                    var mask = nodeMask[nid]
+                    var orig = nodeOrigin[nid]
+
+                    if n.kind == ir.NodeKind.Read || n.kind == ir.NodeKind.LoanIntent || n.kind == ir.NodeKind.TransferIntent {
+                        let root = placeRoot(m, n.a)
+                        if root > 0 && root <= localCount {
+                            mask = mask | localMask[root]
+                            if orig == 0 && localOrigin[root] != 0 {
+                                orig = localOrigin[root]
+                            }
+                        }
+                    } else if n.kind == ir.NodeKind.Bind {
+                        var rhsMask: u64 = 0
+                        var rhsOrig: u64 = 0
+                        if n.b > 0 && n.b <= nodeCount {
+                            rhsMask = nodeMask[n.b]
+                            rhsOrig = nodeOrigin[n.b]
+                        }
+                        if n.a > 0 && n.a <= localCount && rhsMask != 0 {
+                            let prev = localMask[n.a]
+                            let next = prev | rhsMask
+                            if next != prev {
+                                localMask[n.a] = next
+                                if localOrigin[n.a] == 0 {
+                                    if rhsOrig != 0 {
+                                        localOrigin[n.a] = rhsOrig
+                                    } else {
+                                        localOrigin[n.a] = n.span
+                                    }
+                                }
+                                changed = true
+                            }
+                        }
+                        mask = mask | rhsMask
+                        if orig == 0 { orig = rhsOrig }
+                    } else if n.kind == ir.NodeKind.Assign {
+                        var rhsMask: u64 = 0
+                        var rhsOrig: u64 = 0
+                        if n.b > 0 && n.b <= nodeCount {
+                            rhsMask = nodeMask[n.b]
+                            rhsOrig = nodeOrigin[n.b]
+                        }
+                        let root = placeRoot(m, n.a)
+                        if root > 0 && root <= localCount && rhsMask != 0 &&
+                            taintWrite(edit localMask, edit localOrigin, edit written, root, rhsMask, rhsOrig, n.span) {
+                            changed = true
+                        }
+                    } else if n.kind == ir.NodeKind.Call {
+                        var calleeId: u64 = 0
+                        if n.call_target == ir.CallTargetKind.Declaration && n.a > 0 && n.a <= declCount {
+                            calleeId = n.a
+                        }
+                        var argUnion: u64 = 0
+                        var argOrig: u64 = 0
+                        // A call of a function value or a closure: its result may carry what the closure captured.
+                        if n.call_target == ir.CallTargetKind.Place {
+                            let callee = placeRoot(m, n.a)
+                            if callee > 0 && callee <= localCount && localMask[callee] != 0 {
+                                mask = mask | localMask[callee]
+                                if orig == 0 { orig = localOrigin[callee] }
+                            }
+                        } else if n.call_target == ir.CallTargetKind.Value && n.a > 0 && n.a <= nodeCount && nodeMask[n.a] != 0 {
+                            mask = mask | nodeMask[n.a]
+                            if orig == 0 { orig = nodeOrigin[n.a] }
+                        }
+                        if n.c > 0 && n.c <= nodeCount {
+                            let rm = nodeMask[n.c]
+                            argUnion = argUnion | rm
+                            if argOrig == 0 && rm != 0 {
+                                if nodeOrigin[n.c] != 0 {
+                                    argOrig = nodeOrigin[n.c]
+                                } else {
+                                    argOrig = m.nodes[n.c - 1].span
+                                }
+                            }
+                        }
+                        for k in 0..n.operands.count {
+                            let argNid = m.node_inputs[n.operands.start + k]
+                            if argNid > 0 && argNid <= nodeCount {
+                                let am = nodeMask[argNid]
+                                argUnion = argUnion | am
+                                if argOrig == 0 && am != 0 {
+                                    if nodeOrigin[argNid] != 0 {
+                                        argOrig = nodeOrigin[argNid]
+                                    } else {
+                                        argOrig = m.nodes[argNid - 1].span
+                                    }
+                                }
+                            }
+                        }
+                        if calleeId != 0 {
+                            let csum = summaries[calleeId - 1]
+                            let cname = caps.declaration_name(m, calleeId)
+                            let isBuiltinDecl = m.declarations[calleeId - 1].kind == ir.DeclKind.Builtin
+                            if csum.isSanitizer {
+                                mask = 0
+                                orig = 0
+                            } else {
+                                if isBuiltinDecl && argUnion != 0 {
+                                    mask = mask | argUnion
+                                    if orig == 0 { orig = argOrig }
+                                    var recvNid: u64 = n.c
+                                    if recvNid == 0 && n.operands.count >= 2 {
+                                        recvNid = m.node_inputs[n.operands.start]
+                                    }
+                                    if recvNid > 0 && recvNid <= nodeCount {
+                                        let root = argRootLocal(m, recvNid)
+                                        if root > 0 && root <= localCount &&
+                                            taintWrite(edit localMask, edit localOrigin, edit written, root, othersTaint(m, n, view nodeMask, recvNid), argOrig, n.span) {
+                                            changed = true
+                                        }
+                                    }
+                                }
+                                if csum.isSource || csum.returnsTaint {
+                                    mask = mask | SRC_BIT
+                                    if orig == 0 { orig = n.span }
+                                }
+                                // Map callee parameter-to-return flow back to caller argument masks.
+                                let callArgs = callArguments(m, n)
+                                for k in 0..callArgs.length {
+                                    let argNid = callArgs[k]
+                                    if argNid == 0 || argNid > nodeCount { continue }
+                                    let am = nodeMask[argNid]
+                                    let pBit = bitForParam(k)
+                                    if (csum.paramToReturn & pBit) != 0 && am != 0 {
+                                        mask = mask | am
+                                        if orig == 0 {
+                                            if nodeOrigin[argNid] != 0 {
+                                                orig = nodeOrigin[argNid]
+                                            } else {
+                                                orig = n.span
+                                            }
+                                        }
+                                    }
+                                    // Propagate source / arg taint into `edit` parameters (e.g. sys.environment, String.append, List.add),
+                                    // and from a source into the buffer behind a raw pointer argument (kon_sys_data_copy(out.data(), n)).
+                                    let filled = csum.isSource && pointerRoot(m, argNid) != 0
+                                    if isEditParam(m, view holds, calleeId, k) || (k == 0 && isMutatingMethodName(view cname)) || filled {
+                                        var roots = argRoots(m, view holds, argNid)
+                                        if filled { roots = list[pointerRoot(m, argNid)] }
+                                        var addBits: u64 = 0
+                                        if csum.isSource || csum.taintsEditArg { addBits = addBits | SRC_BIT }
+                                        if csum.paramToEdit != 0 || isMutatingMethodName(view cname) { addBits = addBits | othersTaint(m, n, view nodeMask, argNid) }
+                                        if (csum.paramToEdit & pBit) != 0 { addBits = addBits | am }
+                                        for root in roots {
+                                            if root > 0 && root <= localCount && addBits != 0 &&
+                                                taintWrite(edit localMask, edit localOrigin, edit written, root, addBits, argOrig, n.span) {
+                                                changed = true
+                                            }
+                                        }
+                                    }
+                                    // Record if caller's parameters flow into callee's sensitive sink!
+                                    let reachesSink = csum.isSink || ((csum.paramToSink & pBit) != 0)
+                                    if reachesSink && (am & (SRC_BIT - 1)) != 0 {
+                                        let nextSink = sum.paramToSink | (am & (SRC_BIT - 1))
+                                        if nextSink != sum.paramToSink {
+                                            sum.paramToSink = nextSink
+                                            sum.sinkSpan = n.span
+                                            changed = true
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            if n.call_target == ir.CallTargetKind.Place || n.call_target == ir.CallTargetKind.Value {
+                                var targets: List<u64> = list[]
+                                var envs: List<bool> = list[]
+                                indirectTargets(m, n, view calleeDecl, view calleeEnv, view takenDecl, view takenEnv, edit targets, edit envs)
+                                let envMask = calleeTaint(m, n, view localMask, view nodeMask)
+                                for t in 0..targets.length {
+                                    let csum = summaries[targets[t] - 1]
+                                    if csum.isSanitizer { continue }
+                                    if csum.isSource || csum.returnsTaint {
+                                        mask = mask | SRC_BIT
+                                        if orig == 0 { orig = n.span }
+                                    }
+                                    var shift: u64 = 0
+                                    if envs[t] { shift = 1 }
+                                    var given: List<u64> = list[]
+                                    if envs[t] { given.add(envMask) }
+                                    for k in 0..n.operands.count {
+                                        let argNid = m.node_inputs[n.operands.start + k]
+                                        if argNid > 0 && argNid <= nodeCount { given.add(nodeMask[argNid]) } else { given.add(0) }
+                                    }
+                                    for k in 0..given.length {
+                                        let pBit = bitForParam(k)
+                                        if (csum.paramToReturn & pBit) != 0 && given[k] != 0 { mask = mask | given[k] }
+                                        let reachesSink = csum.isSink || ((csum.paramToSink & pBit) != 0)
+                                        if reachesSink && (given[k] & (SRC_BIT - 1)) != 0 {
+                                            let nextSink = sum.paramToSink | (given[k] & (SRC_BIT - 1))
+                                            if nextSink != sum.paramToSink {
+                                                sum.paramToSink = nextSink
+                                                sum.sinkSpan = n.span
+                                                changed = true
+                                            }
+                                        }
+                                    }
+                                    if shift == 0 && envMask != 0 { mask = mask | envMask }
+                                    // What the callee writes into its `edit` parameters: the arguments lent `edit`,
+                                    // and for a closure the places it captured by `edit` (attack round 4, finding 07).
+                                    var given_all: u64 = 0
+                                    for k in 0..given.length { given_all = given_all | given[k] }
+                                    var addBits: u64 = 0
+                                    if csum.isSource || csum.taintsEditArg { addBits = addBits | SRC_BIT }
+                                    if csum.paramToEdit != 0 { addBits = addBits | given_all }
+                                    if addBits != 0 {
+                                        var roots: List<u64> = list[]
+                                        if envs[t] && isEditParam(m, view holds, targets[t], 0) {
+                                            for j in 0..editCapDecl.length { if editCapDecl[j] == targets[t] { roots.add(editCapRoot[j]) } }
+                                        }
+                                        for k in 0..n.operands.count {
+                                            if !isEditParam(m, view holds, targets[t], k + shift) { continue }
+                                            let argNid = m.node_inputs[n.operands.start + k]
+                                            if argNid > 0 && argNid <= nodeCount { for root in argRoots(m, view holds, argNid) { roots.add(root) } }
+                                        }
+                                        for j in 0..roots.length {
+                                            if roots[j] > 0 && roots[j] <= localCount &&
+                                                taintWrite(edit localMask, edit localOrigin, edit written, roots[j], addBits, argOrig, n.span) {
+                                                changed = true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // Builtin or indirect call: propagate argument taint conservatively (e.g. String.fromBytes, sliceBytes, concat).
+                            if argUnion != 0 {
+                                mask = mask | argUnion
+                                if orig == 0 { orig = argOrig }
+                                // If builtin mutates first operand (e.g., list.add(tainted) / string.append(tainted)), taint receiver local too!
+                                if n.operands.count >= 2 {
+                                    let recvNid = m.node_inputs[n.operands.start]
+                                    let root = argRootLocal(m, recvNid)
+                                    if root > 0 && root <= localCount &&
+                                        taintWrite(edit localMask, edit localOrigin, edit written, root, othersTaint(m, n, view nodeMask, recvNid), argOrig, n.span) {
+                                        changed = true
+                                    }
+                                }
+                            }
+                        }
+                    } else if n.kind == ir.NodeKind.Return {
+                        var retMask: u64 = 0
+                        var retOrig: u64 = 0
+                        if n.a > 0 && n.a <= nodeCount {
+                            retMask = nodeMask[n.a]
+                            retOrig = nodeOrigin[n.a]
+                        }
+                        if !sum.isSanitizer && retMask != 0 {
+                            if (retMask & SRC_BIT) != 0 && !sum.returnsTaint {
+                                sum.returnsTaint = true
+                                if retOrig != 0 {
+                                    sum.sourceSpan = retOrig
+                                } else {
+                                    sum.sourceSpan = n.span
+                                }
+                                changed = true
+                            }
+                            let pBits = retMask & (SRC_BIT - 1)
+                            if (sum.paramToReturn | pBits) != sum.paramToReturn {
+                                sum.paramToReturn = sum.paramToReturn | pBits
+                                changed = true
+                            }
+                        }
+                    } else if n.kind == ir.NodeKind.For {
+                        // The element binding receives the iterable's taint (attack finding J).
+                        if n.b > 0 && n.b <= nodeCount && n.a > 0 && n.a <= localCount && nodeMask[n.b] != 0 {
+                            if taintLocal(edit localMask, edit localOrigin, n.a, nodeMask[n.b], nodeOrigin[n.b], n.span) {
+                                changed = true
+                            }
+                        }
+                    } else {
+                        // General expression/aggregate propagation (Construct, Unary, Binary, Cast, Extract, IndexValue, Try, Block, If, Match, Unsafe).
+                        // Only what is a node: `a`, `b` and `c` of some kinds are a type, a declaration or a scope, whose number
+                        // is also that of some node, and its taint came along (`list[]` was tainted, or not, by its type's number).
+                        var parts: List<u64> = list[]
+                        if n.kind == ir.NodeKind.Match { parts.add(n.a) } else { parts = effects.children(m, nid) }
+                        for k in 0..parts.length {
+                            let part = parts[k]
+                            if part > 0 && part <= nodeCount && nodeMask[part] != 0 {
+                                mask = mask | nodeMask[part]
+                                if orig == 0 { orig = nodeOrigin[part] }
+                            }
+                        }
+                        // A closure holds what it captures (third attack 2026-12-21, finding P).
+                        if n.kind == ir.NodeKind.Closure {
+                            for k in 0..n.captures.count {
+                                let root = placeRoot(m, m.captures[n.captures.start + k].place)
+                                if root > 0 && root <= localCount && localMask[root] != 0 {
+                                    mask = mask | localMask[root]
+                                    if orig == 0 { orig = localOrigin[root] }
+                                }
+                            }
+                        }
+                        // A match: the names its patterns bind receive the scrutinee's taint, and its value is one of
+                        // the arms' values. Without this, `some(value) => { return take value }` dropped the taint
+                        // of every std helper ending in such a match (attack finding J).
+                        if n.kind == ir.NodeKind.Match {
+                            var scrutinee: u64 = 0
+                            var scrutineeOrig: u64 = 0
+                            if n.a > 0 && n.a <= nodeCount {
+                                scrutinee = nodeMask[n.a]
+                                scrutineeOrig = nodeOrigin[n.a]
+                            }
+                            for k in 0..n.arms.count {
+                                let arm = m.arms[n.arms.start + k]
+                                if scrutinee != 0 {
+                                    var bound: List<u64> = list[]
+                                    patternLocals(m, arm.pattern, edit bound, 0)
+                                    for j in 0..bound.length {
+                                        if bound[j] > 0 && bound[j] <= localCount &&
+                                            taintLocal(edit localMask, edit localOrigin, bound[j], scrutinee, scrutineeOrig, arm.span) {
+                                            changed = true
+                                        }
+                                    }
+                                }
+                                if arm.body > 0 && arm.body <= nodeCount && nodeMask[arm.body] != 0 {
+                                    mask = mask | nodeMask[arm.body]
+                                    if orig == 0 { orig = nodeOrigin[arm.body] }
+                                }
+                            }
+                        }
+                    }
+
+                    if mask != nodeMask[nid] {
+                        nodeMask[nid] = mask
+                        if nodeOrigin[nid] == 0 { nodeOrigin[nid] = orig }
+                        changed = true
+                    }
+                }
+            }
+
+            // Summarize if any `edit` parameter local of `fn` received SRC_BIT or another param's taint.
+            if !sum.isSanitizer {
+                var pIdx: u64 = 0
+                for lOff in 0..funcItem.locals.count {
+                    let localId = funcItem.locals.start + lOff + 1
+                    if localId <= localCount && m.locals[localId - 1].role == ir.LocalRole.Parameter {
+                        if isEditParam(m, view holds, declId, pIdx) {
+                            let lm = localMask[localId]
+                            if (lm & SRC_BIT) != 0 && !sum.taintsEditArg {
+                                sum.taintsEditArg = true
+                                changed = true
+                            }
+                            let allOnes: u64 = 18446744073709551615
+                            var otherParams = (lm & (SRC_BIT - 1)) & (allOnes ^ bitForParam(pIdx))
+                            // One part of it may be written behind a reference in another: `w.r = w.s`, or two captures.
+                            var inner = m.locals[localId - 1].ty
+                            if m.types[inner - 1].kind == ir.TypeKind.Edit { inner = m.types[inner - 1].element }
+                            if holds[inner] { otherParams = otherParams | written[localId] & bitForParam(pIdx) }
+                            if otherParams != 0 && (sum.paramToEdit | otherParams) != sum.paramToEdit {
+                                sum.paramToEdit = sum.paramToEdit | otherParams
+                                changed = true
+                            }
+                        }
+                        pIdx += 1
+                    }
+                }
+            }
+            summaries.set(declId - 1, sum)
+        }
+        for i in 0..lender.length {
+            let bits = written[lender[i]]
+            if bits != 0 && taintWrite(edit localMask, edit localOrigin, edit written, lentTo[i], bits, localOrigin[lender[i]], localOrigin[lender[i]]) {
+                changed = true
+            }
+        }
+        converged = !changed
+    }
+
+    // Final sink verification pass: report the first call where a concrete tainted value (`SRC_BIT`) reaches a sink!
+    for fIdx in 0..m.functions.length {
+        let funcItem = m.functions[fIdx]
+        if funcItem.body == 0 || funcItem.declaration == 0 || funcItem.declaration > declCount {
+            continue
+        }
+        if summaries[funcItem.declaration - 1].isSanitizer {
+            continue
+        }
+        let sub = effects.subtree(m, funcItem.body)
+        for i in 0..sub.length {
+            let nid = sub[i]
+            if nid == 0 || nid > nodeCount { continue }
+            let n = m.nodes[nid - 1]
+            if n.kind == ir.NodeKind.Call && (n.call_target == ir.CallTargetKind.Place || n.call_target == ir.CallTargetKind.Value) {
+                var targets: List<u64> = list[]
+                var envs: List<bool> = list[]
+                indirectTargets(m, n, view calleeDecl, view calleeEnv, view takenDecl, view takenEnv, edit targets, edit envs)
+                let envMask = calleeTaint(m, n, view localMask, view nodeMask)
+                for t in 0..targets.length {
+                    let csum = summaries[targets[t] - 1]
+                    if csum.isSanitizer { continue }
+                    var given: List<u64> = list[]
+                    var origins: List<u64> = list[]
+                    if envs[t] {
+                        given.add(envMask)
+                        origins.add(0)
+                    }
+                    for k in 0..n.operands.count {
+                        let argNid = m.node_inputs[n.operands.start + k]
+                        if argNid > 0 && argNid <= nodeCount {
+                            given.add(nodeMask[argNid])
+                            origins.add(nodeOrigin[argNid])
+                        } else {
+                            given.add(0)
+                            origins.add(0)
+                        }
+                    }
+                    for k in 0..given.length {
+                        if (given[k] & SRC_BIT) != 0 && (csum.isSink || (csum.paramToSink & bitForParam(k)) != 0) {
+                            var hops: List<TaintHop> = list[]
+                            hops.add(TaintHop { span: n.span, decl: targets[t] })
+                            if !csum.isSink && csum.sinkSpan != 0 {
+                                hops.add(TaintHop { span: csum.sinkSpan, decl: targets[t] })
+                            }
+                            var srcSp = n.span
+                            if origins[k] != 0 { srcSp = origins[k] }
+                            return some(TaintViolation { sinkSpan: n.span, sinkDecl: targets[t], sourceSpan: srcSp, hops: take hops })
+                        }
+                    }
+                }
+                continue
+            }
+            if n.kind != ir.NodeKind.Call || n.call_target != ir.CallTargetKind.Declaration || n.a == 0 || n.a > declCount {
+                continue
+            }
+            let calleeId = n.a
+            let csum = summaries[calleeId - 1]
+            if csum.isSanitizer {
+                continue
+            }
+            let callArgs = callArguments(m, n)
+            for k in 0..callArgs.length {
+                let argNid = callArgs[k]
+                if argNid == 0 || argNid > nodeCount { continue }
+                let am = nodeMask[argNid]
+                let pBit = bitForParam(k)
+                if (am & SRC_BIT) != 0 && (csum.isSink || (csum.paramToSink & pBit) != 0) {
+                    var hops: List<TaintHop> = list[]
+                    hops.add(TaintHop { span: n.span, decl: calleeId })
+                    if !csum.isSink && csum.sinkSpan != 0 {
+                        hops.add(TaintHop { span: csum.sinkSpan, decl: calleeId })
+                    }
+                    var srcSp = n.span
+                    if nodeOrigin[argNid] != 0 {
+                        srcSp = nodeOrigin[argNid]
+                    }
+                    return some(TaintViolation {
+                        sinkSpan: n.span,
+                        sinkDecl: calleeId,
+                        sourceSpan: srcSp,
+                        hops: take hops
+                    })
+                }
+            }
+        }
+    }
+
+    return none
+}

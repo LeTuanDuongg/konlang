@@ -1,0 +1,191 @@
+// One machine of the rollback UDP test: `peer SIDE PORT OTHER_PORT FRAMES JITTER`. It loses a quarter of what it would
+// send, holds some packets back so they arrive out of order, holds every packet a random 0 to JITTER milliseconds, and
+// runs a frame every FRAME_MS milliseconds with jitter smoothing on. It prints the hash of the state after FRAMES
+// frames, the rollbacks, the highest input delay and jitter (frames) from frame WARM_UP to SILENT_FROM, and the last delay.
+//
+// A packet is little-endian u64s: the frames of yours I have, the first frame sent, how many, then those inputs.
+// link: ../../lib/net.c
+import "../../lib/rollback.kon" as roll
+import "../../lib/net.kon" as net
+import "../../lib/sys.kon" as sys
+import "../../lib/text.kon" as text
+
+const FRAME_MS: u64 = 16
+const WARM_UP: u64 = 150
+/// From this frame on nothing goes out for so many milliseconds: longer than the highest input delay, 12 frames, can hide. On a busy
+/// machine the delay rises that far, and without the silence no input would be guessed.
+const SILENT_FROM: u64 = 450
+const SILENT_MS: i64 = 400
+
+struct State derive(Copy) {
+    a: u64
+    b: u64
+}
+
+@wraps
+func simulate(s: edit State, now: view List<u64>) {
+    s.a = (s.a ^ (now[0] * 3 + 1)) * 1099511628211
+    s.b = s.b * 31 + now[1] + s.a % 7
+}
+
+@wraps
+func pressed(p: u64, f: u64): u64 { return ((f / (3 + p * 2)) * 2654435761 + p * 17) % 16 }
+
+func put(out: edit List<u8>, value: u64) {
+    var rest = value
+    for i in 0..8 {
+        out.add((rest % 256) as u8)
+        rest = rest / 256
+    }
+}
+
+func get(bytes: view List<u8>, at: u64): u64 {
+    var value: u64 = 0
+    var i: u64 = 8
+    while i > 0 {
+        i -= 1
+        value = value * 256 + bytes[at * 8 + i] as u64
+    }
+    return value
+}
+
+func number(index: i32): u64 {
+    var bytes: List<u8> = list[]
+    if !sys.argument(index, edit bytes) { return 0 }
+    var value: u64 = 0
+    for i in 0..bytes.length { value = value * 10 + (bytes[i] - 48) as u64 }
+    return value
+}
+
+@wraps
+func main(): i32 {
+    let side = number(1)
+    let port = number(2) as u16
+    let other = number(3) as u16
+    let frames = number(4)
+    let jitter = number(5)
+    let bound = net.bindUdp("127.0.0.1", port)
+    if bound.isNone() { return 2 }
+    var socket = (take bound).unwrap()
+    if !socket.setNonBlocking(true) { return 3 }
+    var session = roll.session(2, side, 2, 8)
+    session.tune(FRAME_MS, 2, 12)
+    var highestDelay: u64 = 0
+    var highestJitter: u64 = 0
+    var held: List<List<u8>> = list[]
+    var heldUntil: List<i64> = list[]
+    let start = sys.monotonicMillis()
+    let them = 1 - side
+    var state = State { a: 0, b: 0 }
+    var saved: List<State> = list[]
+    let places: u64 = session.slots()
+    for i in 0..places { saved.add(state) }
+    var hashes: List<u64> = list[]
+    var late: List<u8> = list[]
+    var theyHave: u64 = 0
+    var random: u64 = side + 7
+    var rollbacks: u64 = 0
+    var rounds: u64 = 0
+    var after: u64 = 0
+    var silentUntil: i64 = 0
+    var now: List<u64> = list[]
+    // It goes on a while after finishing, so the other side gets the inputs it still misses.
+    while after < 300 {
+        rounds += 1
+        if rounds > 60000 { return 4 }
+        let clock = sys.monotonicMillis()
+        while true {
+            let got = socket.receive()
+            if got.isNone() { break }
+            let datagram = (take got).unwrap()
+            let length: u64 = datagram.size()
+            if length >= 24 && length % 8 == 0 {
+                let have = get(view datagram.bytes, 0)
+                if have > theyHave { theyHave = have }
+                let first = get(view datagram.bytes, 1)
+                let count = get(view datagram.bytes, 2)
+                if count <= length / 8 - 3 {
+                    for i in 0..count {
+                        let taken = session.addRemoteAt(them, first + i, get(view datagram.bytes, 3 + i), clock - start)
+                    }
+                }
+            }
+        }
+        if some(back) = session.takeRollback() {
+            rollbacks += 1
+            state = saved[session.slot(back)]
+            var f = back
+            while f < session.frame {
+                session.inputs(f, edit now)
+                simulate(edit state, view now)
+                hashes[f] = state.a ^ state.b
+                f += 1
+                saved[session.slot(f)] = state
+            }
+        }
+        let due = ((clock - start) as u64) / FRAME_MS
+        // Frames keep to the clock: after a slow round, the ones due run together.
+        while session.frame < frames && session.frame <= due && session.canAdvance() {
+            let at = session.addLocal(pressed(side, session.frame))
+            // The start, while one process waits for the other to begin, is not counted.
+            // Nor is what comes after the silence, which raises both by itself.
+            let counted = session.frame >= WARM_UP && session.frame < SILENT_FROM
+            if counted && session.delay > highestDelay { highestDelay = session.delay }
+            if counted && session.jitter() > highestJitter { highestJitter = session.jitter() }
+            session.inputs(session.frame, edit now)
+            simulate(edit state, view now)
+            hashes.add(state.a ^ state.b)
+            session.advance()
+            saved[session.slot(session.frame)] = state
+        }
+        var packet: List<u8> = list[]
+        put(edit packet, session.received(them))
+        put(edit packet, theyHave)
+        var count: u64 = 0
+        let given = session.received(side)
+        if theyHave < given { count = given - theyHave }
+        if count > 16 { count = 16 }
+        put(edit packet, count)
+        for i in 0..count { put(edit packet, session.localInput(theyHave + i)) }
+        random = random * 6364136223846793005 + 1442695040888963407
+        let roll100 = (random >> 33) % 100
+        var hold: i64 = 0
+        if jitter > 0 { hold = ((random >> 13) % (jitter + 1)) as i64 }
+        if silentUntil == 0 && session.frame >= SILENT_FROM { silentUntil = clock + SILENT_MS }
+        if clock < silentUntil {
+            // Lost, whatever the dice say.
+        } else if roll100 >= 40 {
+            held.add(take packet)
+            heldUntil.add(clock + hold)
+            if late.length > 0 {
+                held.add(take late)
+                heldUntil.add(clock + hold)
+                late = list[]
+            }
+        } else if roll100 >= 25 {
+            late = take packet
+        }
+        // What the link has held long enough goes out; the rest waits.
+        var waiting: List<List<u8>> = list[]
+        var waitingUntil: List<i64> = list[]
+        for i in 0..held.length {
+            if heldUntil[i] <= clock {
+                let ok1 = socket.sendTo(held[i], "127.0.0.1", other)
+            } else {
+                var copy: List<u8> = list[]
+                for j in 0..held[i].length { copy.add(held[i][j]) }
+                waiting.add(take copy)
+                waitingUntil.add(heldUntil[i])
+            }
+        }
+        held = take waiting
+        heldUntil = take waitingUntil
+        if session.frame >= frames && session.confirmed() >= frames { after += 1 }
+        sys.sleepMillis(1)
+    }
+    let closed = socket.close()
+    let last = hashes[frames - 1]
+    let endDelay = session.delay
+    print("{last} {rollbacks} {highestDelay} {highestJitter} {endDelay}")
+    return 0
+}

@@ -1,0 +1,447 @@
+import "../ir/model_v2.kon" as ir
+import "constant_bytes_v2.kon" as constants
+
+pub struct Layout implements Copy {
+    size: u64
+    alignment: u64
+    valid: bool
+}
+func invalid(): Layout { return Layout { size: 0, alignment: 1, valid: false } }
+func named_allocator(m: view ir.Module, ty: u64, word: str): bool {
+    let t=m.types[ty-1]
+    if t.kind!=ir.TypeKind.Allocator || t.symbol==0 { return false }
+    let name=m.names[m.symbols[t.symbol-1].name-1]
+    if name.count!=word.byteLength { return false }
+    for i in 0..name.count { if m.bytes[name.start+i]!=word.byte(i) { return false } }
+    return true
+}
+pub func is_arena(m: view ir.Module, ty: u64): bool { return named_allocator(view m,ty,"Arena") }
+func round(size: u64, alignment: u64): u64 { return (size+alignment-1)/alignment*alignment }
+// Kernel-2b: `@packed` / `@align(N)` on a struct type, carried beside ir.Module (OMNI_5_BARE_METAL.md).
+pub struct Override implements Copy {
+    ty: u64
+    packed: bool
+    align: u64
+}
+func find(table: view List<Override>, ty: u64): u64 {
+    for i in 0..table.length { if table[i].ty==ty { return i+1 } }
+    return 0
+}
+func fields_layout(m: view ir.Module, table: view List<Override>, fields: ir.Range, depth: u64, packed: bool): Layout {
+    var size: u64 = 0
+    var alignment: u64 = 1
+    for i in 0..fields.count {
+        let field = of_with(view m,view table,m.fields[fields.start+i].ty,depth+1)
+        if !field.valid { return field }
+        if !packed { size = round(size,field.alignment) }
+        size = size+field.size
+        if size > 1073741824 { return invalid() }
+        if !packed && field.alignment > alignment { alignment = field.alignment }
+    }
+    return Layout { size: round(size,alignment), alignment: alignment, valid: true }
+}
+// Byte offset of field `ordinal` within `fields`, honouring `packed`.
+pub func field_offset(m: view ir.Module, table: view List<Override>, fields: ir.Range, ordinal: u64, packed: bool): u64 {
+    var bytes: u64 = 0
+    for i in 0..fields.count {
+        let item = of_with(view m,view table,m.fields[fields.start+i].ty,0)
+        if !packed { bytes = round(bytes,item.alignment) }
+        if i==ordinal { return bytes }
+        bytes = bytes+item.size
+    }
+    return bytes
+}
+// field_offset of every field of `fields`, in one pass.
+pub func field_offsets(m: view ir.Module, table: view List<Override>, fields: ir.Range, packed: bool): List<u64> {
+    var out: List<u64> = list[]
+    var bytes: u64 = 0
+    for i in 0..fields.count {
+        let item = of_with(view m,view table,m.fields[fields.start+i].ty,0)
+        if !packed { bytes = round(bytes,item.alignment) }
+        out.add(bytes)
+        bytes = bytes+item.size
+    }
+    return take out
+}
+// The size LLVM gives the struct's own `{ ... }` or `<{ ... }>` type, before any `@align` tail padding.
+pub func llvm_size(m: view ir.Module, table: view List<Override>, ty: u64): u64 {
+    if ty==0 || ty>m.types.length || m.types[ty-1].kind!=ir.TypeKind.Struct { return 0 }
+    let natural = fields_layout(view m,view table,m.types[ty-1].fields,0,is_packed(view table,ty))
+    return natural.size
+}
+// The `@align(N)` of a struct, or 0.
+pub func aligned_to(table: view List<Override>, ty: u64): u64 {
+    let at = find(view table,ty)
+    if at==0 { return 0 }
+    return table[at-1].align
+}
+// Whether a struct has @packed or @align.
+pub func has_rule(table: view List<Override>, ty: u64): bool { return find(view table,ty)!=0 }
+pub func is_packed(table: view List<Override>, ty: u64): bool {
+    let at = find(view table,ty)
+    return at!=0 && table[at-1].packed
+}
+// The layout of the array type `t` whose element has the layout `item`.
+pub func repeated(m: view ir.Module, t: ir.Type, item: Layout): Layout {
+    if t.length==0 || t.length>m.constants.length { return invalid() }
+    let count = m.constants[t.length-1]
+    if count.kind!=ir.ConstantKind.Value || count.bytes.count==0 { return invalid() }
+    let decoded = constants.decode_bits(m.bytes.slice(count.bytes.start,count.bytes.start+count.bytes.count),64)
+    if decoded.isErr() { return invalid() }
+    let length = (take decoded).unwrap()
+    if !item.valid || item.size!=0 && length>1073741824/item.size { return invalid() }
+    return Layout { size: item.size*length, alignment: item.alignment, valid: true }
+}
+pub func of(m: view ir.Module, ty: u64, depth: u64): Layout {
+    let table: List<Override> = list[]
+    return of_with(view m,view table,ty,depth)
+}
+pub func of_with(m: view ir.Module, table: view List<Override>, ty: u64, depth: u64): Layout {
+    if ty==0 || ty>m.types.length || depth>=128 { return invalid() }
+    let t = m.types[ty-1]
+    if t.kind==ir.TypeKind.Unit { return Layout { size: 0, alignment: 1, valid: true } }
+    if t.kind==ir.TypeKind.Bool { return Layout { size: 1, alignment: 1, valid: true } }
+    if (t.kind==ir.TypeKind.Integer || t.kind==ir.TypeKind.Float) &&
+        (t.bits==8 || t.bits==16 || t.bits==32 || t.bits==64) {
+        let bytes = (t.bits as u64)/8
+        return Layout { size: bytes, alignment: bytes, valid: true }
+    }
+    let pointer = (m.target.pointer_bits as u64)/8
+    if pointer!=4 && pointer!=8 { return invalid() }
+    if t.kind==ir.TypeKind.StaticText || t.kind==ir.TypeKind.View && t.element==13 {
+        return Layout { size: 16, alignment: 8, valid: true }
+    }
+    // A `view`, `edit` or `Box` of a `dyn I` is a data pointer and a table pointer (spec 26.18).
+    if (t.kind==ir.TypeKind.View || t.kind==ir.TypeKind.Edit || t.kind==ir.TypeKind.Box) && t.element!=0 && m.types[t.element-1].kind==ir.TypeKind.Dyn {
+        return Layout { size: pointer*2, alignment: pointer, valid: true }
+    }
+    if t.kind==ir.TypeKind.View || t.kind==ir.TypeKind.Edit || t.kind==ir.TypeKind.RawPointer ||
+        t.kind==ir.TypeKind.Box || t.kind==ir.TypeKind.Function || is_arena(view m,ty) {
+        return Layout { size: pointer, alignment: pointer, valid: true }
+    }
+    if t.kind==ir.TypeKind.String || t.kind==ir.TypeKind.List {
+        return Layout { size: 24, alignment: 8, valid: true }
+    }
+    if t.kind==ir.TypeKind.Array {
+        return repeated(view m,t,of_with(view m,view table,t.element,depth+1))
+    }
+    if t.kind==ir.TypeKind.Struct {
+        let at = find(view table,ty)
+        if at==0 { return fields_layout(view m,view table,t.fields,depth,false) }
+        let rule = table[at-1]
+        let natural = fields_layout(view m,view table,t.fields,depth,rule.packed)
+        if !natural.valid || rule.align==0 { return natural }
+        var alignment = natural.alignment
+        if rule.packed || rule.align > alignment { alignment = rule.align }
+        return Layout { size: round(natural.size,alignment), alignment: alignment, valid: true }
+    }
+    if t.kind==ir.TypeKind.Closure || ir.slice_kind(t.kind) || t.kind==ir.TypeKind.AllocList { return fields_layout(view m,view table,t.fields,depth,false) }
+    if t.kind==ir.TypeKind.Enum {
+        var largest: u64 = 0
+        for i in 0..t.variants.count {
+            let payload = fields_layout(view m,view table,m.variants[t.variants.start+i].fields,depth+1,false)
+            if !payload.valid { return payload }
+            if payload.size>largest { largest = payload.size }
+        }
+        return Layout { size: 8+round(largest,8), alignment: 8, valid: true }
+    }
+    return invalid()
+}
+
+// Layouts the emitter asks for again and again, computed once per module: every type at depth 0
+// (exactly `of_with(m, overrides, ty, 0)`), and the byte offset of every field within the
+// type or variant field range it belongs to (exactly `field_offset` for that range).
+pub struct Table {
+    overrides: List<Override>
+    known: List<Layout>
+    // Per field index: its offset, and 1 + the start of the field range it was measured in.
+    offsets: List<u64>
+    starts: List<u64>
+    // X1.10 (dead_fields_v2.kon): per field index, whether the image has no such field, and otherwise its place among
+    // the fields its struct still has. Both are empty when every field stays.
+    gone: List<bool>
+    places: List<u64>
+    // X1.9 (field_order_v2.kon): per place of a struct or an enum's case, the index of the field that lies there, the
+    // fields left out last; empty when all lie as written. `wrong`: the order asked for is none, and nothing may be made.
+    turned: List<u64>
+    wrong: bool
+    // Not a layout, but what every event of the module is lowered with: + - * stop where they wrap (`--check-overflow`).
+    // `wraps`, by function and only filled then: whether it means to wrap (`wrapping` in llvm_native_v2.kon).
+    stops_overflow: bool
+    wraps: List<bool>
+    // Whether the build says with which values a check failed (told_v2.kon), and per source its text, empty for one whose words
+    // are not to be shown.
+    tells: bool
+    words: List<List<u8>>
+}
+// The index of the field that lies at the place `index`.
+pub func lying(turned: view List<u64>, index: u64): u64 {
+    if index>=turned.length { return index }
+    return turned[index]
+}
+// Whether the field with this index is left out of the image.
+pub func is_gone(table: view Table, index: u64): bool { return index<table.gone.length && table.gone[index] }
+// The number of a struct's field in the struct's LLVM type: its ordinal, less the fields left out before it.
+pub func place(table: view Table, index: u64, ordinal: u64): u64 {
+    if index>=table.places.length { return ordinal }
+    return table.places[index]
+}
+struct Memo {
+    keys: List<u64>
+    values: List<Layout>
+}
+@wraps
+func memo_slot(memo: view Memo, key: u64): u64 {
+    let spread = (key + 1) * 11400714819323198485
+    var at = (spread ^ (spread >> 29)) & (memo.keys.length - 1)
+    while memo.keys[at] != 0 && memo.keys[at] != key + 1 { at = (at + 1) & (memo.keys.length - 1) }
+    return at
+}
+func memo_grow(memo: edit Memo) {
+    var count: u64 = 1024
+    if memo.keys.length != 0 { count = memo.keys.length * 2 }
+    var keys: List<u64> = list[]
+    var values: List<Layout> = list[]
+    var i: u64 = 0
+    while i < count {
+        keys.add(0)
+        values.add(invalid())
+        i += 1
+    }
+    var grown = Memo { keys: take keys, values: take values }
+    i = 0
+    while i < memo.keys.length {
+        if memo.keys[i] != 0 {
+            let at = memo_slot(view grown, memo.keys[i] - 1)
+            grown.keys.set(at, memo.keys[i])
+            grown.values.set(at, memo.values[i])
+        }
+        i += 1
+    }
+    memo.keys = take grown.keys
+    memo.values = take grown.values
+}
+// The same recursion as `of_with`, remembering each (type, depth) it decides.
+func memo_fields(m: view ir.Module, table: view List<Override>, gone: view List<bool>, turned: view List<u64>, memo: edit Memo, count: edit u64, fields: ir.Range, depth: u64, packed: bool): Layout {
+    var size: u64 = 0
+    var alignment: u64 = 1
+    var i: u64 = 0
+    while i < fields.count {
+        let index = lying(view turned, fields.start+i)
+        if index<gone.length && gone[index] {
+            i += 1
+            continue
+        }
+        let field = memo_of(view m, view table, view gone, view turned, edit memo, edit count, m.fields[index].ty, depth+1)
+        if !field.valid { return field }
+        if !packed { size = round(size,field.alignment) }
+        size = size+field.size
+        if size > 1073741824 { return invalid() }
+        if !packed && field.alignment > alignment { alignment = field.alignment }
+        i += 1
+    }
+    return Layout { size: round(size,alignment), alignment: alignment, valid: true }
+}
+func memo_of(m: view ir.Module, table: view List<Override>, gone: view List<bool>, turned: view List<u64>, memo: edit Memo, count: edit u64, ty: u64, depth: u64): Layout {
+    if ty==0 || ty>m.types.length || depth>=128 { return invalid() }
+    let t = m.types[ty-1]
+    if t.kind!=ir.TypeKind.Struct && t.kind!=ir.TypeKind.Enum && t.kind!=ir.TypeKind.Array && t.kind!=ir.TypeKind.Closure &&
+        !ir.slice_kind(t.kind) && t.kind!=ir.TypeKind.AllocList { return of_with(view m,view table,ty,depth) }
+    let pointer = (m.target.pointer_bits as u64)/8
+    if pointer!=4 && pointer!=8 { return invalid() }
+    let key = ty*128+depth
+    if memo.keys.length != 0 {
+        let at = memo_slot(view memo, key)
+        if memo.keys[at] == key + 1 { return memo.values[at] }
+    }
+    var result = invalid()
+    if t.kind==ir.TypeKind.Array {
+        if gone.length==0 && turned.length==0 { result = of_with(view m,view table,ty,depth) }
+        else { result = repeated(view m,t,memo_of(view m,view table,view gone,view turned,edit memo,edit count,t.element,depth+1)) }
+    } else if t.kind==ir.TypeKind.Struct {
+        let at = find(view table,ty)
+        if at==0 { result = memo_fields(view m,view table,view gone,view turned,edit memo,edit count,t.fields,depth,false) }
+        else {
+            let rule = table[at-1]
+            let natural = memo_fields(view m,view table,view gone,view turned,edit memo,edit count,t.fields,depth,rule.packed)
+            if !natural.valid || rule.align==0 { result = natural }
+            else {
+                var alignment = natural.alignment
+                if rule.packed || rule.align > alignment { alignment = rule.align }
+                result = Layout { size: round(natural.size,alignment), alignment: alignment, valid: true }
+            }
+        }
+    } else if t.kind==ir.TypeKind.Enum {
+        var largest: u64 = 0
+        var failed = false
+        var i: u64 = 0
+        while i < t.variants.count && !failed {
+            let payload = memo_fields(view m,view table,view gone,view turned,edit memo,edit count,m.variants[t.variants.start+i].fields,depth+1,false)
+            if !payload.valid { failed = true }
+            if payload.size>largest { largest = payload.size }
+            i += 1
+        }
+        if failed { result = invalid() } else { result = Layout { size: 8+round(largest,8), alignment: 8, valid: true } }
+    } else {
+        result = memo_fields(view m,view table,view gone,view turned,edit memo,edit count,t.fields,depth,false)
+    }
+    if count * 2 + 2 > memo.keys.length { memo_grow(edit memo) }
+    let at = memo_slot(view memo, key)
+    memo.keys.set(at, key + 1)
+    memo.values.set(at, result)
+    count = count + 1
+    return result
+}
+// As llvm_native_v2's `offset`: every field aligned, whatever the struct's packing.
+func record_offsets(m: view ir.Module, out: edit Table, fields: ir.Range) {
+    var bytes: u64 = 0
+    var i: u64 = 0
+    while i < fields.count {
+        let index = lying(view out.turned, fields.start+i)
+        // A field left out takes no room; nothing asks for its offset.
+        if is_gone(view out, index) {
+            i += 1
+            continue
+        }
+        let ty = m.fields[index].ty
+        var item = invalid()
+        if ty!=0 && ty<=out.known.length { item = out.known[ty-1] }
+        bytes = round(bytes,item.alignment)
+        out.offsets.set(index, bytes)
+        out.starts.set(index, fields.start+1)
+        bytes = bytes+item.size
+        i += 1
+    }
+}
+// The fields of a struct, or of the case of an enum, that has the field with this index.
+func range_of(m: view ir.Module, index: u64): ir.Range {
+    let t = m.types[m.fields[index].owner-1]
+    if t.kind==ir.TypeKind.Struct { return t.fields }
+    if t.kind==ir.TypeKind.Enum {
+        for v in 0..t.variants.count {
+            let fields = m.variants[t.variants.start+v].fields
+            if index>=fields.start && index<fields.start+fields.count { return fields }
+        }
+    }
+    return ir.empty_range()
+}
+// Takes over the orders of field_order_v2.kon: field numbers, those of one struct or case after another, each with every
+// field that is not left out, once. Anything else is refused, as is another order for a struct with @packed or @align.
+func turn(m: view ir.Module, out: edit Table, order: view List<u64>): bool {
+    var placed: List<bool> = list[]
+    for f in 0..m.fields.length {
+        out.turned.add(f)
+        placed.add(false)
+        if out.places.length==f { out.places.add(m.fields[f].ordinal) }
+    }
+    var at: u64 = 0
+    while at<order.length {
+        if order[at]==0 || order[at]>m.fields.length { return false }
+        let fields = range_of(view m, order[at]-1)
+        if fields.count==0 || find(view out.overrides, m.fields[order[at]-1].owner)!=0 { return false }
+        var place: u64 = 0
+        for f in fields.start..fields.start+fields.count {
+            if is_gone(view out, f) { continue }
+            if at==order.length { return false }
+            let index = order[at]-1
+            if order[at]==0 || index<fields.start || index>=fields.start+fields.count || placed[index] || is_gone(view out, index) { return false }
+            placed.set(index, true)
+            out.turned.set(fields.start+place, index)
+            out.places.set(index, place)
+            place += 1
+            at += 1
+        }
+        for f in fields.start..fields.start+fields.count {
+            if is_gone(view out, f) {
+                out.turned.set(fields.start+place, f)
+                place += 1
+            }
+        }
+    }
+    return true
+}
+pub func prepare(m: view ir.Module, overrides: List<Override>, dropped: view List<u64>, order: view List<u64>): Table {
+    var out = Table { overrides: take overrides, known: list[], offsets: list[], starts: list[], gone: list[], places: list[], turned: list[], wrong: false, stops_overflow: false, wraps: list[], tells: false, words: list[] }
+    if dropped.length!=0 {
+        for f in 0..m.fields.length {
+            out.gone.add(false)
+            out.places.add(m.fields[f].ordinal)
+        }
+        for d in 0..dropped.length {
+            let field = m.fields[dropped[d]-1]
+            let fields = m.types[field.owner-1].fields
+            out.gone.set(dropped[d]-1, true)
+            for f in fields.start+field.ordinal+1..fields.start+fields.count { out.places.set(f, out.places[f]-1) }
+        }
+    }
+    if order.length!=0 && !turn(view m, edit out, order) { out.wrong = true }
+    var memo = Memo { keys: list[], values: list[] }
+    var count: u64 = 0
+    var i: u64 = 0
+    while i < m.types.length {
+        out.known.add(memo_of(view m, view out.overrides, view out.gone, view out.turned, edit memo, edit count, i+1, 0))
+        i += 1
+    }
+    i = 0
+    while i < m.fields.length {
+        out.offsets.add(0)
+        out.starts.add(0)
+        i += 1
+    }
+    i = 0
+    while i < m.types.length {
+        let t = m.types[i]
+        if t.kind==ir.TypeKind.Struct || t.kind==ir.TypeKind.Closure || ir.slice_kind(t.kind) || t.kind==ir.TypeKind.AllocList {
+            if t.fields.count!=0 && t.fields.start+t.fields.count<=m.fields.length {
+                record_offsets(view m, edit out, t.fields)
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < m.variants.length {
+        let fields = m.variants[i].fields
+        if fields.count!=0 && fields.start+fields.count<=m.fields.length { record_offsets(view m, edit out, fields) }
+        i += 1
+    }
+    return take out
+}
+// `of_with(m, table.overrides, ty, depth)`.
+pub func cached(m: view ir.Module, table: view Table, ty: u64, depth: u64): Layout {
+    if depth==0 && ty!=0 && ty<=table.known.length { return table.known[ty-1] }
+    return of_with(view m,view table.overrides,ty,depth)
+}
+// The offset of field `ordinal` of `fields`, every field aligned, when the table measured that range; else none.
+pub func known_offset(table: view Table, fields: ir.Range, ordinal: u64): Option<u64> {
+    let index = fields.start+ordinal
+    if ordinal>=fields.count || index>=table.starts.length || table.starts[index]!=fields.start+1 { return none }
+    return some(table.offsets[index])
+}
+// Writes the constant of type `ty`, whose leaves lie one behind the other from the byte `from` of the module, as such a
+// value lies in memory, from `at` of `out` on (zeros so far). The answer: the byte behind the last leaf read.
+pub func lay(m: view ir.Module, table: view Table, ty: u64, from: u64, out: edit List<u8>, at: u64): u64 {
+    let t = m.types[ty-1]
+    if t.kind==ir.TypeKind.Array {
+        let step = cached(m,table,t.element,0).size
+        var next = from
+        for i in 0..constants.array_length(m,t) { next = lay(m,table,t.element,next,edit out,at+i*step) }
+        return next
+    }
+    if t.kind==ir.TypeKind.Struct {
+        let packed = is_packed(view table.overrides,ty)
+        var next = from
+        for i in 0..t.fields.count {
+            let id = m.fields[t.fields.start+i].ty
+            if is_gone(table,t.fields.start+i) {
+                next += constants.packed(m,id,0)
+                continue
+            }
+            let place = if packed { field_offset(m,view table.overrides,t.fields,i,true) } else { known_offset(table,t.fields,i) ?: 0 }
+            next = lay(m,table,id,next,edit out,at+place)
+        }
+        return next
+    }
+    let bytes = constants.packed(m,ty,0)
+    for i in 0..bytes { out.set(at+i,m.bytes[from+i]) }
+    return from+bytes
+}

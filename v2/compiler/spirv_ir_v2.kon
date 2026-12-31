@@ -1,0 +1,4046 @@
+// Track G: SPIR-V from the typed IR (docs/v3/roadmap/TRACK_G_GPU.md).
+//
+// A compute shader is an ordinary Kon function marked `@compute(x, y, z)`. It goes through the same frontend,
+// type checks and ownership checks as CPU code, and this module lowers its typed IR to a SPIR-V 1.3 module:
+//
+//     @compute(64, 1, 1)
+//     func main(gid: u32, a: ViewSlice<f32>, b: ViewSlice<f32>, out: EditSlice<f32>) {
+//         var o = out
+//         let i = gid as u64
+//         if i < o.length { o[i] = a[i] + b[i] }
+//     }
+//
+// The first parameter is the invocation's global index (GlobalInvocationId.x). Each slice parameter after it is
+// a storage buffer in descriptor set 0, numbered from binding 0 in order; a ViewSlice is read-only. Slice
+// elements are 32- or 64-bit integers and floats. Integer arithmetic wraps and float-to-integer casts saturate,
+// as on the CPU. Where the CPU traps (an index out of bounds, an integer division by zero) the invocation ends.
+//
+// Drawing shaders are `@vertex` and `@fragment` functions. The first parameter is a struct of the stage's inputs,
+// one location per field in order; each later parameter is a struct read from a uniform buffer, numbered from
+// binding 0, at the byte offsets Kon gives its fields (refused when std140 does not allow them). A vertex shader
+// returns a struct whose first field is the clip-space position and whose other fields go to locations 0, 1, ...;
+// a fragment shader returns the colour, a Vec4. Vec2, Vec3, Vec4 and Mat4 from v2/gpu/shader.kon become SPIR-V
+// vectors and a column-major matrix, and its math functions become SPIR-V and GLSL.std.450 instructions.
+//
+// A drawing shader's parameter of type Texture2D (shader.kon) is a combined image sampler instead of a uniform
+// block; uniforms and textures share one numbering, so the n-th parameter after the inputs is set 0, binding n - 1.
+// A texture is used only as the first argument of `s.sample2d(t, uv)` (OpImageSampleExplicitLod, level 0) or
+// `s.texel(t, x, y)` (OpImageFetch of the texel clamped to the image), or passed on unchanged to a Texture2D
+// parameter of another Kon function. A field of the fragment inputs of type FragCoord is the BuiltIn FragCoord and
+// takes no location.
+//
+// Modules and generics (docs/v3/language/SHADER_MODULES.md): a shader imports modules as any file does, and a call
+// lowers the function it reaches as it was specialized by the frontend, so generic functions and structs, const
+// generics and interface bounds cost nothing here. Slices, textures and functions are not SPIR-V values: each call
+// binds them, and the callee is lowered once for every set of things its parameters are bound to (an Instance).
+//
+// The lowering covers blocks, `if`, `while`, `for`, `match`, `break`, `continue`, `return`, locals, structs, enums and
+// fixed arrays, `view` and `edit` borrows, arithmetic, shifts (the count masked to the width, as on the CPU), compound
+// assignment, comparisons, `&&`/`||` with short-circuit, casts, calls to other Kon functions (not recursive), slice
+// reads and writes and `slice.length`. Anything else is refused with a reason, never lowered approximately.
+import "../ir/model_v2.kon" as ir
+import "../ownership/own_effects_v2.kon" as effects
+import "attributes_v2.kon" as decl_attrs
+import "gpu_library_v2.kon" as gpu_library
+
+// The f32 bits nearest to the f64 with bits `wide` (round to nearest even), as `wide as f32` gives.
+
+pub func narrow_bits(wide: u64): u32 {
+    let sign = ((wide >> 63) as u32) << 31
+    let exponent = ((wide >> 52) & 2047) as i64
+    let fraction = wide & 4503599627370495
+    if exponent == 2047 {
+        if fraction == 0 { return sign | 2139095040 }
+        return sign | 2143289344 | ((fraction >> 29) as u32)
+    }
+    if exponent == 0 && fraction == 0 { return sign }
+    // The 53-bit significand with its leading one, and the f32 exponent it would get.
+    var significand = fraction
+    if exponent != 0 { significand = significand | 4503599627370496 }
+    var e = exponent - 1023 + 127
+    // Bits to drop: 29 for a normal f32; more when the result is subnormal.
+    var drop: u64 = 29
+    if e <= 0 {
+        // From 54 dropped bits on, the value is under half the smallest subnormal and rounds to zero.
+        let extra = (1 - e) as u64
+        if extra > 24 { return sign }
+        drop = drop + extra
+        e = 0
+    }
+    var kept = significand >> drop
+    let rest = significand & ((1 << drop) - 1)
+    let half = (1 as u64) << (drop - 1)
+    if rest > half || rest == half && (kept & 1) == 1 { kept = kept + 1 }
+    // Rounding may carry into the next exponent: for a normal number kept then holds 25 bits.
+    if e > 0 {
+        if kept >= 16777216 {
+            kept = kept >> 1
+            e = e + 1
+        }
+        if e >= 255 { return sign | 2139095040 }
+        return sign | ((e as u32) << 23) | ((kept as u32) & 8388607)
+    }
+    // Subnormal (kept may round up to the smallest normal, which these bits then encode).
+    return sign | (kept as u32)
+}
+
+pub struct Refusal {
+    pub span: u64
+    pub reason: String
+}
+
+// ---------- the binary ----------
+
+struct Out {
+    next: u32
+    capabilities: List<u32>
+    preamble: List<u32>
+    decorations: List<u32>
+    globals: List<u32>
+    variables: List<u32>
+    code: List<u32>
+    // Interned types and constants: a key and its id.
+    keys: List<u64>
+    key_parts: List<u64>
+    ids: List<u32>
+}
+
+func fresh(o: edit Out): u32 {
+    let id = o.next
+    o.next += 1
+    return id
+}
+
+func op(words: edit List<u32>, code: u32, operands: List<u32>) {
+    let count: u32 = (operands.length + 1) as u32
+    words.add((count << 16) | code)
+    words.addAll(take operands)
+}
+
+func interned(o: edit Out, key: u64, part: u64): u32 {
+    for i in 0..o.keys.length {
+        if o.keys[i] == key && o.key_parts[i] == part { return o.ids[i] }
+    }
+    return 0
+}
+
+func remember(o: edit Out, key: u64, part: u64, id: u32) {
+    o.keys.add(key)
+    o.key_parts.add(part)
+    o.ids.add(id)
+}
+
+func capability(o: edit Out, cap: u32) {
+    for i in 0..o.capabilities.length { if o.capabilities[i] == cap { return } }
+    o.capabilities.add(cap)
+}
+
+func t_void(o: edit Out): u32 {
+    let found = interned(edit o, 1, 0)
+    if found != 0 { return found }
+    let id = fresh(edit o)
+    op(edit o.globals, 19, list[id])
+    remember(edit o, 1, 0, id)
+    return id
+}
+
+func t_bool(o: edit Out): u32 {
+    let found = interned(edit o, 2, 0)
+    if found != 0 { return found }
+    let id = fresh(edit o)
+    op(edit o.globals, 20, list[id])
+    remember(edit o, 2, 0, id)
+    return id
+}
+
+func t_int(o: edit Out, bits: u32, signed: bool): u32 {
+    var part: u64 = bits as u64
+    if signed { part += 1000 }
+    let found = interned(edit o, 3, part)
+    if found != 0 { return found }
+    if bits == 64 { capability(edit o, 11) }
+    let id = fresh(edit o)
+    var sign: u32 = 0
+    if signed { sign = 1 }
+    op(edit o.globals, 21, list[id, bits, sign])
+    remember(edit o, 3, part, id)
+    return id
+}
+
+func t_float(o: edit Out, bits: u32): u32 {
+    let found = interned(edit o, 4, bits as u64)
+    if found != 0 { return found }
+    if bits == 64 { capability(edit o, 10) }
+    let id = fresh(edit o)
+    op(edit o.globals, 22, list[id, bits])
+    remember(edit o, 4, bits as u64, id)
+    return id
+}
+
+func t_pointer(o: edit Out, storage: u32, of: u32): u32 {
+    let part = ((storage as u64) << 32) | (of as u64)
+    let found = interned(edit o, 5, part)
+    if found != 0 { return found }
+    let id = fresh(edit o)
+    op(edit o.globals, 32, list[id, storage, of])
+    remember(edit o, 5, part, id)
+    return id
+}
+
+func c_int(o: edit Out, bits: u32, signed: bool, value: u64): u32 {
+    let ty = t_int(edit o, bits, signed)
+    let key: u64 = 100 + (ty as u64)
+    let found = interned(edit o, key, value)
+    if found != 0 { return found }
+    let id = fresh(edit o)
+    if bits == 64 { op(edit o.globals, 43, list[ty, id, (value & 4294967295) as u32, (value >> 32) as u32]) }
+    else { op(edit o.globals, 43, list[ty, id, (value & 4294967295) as u32]) }
+    remember(edit o, key, value, id)
+    return id
+}
+
+func c_float(o: edit Out, bits: u32, pattern: u64): u32 {
+    let ty = t_float(edit o, bits)
+    let key: u64 = 100 + (ty as u64)
+    let found = interned(edit o, key, pattern)
+    if found != 0 { return found }
+    let id = fresh(edit o)
+    if bits == 64 { op(edit o.globals, 43, list[ty, id, (pattern & 4294967295) as u32, (pattern >> 32) as u32]) }
+    else { op(edit o.globals, 43, list[ty, id, (pattern & 4294967295) as u32]) }
+    remember(edit o, key, pattern, id)
+    return id
+}
+
+func c_bool(o: edit Out, value: bool): u32 {
+    var part: u64 = 0
+    if value { part = 1 }
+    let found = interned(edit o, 6, part)
+    if found != 0 { return found }
+    let ty = t_bool(edit o)
+    let id = fresh(edit o)
+    if value { op(edit o.globals, 41, list[ty, id]) } else { op(edit o.globals, 42, list[ty, id]) }
+    remember(edit o, 6, part, id)
+    return id
+}
+
+// ---------- lowering state ----------
+
+struct Resource implements Copy {
+    variable: u32
+    element: u64
+    pointer: u32
+    writable: bool
+}
+
+// One SPIR-V function: an IR function together with the buffers, textures and functions its parameters stand for,
+// which are not SPIR-V values. The same Kon function called with two buffers is two of these.
+struct Instance implements Copy {
+    function: u64
+    id: u32
+    // Its entries in `bound`, one per parameter: 0 for a value, else a kind (BOUND_...) and what it is bound to.
+    first: u64
+    count: u64
+}
+const BOUND_BUFFER: u64 = 1
+const BOUND_HANDLE: u64 = 2
+const BOUND_FUNCTION: u64 = 3
+// A uniform or push constant block of the entry, whole: constant memory, so the callee reads what it needs where it needs it. As a value it
+// would be loaded at the call, every field of it, and held in registers through the callee.
+const BOUND_UNIFORM: u64 = 4
+const BOUND_PUSH: u64 = 5
+// A `bool` known while compiling: 0 or 1. The callee gets a version of its own, without the branches that never run.
+const BOUND_KNOWN: u64 = 6
+
+struct Loop implements Copy {
+    merge: u32
+    next: u32
+    // The loop's scope in the typed tree, which a `break` and a `continue` name.
+    of: u64
+    // A variable with the way on after this loop, when something in it leaves a loop around it too: 0 to go on behind it,
+    // n * 2 + 1 to end the loop n (from 0, the outermost), n * 2 + 2 for its next round. 0 when nothing does.
+    way: u32
+}
+
+struct Lower {
+    o: Out
+    function: u64
+    // 0 compute, 1 vertex, 2 fragment
+    stage: u32
+    // The SPIR-V functions of the module, the entry first; what their parameters are bound to; their words.
+    instances: List<Instance>
+    bound: List<u64>
+    functions: List<u32>
+    // Calls between functions (caller and callee, as instance numbers), for the recursion check.
+    edges: List<u64>
+    edge_spans: List<u64>
+    // The instance being lowered, from 1: the entry is 1.
+    current: u64
+    // The local holding the stage inputs, and one Input variable per field of it.
+    input_local: u64
+    input_vars: List<u32>
+    input_types: List<u64>
+    // The Output variables, in order: for a vertex shader the position first.
+    output_vars: List<u32>
+    // Per IR local, from 1: the storage class of its variable (7 Function, 2 Uniform).
+    storage_of: List<u32>
+    // Per IR local, from 1: an `edit` local whose pointer is a part of a variable, which SPIR-V does not pass on.
+    part_of: List<bool>
+    // Per IR local, from 1: the Kon function (IR number) a local of function type names, or 0.
+    functions_of: List<u64>
+    // Per IR local, from 1: the value of one that never changes, a `let` or a parameter, or 0. It has no variable: with one, an Intel Arc 130T
+    // takes 1.6 times as long for a large shader, as its driver keeps such variables in memory.
+    held: List<u32>
+    // Per IR local, from 1: something wants a pointer into it (an index known only while running, a `match` on more than a number).
+    pointed: List<bool>
+    glsl: u32
+    // The entry's words after its OpFunction, and the compute index's variable and type.
+    entry_words: List<u32>
+    gid_var: u32
+    gid_type: u32
+    // Per IR local, from 1: its Function variable, or the resource it names (index + 1), or the global index.
+    variables: List<u32>
+    resources_of: List<u64>
+    resources: List<Resource>
+    gid_local: u64
+    // The Private flag a trap in a called function sets, and the SPIR-V result type of the function being lowered
+    // (0 when it returns nothing).
+    trap_var: u32
+    result_ty: u32
+    gid_value: u32
+    // The index is the whole GlobalInvocationId (a UVec3 parameter), not only its x.
+    gid_vector: bool
+    // A fragment shader returns a struct: one output per field, at locations 0, 1, ...
+    output_struct: bool
+    // The descriptor slots taken, as set * 65536 + binding.
+    slots: List<u64>
+    // Uniform block types already decorated: two blocks of one struct type share it, and SPIR-V allows its member
+    // offsets and Block once.
+    blocks: List<u32>
+    // The module uses ray queries: SPIR-V 1.4, SPV_KHR_ray_query, every global variable in the entry's interface.
+    ray: bool
+    loops: List<Loop>
+    // The current block has ended (return, break, continue).
+    ended: bool
+    // A tile program (gpu/tile.kon): the invocations of its workgroup, and the Workgroup array of each slot. 0 for
+    // any other shader.
+    tile: u32
+    shared: List<u32>
+    // Per instance: whether it may end the invocation by itself.
+    stops: List<bool>
+    refusal_span: u64
+    refusal: String
+}
+
+func refuse(l: edit Lower, span: u64, reason: str) {
+    if l.refusal.byteLength == 0 {
+        l.refusal_span = span
+        l.refusal = String(reason)
+    }
+}
+
+// T for `view T` and `edit T`, else the type itself. A `view` is the value it shows (nothing changes it meanwhile); an
+// `edit` is a pointer to the place it lends.
+func bare(m: view ir.Module, ty: u64): u64 {
+    if ty == 0 || ty > m.types.length { return ty }
+    let t = m.types[ty - 1]
+    if (t.kind == ir.TypeKind.View || t.kind == ir.TypeKind.Edit) && t.element != 0 { return bare(m, t.element) }
+    return ty
+}
+
+func kind_of(m: view ir.Module, ty: u64): ir.TypeKind {
+    if ty == 0 || ty > m.types.length { return ir.TypeKind.Invalid }
+    return m.types[ty - 1].kind
+}
+
+func scalar(m: view ir.Module, ty: u64): bool {
+    if ty == 0 || ty > m.types.length { return false }
+    let k = m.types[ty - 1].kind
+    return k == ir.TypeKind.Bool || k == ir.TypeKind.Integer || k == ir.TypeKind.Float
+}
+
+func type_name_is(m: view ir.Module, t: ir.Type, word: str): bool {
+    if t.symbol == 0 || t.symbol > m.symbols.length { return false }
+    let name = m.symbols[t.symbol - 1].name
+    if name == 0 || name > m.names.length { return false }
+    let r = m.names[name - 1]
+    if r.count != word.byteLength { return false }
+    for i in 0..r.count { if m.bytes[r.start + i] != word.byte(i) { return false } }
+    return true
+}
+
+// 2, 3 or 4 for the Vec2, Vec3 and Vec4 of shader.kon (structs of that name with that many f32 fields), else 0.
+func vector_width(m: view ir.Module, given: u64): u32 {
+    let ty = bare(m, given)
+    if ty == 0 || ty > m.types.length { return 0 }
+    let t = m.types[ty - 1]
+    if t.kind != ir.TypeKind.Struct { return 0 }
+    var width: u32 = 0
+    if type_name_is(m, t, "Vec2") { width = 2 }
+    else if type_name_is(m, t, "Vec3") { width = 3 }
+    else if type_name_is(m, t, "Vec4") || type_name_is(m, t, "FragCoord") { width = 4 }
+    if width == 0 || t.fields.count != (width as u64) { return 0 }
+    for i in 0..t.fields.count {
+        let f = m.fields[t.fields.start + i].ty
+        if f == 0 || f > m.types.length || m.types[f - 1].kind != ir.TypeKind.Float || m.types[f - 1].bits != 32 { return 0 }
+    }
+    return width
+}
+
+// The Mat4 of shader.kon: four Vec4 columns.
+func is_matrix(m: view ir.Module, given: u64): bool {
+    let ty = bare(m, given)
+    if ty == 0 || ty > m.types.length { return false }
+    let t = m.types[ty - 1]
+    if t.kind != ir.TypeKind.Struct || !type_name_is(m, t, "Mat4") || t.fields.count != 4 { return false }
+    for i in 0..t.fields.count { if vector_width(m, m.fields[t.fields.start + i].ty) != 4 { return false } }
+    return true
+}
+
+// A sampled texture of shader.kon: 1 Texture2D, 2 TextureF, 3 DepthTexture; 0 for any other type.
+func texture_kind(m: view ir.Module, given: u64): u32 {
+    let ty = bare(m, given)
+    if ty == 0 || ty > m.types.length { return 0 }
+    let t = m.types[ty - 1]
+    if t.kind != ir.TypeKind.Struct { return 0 }
+    if type_name_is(m, t, "Texture2D") { return 1 }
+    if type_name_is(m, t, "TextureF") { return 2 }
+    if type_name_is(m, t, "DepthTexture") { return 3 }
+    return 0
+}
+
+// The SPIR-V image format of a storage image type of shader.kon (Rgba32f 1, Rgba16f 2, R32f 3, Rgba8 4, R32ui 33),
+// or 0 for any other type.
+func storage_image_format(m: view ir.Module, given: u64): u32 {
+    let ty = bare(m, given)
+    if ty == 0 || ty > m.types.length { return 0 }
+    let t = m.types[ty - 1]
+    if t.kind != ir.TypeKind.Struct { return 0 }
+    if type_name_is(m, t, "ImageRgba32f") { return 1 }
+    if type_name_is(m, t, "ImageRgba16f") { return 2 }
+    if type_name_is(m, t, "ImageR32f") { return 3 }
+    if type_name_is(m, t, "ImageRgba8") { return 4 }
+    if type_name_is(m, t, "ImageR32u") { return 33 }
+    return 0
+}
+
+// The AccelStruct of shader.kon: a top-level acceleration structure.
+func is_accel(m: view ir.Module, given: u64): bool {
+    let ty = bare(m, given)
+    if ty == 0 || ty > m.types.length { return false }
+    let t = m.types[ty - 1]
+    return t.kind == ir.TypeKind.Struct && type_name_is(m, t, "AccelStruct")
+}
+
+// The RayQuery of shader.kon: an opaque ray query object, a local of the shader.
+func is_ray_query(m: view ir.Module, given: u64): bool {
+    let ty = bare(m, given)
+    if ty == 0 || ty > m.types.length { return false }
+    let t = m.types[ty - 1]
+    return t.kind == ir.TypeKind.Struct && type_name_is(m, t, "RayQuery")
+}
+
+// A sampled texture, a storage image or an acceleration structure: a UniformConstant handle, never a value.
+func is_texture(m: view ir.Module, ty: u64): bool {
+    return texture_kind(m, ty) != 0 || storage_image_format(m, ty) != 0 || is_accel(m, ty)
+}
+
+// OpTypeAccelerationStructureKHR and OpTypeRayQueryKHR, declared once; either turns on ray queries.
+func accel_type(l: edit Lower): u32 {
+    let found = interned(edit l.o, 15, 0)
+    if found != 0 { return found }
+    l.ray = true
+    capability(edit l.o, 4472)
+    let id = fresh(edit l.o)
+    op(edit l.o.globals, 5341, list[id])
+    remember(edit l.o, 15, 0, id)
+    return id
+}
+func ray_query_type(l: edit Lower): u32 {
+    let found = interned(edit l.o, 15, 1)
+    if found != 0 { return found }
+    l.ray = true
+    capability(edit l.o, 4472)
+    let id = fresh(edit l.o)
+    op(edit l.o.globals, 4472, list[id])
+    remember(edit l.o, 15, 1, id)
+    return id
+}
+
+// The UVec3 of shader.kon: three u32 fields, a uvec3 on the GPU.
+func is_uvec3(m: view ir.Module, given: u64): bool {
+    let ty = bare(m, given)
+    if ty == 0 || ty > m.types.length { return false }
+    let t = m.types[ty - 1]
+    if t.kind != ir.TypeKind.Struct || !type_name_is(m, t, "UVec3") || t.fields.count != 3 { return false }
+    for i in 0..t.fields.count {
+        let f = m.fields[t.fields.start + i].ty
+        if f == 0 || f > m.types.length || m.types[f - 1].kind != ir.TypeKind.Integer || m.types[f - 1].bits != 32 || m.types[f - 1].signed { return false }
+    }
+    return true
+}
+
+// The vector of `width` 32-bit unsigned integers, declared once.
+func uvec_type(l: edit Lower, width: u32): u32 {
+    let found = interned(edit l.o, 13, width as u64)
+    if found != 0 { return found }
+    let component = t_int(edit l.o, 32, false)
+    let id = fresh(edit l.o)
+    op(edit l.o.globals, 23, list[id, component, width])
+    remember(edit l.o, 13, width as u64, id)
+    return id
+}
+
+// A storage image of `format` (Sampled 2), declared once per format; its texels are uint for R32ui, else float.
+func storage_image_type(l: edit Lower, format: u32): u32 {
+    let found = interned(edit l.o, 14, format as u64)
+    if found != 0 { return found }
+    var component: u32 = 0
+    if format == 33 { component = t_int(edit l.o, 32, false) } else { component = t_float(edit l.o, 32) }
+    let id = fresh(edit l.o)
+    op(edit l.o.globals, 25, list[id, component, 1, 0, 0, 0, 2, format])
+    remember(edit l.o, 14, format as u64, id)
+    return id
+}
+
+// The vector of four floats, declared once (the same id a Vec4 gets).
+func vec4_type(l: edit Lower): u32 {
+    var id = interned(edit l.o, 9, 4)
+    if id == 0 {
+        let component = t_float(edit l.o, 32)
+        id = fresh(edit l.o)
+        op(edit l.o.globals, 23, list[id, component, 4])
+        remember(edit l.o, 9, 4, id)
+    }
+    return id
+}
+
+// The FragCoord of shader.kon: the fragment's window position, a Vec4 on the GPU.
+func is_frag_coord(m: view ir.Module, ty: u64): bool {
+    if ty == 0 || ty > m.types.length { return false }
+    return type_name_is(m, m.types[ty - 1], "FragCoord") && vector_width(m, ty) == 4
+}
+
+// A sampled 2D float image and the combined image sampler of it, declared once.
+func image_type(l: edit Lower): u32 {
+    let found = interned(edit l.o, 11, 0)
+    if found != 0 { return found }
+    let component = t_float(edit l.o, 32)
+    let id = fresh(edit l.o)
+    // Dim 2D, not depth, not arrayed, single-sampled, sampled, format Unknown
+    op(edit l.o.globals, 25, list[id, component, 1, 0, 0, 0, 1, 0])
+    remember(edit l.o, 11, 0, id)
+    return id
+}
+
+func sampled_image_type(l: edit Lower): u32 {
+    let found = interned(edit l.o, 11, 1)
+    if found != 0 { return found }
+    let image = image_type(edit l)
+    let id = fresh(edit l.o)
+    op(edit l.o.globals, 27, list[id, image])
+    remember(edit l.o, 11, 1, id)
+    return id
+}
+
+// The vector of two 32-bit signed integers, for texel coordinates and image sizes.
+func ivec2_type(l: edit Lower): u32 {
+    let found = interned(edit l.o, 11, 2)
+    if found != 0 { return found }
+    let component = t_int(edit l.o, 32, true)
+    let id = fresh(edit l.o)
+    op(edit l.o.globals, 23, list[id, component, 2])
+    remember(edit l.o, 11, 2, id)
+    return id
+}
+
+func type_of(m: view ir.Module, l: edit Lower, ty: u64, span: u64): u32 {
+    if ty == 0 || ty > m.types.length {
+        refuse(edit l, span, "a value of no type")
+        return 0
+    }
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.View { return type_of(m, edit l, t.element, span) }
+    if t.kind == ir.TypeKind.Edit {
+        refuse(edit l, span, "an `edit` of a shader is an argument or a local, never a value or a result")
+        return 0
+    }
+    if t.kind == ir.TypeKind.Bool { return t_bool(edit l.o) }
+    if t.kind == ir.TypeKind.Integer {
+        if t.bits != 32 && t.bits != 64 {
+            refuse(edit l, span, "8- and 16-bit integers are not lowered to SPIR-V yet")
+            return 0
+        }
+        return t_int(edit l.o, t.bits, t.signed)
+    }
+    if t.kind == ir.TypeKind.Float { return t_float(edit l.o, t.bits) }
+    if t.kind == ir.TypeKind.Unit { return t_void(edit l.o) }
+    if is_ray_query(m, ty) {
+        if l.stage == 1 {
+            refuse(edit l, span, "ray queries run in compute and fragment shaders")
+            return 0
+        }
+        return ray_query_type(edit l)
+    }
+    if is_texture(m, ty) {
+        refuse(edit l, span, "a texture (Texture2D, TextureF, DepthTexture) or storage image is a parameter of the shader itself, used only as the first argument of the s.sample, s.texel, s.imageLoad and s.imageStore functions")
+        return 0
+    }
+    if t.kind == ir.TypeKind.Struct {
+        let found = interned(edit l.o, 7, ty)
+        if found != 0 { return found }
+        if is_uvec3(m, ty) {
+            let id = uvec_type(edit l, 3)
+            remember(edit l.o, 7, ty, id)
+            return id
+        }
+        // Vectors and matrices are declared once per shape, whichever struct names them.
+        let width = vector_width(m, ty)
+        if width != 0 {
+            var id = interned(edit l.o, 9, width as u64)
+            if id == 0 {
+                let component = t_float(edit l.o, 32)
+                id = fresh(edit l.o)
+                op(edit l.o.globals, 23, list[id, component, width])
+                remember(edit l.o, 9, width as u64, id)
+            }
+            remember(edit l.o, 7, ty, id)
+            return id
+        }
+        if is_matrix(m, ty) {
+            var id = interned(edit l.o, 10, 4)
+            if id == 0 {
+                let column = type_of(m, edit l, m.fields[t.fields.start].ty, span)
+                id = fresh(edit l.o)
+                op(edit l.o.globals, 24, list[id, column, 4])
+                remember(edit l.o, 10, 4, id)
+            }
+            remember(edit l.o, 7, ty, id)
+            return id
+        }
+        var members: List<u32> = list[]
+        for i in 0..t.fields.count {
+            let member = type_of(m, edit l, m.fields[t.fields.start + i].ty, span)
+            if member == 0 { return 0 }
+            if m.fields[t.fields.start + i].ty == 1 {
+                refuse(edit l, span, "a field that holds nothing is not lowered to SPIR-V")
+                return 0
+            }
+            members.add(member)
+        }
+        let id = fresh(edit l.o)
+        var operands: List<u32> = list[id]
+        for i in 0..members.length { operands.add(members[i]) }
+        op(edit l.o.globals, 30, take operands)
+        remember(edit l.o, 7, ty, id)
+        return id
+    }
+    if t.kind == ir.TypeKind.Enum {
+        // The variant's number, then the fields of every variant in order.
+        let found = interned(edit l.o, 7, ty)
+        if found != 0 { return found }
+        var members: List<u32> = list[t_int(edit l.o, 32, false)]
+        for v in 0..t.variants.count {
+            let variant = m.variants[t.variants.start + v]
+            for i in 0..variant.fields.count {
+                let field_ty = m.fields[variant.fields.start + i].ty
+                let member = type_of(m, edit l, field_ty, span)
+                if member == 0 { return 0 }
+                if field_ty == 1 {
+                    refuse(edit l, span, "a variant that holds a `unit` is not lowered to SPIR-V")
+                    return 0
+                }
+                members.add(member)
+            }
+        }
+        let id = fresh(edit l.o)
+        var operands: List<u32> = list[id]
+        for i in 0..members.length { operands.add(members[i]) }
+        op(edit l.o.globals, 30, take operands)
+        remember(edit l.o, 7, ty, id)
+        return id
+    }
+    if t.kind == ir.TypeKind.Array {
+        let found = interned(edit l.o, 7, ty)
+        if found != 0 { return found }
+        let count = array_count(m, ty)
+        if count == 0 || count > ARRAY_LIMIT {
+            refuse(edit l, span, "a fixed array in a shader has 1 to 65536 elements")
+            return 0
+        }
+        let member = type_of(m, edit l, t.element, span)
+        if member == 0 { return 0 }
+        let length = c_int(edit l.o, 32, false, count)
+        let id = fresh(edit l.o)
+        op(edit l.o.globals, 28, list[id, member, length])
+        remember(edit l.o, 7, ty, id)
+        return id
+    }
+    if t.kind == ir.TypeKind.Closure {
+        refuse(edit l, span, "a function literal in a shader captures nothing: give it what it needs as arguments")
+        return 0
+    }
+    refuse(edit l, span, "only booleans, integers, floats and structs, enums and fixed arrays of them are values in a shader")
+    return 0
+}
+
+const ARRAY_LIMIT: u64 = 65536
+
+// N of `[T; N]`, or 0.
+func array_count(m: view ir.Module, given: u64): u64 {
+    let ty = bare(m, given)
+    if kind_of(m, ty) != ir.TypeKind.Array { return 0 }
+    let length = m.types[ty - 1].length
+    if length == 0 || length > m.constants.length || m.constants[length - 1].kind != ir.ConstantKind.Value { return 0 }
+    return constant_bits(m, length)
+}
+
+// The bytes of an IR constant, the lowest first, as a number.
+func constant_bits(m: view ir.Module, constant: u64): u64 {
+    let c = m.constants[constant - 1]
+    var bits: u64 = 0
+    var i = c.bytes.count
+    while i > 0 {
+        i -= 1
+        bits = (bits << 8) | (m.bytes[c.bytes.start + i] as u64)
+    }
+    return bits
+}
+
+// The member of an enum's SPIR-V struct that holds the variant field `field` (an IR field id); the number is member 0.
+func payload_index(m: view ir.Module, given: u64, field: u64): u64 {
+    let t = m.types[bare(m, given) - 1]
+    var at: u64 = 1
+    for v in 0..t.variants.count {
+        let variant = m.variants[t.variants.start + v]
+        if field > variant.fields.start && field <= variant.fields.start + variant.fields.count { return at + (field - 1 - variant.fields.start) }
+        at += variant.fields.count
+    }
+    return 0
+}
+
+func label(l: edit Lower, id: u32) {
+    op(edit l.o.code, 248, list[id])
+    l.ended = false
+}
+
+func branch(l: edit Lower, target_ty: u32) {
+    if !l.ended { op(edit l.o.code, 249, list[target_ty]) }
+    l.ended = true
+}
+
+// Ends the invocation unless the condition holds: the GPU form of a CPU trap. In the entry function that is a
+// return. A called function sets the Private trap flag and returns a null value (OpReturn is invalid in a function
+// with a result); every call is followed by a check of the flag, so the trap still ends the whole invocation.
+func guard(l: edit Lower, holds: u32) {
+    if l.stops.length >= l.current { l.stops.set(l.current - 1, true) }
+    leave_unless(edit l, holds)
+}
+
+func leave_unless(l: edit Lower, holds: u32) {
+    let pass = fresh(edit l.o)
+    let stop = fresh(edit l.o)
+    op(edit l.o.code, 247, list[pass, 0])
+    op(edit l.o.code, 250, list[holds, pass, stop])
+    label(edit l, stop)
+    if l.current == 1 { op(edit l.o.code, 253, list[]) } else {
+        let flag = trap_flag(edit l)
+        let yes = c_bool(edit l.o, true)
+        op(edit l.o.code, 62, list[flag, yes])
+        if l.result_ty == 0 { op(edit l.o.code, 253, list[]) } else {
+            let result_ty = l.result_ty
+            let null = null_value(edit l, result_ty)
+            op(edit l.o.code, 254, list[null])
+        }
+    }
+    label(edit l, pass)
+}
+
+// The Private boolean a trap in a called function sets, declared on first use with the value false.
+func trap_flag(l: edit Lower): u32 {
+    if l.trap_var != 0 { return l.trap_var }
+    let bool_ty = t_bool(edit l.o)
+    let no = c_bool(edit l.o, false)
+    let pointer_ty = t_pointer(edit l.o, 6, bool_ty)
+    let id = fresh(edit l.o)
+    op(edit l.o.globals, 59, list[pointer_ty, id, 6, no])
+    l.trap_var = id
+    return id
+}
+
+func element_of(m: view ir.Module, given: u64): u64 {
+    let ty = bare(m, given)
+    if ty == 0 || ty > m.types.length { return 0 }
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.ViewSlice || t.kind == ir.TypeKind.EditSlice { return t.element }
+    return 0
+}
+
+// The resource a slice-typed place or value names, from 1, or 0.
+func resource_of_place(m: view ir.Module, l: view Lower, place: u64): u64 {
+    if place == 0 || place > m.places.length { return 0 }
+    let p = m.places[place - 1]
+    if p.root == 0 || p.root > l.resources_of.length { return 0 }
+    return l.resources_of[p.root - 1]
+}
+
+func resource_of_node(m: view ir.Module, l: view Lower, id: u64): u64 {
+    if id == 0 || id > m.nodes.length { return 0 }
+    let n = m.nodes[id - 1]
+    if n.kind == ir.NodeKind.Read || n.kind == ir.NodeKind.LoanIntent || n.kind == ir.NodeKind.TransferIntent { return resource_of_place(m, view l, n.a) }
+    return 0
+}
+
+func array_length(m: view ir.Module, l: edit Lower, resource: u64): u32 {
+    let r = l.resources[resource - 1]
+    let u32_ty = t_int(edit l.o, 32, false)
+    let id = fresh(edit l.o)
+    op(edit l.o.code, 68, list[u32_ty, id, r.variable, 0])
+    return id
+}
+
+// A pointer to element `index` (a value of an IR integer type) of the resource, after checking the bound.
+func element_pointer(m: view ir.Module, l: edit Lower, resource: u64, index: u32, index_ty: u64, span: u64): u32 {
+    let r = l.resources[resource - 1]
+    if l.tile != 0 && r.writable && !in_tile_library(m, m.functions[l.instances[l.current - 1].function - 1].declaration) {
+        refuse(edit l, span, "a tile program writes with `t.store` and does not read what it writes: other groups write there at the same time")
+        return 0
+    }
+    let length = array_length(m, edit l, resource)
+    var wide = length
+    var check_ty = t_int(edit l.o, 32, false)
+    if index_ty != 0 && index_ty <= m.types.length && m.types[index_ty - 1].bits == 64 {
+        check_ty = t_int(edit l.o, 64, false)
+        wide = fresh(edit l.o)
+        op(edit l.o.code, 113, list[check_ty, wide, length])
+    }
+    let holds = fresh(edit l.o)
+    let bool_ty = t_bool(edit l.o)
+    op(edit l.o.code, 176, list[bool_ty, holds, index, wide])
+    guard(edit l, holds)
+    let zero = c_int(edit l.o, 32, false, 0)
+    let pointer = fresh(edit l.o)
+    op(edit l.o.code, 65, list[r.pointer, pointer, r.variable, zero, index])
+    return pointer
+}
+
+// The pointer of a place: a scalar local's variable, or a checked slice element.
+func place_pointer(m: view ir.Module, l: edit Lower, place: u64, span: u64): u32 {
+    if place == 0 || place > m.places.length {
+        refuse(edit l, span, "a place the shader cannot name")
+        return 0
+    }
+    let p = m.places[place - 1]
+    let resource = resource_of_place(m, view l, place)
+    if resource != 0 {
+        // A slice element: the last projection is the index; a field projection before it selects the slice's
+        // backing list and names the same buffer.
+        var index_node: u64 = 0
+        for i in 0..p.projections.count {
+            let q = m.projections[p.projections.start + i]
+            if q.kind == ir.ProjectionKind.Index { index_node = q.index_node }
+            else if q.kind != ir.ProjectionKind.Field {
+                refuse(edit l, q.span, "this place is not lowered to SPIR-V yet")
+                return 0
+            }
+        }
+        if index_node == 0 {
+            refuse(edit l, p.span, "a whole slice is not a value in a shader")
+            return 0
+        }
+        let index = value(m, edit l, index_node)
+        return element_pointer(m, edit l, resource, index, m.nodes[index_node - 1].ty, p.span)
+    }
+    if p.root == 0 || p.root > l.variables.length {
+        refuse(edit l, p.span, "a local the shader cannot name")
+        return 0
+    }
+    // A field of the stage inputs is its own Input variable.
+    var base = l.variables[p.root - 1]
+    var storage = l.storage_of[p.root - 1]
+    var ty = bare(m, m.locals[p.root - 1].ty)
+    if p.root != 0 && p.root <= l.held.length && l.held[p.root - 1] != 0 {
+        base = function_variable(m, edit l, ty, p.span)
+        if base == 0 { return 0 }
+        op(edit l.o.code, 62, list[base, l.held[p.root - 1]])
+    }
+    if storage == 0 {
+        refuse(edit l, p.span, "a texture or storage image is used only through the s.sample, s.texel, s.imageLoad and s.imageStore functions; its fields exist on the CPU alone")
+        return 0
+    }
+    var first: u64 = 0
+    if p.root == l.input_local && l.input_local != 0 {
+        if p.projections.count == 0 {
+            refuse(edit l, p.span, "the stage inputs are read field by field")
+            return 0
+        }
+        let q = m.projections[p.projections.start]
+        let index = field_index(m, ty, q.field)
+        if q.kind != ir.ProjectionKind.Field || index >= l.input_vars.length {
+            refuse(edit l, q.span, "the stage inputs are read field by field")
+            return 0
+        }
+        base = l.input_vars[index]
+        ty = bare(m, q.ty)
+        first = 1
+    }
+    if base == 0 {
+        refuse(edit l, p.span, "a local the shader cannot name")
+        return 0
+    }
+    // Fields and elements further in: one access chain. A borrow in between is the thing it borrows.
+    var indices: List<u32> = list[]
+    for i in first..p.projections.count {
+        let q = m.projections[p.projections.start + i]
+        if q.kind == ir.ProjectionKind.Dereference {
+            ty = bare(m, q.ty)
+            continue
+        }
+        if q.kind == ir.ProjectionKind.Field && kind_of(m, ty) == ir.TypeKind.Struct { indices.add(c_int(edit l.o, 32, false, field_index(m, ty, q.field))) }
+        else if q.kind == ir.ProjectionKind.Index && kind_of(m, ty) == ir.TypeKind.Array {
+            let index = array_index(m, edit l, ty, q.index_node)
+            if index == 0 { return 0 }
+            indices.add(index)
+        } else {
+            refuse(edit l, q.span, "this place is not lowered to SPIR-V yet")
+            return 0
+        }
+        ty = bare(m, q.ty)
+    }
+    if indices.length == 0 { return base }
+    let field_ty = type_of(m, edit l, ty, p.span)
+    if field_ty == 0 { return 0 }
+    let storage_class = place_storage(m, view l, place)
+    let pointer_ty = t_pointer(edit l.o, storage_class, field_ty)
+    let id = fresh(edit l.o)
+    var operands: List<u32> = list[pointer_ty, id, base]
+    for i in 0..indices.length { operands.add(indices[i]) }
+    op(edit l.o.code, 65, take operands)
+    return id
+}
+
+// The storage class of the variable a place is in: 12 a storage buffer, 1 a stage input, else its root local's.
+func place_storage(m: view ir.Module, l: view Lower, place: u64): u32 {
+    if resource_of_place(m, view l, place) != 0 { return 12 }
+    let root = m.places[place - 1].root
+    if root == l.input_local && l.input_local != 0 { return 1 }
+    return l.storage_of[root - 1]
+}
+
+// The value of an index into a fixed array of type `array`, checked against its length as on the CPU.
+func array_index(m: view ir.Module, l: edit Lower, array: u64, node: u64): u32 {
+    let index = value(m, edit l, node)
+    if index == 0 { return 0 }
+    let count = array_count(m, array)
+    let n = m.nodes[node - 1]
+    if n.kind == ir.NodeKind.Literal && constant_bits(m, n.a) < count { return index }
+    let info = int_info(m, n.ty)
+    if info == 0 {
+        refuse(edit l, n.span, "an index is an integer")
+        return 0
+    }
+    // A negative index of a signed type is a large unsigned number, so one unsigned comparison is the whole check.
+    let length = c_int(edit l.o, (info / 2) as u32, info % 2 == 1, count)
+    let holds = fresh(edit l.o)
+    let bool_ty = t_bool(edit l.o)
+    op(edit l.o.code, 176, list[bool_ty, holds, index, length])
+    guard(edit l, holds)
+    return index
+}
+
+// A pointer to member `index` of the composite at `base`, the member of IR type `ty`.
+func member_pointer(m: view ir.Module, l: edit Lower, base: u32, storage: u32, index: u64, ty: u64, span: u64): u32 {
+    let member_ty = type_of(m, edit l, bare(m, ty), span)
+    if member_ty == 0 { return 0 }
+    let pointer_ty = t_pointer(edit l.o, storage, member_ty)
+    let at = c_int(edit l.o, 32, false, index)
+    let id = fresh(edit l.o)
+    op(edit l.o.code, 65, list[pointer_ty, id, base, at])
+    return id
+}
+
+func load_pointer(m: view ir.Module, l: edit Lower, pointer: u32, ty: u64, span: u64): u32 {
+    let result_ty = type_of(m, edit l, bare(m, ty), span)
+    if result_ty == 0 { return 0 }
+    let id = fresh(edit l.o)
+    op(edit l.o.code, 61, list[result_ty, id, pointer])
+    return id
+}
+
+// A new Function variable of IR type `ty`, holding nothing yet.
+func function_variable(m: view ir.Module, l: edit Lower, ty: u64, span: u64): u32 {
+    let value_ty = type_of(m, edit l, bare(m, ty), span)
+    if value_ty == 0 { return 0 }
+    let pointer_ty = t_pointer(edit l.o, 7, value_ty)
+    let id = fresh(edit l.o)
+    op(edit l.o.variables, 59, list[pointer_ty, id, 7])
+    return id
+}
+
+// The position of field `field` (an IR field id) within struct type `ty`.
+func field_index(m: view ir.Module, given: u64, field: u64): u64 {
+    let ty = bare(m, given)
+    if ty == 0 || ty > m.types.length || field == 0 { return 0 }
+    let t = m.types[ty - 1]
+    if field - 1 < t.fields.start { return 0 }
+    return field - 1 - t.fields.start
+}
+
+// What place `place` of a local that is a value shows, or 0 when only a pointer finds it.
+func part_of_value(m: view ir.Module, l: edit Lower, place: u64): u32 {
+    let p = m.places[place - 1]
+    var ty = bare(m, m.locals[p.root - 1].ty)
+    var steps: List<u32> = list[]
+    for i in 0..p.projections.count {
+        let q = m.projections[p.projections.start + i]
+        if q.kind == ir.ProjectionKind.Field && kind_of(m, ty) == ir.TypeKind.Struct { steps.add(field_index(m, ty, q.field) as u32) }
+        else if q.kind == ir.ProjectionKind.Index && kind_of(m, ty) == ir.TypeKind.Array {
+            let n = m.nodes[q.index_node - 1]
+            if n.kind != ir.NodeKind.Literal || constant_bits(m, n.a) >= array_count(m, ty) { return 0 }
+            steps.add(constant_bits(m, n.a) as u32)
+        } else if q.kind != ir.ProjectionKind.Dereference { return 0 }
+        ty = bare(m, q.ty)
+    }
+    if steps.length == 0 { return l.held[p.root - 1] }
+    let result_ty = type_of(m, edit l, ty, p.span)
+    if result_ty == 0 { return 0 }
+    let out = fresh(edit l.o)
+    var operands: List<u32> = list[result_ty, out, l.held[p.root - 1]]
+    for i in 0..steps.length { operands.add(steps[i]) }
+    op(edit l.o.code, 81, take operands)
+    return out
+}
+
+// Gives local `local` its value: as it is when nothing changes it later and nothing points into it, else in its variable.
+func give(m: view ir.Module, l: edit Lower, local: u64, given: u32) {
+    if m.locals[local - 1].mutable || l.pointed[local - 1] {
+        l.held.set(local - 1, 0)
+        op(edit l.o.code, 62, list[l.variables[local - 1], given])
+        return
+    }
+    l.held.set(local - 1, given)
+}
+
+// The names of pattern `id` get a variable: more than one place gives them a value, or it is given in a block that does not lead to every use.
+func mark_names(m: view ir.Module, l: edit Lower, id: u64) {
+    if id == 0 { return }
+    let shape = m.patterns[id - 1]
+    if shape.kind == ir.PatternKind.Binding {
+        if shape.a != 0 { l.pointed.set(shape.a - 1, true) }
+        return
+    }
+    if shape.kind == ir.PatternKind.Literal || shape.kind == ir.PatternKind.Range { return }
+    for i in 0..shape.items.count { mark_names(m, edit l, m.pattern_inputs[shape.items.start + i]) }
+    for i in 0..shape.fields.count { mark_names(m, edit l, m.pattern_fields[shape.fields.start + i].pattern) }
+}
+
+// Which locals something points into.
+func mark_pointed(m: view ir.Module, l: edit Lower) {
+    for i in 0..m.patterns.length { if m.patterns[i].kind == ir.PatternKind.Choice { mark_names(m, edit l, i + 1) } }
+    // The names of an arm with `when` are given before it is asked.
+    for i in 0..m.arms.length { if m.arms[i].guard != 0 { mark_names(m, edit l, m.arms[i].pattern) } }
+    for i in 0..m.places.length {
+        let p = m.places[i]
+        if p.root == 0 { continue }
+        for k in 0..p.projections.count {
+            let q = m.projections[p.projections.start + k]
+            if q.kind == ir.ProjectionKind.Index && q.index_node != 0 && m.nodes[q.index_node - 1].kind != ir.NodeKind.Literal { l.pointed.set(p.root - 1, true) }
+        }
+    }
+    for i in 0..m.nodes.length {
+        let n = m.nodes[i]
+        // What a `match` looks at, and what a `for` goes over.
+        let of = if n.kind == ir.NodeKind.Match { n.a } else if n.kind == ir.NodeKind.For { n.b } else { 0 }
+        if of == 0 { continue }
+        let subject = m.nodes[of - 1]
+        if subject.kind != ir.NodeKind.Read && subject.kind != ir.NodeKind.LoanIntent || subject.a == 0 { continue }
+        if scalar(m, bare(m, subject.ty)) { continue }
+        let root = m.places[subject.a - 1].root
+        if root != 0 { l.pointed.set(root - 1, true) }
+    }
+}
+
+// 1 for the constant false, 2 for true, 0 for a value not known while compiling.
+func told(l: view Lower, id: u32): u32 {
+    if id == 0 { return 0 }
+    for i in 0..l.o.keys.length { if l.o.keys[i] == 6 && l.o.ids[i] == id { return l.o.key_parts[i] as u32 + 1 } }
+    return 0
+}
+
+func load(m: view ir.Module, l: edit Lower, place: u64, ty: u64, span: u64): u32 {
+    if place != 0 && place <= m.places.length {
+        let p = m.places[place - 1]
+        if p.root == l.gid_local && p.projections.count == 0 { return l.gid_value }
+        if p.root != 0 && l.held[p.root - 1] != 0 {
+            let part = part_of_value(m, edit l, place)
+            if part != 0 || l.refusal.byteLength != 0 { return part }
+        }
+        if p.root == l.gid_local && l.gid_vector && p.projections.count == 1 {
+            // A field of the UVec3 index: x, y or z of GlobalInvocationId.
+            let q = m.projections[p.projections.start]
+            if q.kind != ir.ProjectionKind.Field {
+                refuse(edit l, q.span, "the index is read field by field")
+                return 0
+            }
+            let u32_ty = t_int(edit l.o, 32, false)
+            let part = fresh(edit l.o)
+            op(edit l.o.code, 81, list[u32_ty, part, l.gid_value, field_index(m, m.locals[p.root - 1].ty, q.field) as u32])
+            return part
+        }
+    }
+    if is_ray_query(m, ty) {
+        refuse(edit l, span, "a RayQuery is an object used only through the s.ray functions (`edit q`), never copied or passed as a value")
+        return 0
+    }
+    let pointer = place_pointer(m, edit l, place, span)
+    if pointer == 0 { return 0 }
+    return load_pointer(m, edit l, pointer, ty, span)
+}
+
+func literal(m: view ir.Module, l: edit Lower, constant: u64, ty: u64, span: u64): u32 {
+    if constant == 0 || constant > m.constants.length || ty == 0 || ty > m.types.length {
+        refuse(edit l, span, "a literal the shader cannot read")
+        return 0
+    }
+    let c = m.constants[constant - 1]
+    var bits: u64 = 0
+    var i = c.bytes.count
+    while i > 0 {
+        i -= 1
+        bits = (bits << 8) | (m.bytes[c.bytes.start + i] as u64)
+    }
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Bool { return c_bool(edit l.o, bits != 0) }
+    if t.kind == ir.TypeKind.Integer {
+        let ty_id = type_of(m, edit l, ty, span)
+        if ty_id == 0 { return 0 }
+        return c_int(edit l.o, t.bits, t.signed, bits)
+    }
+    if t.kind == ir.TypeKind.Float { return c_float(edit l.o, t.bits, bits) }
+    if t.kind == ir.TypeKind.Array { return literal_array(m, edit l, c, ty, span) }
+    refuse(edit l, span, "a literal of this type is not lowered to SPIR-V yet")
+    return 0
+}
+
+// A constant array of integers, floats or bools from its bytes, element by element.
+func literal_array(m: view ir.Module, l: edit Lower, c: ir.Constant, ty: u64, span: u64): u32 {
+    let element = m.types[ty - 1].element
+    let e = m.types[element - 1]
+    let count = array_count(m, ty)
+    let result_ty = type_of(m, edit l, ty, span)
+    if result_ty == 0 { return 0 }
+    var width: u64 = 1
+    if e.kind != ir.TypeKind.Bool { width = (e.bits as u64) / 8 }
+    if !scalar(m, element) || c.bytes.count != count * width {
+        refuse(edit l, span, "a constant array of this type is not lowered to SPIR-V yet")
+        return 0
+    }
+    var parts: List<u32> = list[]
+    for i in 0..count {
+        var bits: u64 = 0
+        var b = width
+        while b > 0 {
+            b -= 1
+            bits = (bits << 8) | (m.bytes[c.bytes.start + i * width + b] as u64)
+        }
+        if e.kind == ir.TypeKind.Bool { parts.add(c_bool(edit l.o, bits != 0)) }
+        else if e.kind == ir.TypeKind.Float { parts.add(c_float(edit l.o, e.bits, bits)) }
+        else { parts.add(c_int(edit l.o, e.bits, e.signed, bits)) }
+    }
+    let id = fresh(edit l.o)
+    var operands: List<u32> = list[result_ty, id]
+    for i in 0..parts.length { operands.add(parts[i]) }
+    op(edit l.o.globals, 44, take operands)
+    return id
+}
+
+func int_info(m: view ir.Module, given: u64): u64 {
+    let ty = bare(m, given)
+    // bits * 2 + signed, or 0 when not an integer.
+    if ty == 0 || ty > m.types.length || m.types[ty - 1].kind != ir.TypeKind.Integer { return 0 }
+    var s: u64 = 0
+    if m.types[ty - 1].signed { s = 1 }
+    return (m.types[ty - 1].bits as u64) * 2 + s
+}
+
+func is_float(m: view ir.Module, given: u64): bool {
+    let ty = bare(m, given)
+    return ty != 0 && ty <= m.types.length && m.types[ty - 1].kind == ir.TypeKind.Float
+}
+
+func cast(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    let from_ty = m.nodes[n.a - 1].ty
+    let target_ty = n.ty
+    // A floating literal cast to f32 becomes an f32 constant, so no 64-bit float reaches the GPU.
+    let child = m.nodes[n.a - 1]
+    if child.kind == ir.NodeKind.Literal && is_float(m, from_ty) && is_float(m, target_ty) && m.types[target_ty - 1].bits == 32 && m.types[from_ty - 1].bits == 64 {
+        let c = m.constants[child.a - 1]
+        var bits: u64 = 0
+        var i = c.bytes.count
+        while i > 0 {
+            i -= 1
+            bits = (bits << 8) | (m.bytes[c.bytes.start + i] as u64)
+        }
+        return c_float(edit l.o, 32, narrow_bits(bits) as u64)
+    }
+    let source = value(m, edit l, n.a)
+    if source == 0 { return 0 }
+    let result_ty = type_of(m, edit l, target_ty, n.span)
+    if result_ty == 0 { return 0 }
+    let from_int = int_info(m, from_ty)
+    let to_int = int_info(m, target_ty)
+    let out = fresh(edit l.o)
+    if from_int != 0 && to_int != 0 {
+        if from_int / 2 == to_int / 2 {
+            if from_int == to_int { return source }
+            op(edit l.o.code, 124, list[result_ty, out, source])
+            return out
+        }
+        // Widening keeps the source's sign; narrowing keeps the low bits.
+        if from_int / 2 < to_int / 2 && from_int % 2 == 1 { op(edit l.o.code, 114, list[result_ty, out, source]) }
+        else if from_int / 2 < to_int / 2 { op(edit l.o.code, 113, list[result_ty, out, source]) }
+        else {
+            let low = fresh(edit l.o)
+            let low_ty = t_int(edit l.o, (to_int / 2) as u32, false)
+            op(edit l.o.code, 113, list[low_ty, low, source])
+            if to_int % 2 == 1 { op(edit l.o.code, 124, list[result_ty, out, low]) } else { return low }
+        }
+        return out
+    }
+    if from_int != 0 && is_float(m, target_ty) {
+        if from_int % 2 == 1 { op(edit l.o.code, 111, list[result_ty, out, source]) } else { op(edit l.o.code, 112, list[result_ty, out, source]) }
+        return out
+    }
+    if is_float(m, from_ty) && is_float(m, target_ty) {
+        if m.types[from_ty - 1].bits == m.types[target_ty - 1].bits { return source }
+        op(edit l.o.code, 115, list[result_ty, out, source])
+        return out
+    }
+    if is_float(m, from_ty) && to_int != 0 {
+        // Saturating, as on the CPU: NaN gives 0, values below the range its minimum, values at or above
+        // 2^n (2^(n-1) when signed) its maximum. Clamping to the largest float below that bound keeps the
+        // conversion defined; the bound itself is then mapped to the maximum.
+        if m.types[from_ty - 1].bits != 32 {
+            refuse(edit l, n.span, "casts from 64-bit floats to integers are not lowered to SPIR-V yet")
+            return 0
+        }
+        let float_ty = type_of(m, edit l, from_ty, n.span)
+        let bits = (to_int / 2) as u32
+        let signed = to_int % 2 == 1
+        let bound_bits = kon_f32_pow2(bits, signed)
+        let top_c = c_float(edit l.o, 32, bound_bits - 1)
+        var bottom_bits: u64 = 0
+        if signed { bottom_bits = bound_bits | 2147483648 }
+        let bottom_c = c_float(edit l.o, 32, bottom_bits)
+        let bound_c = c_float(edit l.o, 32, bound_bits)
+        let zero_c = c_float(edit l.o, 32, 0)
+        let bool_ty = t_bool(edit l.o)
+        let is_nan = fresh(edit l.o)
+        op(edit l.o.code, 156, list[bool_ty, is_nan, source])
+        let below = fresh(edit l.o)
+        op(edit l.o.code, 184, list[bool_ty, below, source, bottom_c])
+        let above = fresh(edit l.o)
+        op(edit l.o.code, 186, list[bool_ty, above, source, top_c])
+        let s1 = fresh(edit l.o)
+        op(edit l.o.code, 169, list[float_ty, s1, below, bottom_c, source])
+        let s2 = fresh(edit l.o)
+        op(edit l.o.code, 169, list[float_ty, s2, above, top_c, s1])
+        let s3 = fresh(edit l.o)
+        op(edit l.o.code, 169, list[float_ty, s3, is_nan, zero_c, s2])
+        if signed { op(edit l.o.code, 110, list[result_ty, out, s3]) } else { op(edit l.o.code, 109, list[result_ty, out, s3]) }
+        var max_value: u64 = 18446744073709551615
+        if bits == 32 { max_value = 4294967295 }
+        if signed { max_value = max_value >> 1 }
+        let max_c = c_int(edit l.o, bits, signed, max_value)
+        let at_top = fresh(edit l.o)
+        op(edit l.o.code, 190, list[bool_ty, at_top, source, bound_c])
+        let full = fresh(edit l.o)
+        op(edit l.o.code, 169, list[result_ty, full, at_top, max_c, out])
+        return full
+    }
+    if t_bool(edit l.o) == result_ty && from_int != 0 {
+        refuse(edit l, n.span, "this cast is not lowered to SPIR-V yet")
+        return 0
+    }
+    refuse(edit l, n.span, "this cast is not lowered to SPIR-V yet")
+    return 0
+}
+
+// 2^bits (signed: 2^(bits-1)) as f32 bits.
+func kon_f32_pow2(bits: u32, signed: bool): u64 {
+    var exponent: u64 = bits as u64
+    if signed { exponent -= 1 }
+    return (exponent + 127) << 23
+}
+
+func binary(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    let operand_ty = m.nodes[n.a - 1].ty
+    if n.op == ir.Operator.LogicalAnd || n.op == ir.Operator.LogicalOr { return short_circuit(m, edit l, n) }
+    let left = value(m, edit l, n.a)
+    let right = value(m, edit l, n.b)
+    if left == 0 || right == 0 { return 0 }
+    return combine(m, edit l, n.op, operand_ty, m.nodes[n.b - 1].ty, n.ty, left, right, n.span)
+}
+
+// The operator of a compound assignment (`+=` and the others), or Invalid.
+func compound_operator(k: ir.Operator): ir.Operator {
+    if k == ir.Operator.AddAssign { return ir.Operator.Add }
+    if k == ir.Operator.SubtractAssign { return ir.Operator.Subtract }
+    if k == ir.Operator.MultiplyAssign { return ir.Operator.Multiply }
+    if k == ir.Operator.DivideAssign { return ir.Operator.Divide }
+    if k == ir.Operator.RemainderAssign { return ir.Operator.Remainder }
+    if k == ir.Operator.AndAssign { return ir.Operator.BitAnd }
+    if k == ir.Operator.OrAssign { return ir.Operator.BitOr }
+    if k == ir.Operator.XorAssign { return ir.Operator.BitXor }
+    if k == ir.Operator.ShiftLeftAssign { return ir.Operator.ShiftLeft }
+    if k == ir.Operator.ShiftRightAssign { return ir.Operator.ShiftRight }
+    return ir.Operator.Invalid
+}
+
+// The words of the whole-number constant `id`.
+func whole_constant(l: view Lower, id: u32): Option<u64> {
+    for i in 0..l.o.keys.length { if l.o.keys[i] >= 100 && l.o.ids[i] == id { return some(l.o.key_parts[i]) } }
+    return none
+}
+
+// What the comparison `k` of two whole-number constants gives, 1 for false and 2 for true; 0 when it is none.
+func compared(l: view Lower, k: ir.Operator, info: u64, left: u32, right: u32): u32 {
+    if k != ir.Operator.Equal && k != ir.Operator.NotEqual && k != ir.Operator.Less && k != ir.Operator.LessEqual && k != ir.Operator.Greater && k != ir.Operator.GreaterEqual { return 0 }
+    let a = whole_constant(l, left) ?: return 0
+    let b = whole_constant(l, right) ?: return 0
+    // With its sign bit turned, a signed number stands in the order of the unsigned ones; what is above its width goes.
+    let above = 64 - info / 2
+    let turn: u64 = if info % 2 == 1 { 1 << 63 } else { 0 }
+    let x = (a << above) ^ turn
+    let y = (b << above) ^ turn
+    let so = if k == ir.Operator.Equal { x == y } else if k == ir.Operator.NotEqual { x != y } else if k == ir.Operator.Less { x < y }
+        else if k == ir.Operator.LessEqual { x <= y } else if k == ir.Operator.Greater { x > y } else { x >= y }
+    return if so { 2 } else { 1 }
+}
+
+// `left k right` on values of IR types `operand_ty` and `right_ty`, giving IR type `result`.
+func combine(m: view ir.Module, l: edit Lower, k: ir.Operator, operand_ty: u64, right_ty: u64, result: u64, left: u32, right: u32, span: u64): u32 {
+    let result_ty = type_of(m, edit l, result, span)
+    if result_ty == 0 { return 0 }
+    let floating = is_float(m, operand_ty)
+    let info = int_info(m, operand_ty)
+    let signed = info % 2 == 1
+    let boolean = kind_of(m, bare(m, operand_ty)) == ir.TypeKind.Bool
+    if !floating && info == 0 && !boolean {
+        refuse(edit l, span, "operators on structs, enums and arrays are not lowered to SPIR-V; compare or combine their fields")
+        return 0
+    }
+    if k == ir.Operator.ShiftLeft || k == ir.Operator.ShiftRight {
+        // The CPU masks the count to the width of the shifted value; SPIR-V leaves larger counts undefined.
+        let count_info = int_info(m, right_ty)
+        if info == 0 || count_info == 0 {
+            refuse(edit l, span, "shifts take integers")
+            return 0
+        }
+        let count_ty = type_of(m, edit l, right_ty, span)
+        let mask = c_int(edit l.o, (count_info / 2) as u32, count_info % 2 == 1, (info / 2) - 1)
+        let masked = fresh(edit l.o)
+        op(edit l.o.code, 199, list[count_ty, masked, right, mask])
+        var shift: u32 = 196
+        if k == ir.Operator.ShiftRight { if signed { shift = 195 } else { shift = 194 } }
+        let shifted = fresh(edit l.o)
+        op(edit l.o.code, shift, list[result_ty, shifted, left, masked])
+        return shifted
+    }
+    if info != 0 {
+        let sure = compared(view l, k, info, left, right)
+        if sure != 0 { return c_bool(edit l.o, sure == 2) }
+    }
+    var code: u32 = 0
+    if k == ir.Operator.Add { if floating { code = 129 } else { code = 128 } }
+    else if k == ir.Operator.Subtract { if floating { code = 131 } else { code = 130 } }
+    else if k == ir.Operator.Multiply { if floating { code = 133 } else { code = 132 } }
+    else if k == ir.Operator.Divide || k == ir.Operator.Remainder {
+        if !floating {
+            // Division by zero traps on the CPU.
+            let zero = c_int(edit l.o, (info / 2) as u32, signed, 0)
+            let bool_ty = t_bool(edit l.o)
+            let nonzero = fresh(edit l.o)
+            op(edit l.o.code, 171, list[bool_ty, nonzero, right, zero])
+            guard(edit l, nonzero)
+        }
+        if k == ir.Operator.Divide { if floating { code = 136 } else if signed { code = 135 } else { code = 134 } }
+        else { if floating { code = 140 } else if signed { code = 138 } else { code = 137 } }
+    }
+    else if k == ir.Operator.BitAnd { if boolean { code = 167 } else { code = 199 } }
+    else if k == ir.Operator.BitOr { if boolean { code = 166 } else { code = 197 } }
+    else if k == ir.Operator.BitXor { if boolean { code = 165 } else { code = 198 } }
+    else if k == ir.Operator.Equal { if floating { code = 180 } else if boolean { code = 164 } else { code = 170 } }
+    else if k == ir.Operator.NotEqual { if floating { code = 183 } else if boolean { code = 165 } else { code = 171 } }
+    else if k == ir.Operator.Less { if floating { code = 184 } else if signed { code = 177 } else { code = 176 } }
+    else if k == ir.Operator.LessEqual { if floating { code = 188 } else if signed { code = 179 } else { code = 178 } }
+    else if k == ir.Operator.Greater { if floating { code = 186 } else if signed { code = 173 } else { code = 172 } }
+    else if k == ir.Operator.GreaterEqual { if floating { code = 190 } else if signed { code = 175 } else { code = 174 } }
+    if code == 0 {
+        refuse(edit l, span, "this operator is not lowered to SPIR-V yet")
+        return 0
+    }
+    let out = fresh(edit l.o)
+    op(edit l.o.code, code, list[result_ty, out, left, right])
+    // Each float operation rounds on its own, as on the CPU: no fused multiply-add.
+    if floating && (code == 129 || code == 131 || code == 133 || code == 136 || code == 140) { op(edit l.o.decorations, 71, list[out, 42]) }
+    return out
+}
+
+// `a && b` and `a || b` evaluate `b` only when it decides the result.
+func short_circuit(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    let left = value(m, edit l, n.a)
+    if left == 0 { return 0 }
+    let sure = told(view l, left)
+    if sure != 0 { return if (sure == 2) == (n.op == ir.Operator.LogicalAnd) { value(m, edit l, n.b) } else { left } }
+    let bool_ty = t_bool(edit l.o)
+    let start = current_block(edit l)
+    let rhs = fresh(edit l.o)
+    let merge = fresh(edit l.o)
+    op(edit l.o.code, 247, list[merge, 0])
+    if n.op == ir.Operator.LogicalAnd { op(edit l.o.code, 250, list[left, rhs, merge]) }
+    else { op(edit l.o.code, 250, list[left, merge, rhs]) }
+    label(edit l, rhs)
+    let right = value(m, edit l, n.b)
+    if right == 0 { return 0 }
+    let end = current_block(edit l)
+    branch(edit l, merge)
+    label(edit l, merge)
+    let out = fresh(edit l.o)
+    op(edit l.o.code, 245, list[bool_ty, out, left, start, right, end])
+    return out
+}
+
+// The label of the block being written, found from the last label in the code.
+func current_block(l: edit Lower): u32 {
+    var last: u32 = 0
+    var i: u64 = 0
+    while i < l.o.code.length {
+        let word = l.o.code[i]
+        let count = (word >> 16) as u64
+        if (word & 65535) == 248 { last = l.o.code[i + 1] }
+        if count == 0 { break }
+        i += count
+    }
+    return last
+}
+
+func unary(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    let source = value(m, edit l, n.a)
+    if source == 0 { return 0 }
+    let result_ty = type_of(m, edit l, n.ty, n.span)
+    let out = fresh(edit l.o)
+    if n.op == ir.Operator.Negate {
+        if is_float(m, n.ty) { op(edit l.o.code, 127, list[result_ty, out, source]) } else { op(edit l.o.code, 126, list[result_ty, out, source]) }
+        return out
+    }
+    if n.op == ir.Operator.Not {
+        let sure = told(view l, source)
+        if sure != 0 { return c_bool(edit l.o, sure == 1) }
+        op(edit l.o.code, 168, list[result_ty, out, source])
+        return out
+    }
+    if n.op == ir.Operator.BitNot {
+        op(edit l.o.code, 200, list[result_ty, out, source])
+        return out
+    }
+    refuse(edit l, n.span, "this operator is not lowered to SPIR-V yet")
+    return 0
+}
+
+func name_is(m: view ir.Module, declaration: u64, word: str): bool {
+    if declaration == 0 || declaration > m.declarations.length { return false }
+    let d = m.declarations[declaration - 1]
+    if d.symbol == 0 || d.symbol > m.symbols.length { return false }
+    let name = m.symbols[d.symbol - 1].name
+    if name == 0 || name > m.names.length { return false }
+    let r = m.names[name - 1]
+    if r.count != word.byteLength { return false }
+    for i in 0..r.count { if m.bytes[r.start + i] != word.byte(i) { return false } }
+    return true
+}
+
+func call(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    if n.call_target != ir.CallTargetKind.Declaration {
+        // A function parameter or local stands for one Kon function, known while compiling.
+        var named: u64 = 0
+        if n.call_target == ir.CallTargetKind.Place { named = function_of_place(m, view l, n.a) }
+        else { named = function_of_node(m, view l, n.a) }
+        if named == 0 {
+            refuse(edit l, n.span, "a shader calls a function it can name while compiling: one passed down by its name, or a function literal that captures nothing")
+            return 0
+        }
+        return call_function(m, edit l, n, named)
+    }
+    let d = m.declarations[n.a - 1]
+    let resource = resource_of_node(m, view l, n.c)
+    if d.kind == ir.DeclKind.Builtin && name_is(m, n.a, "length") && resource != 0 {
+        let length = array_length(m, edit l, resource)
+        let info = int_info(m, n.ty)
+        if info / 2 == 64 {
+            let wide = fresh(edit l.o)
+            let wide_ty = t_int(edit l.o, 64, false)
+            op(edit l.o.code, 113, list[wide_ty, wide, length])
+            return wide
+        }
+        return length
+    }
+    if (name_is(m, n.a, "$edit_slice_index") || name_is(m, n.a, "$view_slice_index")) && resource != 0 && n.operands.count == 1 {
+        // The whole buffer is the slice, so the checked index is the index itself; the element access checks
+        // it again against the buffer, which is the same bound.
+        return value(m, edit l, m.node_inputs[n.operands.start])
+    }
+    if d.kind == ir.DeclKind.Foreign && is_float(m, n.ty) {
+        let known = c_function(m, n.a, n.operands.count)
+        if known != 0 { return glsl(m, edit l, n, known) }
+    }
+    if in_file(m, n.a, "gpu/shader.kon") && !in_shader_library(m, n.a) || in_file(m, n.a, "gpu/tile.kon") && !in_tile_library(m, n.a) {
+        refuse(edit l, n.span, "this file is named like the GPU library, but it is not the one this compiler knows: give it another name, or use the library as it is")
+        return 0
+    }
+    if in_tile_library(m, n.a) && (name_is(m, n.a, "put") || name_is(m, n.a, "get") || name_is(m, n.a, "barrier")) { return workgroup(m, edit l, n) }
+    let intrinsic = shader_intrinsic(m, edit l, n)
+    if intrinsic != 0 || l.refusal.byteLength != 0 { return intrinsic }
+    // Another Kon function: lowered once as a SPIR-V function and called.
+    let callee = function_of(m, n.a)
+    if callee == 0 || d.kind == ir.DeclKind.Foreign || d.kind == ir.DeclKind.Builtin {
+        if name_is(m, n.a, "$assert_open") {
+            refuse(edit l, n.span, "a shader has nothing to stop or to write with, so `assert` cannot stand in one: ask `if` and give a color, or check the value before it goes to the shader")
+            return 0
+        }
+        if name_is(m, n.a, "$todo") {
+            if n.operands.count == 3 {
+                refuse(edit l, n.span, "a shader has nothing to stop or to write with, so `panic` cannot stand in one: ask `if` and give a color, or check the value before it goes to the shader")
+                return 0
+            }
+            refuse(edit l, n.span, "a shader has nothing to stop or to write with, so `todo` cannot stand in one: give a color that shows where the work is")
+            return 0
+        }
+        refuse(edit l, n.span, "this call is not lowered to SPIR-V")
+        return 0
+    }
+    return call_function(m, edit l, n, callee)
+}
+
+// put(slot, at, value), get(slot, at) and barrier() of gpu/tile.kon: the memory of the workgroup, one f32 for each
+// invocation in each slot. The library's own indices are below N * N.
+func workgroup(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    if l.tile == 0 {
+        refuse(edit l, n.span, "tiles are for the function `@autotune` stands before")
+        return 0
+    }
+    let u32_ty = t_int(edit l.o, 32, false)
+    if name_is(m, n.a, "barrier") {
+        // OpControlBarrier Workgroup Workgroup AcquireRelease | WorkgroupMemory.
+        let scope = c_int(edit l.o, 32, false, 2)
+        let semantics = c_int(edit l.o, 32, false, 264)
+        op(edit l.o.code, 224, list[scope, scope, semantics])
+        return 1
+    }
+    let slot_node = m.nodes[m.node_inputs[n.operands.start] - 1]
+    let slot = constant_bits(m, slot_node.a)
+    if slot_node.kind != ir.NodeKind.Literal || slot > 1 {
+        refuse(edit l, n.span, "a slot of the workgroup's memory is 0 or 1")
+        return 0
+    }
+    let float_ty = t_float(edit l.o, 32)
+    if l.shared[slot] == 0 {
+        let count = c_int(edit l.o, 32, false, l.tile as u64)
+        let array_ty = fresh(edit l.o)
+        op(edit l.o.globals, 28, list[array_ty, float_ty, count])
+        let array_pointer = t_pointer(edit l.o, 4, array_ty)
+        let variable = fresh(edit l.o)
+        op(edit l.o.globals, 59, list[array_pointer, variable, 4])
+        l.shared.set(slot, variable)
+    }
+    let index = value(m, edit l, m.node_inputs[n.operands.start + 1])
+    if index == 0 { return 0 }
+    let pointer_ty = t_pointer(edit l.o, 4, float_ty)
+    let pointer = fresh(edit l.o)
+    op(edit l.o.code, 65, list[pointer_ty, pointer, l.shared[slot], index])
+    if name_is(m, n.a, "put") {
+        let given = value(m, edit l, m.node_inputs[n.operands.start + 2])
+        if given == 0 { return 0 }
+        op(edit l.o.code, 62, list[pointer, given])
+        return 1
+    }
+    let out = fresh(edit l.o)
+    op(edit l.o.code, 61, list[float_ty, out, pointer])
+    return out
+}
+
+// The place of a function `mapped` applies to each number of a tile although it may end its invocation, or 0: the
+// others of the workgroup would wait for it at the next barrier.
+func lonely_stop(m: view ir.Module, l: view Lower): u64 {
+    var e: u64 = 0
+    while e + 1 < l.edges.length {
+        let from = l.instances[l.edges[e] - 1]
+        let applied = l.edges[e + 1]
+        let caller = m.functions[from.function - 1].declaration
+        let callee = m.functions[l.instances[applied - 1].function - 1].declaration
+        if in_tile_library(m, caller) && !in_tile_library(m, callee) {
+            for i in 0..l.instances.length { if l.stops[i] && reaches(l, applied, i + 1, l.instances.length) { return m.declarations[callee - 1].span } }
+        }
+        e += 2
+    }
+    return 0
+}
+
+// The Kon function (IR number) a declaration is the body of, or 0.
+func function_of(m: view ir.Module, declaration: u64): u64 {
+    for i in 0..m.functions.length { if m.functions[i].declaration == declaration { return i + 1 } }
+    return 0
+}
+
+// The Kon function a value of function type names, or 0 when that is not known while compiling.
+func function_of_node(m: view ir.Module, l: view Lower, id: u64): u64 {
+    if id == 0 || id > m.nodes.length { return 0 }
+    let n = m.nodes[id - 1]
+    if n.kind == ir.NodeKind.FunctionValue { return function_of(m, n.a) }
+    if n.kind == ir.NodeKind.Read || n.kind == ir.NodeKind.LoanIntent || n.kind == ir.NodeKind.TransferIntent { return function_of_place(m, view l, n.a) }
+    return 0
+}
+
+func function_of_place(m: view ir.Module, l: view Lower, place: u64): u64 {
+    if place == 0 || place > m.places.length { return 0 }
+    let p = m.places[place - 1]
+    if p.root == 0 || p.root > l.functions_of.length { return 0 }
+    for i in 0..p.projections.count { if m.projections[p.projections.start + i].kind != ir.ProjectionKind.Dereference { return 0 } }
+    return l.functions_of[p.root - 1]
+}
+
+// What is written back after a call: an `edit` argument that SPIR-V cannot pass as it is goes through a variable.
+struct WriteBack implements Copy {
+    variable: u32
+    place: u32
+    ty: u64
+}
+
+// What to bind a parameter of type `ty` to when argument `node` is a whole uniform or push constant block, or 0.
+func uniform_argument(m: view ir.Module, l: view Lower, node: u64, ty: u64): u64 {
+    if kind_of(m, ty) == ir.TypeKind.Edit { return 0 }
+    let n = m.nodes[node - 1]
+    if (n.kind != ir.NodeKind.Read && n.kind != ir.NodeKind.LoanIntent && n.kind != ir.NodeKind.TransferIntent) || n.a == 0 { return 0 }
+    let p = m.places[n.a - 1]
+    if p.projections.count != 0 || p.root == 0 || p.root > l.storage_of.length { return 0 }
+    let variable = l.variables[p.root - 1] as u64
+    if l.storage_of[p.root - 1] == 2 { return (BOUND_UNIFORM << 56) | variable }
+    if l.storage_of[p.root - 1] == 9 { return (BOUND_PUSH << 56) | variable }
+    return 0
+}
+
+// Calls IR function `callee` with the arguments of call `n`, its receiver first. An argument is a value, a pointer
+// (an `edit`), or a buffer, texture or function, which is bound to the parameter in an instance of the callee.
+func call_function(m: view ir.Module, l: edit Lower, n: ir.Node, callee: u64): u32 {
+    let f = m.functions[callee - 1]
+    let count = m.signatures[m.declarations[f.declaration - 1].signature - 1].parameters.count
+    var inputs: List<u64> = list[]
+    if n.call_target == ir.CallTargetKind.Declaration && n.c != 0 { inputs.add(n.c) }
+    for i in 0..n.operands.count { inputs.add(m.node_inputs[n.operands.start + i]) }
+    if inputs.length != count || f.locals.count < count {
+        refuse(edit l, n.span, "this call is not lowered to SPIR-V yet")
+        return 0
+    }
+    var arguments: List<u32> = list[]
+    var bound: List<u64> = list[]
+    var after: List<WriteBack> = list[]
+    for i in 0..count {
+        let input = inputs[i]
+        let ty = m.locals[f.locals.start + i].ty
+        let kind = kind_of(m, bare(m, ty))
+        if is_texture(m, ty) {
+            // The callee reads the caller's texture variable directly.
+            let handle = texture_variable(m, edit l, input, n.span)
+            if handle == 0 { return 0 }
+            bound.add((BOUND_HANDLE << 56) | (handle as u64))
+            continue
+        }
+        if element_of(m, ty) != 0 {
+            let resource = resource_of_node(m, view l, input)
+            if resource == 0 {
+                refuse(edit l, n.span, "a slice is passed on only as a buffer parameter of the shader itself")
+                return 0
+            }
+            bound.add((BOUND_BUFFER << 56) | resource)
+            continue
+        }
+        if kind == ir.TypeKind.Function || kind == ir.TypeKind.Closure {
+            let named = function_of_node(m, view l, input)
+            if named == 0 {
+                refuse(edit l, m.nodes[input - 1].span, "a shader passes on a function by its name, or a function literal that captures nothing")
+                return 0
+            }
+            bound.add((BOUND_FUNCTION << 56) | named)
+            continue
+        }
+        let block = uniform_argument(m, view l, input, ty)
+        if block != 0 {
+            bound.add(block)
+            continue
+        }
+        bound.add(0)
+        if kind_of(m, ty) == ir.TypeKind.Edit {
+            let pointer = edit_argument(m, edit l, input, ty, edit after)
+            if pointer == 0 { return 0 }
+            arguments.add(pointer)
+            continue
+        }
+        if ty == 1 {
+            refuse(edit l, m.nodes[input - 1].span, "an argument that holds nothing is not lowered to SPIR-V")
+            return 0
+        }
+        let argument = value(m, edit l, input)
+        if argument == 0 { return 0 }
+        if told(view l, argument) != 0 {
+            bound.set(i, (BOUND_KNOWN << 56) | ((told(view l, argument) - 1) as u64))
+            continue
+        }
+        arguments.add(argument)
+    }
+    let result_ty = type_of(m, edit l, n.ty, n.span)
+    if result_ty == 0 { return 0 }
+    let target = instance_of(edit l, callee, view bound)
+    l.edges.add(l.current)
+    l.edges.add(target)
+    l.edge_spans.add(n.span)
+    let out = fresh(edit l.o)
+    var operands: List<u32> = list[result_ty, out, l.instances[target - 1].id]
+    for i in 0..arguments.length { operands.add(arguments[i]) }
+    op(edit l.o.code, 57, take operands)
+    // A trap in the callee ends this invocation here too.
+    let flag = trap_flag(edit l)
+    let bool_ty = t_bool(edit l.o)
+    let trapped = fresh(edit l.o)
+    op(edit l.o.code, 61, list[bool_ty, trapped, flag])
+    let fine = fresh(edit l.o)
+    op(edit l.o.code, 168, list[bool_ty, fine, trapped])
+    leave_unless(edit l, fine)
+    for i in 0..after.length {
+        let changed = load_pointer(m, edit l, after[i].variable, after[i].ty, n.span)
+        op(edit l.o.code, 62, list[after[i].place, changed])
+    }
+    return out
+}
+
+// The place node `node` lends as `edit`: its pointer, its storage class, and whether it is a part of a variable.
+struct Lent implements Copy {
+    pointer: u32
+    storage: u32
+    part: bool
+}
+
+func lent(m: view ir.Module, l: edit Lower, node: u64): Lent {
+    let n = m.nodes[node - 1]
+    let nothing = Lent { pointer: 0, storage: 0, part: false }
+    if (n.kind != ir.NodeKind.LoanIntent && n.kind != ir.NodeKind.Read && n.kind != ir.NodeKind.TransferIntent) || n.a == 0 {
+        refuse(edit l, n.span, "an `edit` in a shader lends a local, a part of one or a buffer element")
+        return nothing
+    }
+    let pointer = place_pointer(m, edit l, n.a, n.span)
+    if pointer == 0 { return nothing }
+    let p = m.places[n.a - 1]
+    var part = l.part_of[p.root - 1] || resource_of_place(m, view l, n.a) != 0
+    for i in 0..p.projections.count { if m.projections[p.projections.start + i].kind != ir.ProjectionKind.Dereference { part = true } }
+    return Lent { pointer: pointer, storage: place_storage(m, view l, n.a), part: part }
+}
+
+// The pointer an `edit` parameter gets. SPIR-V passes only whole Function variables, so a part of one or a buffer
+// element is copied to a variable and back after the call; nothing else can see the place in between.
+func edit_argument(m: view ir.Module, l: edit Lower, node: u64, ty: u64, after: edit List<WriteBack>): u32 {
+    let span = m.nodes[node - 1].span
+    let given = lent(m, edit l, node)
+    if given.pointer == 0 { return 0 }
+    if given.storage == 7 && !given.part { return given.pointer }
+    if is_ray_query(m, ty) {
+        refuse(edit l, span, "a RayQuery is passed on whole (`edit q`)")
+        return 0
+    }
+    let variable = function_variable(m, edit l, ty, span)
+    if variable == 0 { return 0 }
+    let before = load_pointer(m, edit l, given.pointer, ty, span)
+    op(edit l.o.code, 62, list[variable, before])
+    after.add(WriteBack { variable: variable, place: given.pointer, ty: ty })
+    return variable
+}
+
+// The instance (from 1) of IR function `f` with these bindings, made the first time it is asked for.
+func instance_of(l: edit Lower, f: u64, bound: view List<u64>): u64 {
+    for i in 0..l.instances.length {
+        let known = l.instances[i]
+        if known.function != f || known.count != bound.length { continue }
+        var same = true
+        for k in 0..bound.length { if l.bound[known.first + k] != bound[k] { same = false } }
+        if same { return i + 1 }
+    }
+    let first = l.bound.length
+    for k in 0..bound.length { l.bound.add(bound[k]) }
+    let id = fresh(edit l.o)
+    l.instances.add(Instance { function: f, id: id, first: first, count: bound.length })
+    return l.instances.length
+}
+
+func in_shader_library(m: view ir.Module, declaration: u64): bool { return in_file(m, declaration, "gpu/shader.kon") && pinned_source(m, declaration, "gpu/shader.kon") }
+func in_tile_library(m: view ir.Module, declaration: u64): bool { return in_file(m, declaration, "gpu/tile.kon") && pinned_source(m, declaration, "gpu/tile.kon") }
+
+// Whether the source of a declaration says what the library's file says (gpu_library_v2.kon).
+func pinned_source(m: view ir.Module, declaration: u64, file: str): bool {
+    let hash = m.sources[m.spans[m.declarations[declaration - 1].span - 1].source - 1].hash
+    let words: List<u64> = list[hash.a, hash.b, hash.c, hash.d]
+    let known = gpu_library.pinned(file)
+    for i in 0..known.byteLength {
+        var digit = (words[i / 16] >> ((15 - i % 16) * 4) & 15) as u8 + 48
+        if digit > 57 { digit += 39 }
+        if known.byte(i) != digit { return false }
+    }
+    return true
+}
+
+// Whether the source file of a declaration ends in `tail`.
+func in_file(m: view ir.Module, declaration: u64, tail: str): bool {
+    let d = m.declarations[declaration - 1]
+    if d.span == 0 || d.span > m.spans.length { return false }
+    let source = m.spans[d.span - 1].source
+    if source == 0 || source > m.sources.length { return false }
+    let uri = m.sources[source - 1].uri
+    if uri == 0 || uri > m.names.length { return false }
+    let r = m.names[uri - 1]
+    if r.count < tail.byteLength { return false }
+    for i in 0..tail.byteLength {
+        var b = m.bytes[r.start + r.count - tail.byteLength + i]
+        // a backslash separates directories too
+        if b == 92 { b = 47 }
+        if b != tail.byte(i) { return false }
+    }
+    return true
+}
+
+// The calls' operands as values, in order; empty when one failed.
+func arguments_of(m: view ir.Module, l: edit Lower, n: ir.Node): List<u32> {
+    var out: List<u32> = list[]
+    for i in 0..n.operands.count {
+        let v = value(m, edit l, m.node_inputs[n.operands.start + i])
+        if v == 0 { return list[] }
+        out.add(v)
+    }
+    return take out
+}
+
+// A GLSL.std.450 instruction on the call's operands.
+func glsl(m: view ir.Module, l: edit Lower, n: ir.Node, instruction: u32): u32 {
+    let arguments = arguments_of(m, edit l, n)
+    if arguments.length != n.operands.count { return 0 }
+    let result_ty = type_of(m, edit l, n.ty, n.span)
+    let out = fresh(edit l.o)
+    var operands: List<u32> = list[result_ty, out, l.glsl, instruction]
+    for i in 0..arguments.length { operands.add(arguments[i]) }
+    op(edit l.o.code, 12, take operands)
+    return out
+}
+
+// One SPIR-V instruction `code` on the call's operands, its float results kept from fusing.
+func instruction(m: view ir.Module, l: edit Lower, n: ir.Node, code: u32): u32 {
+    let arguments = arguments_of(m, edit l, n)
+    if arguments.length != n.operands.count { return 0 }
+    let result_ty = type_of(m, edit l, n.ty, n.span)
+    let out = fresh(edit l.o)
+    var operands: List<u32> = list[result_ty, out]
+    for i in 0..arguments.length { operands.add(arguments[i]) }
+    op(edit l.o.code, code, take operands)
+    op(edit l.o.decorations, 71, list[out, 42])
+    return out
+}
+
+// The math of shader.kon as instructions, or 0 when the call is not one of them.
+// GLSL.std.450's instruction for one of C's f32 functions, or 0.
+func c_function(m: view ir.Module, declaration: u64, count: u64): u32 {
+    if count == 2 {
+        if name_is(m, declaration, "atan2f") { return 25 }
+        if name_is(m, declaration, "powf") { return 26 }
+        return 0
+    }
+    if count != 1 { return 0 }
+    if name_is(m, declaration, "sqrtf") { return 31 }
+    if name_is(m, declaration, "sinf") { return 13 }
+    if name_is(m, declaration, "cosf") { return 14 }
+    if name_is(m, declaration, "tanf") { return 15 }
+    if name_is(m, declaration, "atanf") { return 18 }
+    if name_is(m, declaration, "expf") { return 27 }
+    if name_is(m, declaration, "logf") { return 28 }
+    if name_is(m, declaration, "exp2f") { return 29 }
+    if name_is(m, declaration, "log2f") { return 30 }
+    if name_is(m, declaration, "floorf") { return 8 }
+    if name_is(m, declaration, "ceilf") { return 9 }
+    return 0
+}
+
+func shader_intrinsic(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    if !in_shader_library(m, n.a) { return 0 }
+    if name_is(m, n.a, "add3") || name_is(m, n.a, "add4") { return instruction(m, edit l, n, 129) }
+    if name_is(m, n.a, "sub3") { return instruction(m, edit l, n, 131) }
+    if name_is(m, n.a, "mul3") || name_is(m, n.a, "mul4") { return instruction(m, edit l, n, 133) }
+    if name_is(m, n.a, "scale3") || name_is(m, n.a, "scale4") { return instruction(m, edit l, n, 142) }
+    if name_is(m, n.a, "dot3") { return instruction(m, edit l, n, 148) }
+    if name_is(m, n.a, "transform") { return instruction(m, edit l, n, 145) }
+    if name_is(m, n.a, "sqrt") { return glsl(m, edit l, n, 31) }
+    if name_is(m, n.a, "length3") { return glsl(m, edit l, n, 66) }
+    if name_is(m, n.a, "normalize3") { return glsl(m, edit l, n, 69) }
+    if name_is(m, n.a, "min") { return glsl(m, edit l, n, 37) }
+    if name_is(m, n.a, "max") { return glsl(m, edit l, n, 40) }
+    if name_is(m, n.a, "clamp") { return glsl(m, edit l, n, 43) }
+    if name_is(m, n.a, "mix") { return glsl(m, edit l, n, 46) }
+    if name_is(m, n.a, "floor") { return glsl(m, edit l, n, 8) }
+    if name_is(m, n.a, "abs") { return glsl(m, edit l, n, 4) }
+    if name_is(m, n.a, "ceil") { return glsl(m, edit l, n, 9) }
+    if name_is(m, n.a, "fract") { return glsl(m, edit l, n, 10) }
+    if name_is(m, n.a, "sin") { return glsl(m, edit l, n, 13) }
+    if name_is(m, n.a, "cos") { return glsl(m, edit l, n, 14) }
+    if name_is(m, n.a, "pow") { return glsl(m, edit l, n, 26) }
+    if name_is(m, n.a, "exp2") { return glsl(m, edit l, n, 29) }
+    if name_is(m, n.a, "log2") { return glsl(m, edit l, n, 30) }
+    if name_is(m, n.a, "sample2d") || name_is(m, n.a, "texel") { return texture_read(m, edit l, n) }
+    if name_is(m, n.a, "sampleF") || name_is(m, n.a, "sample2dLod") || name_is(m, n.a, "texelF") || name_is(m, n.a, "sampleDepth") ||
+        name_is(m, n.a, "texelDepth") { return texture_read_ng(m, edit l, n) }
+    if name_is(m, n.a, "imageLoad") { return image_load(m, edit l, n) }
+    if name_is(m, n.a, "imageStore") { return image_store(m, edit l, n) }
+    if name_is(m, n.a, "rayQuery") || name_is(m, n.a, "rayInitialize") || name_is(m, n.a, "rayProceed") || name_is(m, n.a, "rayCommitHit") ||
+        name_is(m, n.a, "rayCommittedType") || name_is(m, n.a, "rayCommittedT") || name_is(m, n.a, "rayCommittedInstanceId") ||
+        name_is(m, n.a, "rayCommittedPrimitiveIndex") || name_is(m, n.a, "rayCommittedBarycentrics") { return ray_call(m, edit l, n) }
+    if name_is(m, n.a, "discard") && n.operands.count == 0 {
+        // OpKill: the pixel is not written and the invocation ends. Only a fragment shader has a pixel to drop.
+        if l.stage != 2 {
+            refuse(edit l, n.span, "s.discard() drops a pixel, so only a fragment shader may call it")
+            return 0
+        }
+        op(edit l.o.code, 252, list[])
+        l.ended = true
+        return 1
+    }
+    if name_is(m, n.a, "atomicAdd") { return atomic(m, edit l, n, 234) }
+    if name_is(m, n.a, "atomicMax") { return atomic(m, edit l, n, 239) }
+    return 0
+}
+
+// The UniformConstant variable of the texture a call argument names: a Texture2D parameter, passed as it is.
+func texture_variable(m: view ir.Module, l: edit Lower, node: u64, span: u64): u32 {
+    if node != 0 && node <= m.nodes.length {
+        let a = m.nodes[node - 1]
+        if (a.kind == ir.NodeKind.Read || a.kind == ir.NodeKind.LoanIntent || a.kind == ir.NodeKind.TransferIntent) && a.a != 0 && a.a <= m.places.length {
+            let p = m.places[a.a - 1]
+            if p.projections.count == 0 && p.root != 0 && p.root <= l.variables.length && l.storage_of[p.root - 1] == 0 && l.variables[p.root - 1] != 0 {
+                return l.variables[p.root - 1]
+            }
+        }
+    }
+    refuse(edit l, span, "a texture is passed on only as a Texture2D parameter itself, not as a value made from one")
+    return 0
+}
+
+// The combined image sampler a call's first argument names, loaded.
+func texture_value(m: view ir.Module, l: edit Lower, node: u64, span: u64): u32 {
+    let variable = texture_variable(m, edit l, node, span)
+    if variable == 0 { return 0 }
+    let sampled = sampled_image_type(edit l)
+    let id = fresh(edit l.o)
+    op(edit l.o.code, 61, list[sampled, id, variable])
+    return id
+}
+
+// s.sample2d(t, uv): the level-0 sample at uv. s.texel(t, x, y): the texel at (x, y), clamped to the image.
+func texture_read(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    let sampling = name_is(m, n.a, "sample2d")
+    if (sampling && n.operands.count != 2) || (!sampling && n.operands.count != 3) || vector_width(m, n.ty) != 4 {
+        refuse(edit l, n.span, "s.sample2d(t, uv) and s.texel(t, x, y) take a Texture2D parameter and return a Vec4")
+        return 0
+    }
+    let sampled = texture_value(m, edit l, m.node_inputs[n.operands.start], n.span)
+    if sampled == 0 { return 0 }
+    let result_ty = type_of(m, edit l, n.ty, n.span)
+    if result_ty == 0 { return 0 }
+    let out = fresh(edit l.o)
+    if sampling {
+        let uv = value(m, edit l, m.node_inputs[n.operands.start + 1])
+        if uv == 0 { return 0 }
+        // ImageOperands Lod with level 0.0: explicit, so the same instruction is valid in every stage.
+        let level = c_float(edit l.o, 32, 0)
+        op(edit l.o.code, 88, list[result_ty, out, sampled, uv, 2, level])
+        return out
+    }
+    let x = value(m, edit l, m.node_inputs[n.operands.start + 1])
+    let y = value(m, edit l, m.node_inputs[n.operands.start + 2])
+    if x == 0 || y == 0 { return 0 }
+    let i32_ty = t_int(edit l.o, 32, true)
+    let ivec2 = ivec2_type(edit l)
+    let image_ty = image_type(edit l)
+    let image = fresh(edit l.o)
+    op(edit l.o.code, 100, list[image_ty, image, sampled])
+    // The size of level 0, to clamp the coordinates as the CPU does (an out-of-range fetch is undefined).
+    capability(edit l.o, 50)
+    let zero = c_int(edit l.o, 32, true, 0)
+    let one = c_int(edit l.o, 32, true, 1)
+    let size = fresh(edit l.o)
+    op(edit l.o.code, 103, list[ivec2, size, image, zero])
+    var clamped: List<u32> = list[]
+    for axis in 0..(2 as u64) {
+        let extent = fresh(edit l.o)
+        op(edit l.o.code, 81, list[i32_ty, extent, size, axis as u32])
+        let last = fresh(edit l.o)
+        op(edit l.o.code, 130, list[i32_ty, last, extent, one])
+        var coordinate = x
+        if axis == 1 { coordinate = y }
+        let inside = fresh(edit l.o)
+        // GLSL.std.450 SClamp
+        op(edit l.o.code, 12, list[i32_ty, inside, l.glsl, 45, coordinate, zero, last])
+        clamped.add(inside)
+    }
+    let coordinates = fresh(edit l.o)
+    op(edit l.o.code, 80, list[ivec2, coordinates, clamped[0], clamped[1]])
+    op(edit l.o.code, 95, list[result_ty, out, image, coordinates, 2, zero])
+    return out
+}
+
+// The coordinates (x, y), i32 values, each clamped to 0 .. size - 1 along its axis, as an ivec2; `size` is an
+// ivec2 value (OpImageQuerySize or OpImageQuerySizeLod).
+func clamped_coordinates(l: edit Lower, size: u32, x: u32, y: u32): u32 {
+    let i32_ty = t_int(edit l.o, 32, true)
+    let ivec2 = ivec2_type(edit l)
+    let zero = c_int(edit l.o, 32, true, 0)
+    let one = c_int(edit l.o, 32, true, 1)
+    var clamped: List<u32> = list[]
+    for axis in 0..(2 as u64) {
+        let extent = fresh(edit l.o)
+        op(edit l.o.code, 81, list[i32_ty, extent, size, axis as u32])
+        let last = fresh(edit l.o)
+        op(edit l.o.code, 130, list[i32_ty, last, extent, one])
+        var coordinate = x
+        if axis == 1 { coordinate = y }
+        let inside = fresh(edit l.o)
+        // GLSL.std.450 SClamp
+        op(edit l.o.code, 12, list[i32_ty, inside, l.glsl, 45, coordinate, zero, last])
+        clamped.add(inside)
+    }
+    let coordinates = fresh(edit l.o)
+    op(edit l.o.code, 80, list[ivec2, coordinates, clamped[0], clamped[1]])
+    return coordinates
+}
+
+// s.sampleF(t, uv), s.sample2dLod(t, uv, lod), s.texelF(t, x, y, level), s.sampleDepth(t, uv), s.texelDepth(t, x, y)
+// on a TextureF or DepthTexture parameter (shader.kon gives their CPU meaning).
+func texture_read_ng(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    let lod_sample = name_is(m, n.a, "sample2dLod")
+    let fetch_level = name_is(m, n.a, "texelF")
+    let depth_sample = name_is(m, n.a, "sampleDepth")
+    let depth_fetch = name_is(m, n.a, "texelDepth")
+    var operands: u64 = 2
+    if lod_sample || depth_fetch { operands = 3 }
+    if fetch_level { operands = 4 }
+    let first = m.node_inputs[n.operands.start]
+    let kind = texture_kind(m, m.nodes[first - 1].ty)
+    var wanted: u32 = 2
+    if depth_sample || depth_fetch { wanted = 3 }
+    if n.operands.count != operands || kind != wanted {
+        refuse(edit l, n.span, "s.sampleF, s.sample2dLod and s.texelF take a TextureF parameter, s.sampleDepth and s.texelDepth a DepthTexture parameter")
+        return 0
+    }
+    let sampled = texture_value(m, edit l, first, n.span)
+    if sampled == 0 { return 0 }
+    let vec4 = vec4_type(edit l)
+    let f32_ty = t_float(edit l.o, 32)
+    let texel = fresh(edit l.o)
+    if fetch_level || depth_fetch {
+        let x = value(m, edit l, m.node_inputs[n.operands.start + 1])
+        let y = value(m, edit l, m.node_inputs[n.operands.start + 2])
+        if x == 0 || y == 0 { return 0 }
+        let i32_ty = t_int(edit l.o, 32, true)
+        let ivec2 = ivec2_type(edit l)
+        let image_ty = image_type(edit l)
+        let image = fresh(edit l.o)
+        op(edit l.o.code, 100, list[image_ty, image, sampled])
+        capability(edit l.o, 50)
+        var level = c_int(edit l.o, 32, true, 0)
+        if fetch_level {
+            let wanted_level = value(m, edit l, m.node_inputs[n.operands.start + 3])
+            if wanted_level == 0 { return 0 }
+            // The level clamped to the image's levels (OpImageQueryLevels), as the CPU does.
+            let levels = fresh(edit l.o)
+            op(edit l.o.code, 106, list[i32_ty, levels, image])
+            let top = fresh(edit l.o)
+            let one_i = c_int(edit l.o, 32, true, 1)
+            op(edit l.o.code, 130, list[i32_ty, top, levels, one_i])
+            level = fresh(edit l.o)
+            let zero_i = c_int(edit l.o, 32, true, 0)
+            op(edit l.o.code, 12, list[i32_ty, level, l.glsl, 45, wanted_level, zero_i, top])
+        }
+        let size = fresh(edit l.o)
+        op(edit l.o.code, 103, list[ivec2, size, image, level])
+        let coordinates = clamped_coordinates(edit l, size, x, y)
+        op(edit l.o.code, 95, list[vec4, texel, image, coordinates, 2, level])
+    } else {
+        let uv = value(m, edit l, m.node_inputs[n.operands.start + 1])
+        if uv == 0 { return 0 }
+        var lod = c_float(edit l.o, 32, 0)
+        if lod_sample {
+            lod = value(m, edit l, m.node_inputs[n.operands.start + 2])
+            if lod == 0 { return 0 }
+        }
+        op(edit l.o.code, 88, list[vec4, texel, sampled, uv, 2, lod])
+    }
+    if depth_sample || depth_fetch {
+        let first_channel = fresh(edit l.o)
+        op(edit l.o.code, 81, list[f32_ty, first_channel, texel, 0])
+        return first_channel
+    }
+    return texel
+}
+
+// The storage image a call's first argument names, loaded, and its format; 0 when it names none.
+func storage_image_value(m: view ir.Module, l: edit Lower, node: u64, span: u64): u32 {
+    let format = storage_image_format(m, m.nodes[node - 1].ty)
+    if format == 0 {
+        refuse(edit l, span, "s.imageLoad and s.imageStore take a storage image parameter (ImageRgba32f, ImageRgba16f, ImageRgba8, ImageR32f or ImageR32u)")
+        return 0
+    }
+    let variable = texture_variable(m, edit l, node, span)
+    if variable == 0 { return 0 }
+    let image_ty = storage_image_type(edit l, format)
+    let id = fresh(edit l.o)
+    op(edit l.o.code, 61, list[image_ty, id, variable])
+    return id
+}
+
+// s.imageLoad(img, x, y): OpImageRead at (x, y) clamped to the image; a Vec4, or the first channel of an R32f
+// (f32) or R32ui (u32) image.
+func image_load(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    if n.operands.count != 3 {
+        refuse(edit l, n.span, "s.imageLoad(img, x, y) takes a storage image and two i32 coordinates")
+        return 0
+    }
+    let first = m.node_inputs[n.operands.start]
+    let image = storage_image_value(m, edit l, first, n.span)
+    if image == 0 { return 0 }
+    let format = storage_image_format(m, m.nodes[first - 1].ty)
+    let x = value(m, edit l, m.node_inputs[n.operands.start + 1])
+    let y = value(m, edit l, m.node_inputs[n.operands.start + 2])
+    if x == 0 || y == 0 { return 0 }
+    capability(edit l.o, 50)
+    let size_ty = ivec2_type(edit l)
+    let size = fresh(edit l.o)
+    op(edit l.o.code, 104, list[size_ty, size, image])
+    let coordinates = clamped_coordinates(edit l, size, x, y)
+    var texel_ty = vec4_type(edit l)
+    if format == 33 { texel_ty = uvec_type(edit l, 4) }
+    let texel = fresh(edit l.o)
+    op(edit l.o.code, 98, list[texel_ty, texel, image, coordinates])
+    if format == 1 || format == 2 || format == 4 { return texel }
+    var scalar_ty = t_float(edit l.o, 32)
+    if format == 33 { scalar_ty = t_int(edit l.o, 32, false) }
+    let first_channel = fresh(edit l.o)
+    op(edit l.o.code, 81, list[scalar_ty, first_channel, texel, 0])
+    return first_channel
+}
+
+// s.imageStore(img, x, y, v): OpImageWrite at (x, y) when it lies inside the image; nothing otherwise.
+func image_store(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    if n.operands.count != 4 {
+        refuse(edit l, n.span, "s.imageStore(img, x, y, v) takes a storage image, two i32 coordinates and a value")
+        return 0
+    }
+    let first = m.node_inputs[n.operands.start]
+    let image = storage_image_value(m, edit l, first, n.span)
+    if image == 0 { return 0 }
+    let format = storage_image_format(m, m.nodes[first - 1].ty)
+    let x = value(m, edit l, m.node_inputs[n.operands.start + 1])
+    let y = value(m, edit l, m.node_inputs[n.operands.start + 2])
+    let v = value(m, edit l, m.node_inputs[n.operands.start + 3])
+    if x == 0 || y == 0 || v == 0 { return 0 }
+    capability(edit l.o, 50)
+    let i32_ty = t_int(edit l.o, 32, true)
+    let bool_ty = t_bool(edit l.o)
+    let size_ty = ivec2_type(edit l)
+    let size = fresh(edit l.o)
+    op(edit l.o.code, 104, list[size_ty, size, image])
+    let zero = c_int(edit l.o, 32, true, 0)
+    var inside: u32 = 0
+    for axis in 0..(2 as u64) {
+        var coordinate = x
+        if axis == 1 { coordinate = y }
+        let extent = fresh(edit l.o)
+        op(edit l.o.code, 81, list[i32_ty, extent, size, axis as u32])
+        let low = fresh(edit l.o)
+        op(edit l.o.code, 175, list[bool_ty, low, coordinate, zero])
+        let high = fresh(edit l.o)
+        op(edit l.o.code, 177, list[bool_ty, high, coordinate, extent])
+        let both = fresh(edit l.o)
+        op(edit l.o.code, 167, list[bool_ty, both, low, high])
+        if inside == 0 { inside = both } else {
+            let all = fresh(edit l.o)
+            op(edit l.o.code, 167, list[bool_ty, all, inside, both])
+            inside = all
+        }
+    }
+    // A scalar becomes the first channel of a four-component texel. RGBA16F texels are rounded to halves first
+    // (OpQuantizeToF16), so the store itself is exact: a device's own float-to-half conversion may round either way.
+    var texel = v
+    if format == 2 {
+        let v4 = vec4_type(edit l)
+        texel = fresh(edit l.o)
+        op(edit l.o.code, 116, list[v4, texel, v])
+    } else if format == 3 {
+        let f0 = c_float(edit l.o, 32, 0)
+        texel = fresh(edit l.o)
+        let v4 = vec4_type(edit l)
+        op(edit l.o.code, 80, list[v4, texel, v, f0, f0, f0])
+    } else if format == 33 {
+        let u0 = c_int(edit l.o, 32, false, 0)
+        texel = fresh(edit l.o)
+        let u4 = uvec_type(edit l, 4)
+        op(edit l.o.code, 80, list[u4, texel, v, u0, u0, u0])
+    }
+    let coordinates = fresh(edit l.o)
+    let coordinates_ty = ivec2_type(edit l)
+    op(edit l.o.code, 80, list[coordinates_ty, coordinates, x, y])
+    let write = fresh(edit l.o)
+    let merge = fresh(edit l.o)
+    op(edit l.o.code, 247, list[merge, 0])
+    op(edit l.o.code, 250, list[inside, write, merge])
+    label(edit l, write)
+    op(edit l.o.code, 99, list[image, coordinates, texel])
+    branch(edit l, merge)
+    label(edit l, merge)
+    return image
+}
+
+// s.atomicAdd / s.atomicMax(edit buffer, index, v): instruction `code` (OpAtomicIAdd 234, OpAtomicUMax 239) on the
+// checked element of an EditSlice<u32> storage buffer, Device scope, relaxed; the old value.
+func atomic(m: view ir.Module, l: edit Lower, n: ir.Node, code: u32): u32 {
+    if n.operands.count != 3 {
+        refuse(edit l, n.span, "s.atomicAdd and s.atomicMax take a storage buffer, an index and a value")
+        return 0
+    }
+    let resource = resource_of_node(m, view l, m.node_inputs[n.operands.start])
+    if resource == 0 {
+        refuse(edit l, n.span, "atomics work on a storage buffer: an EditSlice<u32> parameter of the shader")
+        return 0
+    }
+    let r = l.resources[resource - 1]
+    if !r.writable || int_info(m, r.element) != 64 {
+        refuse(edit l, n.span, "atomics work on an EditSlice<u32> storage buffer")
+        return 0
+    }
+    let index_node = m.node_inputs[n.operands.start + 1]
+    let index = value(m, edit l, index_node)
+    let v = value(m, edit l, m.node_inputs[n.operands.start + 2])
+    if index == 0 || v == 0 { return 0 }
+    let pointer = element_pointer(m, edit l, resource, index, m.nodes[index_node - 1].ty, n.span)
+    let u32_ty = t_int(edit l.o, 32, false)
+    let scope = c_int(edit l.o, 32, false, 1)
+    let semantics = c_int(edit l.o, 32, false, 0)
+    let out = fresh(edit l.o)
+    op(edit l.o.code, code, list[u32_ty, out, pointer, scope, semantics, v])
+    return out
+}
+
+// The ray query a call's first argument (`edit q`) names: its Function variable.
+func ray_query_pointer(m: view ir.Module, l: edit Lower, node: u64, span: u64): u32 {
+    if node != 0 && node <= m.nodes.length {
+        let a = m.nodes[node - 1]
+        if (a.kind == ir.NodeKind.Read || a.kind == ir.NodeKind.LoanIntent) && a.a != 0 && a.a <= m.places.length {
+            let p = m.places[a.a - 1]
+            if p.projections.count == 0 && p.root != 0 && is_ray_query(m, m.locals[p.root - 1].ty) { return place_pointer(m, edit l, a.a, span) }
+        }
+    }
+    refuse(edit l, span, "ray query functions take a RayQuery local of the shader (`edit q`)")
+    return 0
+}
+
+// s.rayQuery() (names the object), s.rayInitialize, s.rayProceed, s.rayCommitHit and the committed intersection's
+// type, distance, instance custom index, primitive index and barycentrics (SPV_KHR_ray_query).
+func ray_call(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    if l.stage == 1 {
+        refuse(edit l, n.span, "ray queries run in compute and fragment shaders")
+        return 0
+    }
+    if name_is(m, n.a, "rayQuery") { return ray_query_type(edit l) }
+    if n.operands.count == 0 {
+        refuse(edit l, n.span, "ray query functions take a RayQuery local of the shader (`edit q`)")
+        return 0
+    }
+    let q = ray_query_pointer(m, edit l, m.node_inputs[n.operands.start], n.span)
+    if q == 0 { return 0 }
+    if name_is(m, n.a, "rayInitialize") {
+        if n.operands.count != 8 {
+            refuse(edit l, n.span, "s.rayInitialize(edit q, tlas, flags, mask, origin, tmin, direction, tmax)")
+            return 0
+        }
+        let tlas_node = m.node_inputs[n.operands.start + 1]
+        if !is_accel(m, m.nodes[tlas_node - 1].ty) {
+            refuse(edit l, n.span, "s.rayInitialize traces an AccelStruct parameter of the shader")
+            return 0
+        }
+        let variable = texture_variable(m, edit l, tlas_node, n.span)
+        if variable == 0 { return 0 }
+        let accel_ty = accel_type(edit l)
+        let tlas = fresh(edit l.o)
+        op(edit l.o.code, 61, list[accel_ty, tlas, variable])
+        var parts: List<u32> = list[q, tlas]
+        for i in 2..(8 as u64) {
+            let v = value(m, edit l, m.node_inputs[n.operands.start + i])
+            if v == 0 { return 0 }
+            parts.add(v)
+        }
+        op(edit l.o.code, 4473, take parts)
+        return tlas
+    }
+    if name_is(m, n.a, "rayCommitHit") {
+        op(edit l.o.code, 4476, list[q])
+        return q
+    }
+    let out = fresh(edit l.o)
+    if name_is(m, n.a, "rayProceed") {
+        let bool_ty = t_bool(edit l.o)
+        op(edit l.o.code, 4477, list[bool_ty, out, q])
+        return out
+    }
+    // The committed intersection (1).
+    let committed = c_int(edit l.o, 32, false, 1)
+    let result_ty = type_of(m, edit l, n.ty, n.span)
+    if result_ty == 0 { return 0 }
+    var code: u32 = 4479
+    if name_is(m, n.a, "rayCommittedT") { code = 6018 }
+    if name_is(m, n.a, "rayCommittedInstanceId") { code = 6019 }
+    if name_is(m, n.a, "rayCommittedPrimitiveIndex") { code = 6023 }
+    if name_is(m, n.a, "rayCommittedBarycentrics") { code = 6024 }
+    op(edit l.o.code, code, list[result_ty, out, q, committed])
+    return out
+}
+
+// The words of a NUL-terminated SPIR-V literal string.
+func string_words(text: str): List<u32> {
+    var words: List<u32> = list[]
+    var w: u32 = 0
+    var shift: u32 = 0
+    for i in 0..text.byteLength {
+        w = w | ((text.byte(i) as u32) << shift)
+        shift += 8
+        if shift == 32 {
+            words.add(w)
+            w = 0
+            shift = 0
+        }
+    }
+    words.add(w)
+    return take words
+}
+
+// A struct value from its fields' values, in field order; an enum value from its variant's; an array from its elements
+// or the one value that fills it.
+func construct(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    let kind = kind_of(m, n.ty)
+    if kind != ir.TypeKind.Struct && kind != ir.TypeKind.Enum && kind != ir.TypeKind.Array {
+        refuse(edit l, n.span, "only structs, enums and fixed arrays of plain values are made in a shader")
+        return 0
+    }
+    let result_ty = type_of(m, edit l, n.ty, n.span)
+    if result_ty == 0 { return 0 }
+    var parts = arguments_of(m, edit l, n)
+    if parts.length != n.operands.count { return 0 }
+    if kind == ir.TypeKind.Enum {
+        if n.b == 0 || m.variants[n.b - 1].fields.count != parts.length {
+            refuse(edit l, n.span, "this enum value is not lowered to SPIR-V yet")
+            return 0
+        }
+        parts = variant_parts(m, edit l, n, take parts)
+    }
+    let count = array_count(m, n.ty)
+    if kind == ir.TypeKind.Array && parts.length == 1 { for i in 1..count { parts.add(parts[0]) } }
+    if kind == ir.TypeKind.Array && parts.length != count {
+        refuse(edit l, n.span, "this array is not lowered to SPIR-V yet")
+        return 0
+    }
+    let out = fresh(edit l.o)
+    var operands: List<u32> = list[result_ty, out]
+    for i in 0..parts.length { operands.add(parts[i]) }
+    op(edit l.o.code, 80, take operands)
+    return out
+}
+
+// The members of an enum value of variant `n.b` holding `given`: its number, its fields, and null for the others'.
+func variant_parts(m: view ir.Module, l: edit Lower, n: ir.Node, given: List<u32>): List<u32> {
+    let t = m.types[n.ty - 1]
+    let chosen = m.variants[n.b - 1]
+    var parts: List<u32> = list[c_int(edit l.o, 32, false, chosen.ordinal)]
+    for v in 0..t.variants.count {
+        let variant = m.variants[t.variants.start + v]
+        for i in 0..variant.fields.count {
+            if variant.ordinal == chosen.ordinal { parts.add(given[i]) }
+            else {
+                let field_ty = type_of(m, edit l, m.fields[variant.fields.start + i].ty, n.span)
+                parts.add(null_value(edit l, field_ty))
+            }
+        }
+    }
+    return take parts
+}
+
+// OpConstantNull of a SPIR-V type, declared once.
+func null_value(l: edit Lower, ty: u32): u32 {
+    var null = interned(edit l.o, 12, ty as u64)
+    if null == 0 {
+        null = fresh(edit l.o)
+        op(edit l.o.globals, 46, list[ty, null])
+        remember(edit l.o, 12, ty as u64, null)
+    }
+    return null
+}
+
+// An element of an array value that has no place: it gets a variable, so that the index may be any value.
+func index_value(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    let array = bare(m, m.nodes[n.a - 1].ty)
+    if kind_of(m, array) != ir.TypeKind.Array {
+        refuse(edit l, n.span, "only fixed arrays and buffers are indexed in a shader")
+        return 0
+    }
+    let whole = value(m, edit l, n.a)
+    if whole == 0 { return 0 }
+    let index = array_index(m, edit l, array, n.b)
+    if index == 0 { return 0 }
+    let variable = function_variable(m, edit l, array, n.span)
+    if variable == 0 { return 0 }
+    op(edit l.o.code, 62, list[variable, whole])
+    let element_ty = type_of(m, edit l, n.ty, n.span)
+    if element_ty == 0 { return 0 }
+    let pointer_ty = t_pointer(edit l.o, 7, element_ty)
+    let pointer = fresh(edit l.o)
+    op(edit l.o.code, 65, list[pointer_ty, pointer, variable, index])
+    return load_pointer(m, edit l, pointer, n.ty, n.span)
+}
+
+// A field of a struct value.
+func extract(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    let owner = bare(m, m.nodes[n.a - 1].ty)
+    if kind_of(m, owner) != ir.TypeKind.Struct {
+        refuse(edit l, n.span, "this field is not lowered to SPIR-V yet")
+        return 0
+    }
+    let whole = value(m, edit l, n.a)
+    if whole == 0 { return 0 }
+    let result_ty = type_of(m, edit l, n.ty, n.span)
+    let out = fresh(edit l.o)
+    op(edit l.o.code, 81, list[result_ty, out, whole, field_index(m, owner, n.b) as u32])
+    return out
+}
+
+func value(m: view ir.Module, l: edit Lower, id: u64): u32 {
+    if id == 0 || id > m.nodes.length {
+        refuse(edit l, 0, "a missing value")
+        return 0
+    }
+    let n = m.nodes[id - 1]
+    let k = n.kind
+    if k == ir.NodeKind.Literal { return literal(m, edit l, n.a, n.ty, n.span) }
+    if k == ir.NodeKind.Read { return load(m, edit l, n.a, n.ty, n.span) }
+    if k == ir.NodeKind.Cast { return cast(m, edit l, n) }
+    if k == ir.NodeKind.Binary { return binary(m, edit l, n) }
+    if k == ir.NodeKind.Unary { return unary(m, edit l, n) }
+    if k == ir.NodeKind.Call { return call(m, edit l, n) }
+    if k == ir.NodeKind.Construct { return construct(m, edit l, n) }
+    if k == ir.NodeKind.Extract { return extract(m, edit l, n) }
+    if k == ir.NodeKind.LoanIntent && n.op == ir.Operator.View { return load(m, edit l, n.a, n.ty, n.span) }
+    if k == ir.NodeKind.TransferIntent { return load(m, edit l, n.a, n.ty, n.span) }
+    if k == ir.NodeKind.Dereference && kind_of(m, m.nodes[n.a - 1].ty) == ir.TypeKind.View { return value(m, edit l, n.a) }
+    if k == ir.NodeKind.IndexValue { return index_value(m, edit l, n) }
+    if k == ir.NodeKind.Match { return choose(m, edit l, n) }
+    if k == ir.NodeKind.Block { return block_value(m, edit l, n) }
+    refuse(edit l, n.span, "this expression is not lowered to SPIR-V yet")
+    return 0
+}
+
+// A block's statements, then the value of its last expression.
+func block_value(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    for i in 0..n.operands.count {
+        if l.ended || l.refusal.byteLength != 0 { return 0 }
+        let child = m.node_inputs[n.operands.start + i]
+        if i + 1 == n.operands.count && n.ty != 1 && n.ty != 0 && m.nodes[child - 1].ty == n.ty { return value(m, edit l, child) }
+        statement(m, edit l, child)
+    }
+    return 0
+}
+
+// Whether the value at `pointer` has the shape of pattern `id`: a boolean, or 0 when every value has it.
+func pattern_test(m: view ir.Module, l: edit Lower, id: u64, pointer: u32, storage: u32, given: u64): u32 {
+    if id == 0 || l.refusal.byteLength != 0 { return 0 }
+    let shape = m.patterns[id - 1]
+    let ty = bare(m, given)
+    if shape.kind == ir.PatternKind.Wildcard || shape.kind == ir.PatternKind.Binding { return 0 }
+    if shape.kind == ir.PatternKind.Literal {
+        let held = load_pointer(m, edit l, pointer, ty, shape.span)
+        let wanted = literal(m, edit l, shape.a, ty, shape.span)
+        if held == 0 || wanted == 0 { return 0 }
+        return combine(m, edit l, ir.Operator.Equal, ty, ty, 2, held, wanted, shape.span)
+    }
+    var test: u32 = 0
+    if shape.kind == ir.PatternKind.Range {
+        for i in 0..shape.items.count {
+            let end = m.patterns[m.pattern_inputs[shape.items.start + i] - 1]
+            if end.kind != ir.PatternKind.Literal { continue }
+            let held = load_pointer(m, edit l, pointer, ty, shape.span)
+            let wanted = literal(m, edit l, end.a, ty, shape.span)
+            if held == 0 || wanted == 0 { return 0 }
+            var order = ir.Operator.GreaterEqual
+            if i == 1 { order = ir.Operator.Less }
+            let inside = combine(m, edit l, order, ty, ty, 2, held, wanted, shape.span)
+            test = both(edit l, test, inside)
+        }
+        return test
+    }
+    if shape.kind == ir.PatternKind.Choice {
+        for i in 0..shape.items.count {
+            let one = pattern_test(m, edit l, m.pattern_inputs[shape.items.start + i], pointer, storage, given)
+            if one == 0 { return 0 }
+            if test == 0 {
+                test = one
+                continue
+            }
+            let bool_ty = t_bool(edit l.o)
+            let out = fresh(edit l.o)
+            op(edit l.o.code, 166, list[bool_ty, out, test, one])
+            test = out
+        }
+        return test
+    }
+    if shape.kind == ir.PatternKind.Variant && shape.a != 0 && kind_of(m, ty) == ir.TypeKind.Enum {
+        let variant = m.variants[shape.a - 1]
+        let u32_ty = t_int(edit l.o, 32, false)
+        let number_ptr = t_pointer(edit l.o, storage, u32_ty)
+        let zero = c_int(edit l.o, 32, false, 0)
+        let number = fresh(edit l.o)
+        op(edit l.o.code, 65, list[number_ptr, number, pointer, zero])
+        let held = fresh(edit l.o)
+        op(edit l.o.code, 61, list[u32_ty, held, number])
+        let wanted = c_int(edit l.o, 32, false, variant.ordinal)
+        let bool_ty = t_bool(edit l.o)
+        test = fresh(edit l.o)
+        op(edit l.o.code, 170, list[bool_ty, test, held, wanted])
+        for i in 0..shape.items.count {
+            if i >= variant.fields.count { break }
+            let inner = m.pattern_inputs[shape.items.start + i]
+            if !tests_anything(m, inner) { continue }
+            let field = variant.fields.start + i + 1
+            let part = member_pointer(m, edit l, pointer, storage, payload_index(m, ty, field), m.fields[field - 1].ty, shape.span)
+            if part == 0 { return 0 }
+            let part_test = pattern_test(m, edit l, inner, part, storage, m.fields[field - 1].ty)
+            test = both(edit l, test, part_test)
+        }
+        return test
+    }
+    if shape.kind == ir.PatternKind.Record && kind_of(m, ty) == ir.TypeKind.Struct {
+        for i in 0..shape.fields.count {
+            let selected = m.pattern_fields[shape.fields.start + i]
+            if !tests_anything(m, selected.pattern) { continue }
+            let field_ty = m.fields[selected.field - 1].ty
+            let part = member_pointer(m, edit l, pointer, storage, field_index(m, ty, selected.field), field_ty, shape.span)
+            if part == 0 { return 0 }
+            let part_test = pattern_test(m, edit l, selected.pattern, part, storage, field_ty)
+            test = both(edit l, test, part_test)
+        }
+        return test
+    }
+    if shape.kind == ir.PatternKind.Array && kind_of(m, ty) == ir.TypeKind.Array {
+        let element = m.types[ty - 1].element
+        for i in 0..shape.items.count {
+            let inner = m.pattern_inputs[shape.items.start + i]
+            if !tests_anything(m, inner) { continue }
+            let part = member_pointer(m, edit l, pointer, storage, i, element, shape.span)
+            if part == 0 { return 0 }
+            let part_test = pattern_test(m, edit l, inner, part, storage, element)
+            test = both(edit l, test, part_test)
+        }
+        return test
+    }
+    refuse(edit l, shape.span, "this pattern is not lowered to SPIR-V yet")
+    return 0
+}
+
+// `a && b` of two tests, either of which may be 0 for "always".
+func both(l: edit Lower, a: u32, b: u32): u32 {
+    if a == 0 { return b }
+    if b == 0 { return a }
+    let bool_ty = t_bool(edit l.o)
+    let out = fresh(edit l.o)
+    op(edit l.o.code, 167, list[bool_ty, out, a, b])
+    return out
+}
+
+// Whether a pattern can fail to match.
+func tests_anything(m: view ir.Module, id: u64): bool {
+    if id == 0 { return false }
+    let shape = m.patterns[id - 1]
+    if shape.kind == ir.PatternKind.Choice {
+        for i in 0..shape.items.count { if !tests_anything(m, m.pattern_inputs[shape.items.start + i]) { return false } }
+        return true
+    }
+    return shape.kind != ir.PatternKind.Wildcard && shape.kind != ir.PatternKind.Binding
+}
+
+// Gives the names of pattern `id` what they stand for in the value at `pointer`: `edit` names its places, others copies.
+func pattern_names(m: view ir.Module, l: edit Lower, id: u64, pointer: u32, storage: u32, given: u64) {
+    if id == 0 || l.refusal.byteLength != 0 { return }
+    let shape = m.patterns[id - 1]
+    let ty = bare(m, given)
+    if shape.kind == ir.PatternKind.Binding && shape.a != 0 {
+        let local_ty = m.locals[shape.a - 1].ty
+        if kind_of(m, local_ty) == ir.TypeKind.Edit {
+            l.variables.set(shape.a - 1, pointer)
+            l.storage_of.set(shape.a - 1, storage)
+            l.part_of.set(shape.a - 1, true)
+            return
+        }
+        let held = load_pointer(m, edit l, pointer, ty, shape.span)
+        if held != 0 { give(m, edit l, shape.a, held) }
+        return
+    }
+    if shape.kind == ir.PatternKind.Choice {
+        if names_place(m, id) {
+            refuse(edit l, shape.span, "alternatives that give a name with `edit` are not lowered to SPIR-V yet; write an arm for each")
+            return
+        }
+        // From the last to the first, each over the ones after it, so the first that fits gives the names.
+        var i = shape.items.count
+        while i > 0 {
+            i -= 1
+            let one = m.pattern_inputs[shape.items.start + i]
+            var test: u32 = 0
+            if i + 1 < shape.items.count { test = pattern_test(m, edit l, one, pointer, storage, given) }
+            if l.refusal.byteLength != 0 { return }
+            if test == 0 {
+                pattern_names(m, edit l, one, pointer, storage, given)
+                continue
+            }
+            let fits = fresh(edit l.o)
+            let after = fresh(edit l.o)
+            op(edit l.o.code, 247, list[after, 0])
+            op(edit l.o.code, 250, list[test, fits, after])
+            label(edit l, fits)
+            pattern_names(m, edit l, one, pointer, storage, given)
+            branch(edit l, after)
+            label(edit l, after)
+        }
+        return
+    }
+    if shape.kind == ir.PatternKind.Variant && shape.a != 0 {
+        let variant = m.variants[shape.a - 1]
+        for i in 0..shape.items.count {
+            if i >= variant.fields.count { break }
+            let inner = m.pattern_inputs[shape.items.start + i]
+            if !names_anything(m, inner) { continue }
+            let field = variant.fields.start + i + 1
+            let part = member_pointer(m, edit l, pointer, storage, payload_index(m, ty, field), m.fields[field - 1].ty, shape.span)
+            if part == 0 { return }
+            pattern_names(m, edit l, inner, part, storage, m.fields[field - 1].ty)
+        }
+    }
+    if shape.kind == ir.PatternKind.Record {
+        for i in 0..shape.fields.count {
+            let selected = m.pattern_fields[shape.fields.start + i]
+            if !names_anything(m, selected.pattern) { continue }
+            let field_ty = m.fields[selected.field - 1].ty
+            let part = member_pointer(m, edit l, pointer, storage, field_index(m, ty, selected.field), field_ty, shape.span)
+            if part == 0 { return }
+            pattern_names(m, edit l, selected.pattern, part, storage, field_ty)
+        }
+    }
+    if shape.kind == ir.PatternKind.Array {
+        let element = m.types[ty - 1].element
+        for i in 0..shape.items.count {
+            let inner = m.pattern_inputs[shape.items.start + i]
+            if !names_anything(m, inner) { continue }
+            let part = member_pointer(m, edit l, pointer, storage, i, element, shape.span)
+            if part == 0 { return }
+            pattern_names(m, edit l, inner, part, storage, element)
+        }
+    }
+}
+
+func names_anything(m: view ir.Module, id: u64): bool {
+    if id == 0 { return false }
+    let kind = m.patterns[id - 1].kind
+    return kind != ir.PatternKind.Wildcard && kind != ir.PatternKind.Literal && kind != ir.PatternKind.Range
+}
+
+// Whether the pattern gives a name that stands for a place, not for a copy.
+func names_place(m: view ir.Module, id: u64): bool {
+    if id == 0 { return false }
+    let shape = m.patterns[id - 1]
+    if shape.kind == ir.PatternKind.Binding { return shape.a != 0 && kind_of(m, m.locals[shape.a - 1].ty) == ir.TypeKind.Edit }
+    for i in 0..shape.items.count { if names_place(m, m.pattern_inputs[shape.items.start + i]) { return true } }
+    for i in 0..shape.fields.count { if names_place(m, m.pattern_fields[shape.fields.start + i].pattern) { return true } }
+    return false
+}
+
+// `match`: the arms in order, each tried when the ones before did not match, as nested selections. The last arm
+// without a guard needs no test, since the frontend has checked that the arms cover every value.
+// The arm of a `match` over a `bool` known while compiling (`if` with a value is one), from 1; 0 when that is not so plain.
+func sure_arm(m: view ir.Module, l: edit Lower, n: ir.Node): u64 {
+    let subject = m.nodes[n.a - 1]
+    if kind_of(m, bare(m, subject.ty)) != ir.TypeKind.Bool || subject.kind != ir.NodeKind.Read || subject.a == 0 { return 0 }
+    let p = m.places[subject.a - 1]
+    if p.root == 0 || p.projections.count != 0 || told(view l, l.held[p.root - 1]) == 0 { return 0 }
+    for i in 0..n.arms.count {
+        let arm = m.arms[n.arms.start + i]
+        if arm.guard != 0 { return 0 }
+        let shape = m.patterns[arm.pattern - 1]
+        if shape.kind == ir.PatternKind.Wildcard { return i + 1 }
+        if shape.kind != ir.PatternKind.Literal { return 0 }
+        if literal(m, edit l, shape.a, bare(m, subject.ty), shape.span) == l.held[p.root - 1] { return i + 1 }
+    }
+    return 0
+}
+
+func choose(m: view ir.Module, l: edit Lower, n: ir.Node): u32 {
+    let sure = sure_arm(m, edit l, n)
+    if sure != 0 {
+        let body = m.arms[n.arms.start + sure - 1].body
+        if n.ty != 0 && n.ty != 1 { return value(m, edit l, body) }
+        statement(m, edit l, body)
+        return 0
+    }
+    let subject = m.nodes[n.a - 1]
+    var pointer: u32 = 0
+    var storage: u32 = 7
+    if subject.kind == ir.NodeKind.Read || subject.kind == ir.NodeKind.LoanIntent {
+        if subject.a != 0 && m.places[subject.a - 1].root == l.gid_local {
+            refuse(edit l, subject.span, "bind the index to a local before matching on it")
+            return 0
+        }
+        pointer = place_pointer(m, edit l, subject.a, subject.span)
+        if pointer == 0 { return 0 }
+        storage = place_storage(m, view l, subject.a)
+    } else {
+        let held = value(m, edit l, n.a)
+        if held == 0 { return 0 }
+        pointer = function_variable(m, edit l, subject.ty, subject.span)
+        if pointer == 0 { return 0 }
+        op(edit l.o.code, 62, list[pointer, held])
+    }
+    var result: u32 = 0
+    let yields = n.ty != 0 && n.ty != 1
+    if yields {
+        result = function_variable(m, edit l, n.ty, n.span)
+        if result == 0 { return 0 }
+    }
+    var merges: List<u32> = list[]
+    for i in 0..n.arms.count {
+        let arm = m.arms[n.arms.start + i]
+        let last = i + 1 == n.arms.count && arm.guard == 0
+        var test: u32 = 0
+        if !last { test = pattern_test(m, edit l, arm.pattern, pointer, storage, subject.ty) }
+        if l.refusal.byteLength != 0 { return 0 }
+        if arm.guard != 0 {
+            // The guard runs only for a value of the arm's shape, with the arm's names.
+            let bool_ty = t_bool(edit l.o)
+            let bool_ptr = t_pointer(edit l.o, 7, bool_ty)
+            let taken = fresh(edit l.o)
+            op(edit l.o.variables, 59, list[bool_ptr, taken, 7])
+            let no = c_bool(edit l.o, false)
+            op(edit l.o.code, 62, list[taken, no])
+            if test == 0 { test = c_bool(edit l.o, true) }
+            let shaped = fresh(edit l.o)
+            let decided = fresh(edit l.o)
+            op(edit l.o.code, 247, list[decided, 0])
+            op(edit l.o.code, 250, list[test, shaped, decided])
+            label(edit l, shaped)
+            pattern_names(m, edit l, arm.pattern, pointer, storage, subject.ty)
+            let passed = value(m, edit l, arm.guard)
+            if passed == 0 { return 0 }
+            op(edit l.o.code, 62, list[taken, passed])
+            branch(edit l, decided)
+            label(edit l, decided)
+            test = fresh(edit l.o)
+            op(edit l.o.code, 61, list[bool_ty, test, taken])
+        }
+        if test != 0 {
+            let body = fresh(edit l.o)
+            let next = fresh(edit l.o)
+            let merge = fresh(edit l.o)
+            op(edit l.o.code, 247, list[merge, 0])
+            op(edit l.o.code, 250, list[test, body, next])
+            label(edit l, body)
+            arm_body(m, edit l, arm, pointer, storage, subject.ty, result)
+            branch(edit l, merge)
+            label(edit l, next)
+            merges.add(merge)
+            continue
+        }
+        // Every value that got here matches: the arms after this one never run.
+        arm_body(m, edit l, arm, pointer, storage, subject.ty, result)
+        break
+    }
+    if l.refusal.byteLength != 0 { return 0 }
+    // Close the selections, the innermost first.
+    var i = merges.length
+    while i > 0 {
+        i -= 1
+        branch(edit l, merges[i])
+        label(edit l, merges[i])
+    }
+    if !yields || l.ended { return 0 }
+    return load_pointer(m, edit l, result, n.ty, n.span)
+}
+
+func arm_body(m: view ir.Module, l: edit Lower, arm: ir.Arm, pointer: u32, storage: u32, ty: u64, result: u32) {
+    // A guard gave the names their values already.
+    if arm.guard == 0 { pattern_names(m, edit l, arm.pattern, pointer, storage, ty) }
+    if l.refusal.byteLength != 0 { return }
+    if result == 0 {
+        statement(m, edit l, arm.body)
+        return
+    }
+    let given = value(m, edit l, arm.body)
+    if l.ended || l.refusal.byteLength != 0 { return }
+    if given == 0 {
+        refuse(edit l, arm.span, "this arm gives no value the shader can read")
+        return
+    }
+    op(edit l.o.code, 62, list[result, given])
+}
+
+// The variable of `Loop.way` for the loop `n`, set for its start; 0 when nothing in it leaves a loop around it.
+func way_of(m: view ir.Module, l: edit Lower, n: ir.Node, body: u64): u32 {
+    let all = effects.subtree(m, body)
+    var inside: List<u64> = list[n.scope]
+    for i in 0..all.length {
+        let one = m.nodes[all[i] - 1]
+        if one.kind == ir.NodeKind.For || one.kind == ir.NodeKind.While { inside.add(one.scope) }
+    }
+    var passes = false
+    for i in 0..all.length {
+        let one = m.nodes[all[i] - 1]
+        if one.kind != ir.NodeKind.Break && one.kind != ir.NodeKind.Continue { continue }
+        var own = false
+        for j in 0..inside.length { if inside[j] == one.a { own = true } }
+        if !own { passes = true }
+    }
+    if !passes { return 0 }
+    let int_ty = t_int(edit l.o, 32, false)
+    let pointer_ty = t_pointer(edit l.o, 7, int_ty)
+    let zero = c_int(edit l.o, 32, false, 0)
+    let way = fresh(edit l.o)
+    op(edit l.o.variables, 59, list[pointer_ty, way, 7])
+    op(edit l.o.code, 62, list[way, zero])
+    return way
+}
+// Behind a loop: goes on where its `way` says.
+func onward(l: edit Lower, way: u32) {
+    if way == 0 || l.loops.length == 0 { return }
+    let at = l.loops.length - 1
+    let around = l.loops[at]
+    let int_ty = t_int(edit l.o, 32, false)
+    let bool_ty = t_bool(edit l.o)
+    let zero = c_int(edit l.o, 32, false, 0)
+    let ends = c_int(edit l.o, 32, false, at * 2 + 1)
+    let turns = c_int(edit l.o, 32, false, at * 2 + 2)
+    let noted = fresh(edit l.o)
+    op(edit l.o.code, 61, list[int_ty, noted, way])
+    let next_round = fresh(edit l.o)
+    op(edit l.o.code, 170, list[bool_ty, next_round, noted, turns])
+    leave_when(edit l, next_round, around.next)
+    if around.way != 0 {
+        let here = fresh(edit l.o)
+        op(edit l.o.code, 170, list[bool_ty, here, noted, ends])
+        let farther = fresh(edit l.o)
+        op(edit l.o.code, 169, list[int_ty, farther, here, zero, noted])
+        op(edit l.o.code, 62, list[around.way, farther])
+    }
+    let leaves = fresh(edit l.o)
+    op(edit l.o.code, 171, list[bool_ty, leaves, noted, zero])
+    leave_when(edit l, leaves, around.merge)
+}
+func leave_when(l: edit Lower, condition: u32, target: u32) {
+    let yes = fresh(edit l.o)
+    let no = fresh(edit l.o)
+    op(edit l.o.code, 247, list[no, 0])
+    op(edit l.o.code, 250, list[condition, yes, no])
+    label(edit l, yes)
+    branch(edit l, target)
+    label(edit l, no)
+}
+
+// `for x in a..b` counts in its own variable, so the body cannot change the count; `for x in xs` over a buffer or a
+// fixed array reads its elements in order (`edit xs`: names them).
+func for_loop(m: view ir.Module, l: edit Lower, n: ir.Node) {
+    let source = m.nodes[n.b - 1]
+    let local = n.a
+    let ranged = source.kind == ir.NodeKind.Construct && source.operands.count == 2 && name_is(m, source.a, "range")
+    var ty: u64 = 0
+    var int_ty = t_int(edit l.o, 32, false)
+    var low = c_int(edit l.o, 32, false, 0)
+    var limit: u32 = 0
+    var one = c_int(edit l.o, 32, false, 1)
+    var less: u32 = 176
+    var resource: u64 = 0
+    var pointer: u32 = 0
+    var storage: u32 = 12
+    var element: u64 = 0
+    if ranged {
+        let low_node = m.node_inputs[source.operands.start]
+        ty = bare(m, m.nodes[low_node - 1].ty)
+        let info = int_info(m, ty)
+        low = value(m, edit l, low_node)
+        limit = value(m, edit l, m.node_inputs[source.operands.start + 1])
+        if low == 0 || limit == 0 { return }
+        int_ty = type_of(m, edit l, ty, n.span)
+        if int_ty == 0 { return }
+        one = c_int(edit l.o, (info / 2) as u32, info % 2 == 1, 1)
+        if info % 2 == 1 { less = 177 }
+    } else {
+        resource = resource_of_node(m, view l, n.b)
+        if resource != 0 {
+            limit = array_length(m, edit l, resource)
+            element = l.resources[resource - 1].element
+        } else if source.kind == ir.NodeKind.LoanIntent && array_count(m, source.ty) != 0 {
+            limit = c_int(edit l.o, 32, false, array_count(m, source.ty))
+            element = m.types[bare(m, source.ty) - 1].element
+            pointer = place_pointer(m, edit l, source.a, source.span)
+            if pointer == 0 { return }
+            storage = place_storage(m, view l, source.a)
+        } else {
+            refuse(edit l, source.span, "a shader's `for` counts a range, or goes over a buffer or a fixed array")
+            return
+        }
+    }
+    let way = way_of(m, edit l, n, n.c)
+    let counter_ptr = t_pointer(edit l.o, 7, int_ty)
+    let counter = fresh(edit l.o)
+    op(edit l.o.variables, 59, list[counter_ptr, counter, 7])
+    op(edit l.o.code, 62, list[counter, low])
+    let header = fresh(edit l.o)
+    let check_block = fresh(edit l.o)
+    let body = fresh(edit l.o)
+    let next = fresh(edit l.o)
+    let merge = fresh(edit l.o)
+    branch(edit l, header)
+    label(edit l, header)
+    op(edit l.o.code, 246, list[merge, next, 0])
+    op(edit l.o.code, 249, list[check_block])
+    label(edit l, check_block)
+    let now = fresh(edit l.o)
+    op(edit l.o.code, 61, list[int_ty, now, counter])
+    let bool_ty = t_bool(edit l.o)
+    let more = fresh(edit l.o)
+    op(edit l.o.code, less, list[bool_ty, more, now, limit])
+    op(edit l.o.code, 250, list[more, body, merge])
+    label(edit l, body)
+    if local != 0 && ranged { give(m, edit l, local, now) }
+    if local != 0 && !ranged {
+        // The counter is below the length, so the element needs no check of its own.
+        let element_ty = type_of(m, edit l, element, n.span)
+        if element_ty == 0 { return }
+        let element_ptr = t_pointer(edit l.o, storage, element_ty)
+        let at = fresh(edit l.o)
+        if resource != 0 {
+            let zero = c_int(edit l.o, 32, false, 0)
+            op(edit l.o.code, 65, list[element_ptr, at, l.resources[resource - 1].variable, zero, now])
+        } else { op(edit l.o.code, 65, list[element_ptr, at, pointer, now]) }
+        if kind_of(m, m.locals[local - 1].ty) == ir.TypeKind.Edit {
+            l.variables.set(local - 1, at)
+            l.storage_of.set(local - 1, storage)
+            l.part_of.set(local - 1, true)
+        } else {
+            let held = load_pointer(m, edit l, at, element, n.span)
+            give(m, edit l, local, held)
+        }
+        if n.flags == 1 {
+            // `for i, x in xs`: the count is a `u32` here and a `u64` by its name.
+            let wide = type_of(m, edit l, m.locals[local].ty, n.span)
+            if wide == 0 { return }
+            let index = fresh(edit l.o)
+            op(edit l.o.code, 113, list[wide, index, now])
+            give(m, edit l, local + 1, index)
+        }
+    }
+    l.loops.add(Loop { merge: merge, next: next, of: n.scope, way: way })
+    statement(m, edit l, n.c)
+    let popped = l.loops.pop()
+    branch(edit l, next)
+    label(edit l, next)
+    let last = fresh(edit l.o)
+    op(edit l.o.code, 61, list[int_ty, last, counter])
+    let step = fresh(edit l.o)
+    op(edit l.o.code, 128, list[int_ty, step, last, one])
+    op(edit l.o.code, 62, list[counter, step])
+    op(edit l.o.code, 249, list[header])
+    l.ended = true
+    label(edit l, merge)
+    onward(edit l, way)
+}
+
+func statement(m: view ir.Module, l: edit Lower, id: u64) {
+    if id == 0 || l.refusal.byteLength != 0 { return }
+    if l.ended { return }
+    let n = m.nodes[id - 1]
+    let k = n.kind
+    if k == ir.NodeKind.Unsafe && n.a != 0 {
+        statement(m, edit l, n.a)
+        return
+    }
+    if k == ir.NodeKind.Block {
+        for i in 0..n.operands.count {
+            if l.ended { return }
+            statement(m, edit l, m.node_inputs[n.operands.start + i])
+        }
+        return
+    }
+    if k == ir.NodeKind.Bind {
+        let local = n.a
+        let ty = m.locals[local - 1].ty
+        if element_of(m, ty) != 0 {
+            // A slice local names the buffer its value names.
+            let resource = resource_of_node(m, view l, n.b)
+            if resource == 0 { refuse(edit l, n.span, "a slice from somewhere other than a parameter") }
+            l.resources_of.set(local - 1, resource)
+            return
+        }
+        // A ray query is an object, not a value: s.rayQuery() only names it.
+        if is_ray_query(m, ty) && kind_of(m, ty) != ir.TypeKind.Edit { return }
+        if kind_of(m, bare(m, ty)) == ir.TypeKind.Function {
+            let named = function_of_node(m, view l, n.b)
+            if named == 0 || m.locals[local - 1].mutable {
+                refuse(edit l, n.span, "a function in a shader is one it can name while compiling, held in a `let`")
+                return
+            }
+            l.functions_of.set(local - 1, named)
+            return
+        }
+        if kind_of(m, ty) == ir.TypeKind.Edit {
+            let given = lent(m, edit l, n.b)
+            if given.pointer == 0 { return }
+            l.variables.set(local - 1, given.pointer)
+            l.storage_of.set(local - 1, given.storage)
+            l.part_of.set(local - 1, given.part)
+            return
+        }
+        let v = value(m, edit l, n.b)
+        if v == 0 { return }
+        give(m, edit l, local, v)
+        return
+    }
+    if k == ir.NodeKind.Assign {
+        let written = m.nodes[n.b - 1].ty
+        if kind_of(m, written) == ir.TypeKind.Edit || kind_of(m, bare(m, written)) == ir.TypeKind.Function {
+            refuse(edit l, n.span, "a shader's `edit` and function locals keep what they were given")
+            return
+        }
+        var v = value(m, edit l, n.b)
+        if v == 0 { return }
+        let pointer = place_pointer(m, edit l, n.a, n.span)
+        if pointer == 0 { return }
+        if n.op != ir.Operator.Assign {
+            let combined = compound_operator(n.op)
+            if combined == ir.Operator.Invalid {
+                refuse(edit l, n.span, "this assignment is not lowered to SPIR-V yet")
+                return
+            }
+            let place_ty = bare(m, m.places[n.a - 1].ty)
+            let current_ty = type_of(m, edit l, place_ty, n.span)
+            if current_ty == 0 { return }
+            let current = fresh(edit l.o)
+            op(edit l.o.code, 61, list[current_ty, current, pointer])
+            v = combine(m, edit l, combined, place_ty, m.nodes[n.b - 1].ty, place_ty, current, v, n.span)
+            if v == 0 { return }
+        }
+        op(edit l.o.code, 62, list[pointer, v])
+        return
+    }
+    if k == ir.NodeKind.If {
+        let cond = value(m, edit l, n.a)
+        if cond == 0 { return }
+        // What never runs is not written: unused code changes how a driver lays out the rest.
+        let sure = told(view l, cond)
+        if sure == 2 { statement(m, edit l, n.b) }
+        if sure == 1 && n.c != 0 { statement(m, edit l, n.c) }
+        if sure != 0 { return }
+        let yes = fresh(edit l.o)
+        let merge = fresh(edit l.o)
+        var no = merge
+        if n.c != 0 { no = fresh(edit l.o) }
+        op(edit l.o.code, 247, list[merge, 0])
+        op(edit l.o.code, 250, list[cond, yes, no])
+        label(edit l, yes)
+        statement(m, edit l, n.b)
+        branch(edit l, merge)
+        if n.c != 0 {
+            label(edit l, no)
+            statement(m, edit l, n.c)
+            branch(edit l, merge)
+        }
+        label(edit l, merge)
+        return
+    }
+    if k == ir.NodeKind.For {
+        for_loop(m, edit l, n)
+        return
+    }
+    if k == ir.NodeKind.While {
+        let way = way_of(m, edit l, n, n.b)
+        let header = fresh(edit l.o)
+        let check_block = fresh(edit l.o)
+        let body = fresh(edit l.o)
+        let next = fresh(edit l.o)
+        let merge = fresh(edit l.o)
+        branch(edit l, header)
+        label(edit l, header)
+        op(edit l.o.code, 246, list[merge, next, 0])
+        op(edit l.o.code, 249, list[check_block])
+        label(edit l, check_block)
+        let cond = value(m, edit l, n.a)
+        if cond == 0 { return }
+        op(edit l.o.code, 250, list[cond, body, merge])
+        label(edit l, body)
+        l.loops.add(Loop { merge: merge, next: next, of: n.scope, way: way })
+        statement(m, edit l, n.b)
+        let popped = l.loops.pop()
+        branch(edit l, next)
+        label(edit l, next)
+        op(edit l.o.code, 249, list[header])
+        l.ended = true
+        label(edit l, merge)
+        onward(edit l, way)
+        return
+    }
+    if k == ir.NodeKind.Break || k == ir.NodeKind.Continue {
+        if l.loops.length == 0 {
+            refuse(edit l, n.span, "a inner exit outside a inner")
+            return
+        }
+        let inner = l.loops[l.loops.length - 1]
+        if inner.of != n.a {
+            // A block branches to the end of the innermost loop only: the way is noted, and followed there (`onward`).
+            var at = l.loops.length - 1
+            while at > 0 && l.loops[at].of != n.a { at -= 1 }
+            var way = at as u64 * 2 + 1
+            if k == ir.NodeKind.Continue { way += 1 }
+            let noted = c_int(edit l.o, 32, false, way)
+            op(edit l.o.code, 62, list[inner.way, noted])
+            branch(edit l, inner.merge)
+            return
+        }
+        if k == ir.NodeKind.Break { branch(edit l, inner.merge) } else { branch(edit l, inner.next) }
+        return
+    }
+    if k == ir.NodeKind.Return {
+        if n.a == 0 || m.nodes[n.a - 1].ty == 1 {
+            if n.a != 0 { let ignored = value(m, edit l, n.a) }
+            op(edit l.o.code, 253, list[])
+            l.ended = true
+            return
+        }
+        let v = value(m, edit l, n.a)
+        if v == 0 { return }
+        if l.current != 1 {
+            op(edit l.o.code, 254, list[v])
+            l.ended = true
+            return
+        }
+        if l.stage == 0 {
+            refuse(edit l, n.span, "a compute shader returns nothing")
+            return
+        }
+        // The entry's result goes to its Output variables: a fragment shader's colour, or each field of a vertex
+        // shader's result struct.
+        if l.stage == 2 && !l.output_struct { op(edit l.o.code, 62, list[l.output_vars[0], v]) }
+        else {
+            let result = m.nodes[n.a - 1].ty
+            let t = m.types[result - 1]
+            for i in 0..t.fields.count {
+                let part_ty = type_of(m, edit l, m.fields[t.fields.start + i].ty, n.span)
+                let part = fresh(edit l.o)
+                op(edit l.o.code, 81, list[part_ty, part, v, i as u32])
+                op(edit l.o.code, 62, list[l.output_vars[i], part])
+            }
+        }
+        op(edit l.o.code, 253, list[])
+        l.ended = true
+        return
+    }
+    if k == ir.NodeKind.Call || k == ir.NodeKind.Binary || k == ir.NodeKind.Read || k == ir.NodeKind.Construct || k == ir.NodeKind.Match ||
+        k == ir.NodeKind.Unary || k == ir.NodeKind.Cast || k == ir.NodeKind.Literal || k == ir.NodeKind.Extract || k == ir.NodeKind.IndexValue {
+        let ignored = value(m, edit l, id)
+        return
+    }
+    refuse(edit l, n.span, "this statement is not lowered to SPIR-V yet")
+}
+
+// ---------- the module ----------
+
+func attribute_named(attributes: view List<decl_attrs.Attribute>, declaration: u64, word: str): u64 {
+    for i in 0..attributes.length {
+        let a = view attributes[i]
+        if a.declaration != declaration || a.name.length != word.byteLength { continue }
+        var same = true
+        for k in 0..word.byteLength { if a.name[k] != word.byte(k) { same = false } }
+        if same { return i + 1 }
+    }
+    return 0
+}
+
+func compute_attribute(attributes: view List<decl_attrs.Attribute>, declaration: u64): u64 {
+    return attribute_named(view attributes, declaration, "compute")
+}
+
+pub struct Lowered {
+    pub words: List<u32>
+    pub refusal: Option<Refusal>
+}
+
+func refused(span: u64, reason: str): Lowered {
+    return Lowered { words: list[], refusal: some(Refusal { span: span, reason: String(reason) }) }
+}
+
+// The std140 alignment of a uniform member's type, or 0 when a uniform block cannot hold it here.
+func std140_alignment(m: view ir.Module, ty: u64): u64 {
+    if ty == 0 || ty > m.types.length { return 0 }
+    let t = m.types[ty - 1]
+    if (t.kind == ir.TypeKind.Float || t.kind == ir.TypeKind.Integer) && t.bits == 32 { return 4 }
+    let width = vector_width(m, ty)
+    if width == 2 { return 8 }
+    if width == 3 || width == 4 { return 16 }
+    if is_matrix(m, ty) { return 16 }
+    return 0
+}
+
+func std140_size(m: view ir.Module, ty: u64): u64 {
+    let width = vector_width(m, ty)
+    if width != 0 { return (width as u64) * 4 }
+    if is_matrix(m, ty) { return 64 }
+    return 4
+}
+
+// A uniform buffer for parameter `local` (a struct) at (`set`, `binding`), or with `storage` 9 the push-constant
+// block: its members at the offsets Kon gives them, refused where std140 does not allow such an offset.
+func uniform(m: view ir.Module, l: edit Lower, local: u64, set: u32, binding: u32, storage: u32) {
+    let ty = m.locals[local - 1].ty
+    let span = m.locals[local - 1].span
+    if ty == 0 || ty > m.types.length || m.types[ty - 1].kind != ir.TypeKind.Struct || vector_width(m, ty) != 0 || is_matrix(m, ty) {
+        refuse(edit l, span, "a shader parameter after the inputs is a uniform block: a struct of 32-bit scalars, vectors and Mat4")
+        return
+    }
+    let t = m.types[ty - 1]
+    let block = type_of(m, edit l, ty, span)
+    if block == 0 { return }
+    var decorated = false
+    for b in 0..l.blocks.length { if l.blocks[b] == block { decorated = true } }
+    var offset: u64 = 0
+    for i in 0..t.fields.count {
+        if decorated { break }
+        let field = m.fields[t.fields.start + i]
+        let alignment = std140_alignment(m, field.ty)
+        if alignment == 0 {
+            refuse(edit l, field.span, "a uniform block holds 32-bit scalars, vectors and Mat4")
+            return
+        }
+        if offset % alignment != 0 {
+            refuse(edit l, field.span, "std140 does not allow this field at the byte Kon places it (vectors of 3 or 4 and Mat4 start at multiples of 16, Vec2 at multiples of 8): add padding fields before it")
+            return
+        }
+        op(edit l.o.decorations, 72, list[block, i as u32, 35, offset as u32])
+        if is_matrix(m, field.ty) {
+            op(edit l.o.decorations, 72, list[block, i as u32, 5])
+            op(edit l.o.decorations, 72, list[block, i as u32, 7, 16])
+        }
+        offset += std140_size(m, field.ty)
+    }
+    if !decorated {
+        op(edit l.o.decorations, 71, list[block, 2])
+        l.blocks.add(block)
+    }
+    let pointer_ty = t_pointer(edit l.o, storage, block)
+    let variable = fresh(edit l.o)
+    op(edit l.o.globals, 59, list[pointer_ty, variable, storage])
+    if storage == 2 {
+        op(edit l.o.decorations, 71, list[variable, 34, set])
+        op(edit l.o.decorations, 71, list[variable, 33, binding])
+    }
+    l.variables.set(local - 1, variable)
+    l.storage_of.set(local - 1, storage)
+}
+
+// A combined image sampler for texture parameter `local` at (`set`, `binding`): a UniformConstant variable.
+func texture(l: edit Lower, local: u64, set: u32, binding: u32) {
+    let sampled = sampled_image_type(edit l)
+    let pointer_ty = t_pointer(edit l.o, 0, sampled)
+    let variable = fresh(edit l.o)
+    op(edit l.o.globals, 59, list[pointer_ty, variable, 0])
+    op(edit l.o.decorations, 71, list[variable, 34, set])
+    op(edit l.o.decorations, 71, list[variable, 33, binding])
+    l.variables.set(local - 1, variable)
+    l.storage_of.set(local - 1, 0)
+}
+
+// A storage image of `format` for parameter `local` at (`set`, `binding`): a UniformConstant variable.
+func storage_image(l: edit Lower, local: u64, format: u32, set: u32, binding: u32) {
+    let image = storage_image_type(edit l, format)
+    let pointer_ty = t_pointer(edit l.o, 0, image)
+    let variable = fresh(edit l.o)
+    op(edit l.o.globals, 59, list[pointer_ty, variable, 0])
+    op(edit l.o.decorations, 71, list[variable, 34, set])
+    op(edit l.o.decorations, 71, list[variable, 33, binding])
+    l.variables.set(local - 1, variable)
+    l.storage_of.set(local - 1, 0)
+}
+
+// A storage buffer for slice parameter `local` (elements of IR type `element`) at (`set`, `binding`); a ViewSlice is
+// NonWritable. Refusal reasons go to `l`.
+func storage_buffer(m: view ir.Module, l: edit Lower, local: u64, element: u64, set: u32, binding: u32) {
+    let ty = m.locals[local - 1].ty
+    let element_ty = type_of(m, edit l, element, m.locals[local - 1].span)
+    if element_ty == 0 { return }
+    let size: u32 = m.types[element - 1].bits / 8
+    let array = fresh(edit l.o)
+    op(edit l.o.globals, 29, list[array, element_ty])
+    op(edit l.o.decorations, 71, list[array, 6, size])
+    let block = fresh(edit l.o)
+    op(edit l.o.globals, 30, list[block, array])
+    op(edit l.o.decorations, 71, list[block, 2])
+    op(edit l.o.decorations, 72, list[block, 0, 35, 0])
+    let writable = m.types[ty - 1].kind == ir.TypeKind.EditSlice
+    if !writable { op(edit l.o.decorations, 72, list[block, 0, 24]) }
+    let block_ptr = t_pointer(edit l.o, 12, block)
+    let variable = fresh(edit l.o)
+    op(edit l.o.globals, 59, list[block_ptr, variable, 12])
+    op(edit l.o.decorations, 71, list[variable, 34, set])
+    op(edit l.o.decorations, 71, list[variable, 33, binding])
+    let element_ptr = t_pointer(edit l.o, 12, element_ty)
+    l.resources.add(Resource { variable: variable, element: element, pointer: element_ptr, writable: writable })
+    l.resources_of.set(local - 1, l.resources.length)
+}
+
+// Whether parameter `local`'s name is the text `name`.
+func local_named(m: view ir.Module, local: u64, name: view List<u8>): bool {
+    let id = m.locals[local - 1].name
+    if id == 0 || id > m.names.length { return false }
+    let r = m.names[id - 1]
+    if r.count != name.length { return false }
+    for i in 0..r.count { if m.bytes[r.start + i] != name[i] { return false } }
+    return true
+}
+
+// The @binding("name", set, binding) attribute of `declaration` naming parameter `local`, from 1, or 0.
+func binding_of(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, declaration: u64, local: u64): u64 {
+    for i in 0..attributes.length {
+        let a = view attributes[i]
+        if a.declaration != declaration || !decl_attrs.named(view a.name, "binding") || a.texts.length != 1 || a.integers.length != 2 { continue }
+        if local_named(m, local, view a.texts[0]) { return i + 1 }
+    }
+    return 0
+}
+
+// The descriptor resources of an entry point: each parameter from `first` on except the push-constant one. With
+// no @binding attribute they take set 0 and bindings 0, 1, ... in order; with any, each takes its own.
+func resource_parameters(m: view ir.Module, l: edit Lower, attributes: view List<decl_attrs.Attribute>, f: u64, first: u64): u64 {
+    let function = m.functions[f - 1]
+    let declaration = function.declaration
+    let d = m.declarations[declaration - 1]
+    let signature = m.signatures[d.signature - 1]
+    var explicit = false
+    var push_local: u64 = 0
+    for i in 0..attributes.length {
+        let a = view attributes[i]
+        if a.declaration != declaration { continue }
+        let binding = decl_attrs.named(view a.name, "binding")
+        let push = decl_attrs.named(view a.name, "push_constant")
+        if !binding && !push { continue }
+        // The named parameter must be a resource parameter of this entry point.
+        var found: u64 = 0
+        for k in first..signature.parameters.count {
+            let local = function.locals.start + k + 1
+            if a.texts.length == 1 && local_named(m, local, view a.texts[0]) { found = local }
+        }
+        if found == 0 {
+            refuse(edit l, d.span, "@binding and @push_constant name a parameter of the shader after its inputs or index")
+            return 0
+        }
+        if binding { explicit = true }
+        if push {
+            if push_local != 0 {
+                refuse(edit l, d.span, "a shader has one @push_constant block")
+                return 0
+            }
+            push_local = found
+        }
+    }
+    var next: u32 = 0
+    for k in first..signature.parameters.count {
+        let local = function.locals.start + k + 1
+        let ty = m.locals[local - 1].ty
+        let span = m.locals[local - 1].span
+        if local == push_local {
+            if binding_of(m, view attributes, declaration, local) != 0 {
+                refuse(edit l, span, "a @push_constant block takes no @binding")
+                return 0
+            }
+            uniform(m, edit l, local, 0, 0, 9)
+            continue
+        }
+        var set: u32 = 0
+        var binding = next
+        if explicit {
+            let named = binding_of(m, view attributes, declaration, local)
+            if named == 0 {
+                refuse(edit l, span, "with @binding on a shader, every resource parameter needs its own @binding(\"name\", set, binding)")
+                return 0
+            }
+            let a = view attributes[named - 1]
+            set = a.integers[0] as u32
+            binding = a.integers[1] as u32
+        } else { next += 1 }
+        let slot = ((set as u64) << 16) | (binding as u64)
+        for i in 0..l.slots.length {
+            if l.slots[i] == slot {
+                refuse(edit l, span, "two resources of a shader share one (set, binding)")
+                return 0
+            }
+        }
+        l.slots.add(slot)
+        let element = element_of(m, ty)
+        let format = storage_image_format(m, ty)
+        if element != 0 {
+            if !scalar(m, element) || m.types[element - 1].kind == ir.TypeKind.Bool {
+                refuse(edit l, span, "storage buffers are slices of integers or floats")
+                return 0
+            }
+            if l.stage != 0 && m.types[ty - 1].kind == ir.TypeKind.EditSlice {
+                refuse(edit l, span, "a drawing shader reads storage buffers (ViewSlice); writes need a compute shader")
+                return 0
+            }
+            storage_buffer(m, edit l, local, element, set, binding)
+        } else if texture_kind(m, ty) != 0 { texture(edit l, local, set, binding) }
+        else if is_accel(m, ty) {
+            if l.stage == 1 {
+                refuse(edit l, span, "ray queries run in compute and fragment shaders")
+                return 0
+            }
+            let accel = accel_type(edit l)
+            let pointer_ty = t_pointer(edit l.o, 0, accel)
+            let variable = fresh(edit l.o)
+            op(edit l.o.globals, 59, list[pointer_ty, variable, 0])
+            op(edit l.o.decorations, 71, list[variable, 34, set])
+            op(edit l.o.decorations, 71, list[variable, 33, binding])
+            l.variables.set(local - 1, variable)
+            l.storage_of.set(local - 1, 0)
+        }
+        else if format != 0 { storage_image(edit l, local, format, set, binding) }
+        else { uniform(m, edit l, local, set, binding, 2) }
+        if l.refusal.byteLength != 0 { return 0 }
+    }
+    return 1
+}
+
+// An Input or Output (`storage` 1 or 3) variable of IR type `ty` at `location`, or the position builtin when
+// `location` is 4294967295, or the FragCoord builtin when it is 4294967294.
+func interface_variable(m: view ir.Module, l: edit Lower, ty: u64, storage: u32, location: u32, span: u64): u32 {
+    if is_frag_coord(m, ty) && location != 4294967294 {
+        refuse(edit l, span, "FragCoord is a field of a fragment shader's inputs only")
+        return 0
+    }
+    let value_ty = type_of(m, edit l, ty, span)
+    if value_ty == 0 { return 0 }
+    let t = m.types[ty - 1]
+    if vector_width(m, ty) == 0 && !((t.kind == ir.TypeKind.Float || t.kind == ir.TypeKind.Integer) && t.bits == 32) {
+        refuse(edit l, span, "shader inputs and outputs are 32-bit scalars and Vec2, Vec3 or Vec4")
+        return 0
+    }
+    let pointer_ty = t_pointer(edit l.o, storage, value_ty)
+    let variable = fresh(edit l.o)
+    op(edit l.o.globals, 59, list[pointer_ty, variable, storage])
+    if location == 4294967295 { op(edit l.o.decorations, 71, list[variable, 11, 0]) }
+    else if location == 4294967294 { op(edit l.o.decorations, 71, list[variable, 11, 15]) }
+    else {
+        op(edit l.o.decorations, 71, list[variable, 30, location])
+        // Integers between stages are not interpolated.
+        if t.kind == ir.TypeKind.Integer && l.stage == 2 && storage == 1 { op(edit l.o.decorations, 71, list[variable, 14]) }
+    }
+    return variable
+}
+
+// The type of a function with result `result` and parameters `parameters` (SPIR-V ids), declared once.
+@wraps
+func function_type(l: edit Lower, result: u32, parameters: view List<u32>): u32 {
+    var key: u64 = 14695981039346656037
+    key = (key ^ (result as u64)) * 1099511628211
+    for i in 0..parameters.length { key = (key ^ (parameters[i] as u64)) * 1099511628211 }
+    key = (key ^ (parameters.length as u64)) * 1099511628211
+    let found = interned(edit l.o, 8, key)
+    if found != 0 { return found }
+    let id = fresh(edit l.o)
+    var operands: List<u32> = list[id, result]
+    for i in 0..parameters.length { operands.add(parameters[i]) }
+    op(edit l.o.globals, 33, take operands)
+    remember(edit l.o, 8, key, id)
+    return id
+}
+
+// Lowers instance `number` as its SPIR-V function and appends it to l.functions. The entry's parameters were set up
+// by lower(); another function's parameters arrive as OpFunctionParameter values, kept in Function variables.
+func lower_function(m: view ir.Module, l: edit Lower, number: u64) {
+    let instance = l.instances[number - 1]
+    let id = instance.id
+    let function = m.functions[instance.function - 1]
+    let d = m.declarations[function.declaration - 1]
+    let signature = m.signatures[d.signature - 1]
+    let entry = number == 1
+    l.current = number
+    while l.stops.length < number { l.stops.add(false) }
+    l.ended = false
+    l.o.code = list[]
+    l.o.variables = list[]
+    var head: List<u32> = list[]
+    var parameter_values: List<u32> = list[]
+    var parameter_locals: List<u64> = list[]
+    var result_ty: u32 = 0
+    l.result_ty = 0
+    if entry { result_ty = t_void(edit l.o) } else {
+        bind_parameters(edit l, instance, function)
+        result_ty = type_of(m, edit l, signature.result, d.span)
+        if signature.result != 1 { l.result_ty = result_ty }
+        var parameter_types: List<u32> = list[]
+        for i in 0..signature.parameters.count {
+            let local = function.locals.start + i + 1
+            // A buffer, texture or function of the caller's: bound, not passed.
+            if l.bound[instance.first + i] != 0 { continue }
+            let given = m.locals[local - 1].ty
+            var parameter_ty = type_of(m, edit l, bare(m, given), m.locals[local - 1].span)
+            if parameter_ty == 0 { return }
+            if kind_of(m, given) == ir.TypeKind.Edit { parameter_ty = t_pointer(edit l.o, 7, parameter_ty) }
+            parameter_types.add(parameter_ty)
+            parameter_locals.add(local)
+        }
+        let fn_ty = function_type(edit l, result_ty, view parameter_types)
+        op(edit head, 54, list[result_ty, id, 0, fn_ty])
+        for i in 0..parameter_types.length {
+            let parameter = fresh(edit l.o)
+            op(edit head, 55, list[parameter_types[i], parameter])
+            parameter_values.add(parameter)
+            let local = parameter_locals[i]
+            if kind_of(m, m.locals[local - 1].ty) == ir.TypeKind.Edit { l.variables.set(local - 1, parameter) }
+        }
+    }
+    if result_ty == 0 { return }
+    // Function variables for the locals that are values (the entry's parameters are not).
+    var first: u64 = 0
+    if entry { first = signature.parameters.count }
+    for i in first..function.locals.count {
+        let local = function.locals.start + i + 1
+        let ty = m.locals[local - 1].ty
+        // Buffers, textures, functions, uniform blocks and `edit` borrows are not variables: they get what they stand for.
+        if element_of(m, ty) != 0 || kind_of(m, bare(m, ty)) == ir.TypeKind.Function || ty == 1 || ty == 0 { continue }
+        if kind_of(m, ty) == ir.TypeKind.Edit { continue }
+        if l.storage_of[local - 1] != 7 || l.held[local - 1] != 0 { continue }
+        let value_ty = type_of(m, edit l, ty, m.locals[local - 1].span)
+        if value_ty == 0 { return }
+        // The type was asked for all the same: a local of a type that a shader cannot have is refused here, at its name.
+        if !m.locals[local - 1].mutable && !l.pointed[local - 1] && !is_ray_query(m, ty) { continue }
+        let pointer_ty = t_pointer(edit l.o, 7, value_ty)
+        let variable = fresh(edit l.o)
+        op(edit l.o.variables, 59, list[pointer_ty, variable, 7])
+        l.variables.set(local - 1, variable)
+    }
+    let start = fresh(edit l.o)
+    label(edit l, start)
+    for i in 0..parameter_values.length {
+        let local = parameter_locals[i]
+        if kind_of(m, m.locals[local - 1].ty) != ir.TypeKind.Edit { give(m, edit l, local, parameter_values[i]) }
+    }
+    if entry && l.stage == 0 {
+        let loaded = fresh(edit l.o)
+        op(edit l.o.code, 61, list[l.gid_type, loaded, l.gid_var])
+        if l.gid_vector { l.gid_value = loaded } else {
+            let x = fresh(edit l.o)
+            let u32_ty = t_int(edit l.o, 32, false)
+            op(edit l.o.code, 81, list[u32_ty, x, loaded, 0])
+            l.gid_value = x
+        }
+    }
+    statement(m, edit l, function.body)
+    if !l.ended {
+        if signature.result == 1 || entry { op(edit l.o.code, 253, list[]) } else { op(edit l.o.code, 255, list[]) }
+    }
+    // The label opens the code; the variables go right after it.
+    var words = take head
+    words.add(l.o.code[0])
+    words.add(l.o.code[1])
+    for i in 0..l.o.variables.length { words.add(l.o.variables[i]) }
+    for i in 2..l.o.code.length { words.add(l.o.code[i]) }
+    op(edit words, 56, list[])
+    if entry { l.entry_words = take words } else { for i in 0..words.length { l.functions.add(words[i]) } }
+}
+
+// Clears what an earlier instance of the same function left on its locals, and binds this one's parameters.
+func bind_parameters(l: edit Lower, instance: Instance, function: ir.Function) {
+    for i in 0..function.locals.count {
+        let at = function.locals.start + i
+        l.variables.set(at, 0)
+        l.resources_of.set(at, 0)
+        l.storage_of.set(at, 7)
+        l.part_of.set(at, false)
+        l.functions_of.set(at, 0)
+        l.held.set(at, 0)
+    }
+    for i in 0..instance.count {
+        let at = function.locals.start + i
+        let what = l.bound[instance.first + i]
+        let number = what & 72057594037927935
+        if what >> 56 == BOUND_BUFFER { l.resources_of.set(at, number) }
+        if what >> 56 == BOUND_FUNCTION { l.functions_of.set(at, number) }
+        if what >> 56 == BOUND_KNOWN {
+            let sure = c_bool(edit l.o, number == 1)
+            l.held.set(at, sure)
+        }
+        if what >> 56 == BOUND_UNIFORM || what >> 56 == BOUND_PUSH {
+            l.variables.set(at, number as u32)
+            l.storage_of.set(at, if what >> 56 == BOUND_UNIFORM { 2 } else { 9 })
+        }
+        if what >> 56 == BOUND_HANDLE {
+            l.variables.set(at, number as u32)
+            l.storage_of.set(at, 0)
+        }
+    }
+}
+
+// Per instance: whether it may end the invocation, by itself or through a function it calls.
+func may_stop(l: view Lower): List<bool> {
+    var out: List<bool> = list[]
+    for i in 0..l.instances.length { out.add(i < l.stops.length && l.stops[i]) }
+    var grew = true
+    while grew {
+        grew = false
+        for e in 0..(l.edges.length / 2) {
+            let caller = l.edges[e * 2] - 1
+            if !out[caller] && out[l.edges[e * 2 + 1] - 1] {
+                out[caller] = true
+                grew = true
+            }
+        }
+    }
+    return take out
+}
+
+// The words without the look at the trap flag behind a call of a function that never sets it (call_function writes one behind each call, as
+// the callee may not be lowered yet). What stood behind the check goes on in the block of the call.
+func without_checks(l: view Lower, words: view List<u32>, stops: view List<bool>): List<u32> {
+    var out: List<u32> = list[]
+    // The labels that went, and the block each is part of now.
+    var gone: List<u32> = list[]
+    var into: List<u32> = list[]
+    var block: u32 = 0
+    var at: u64 = 0
+    while at < words.length {
+        let code = words[at] & 65535
+        let count = (words[at] >> 16) as u64
+        if count == 0 { break }
+        if code == 248 { block = words[at + 1] }
+        let start = out.length
+        for i in 0..count { out.add(words[at + i]) }
+        // OpPhi: value and block in turns.
+        if code == 245 {
+            var i: u64 = 4
+            while i < count {
+                for k in 0..gone.length { if gone[k] == words[at + i] { out[start + i] = into[k] } }
+                i += 2
+            }
+        }
+        at += count
+        if code != 57 { continue }
+        var calm = false
+        for i in 0..l.instances.length { if l.instances[i].id == words[at - count + 3] { calm = !stops[i] } }
+        if !calm { continue }
+        // Load, not, selection, branch, the label of the block that leaves.
+        let shape: List<u32> = list[61, 168, 247, 250, 248]
+        var end = at
+        var plain = true
+        for i in 0..shape.length {
+            if end >= words.length || (words[end] & 65535) != shape[i] {
+                plain = false
+                break
+            }
+            end += (words[end] >> 16) as u64
+        }
+        if !plain { continue }
+        // A function that is called sets the flag again, the entry does not. Then the return, and the label of the block that goes on.
+        if (words[end] & 65535) == 62 { end += (words[end] >> 16) as u64 }
+        end += (words[end] >> 16) as u64
+        gone.add(words[end + 1])
+        into.add(block)
+        at = end + 2
+    }
+    return take out
+}
+
+// Marks every id the instructions name. A literal that looks like one keeps it, which costs nothing.
+func mark(used: edit List<bool>, words: view List<u32>, from: u64, to: u64) {
+    for i in from..to { if (words[i] as u64) < used.length { used[words[i] as u64] = true } }
+}
+
+// The types, constants and variables that something uses, and in `used` which those are.
+func reached_globals(globals: view List<u32>, used: edit List<bool>): List<u32> {
+    var starts: List<u64> = list[]
+    var at: u64 = 0
+    while at < globals.length && globals[at] >> 16 != 0 {
+        starts.add(at)
+        at += (globals[at] >> 16) as u64
+    }
+    var keep = List<bool>.filled(starts.length, false)
+    var n = starts.length
+    while n > 0 {
+        n -= 1
+        let start = starts[n]
+        let code = globals[start] & 65535
+        // A type names itself first; a constant or a variable has its type before it.
+        let named = if code >= 19 && code <= 33 || code == 4472 || code == 5341 { start + 1 } else { start + 2 }
+        if !used[globals[named] as u64] { continue }
+        keep[n] = true
+        mark(edit used, globals, start + 1, start + ((globals[start] >> 16) as u64))
+    }
+    var out: List<u32> = list[]
+    for i in 0..starts.length {
+        if !keep[i] { continue }
+        for k in 0..((globals[starts[i]] >> 16) as u64) { out.add(globals[starts[i] + k]) }
+    }
+    return take out
+}
+
+// The decorations of what is left. Every one names its target first.
+func reached_decorations(words: view List<u32>, used: view List<bool>): List<u32> {
+    var out: List<u32> = list[]
+    var at: u64 = 0
+    while at < words.length && words[at] >> 16 != 0 {
+        let count = (words[at] >> 16) as u64
+        if used[words[at + 1] as u64] { for i in 0..count { out.add(words[at + i]) } }
+        at += count
+    }
+    return take out
+}
+
+// Whether function `target` is reachable from `start` through the call edges.
+func reaches(l: view Lower, start: u64, target: u64, count: u64): bool {
+    var seen: List<bool> = list[]
+    for i in 0..count { seen.add(false) }
+    var stack: List<u64> = list[start]
+    while stack.length > 0 {
+        let f = (stack.pop()).unwrap()
+        if f == target { return true }
+        if seen[f - 1] { continue }
+        seen.set(f - 1, true)
+        var e: u64 = 0
+        while e + 1 < l.edges.length {
+            if l.edges[e] == f { stack.add(l.edges[e + 1]) }
+            e += 2
+        }
+    }
+    return false
+}
+
+// The place of a call on a cycle of calls (one whose callee leads back to its caller), or 0 when there is none.
+func recursive(l: view Lower, count: u64): u64 {
+    var e: u64 = 0
+    while e + 1 < l.edges.length {
+        if reaches(view l, l.edges[e + 1], l.edges[e], count) { return l.edge_spans[e / 2] }
+        e += 2
+    }
+    return 0
+}
+
+// The shaders of the tile program `@autotune` stands before in the file being built: which declaration, and its size.
+pub struct Tuned implements Copy {
+    declaration: u64
+    size: u64
+}
+
+pub func tuned(m: view ir.Module, attributes: view List<decl_attrs.Attribute>): List<Tuned> {
+    var out: List<Tuned> = list[]
+    for i in 0..attributes.length {
+        if !decl_attrs.named(view attributes[i].name, "compute") || attributes[i].integers.length != 3 { continue }
+        let declaration = attributes[i].declaration
+        let d = m.declarations[declaration - 1]
+        if d.span == 0 || m.spans[d.span - 1].source != 1 || d.symbol == 0 { continue }
+        // `multiply_tile8`, and 8 * 8 invocations.
+        let name = m.names[m.symbols[d.symbol - 1].name - 1]
+        var end = name.count
+        var size: u64 = 0
+        var scale: u64 = 1
+        while end > 0 && m.bytes[name.start + end - 1] >= 48 && m.bytes[name.start + end - 1] <= 57 && scale < 1000 {
+            end -= 1
+            size += (m.bytes[name.start + end] - 48) as u64 * scale
+            scale *= 10
+        }
+        let word = "_tile"
+        if end <= word.byteLength || size * size != attributes[i].integers[0] { continue }
+        var same = true
+        for k in 0..word.byteLength { if m.bytes[name.start + end - word.byteLength + k] != word.byte(k) { same = false } }
+        var marked = false
+        for k in 0..attributes.length {
+            if !decl_attrs.named(view attributes[k].name, "autotune") { continue }
+            let program = m.names[m.symbols[m.declarations[attributes[k].declaration - 1].symbol - 1].name - 1]
+            if program.count != end - word.byteLength { continue }
+            var equal = true
+            for b in 0..program.count { if m.bytes[program.start + b] != m.bytes[name.start + b] { equal = false } }
+            if equal { marked = true }
+        }
+        if same && marked { out.add(Tuned { declaration: declaration, size: size }) }
+    }
+    return take out
+}
+
+// Whether `declaration` is a shader of a tile program, and not that of a `@multi` function, which ends in `__shader`.
+func of_tile_program(m: view ir.Module, declaration: u64): bool {
+    let name = m.names[m.symbols[m.declarations[declaration - 1].symbol - 1].name - 1]
+    let word = "__shader"
+    if name.count < word.byteLength { return true }
+    for k in 0..word.byteLength { if m.bytes[name.start + name.count - word.byteLength + k] != word.byte(k) { return true } }
+    return false
+}
+
+// Whether the file being built has another shader beside one tile program: each would write the same files.
+pub func crowded(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, shaders: u64): bool {
+    var entries: u64 = 0
+    var program: u64 = 0
+    for i in 0..attributes.length {
+        let name = view attributes[i].name
+        let span = m.declarations[attributes[i].declaration - 1].span
+        if span == 0 || m.spans[span - 1].source != 1 { continue }
+        if decl_attrs.named(name, "compute") || decl_attrs.named(name, "vertex") || decl_attrs.named(name, "fragment") { entries += 1 }
+        if decl_attrs.named(name, "autotune") {
+            if program != 0 && program != attributes[i].start + 1 { return true }
+            program = attributes[i].start + 1
+        }
+    }
+    return entries != shaders
+}
+
+// The SPIR-V module for the one `@compute`, `@vertex` or `@fragment` function in `m`, or for `chosen`, a shader of a tile
+// program.
+pub func lower(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, chosen: u64): Lowered {
+    var entry: u64 = 0
+    var attribute: u64 = 0
+    var stage: u32 = 0
+    var count: u64 = 0
+    for f in 0..m.functions.length {
+        let declaration = m.functions[f].declaration
+        // Another shader's file may be imported for its functions: only this file's own entry point counts.
+        let written = m.declarations[declaration - 1].span
+        if chosen != 0 && declaration != chosen || chosen == 0 && written != 0 && m.spans[written - 1].source != 1 { continue }
+        let compute = attribute_named(view attributes, declaration, "compute")
+        let vertex = attribute_named(view attributes, declaration, "vertex")
+        let fragment = attribute_named(view attributes, declaration, "fragment")
+        if compute != 0 { attribute = compute }
+        if vertex != 0 {
+            attribute = vertex
+            stage = 1
+        }
+        if fragment != 0 {
+            attribute = fragment
+            stage = 2
+        }
+        if compute != 0 || vertex != 0 || fragment != 0 {
+            entry = f + 1
+            count += 1
+        }
+    }
+    if count != 1 { return refused(0, "a shader module needs exactly one @compute, @vertex or @fragment function in the file being built") }
+    let f = m.functions[entry - 1]
+    let d = m.declarations[f.declaration - 1]
+    var l = Lower {
+        o: Out { next: 1, capabilities: list[1], preamble: list[], decorations: list[], globals: list[], variables: list[], code: list[],
+            keys: list[], key_parts: list[], ids: list[] },
+        function: entry, stage: stage, instances: list[], bound: list[], functions: list[], edges: list[], edge_spans: list[], current: 1,
+        input_local: 0, input_vars: list[], input_types: list[], output_vars: list[], storage_of: list[], part_of: list[], functions_of: list[], held: list[], pointed: list[], glsl: 0,
+        entry_words: list[], gid_var: 0, gid_type: 0,
+        variables: list[], resources_of: list[], resources: list[], gid_local: 0, trap_var: 0, result_ty: 0, gid_value: 0, gid_vector: false,
+        output_struct: false, slots: list[], blocks: list[], ray: false, loops: list[],
+        ended: false, tile: 0, shared: list[0, 0], stops: list[], refusal_span: 0, refusal: String("")
+    }
+    for i in 0..m.locals.length {
+        l.variables.add(0)
+        l.resources_of.add(0)
+        l.storage_of.add(7)
+        l.part_of.add(false)
+        l.functions_of.add(0)
+        l.held.add(0)
+        l.pointed.add(false)
+    }
+    mark_pointed(m, edit l)
+    if chosen != 0 && of_tile_program(m, chosen) { l.tile = attributes[attribute - 1].integers[0] as u32 }
+    l.glsl = fresh(edit l.o)
+    let void_ty = t_void(edit l.o)
+    let no_parameters: List<u32> = list[]
+    let entry_fn_ty = function_type(edit l, void_ty, view no_parameters)
+    let signature = m.signatures[d.signature - 1]
+    var io_vars: List<u32> = list[]
+    if stage == 0 {
+        if signature.parameters.count == 0 || signature.result != 1 { return refused(d.span, "a compute shader takes its index first and returns nothing") }
+        // The invocation index: GlobalInvocationId, an Input uvec3.
+        let uvec3 = uvec_type(edit l, 3)
+        let uvec3_ptr = t_pointer(edit l.o, 1, uvec3)
+        l.gid_var = fresh(edit l.o)
+        l.gid_type = uvec3
+        op(edit l.o.globals, 59, list[uvec3_ptr, l.gid_var, 1])
+        op(edit l.o.decorations, 71, list[l.gid_var, 11, 28])
+        io_vars.add(l.gid_var)
+        // The index: GlobalInvocationId.x as a u32, or the whole of it as a UVec3.
+        let index_local = f.locals.start + 1
+        let index_ty = m.locals[index_local - 1].ty
+        if is_uvec3(m, index_ty) { l.gid_vector = true }
+        else if int_info(m, index_ty) != 64 { return refused(m.locals[index_local - 1].span, "the first parameter of a compute shader is its index, a u32 or an s.UVec3") }
+        l.gid_local = index_local
+        // Then its resources: storage buffers (slices), textures, storage images, uniform blocks, push constants.
+        if resource_parameters(m, edit l, view attributes, entry, 1) == 0 {
+            return Lowered { words: list[], refusal: some(Refusal { span: l.refusal_span, reason: take l.refusal }) }
+        }
+    } else {
+        if signature.parameters.count == 0 { return refused(d.span, "a drawing shader takes a struct of its inputs first") }
+        // The inputs: one Input variable per field of the first parameter's struct, at locations 0, 1, ...
+        let input_local = f.locals.start + 1
+        let input_ty = m.locals[input_local - 1].ty
+        if input_ty == 0 || input_ty > m.types.length || m.types[input_ty - 1].kind != ir.TypeKind.Struct || vector_width(m, input_ty) != 0 {
+            return refused(m.locals[input_local - 1].span, "a drawing shader takes a struct of its inputs first")
+        }
+        l.input_local = input_local
+        let inputs = m.types[input_ty - 1]
+        // Locations count the fields that are not built in.
+        var location: u32 = 0
+        for i in 0..inputs.fields.count {
+            let field = m.fields[inputs.fields.start + i]
+            var at = location
+            if is_frag_coord(m, field.ty) {
+                if stage != 2 { return refused(field.span, "FragCoord is a field of a fragment shader's inputs only") }
+                at = 4294967294
+            } else { location += 1 }
+            let variable = interface_variable(m, edit l, field.ty, 1, at, field.span)
+            if variable == 0 { break }
+            l.input_vars.add(variable)
+            io_vars.add(variable)
+        }
+        // Uniform blocks, textures, storage buffers and images, numbered together unless @binding places them.
+        if l.refusal.byteLength == 0 && resource_parameters(m, edit l, view attributes, entry, 1) == 0 {
+            return Lowered { words: list[], refusal: some(Refusal { span: l.refusal_span, reason: take l.refusal }) }
+        }
+        // The outputs.
+        if stage == 1 {
+            let result = signature.result
+            if result == 0 || result > m.types.length || m.types[result - 1].kind != ir.TypeKind.Struct || vector_width(m, result) != 0 ||
+                m.types[result - 1].fields.count == 0 || vector_width(m, m.fields[m.types[result - 1].fields.start].ty) != 4 {
+                return refused(d.span, "a vertex shader returns a struct whose first field is the position, a Vec4")
+            }
+            let outputs = m.types[result - 1]
+            for i in 0..outputs.fields.count {
+                let field = m.fields[outputs.fields.start + i]
+                var location: u32 = 4294967295
+                if i > 0 { location = (i - 1) as u32 }
+                let variable = interface_variable(m, edit l, field.ty, 3, location, field.span)
+                if variable == 0 { break }
+                l.output_vars.add(variable)
+                io_vars.add(variable)
+            }
+        } else {
+            let result = signature.result
+            if result != 0 && result <= m.types.length && m.types[result - 1].kind == ir.TypeKind.Struct && vector_width(m, result) == 0 {
+                // Several colour targets: field i goes to location i.
+                let outputs = m.types[result - 1]
+                if outputs.fields.count == 0 || outputs.fields.count > 8 { return refused(d.span, "a fragment shader returns a Vec4 or a struct of 1 to 8 outputs") }
+                l.output_struct = true
+                for i in 0..outputs.fields.count {
+                    let field = m.fields[outputs.fields.start + i]
+                    let variable = interface_variable(m, edit l, field.ty, 3, i as u32, field.span)
+                    if variable == 0 { break }
+                    l.output_vars.add(variable)
+                    io_vars.add(variable)
+                }
+            } else {
+                if vector_width(m, result) != 4 { return refused(d.span, "a fragment shader returns its colour, a Vec4, or a struct of colour outputs") }
+                let variable = interface_variable(m, edit l, result, 3, 0, d.span)
+                l.output_vars.add(variable)
+                io_vars.add(variable)
+            }
+        }
+    }
+    if l.refusal.byteLength != 0 {
+        return Lowered { words: list[], refusal: some(Refusal { span: l.refusal_span, reason: take l.refusal }) }
+    }
+    let entry_id = fresh(edit l.o)
+    l.instances.add(Instance { function: entry, id: entry_id, first: 0, count: 0 })
+    // Each function's calls add the instances they need; a cycle of calls adds no new ones, so this ends.
+    var done: u64 = 0
+    while done < l.instances.length && l.refusal.byteLength == 0 {
+        done += 1
+        lower_function(m, edit l, done)
+    }
+    if l.refusal.byteLength == 0 {
+        let cycle = recursive(view l, l.instances.length)
+        if cycle != 0 { refuse(edit l, cycle, "shaders cannot call functions recursively") }
+        if cycle == 0 && l.tile != 0 {
+            let lonely = lonely_stop(m, view l)
+            if lonely != 0 { refuse(edit l, lonely, "a function `mapped` applies may not stop: no index, division or conversion that can fail; the other numbers of the tile would wait for this one") }
+        }
+    }
+    if l.refusal.byteLength != 0 {
+        return Lowered { words: list[], refusal: some(Refusal { span: l.refusal_span, reason: take l.refusal }) }
+    }
+    let stops = may_stop(view l)
+    l.entry_words = without_checks(view l, view l.entry_words, view stops)
+    l.functions = without_checks(view l, view l.functions, view stops)
+    var used = List<bool>.filled(l.o.next as u64, false)
+    mark(edit used, view l.entry_words, 0, l.entry_words.length)
+    mark(edit used, view l.functions, 0, l.functions.length)
+    used[void_ty as u64] = true
+    used[entry_fn_ty as u64] = true
+    l.o.globals = reached_globals(view l.o.globals, edit used)
+    l.o.decorations = reached_decorations(view l.o.decorations, view used)
+    var wired: List<u32> = list[]
+    for i in 0..io_vars.length { if used[io_vars[i] as u64] { wired.add(io_vars[i]) } }
+    io_vars = take wired
+    // Assemble.
+    var version: u32 = 0x00010300
+    if l.ray { version = 0x00010400 }
+    var words: List<u32> = list[0x07230203, version, 0, l.o.next, 0]
+    for i in 0..l.o.capabilities.length { op(edit words, 17, list[l.o.capabilities[i]]) }
+    if l.ray {
+        op(edit words, 10, string_words("SPV_KHR_ray_query"))
+        // SPIR-V 1.4: the entry point lists every global variable it uses, not only its inputs and outputs.
+        var at: u64 = 0
+        while at < l.o.globals.length {
+            let head = l.o.globals[at]
+            let length = (head >> 16) as u64
+            if (head & 65535) == 59 && l.o.globals[at + 3] != 1 && l.o.globals[at + 3] != 3 { io_vars.add(l.o.globals[at + 2]) }
+            if length == 0 { break }
+            at += length
+        }
+    }
+    op(edit words, 11, list[l.glsl, 0x4c534c47, 0x6474732e, 0x3035342e, 0])
+    op(edit words, 14, list[0, 1])
+    // OpEntryPoint <model> %entry "main" <interface>
+    var model: u32 = 5
+    if stage == 1 { model = 0 }
+    if stage == 2 { model = 4 }
+    var entry_point: List<u32> = list[model, entry_id, 0x6e69616d, 0]
+    for i in 0..io_vars.length { entry_point.add(io_vars[i]) }
+    op(edit words, 15, take entry_point)
+    let a = view attributes[attribute - 1]
+    if stage == 0 { op(edit words, 16, list[entry_id, 17, a.integers[0] as u32, a.integers[1] as u32, a.integers[2] as u32]) }
+    // OriginUpperLeft
+    if stage == 2 { op(edit words, 16, list[entry_id, 7]) }
+    for i in 0..l.o.decorations.length { words.add(l.o.decorations[i]) }
+    for i in 0..l.o.globals.length { words.add(l.o.globals[i]) }
+    op(edit words, 54, list[void_ty, entry_id, 0, entry_fn_ty])
+    for i in 0..l.entry_words.length { words.add(l.entry_words[i]) }
+    for i in 0..l.functions.length { words.add(l.functions[i]) }
+    return Lowered { words: take words, refusal: none }
+}
+
+pub func bytes(words: view List<u32>): List<u8> {
+    var out: List<u8> = list[]
+    for i in 0..words.length {
+        let w = words[i]
+        out.add((w & 255) as u8)
+        out.add(((w >> 8) & 255) as u8)
+        out.add(((w >> 16) & 255) as u8)
+        out.add(((w >> 24) & 255) as u8)
+    }
+    return take out
+}

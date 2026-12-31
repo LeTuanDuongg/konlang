@@ -1,0 +1,600 @@
+// Explicit allocators on Windows: v2/runtime/memory.c in Kon (roadmap item 15, docs/v3/research/PURE_KON_RUNTIME.md).
+// Made into a library object of kon-runtime.a: kon build memory.kon --kon-opt --shared -o v2-memory.o
+//
+// Heap blocks, arenas, pools and shared allocators take their storage from the process heap, as malloc did, so they
+// stay out of a program's Kon allocation accounting. The layouts are memory.c's, so the same requests leave the same
+// room: a raw block {data, size, alignment} (24 bytes), a list {data, length, capacity, allocator} (32), a record of a
+// live block {next, data, size, alignment} (32), and arena and pool headers of 64 bytes before their region.
+import "win32.kon" as w
+
+const OK: i32 = 0
+const OUT_OF_MEMORY: i32 = 1
+const INVALID_ALIGNMENT: i32 = 2
+const LAYOUT_OVERFLOW: i32 = 3
+const INVALID_ARGUMENT: i32 = 4
+const INVALID_PROVENANCE: i32 = 5
+const LIVE_ALLOCATIONS: i32 = 6
+const UNSUPPORTED_LAYOUT: i32 = 7
+const MAX: u64 = 18446744073709551615
+const RECORD: u64 = 32
+const HEADER: u64 = 64
+// A shared allocator: payload 0, references 8, live allocations 16, finalizing 24, lock 32; its payload follows.
+const SHARED: u64 = 40
+
+// The live heap blocks (0) and the lock that guards them (8).
+@static_bytes(16)
+extern "C" func heap_block(): *u8
+func heap_state(): *u8 {
+    unsafe { return heap_block() }
+}
+
+func raw(bytes: u64): *u8 {
+    unsafe { return w.HeapAlloc(w.GetProcessHeap(), 0, bytes) }
+}
+
+func take_lock(lock: u64) {
+    unsafe { while w.kon_atomic_swap64(lock, 1) != 0 { } }
+}
+func give_lock(lock: u64) {
+    unsafe { let was = w.kon_atomic_swap64(lock, 0) }
+}
+func lock_heap() { take_lock(w.address8(heap_state()) + 8) }
+func unlock_heap() { give_lock(w.address8(heap_state()) + 8) }
+
+// The bytes a block of `size` and `alignment` needs after `metadata`, or 0 when it cannot be laid out
+// (layout_error says why).
+func valid_alignment(alignment: u64): bool { return alignment != 0 && (alignment & (alignment - 1)) == 0 }
+func layout(size: u64, alignment: u64, metadata: u64): u64 {
+    if !valid_alignment(alignment) { return 0 }
+    let padding = alignment - 1
+    var payload = size
+    if payload == 0 { payload = 1 }
+    if metadata > MAX - padding || payload > MAX - (metadata + padding) { return 0 }
+    return metadata + padding + payload
+}
+func layout_error(alignment: u64): i32 {
+    if !valid_alignment(alignment) { return INVALID_ALIGNMENT }
+    return LAYOUT_OVERFLOW
+}
+
+func padding_for(address: u64, alignment: u64): u64 {
+    let low = address & (alignment - 1)
+    if low == 0 { return 0 }
+    return alignment - low
+}
+
+// The link (the address of a `next` field, or of the list head) that holds the record of `block`, or 0.
+func find_block(head: u64, block: *u8): u64 {
+    var link = head
+    while true {
+        let record = w.get64(w.pointer8(link), 0)
+        if record == 0 { return 0 }
+        let r = w.pointer8(record)
+        if w.get64(r, 8) == w.get64(block, 0) && w.get64(r, 16) == w.get64(block, 8) && w.get64(r, 24) == w.get64(block, 16) {
+            return link
+        }
+        link = record
+    }
+    return 0
+}
+
+func consume_block(block: *u8) {
+    w.put64(block, 0, 0)
+    w.put64(block, 8, 0)
+    w.put64(block, 16, 0)
+}
+func publish_block(record: *u8, output: *u8) {
+    w.put64(output, 0, w.get64(record, 8))
+    w.put64(output, 8, w.get64(record, 16))
+    w.put64(output, 16, w.get64(record, 24))
+}
+// Unlinks the record that `link` holds and gives it.
+func unlink(link: u64): *u8 {
+    let record = w.pointer8(w.get64(w.pointer8(link), 0))
+    w.put64(w.pointer8(link), 0, w.get64(record, 0))
+    return record
+}
+
+// ---------- the heap ----------
+
+export func kon_v2_heap_allocate(size: u64, alignment: u64, output: *u8): i32 {
+    if w.is_null8(output) { return INVALID_ARGUMENT }
+    var total = layout(size, alignment, RECORD)
+    if total == 0 { return layout_error(alignment) }
+    let record = raw(total)
+    if w.is_null8(record) { return OUT_OF_MEMORY }
+    let first = w.address8(record) + RECORD
+    w.put64(record, 8, first + padding_for(first, alignment))
+    w.put64(record, 16, size)
+    w.put64(record, 24, alignment)
+    let state = heap_state()
+    lock_heap()
+    w.put64(record, 0, w.get64(state, 0))
+    w.put64(state, 0, w.address8(record))
+    unlock_heap()
+    publish_block(record, output)
+    return OK
+}
+
+export func kon_v2_heap_deallocate(block: *u8): i32 {
+    if w.is_null8(block) { return INVALID_ARGUMENT }
+    lock_heap()
+    let link = find_block(w.address8(heap_state()), block)
+    if link == 0 {
+        unlock_heap()
+        return INVALID_PROVENANCE
+    }
+    let record = unlink(link)
+    unlock_heap()
+    consume_block(block)
+    w.unheap(record)
+    return OK
+}
+
+export func kon_v2_heap_resize(block: *u8, size: u64, alignment: u64): i32 {
+    if w.is_null8(block) { return INVALID_ARGUMENT }
+    lock_heap()
+    let valid = find_block(w.address8(heap_state()), block) != 0
+    unlock_heap()
+    if !valid { return INVALID_PROVENANCE }
+    let replacement = w.heap(24)
+    if w.is_null8(replacement) { return OUT_OF_MEMORY }
+    var status = kon_v2_heap_allocate(size, alignment, replacement)
+    if status != OK {
+        w.unheap(replacement)
+        return status
+    }
+    var preserved = w.get64(block, 8)
+    if size < preserved { preserved = size }
+    if preserved != 0 { w.copy(w.pointer8(w.get64(replacement, 0)), w.pointer8(w.get64(block, 0)), preserved) }
+    status = kon_v2_heap_deallocate(block)
+    if status != OK {
+        let undone = kon_v2_heap_deallocate(replacement)
+        w.unheap(replacement)
+        return status
+    }
+    w.copy(block, replacement, 24)
+    w.unheap(replacement)
+    return OK
+}
+
+// ---------- arenas: live 0, capacity 8, cursor 16, minimum alignment 32; the region at 64 ----------
+
+func arena_create(capacity: u64, alignment: u64, output: *u8): i32 {
+    if w.is_null8(output) { return INVALID_ARGUMENT }
+    if capacity > MAX - HEADER { return LAYOUT_OVERFLOW }
+    let arena = raw(HEADER + capacity)
+    if w.is_null8(arena) { return OUT_OF_MEMORY }
+    w.put64(arena, 0, 0)
+    w.put64(arena, 8, capacity)
+    w.put64(arena, 16, 0)
+    w.put64(arena, 32, alignment)
+    w.put64(output, 0, w.address8(arena))
+    return OK
+}
+
+export func kon_v2_arena_create(capacity: u64, output: *u8): i32 { return arena_create(capacity, 1, output) }
+export func kon_v2_arena_create_cache_aligned(capacity: u64, output: *u8): i32 { return arena_create(capacity, 64, output) }
+
+export func kon_v2_arena_allocate(arena: *u8, size: u64, alignment: u64, output: *u8): i32 {
+    if w.is_null8(arena) || w.is_null8(output) { return INVALID_ARGUMENT }
+    var maximum = layout(size, alignment, RECORD)
+    if maximum == 0 { return layout_error(alignment) }
+    let region = w.address8(arena) + HEADER
+    let capacity = w.get64(arena, 8)
+    var offset = w.get64(arena, 16)
+    var padding = padding_for(region + offset, 8)
+    if padding > capacity - offset { return OUT_OF_MEMORY }
+    offset += padding
+    if RECORD > capacity - offset { return OUT_OF_MEMORY }
+    let record = w.pointer8(region + offset)
+    offset += RECORD
+    var payload_alignment = alignment
+    if payload_alignment < w.get64(arena, 32) { payload_alignment = w.get64(arena, 32) }
+    padding = padding_for(region + offset, payload_alignment)
+    if padding > capacity - offset { return OUT_OF_MEMORY }
+    offset += padding
+    var payload = size
+    if payload == 0 { payload = 1 }
+    if payload > capacity - offset { return OUT_OF_MEMORY }
+    w.put64(record, 8, region + offset)
+    w.put64(record, 16, size)
+    w.put64(record, 24, alignment)
+    w.put64(record, 0, w.get64(arena, 0))
+    w.put64(arena, 0, w.address8(record))
+    w.put64(arena, 16, offset + payload)
+    publish_block(record, output)
+    return OK
+}
+
+export func kon_v2_arena_deallocate(arena: *u8, block: *u8): i32 {
+    if w.is_null8(arena) || w.is_null8(block) { return INVALID_ARGUMENT }
+    let link = find_block(w.address8(arena), block)
+    if link == 0 { return INVALID_PROVENANCE }
+    let record = unlink(link)
+    consume_block(block)
+    return OK
+}
+
+export func kon_v2_arena_reset(arena: *u8): i32 {
+    if w.is_null8(arena) { return INVALID_ARGUMENT }
+    if w.get64(arena, 0) != 0 { return LIVE_ALLOCATIONS }
+    w.put64(arena, 16, 0)
+    return OK
+}
+
+export func kon_v2_arena_destroy(arena: *u8): i32 {
+    if w.is_null8(arena) || w.get64(arena, 0) == 0 { return INVALID_ARGUMENT }
+    let held = w.pointer8(w.get64(arena, 0))
+    if w.get64(held, 0) != 0 { return LIVE_ALLOCATIONS }
+    w.unheap(held)
+    w.put64(arena, 0, 0)
+    return OK
+}
+
+// ---------- pools: live 0, available 8, block size 16, block alignment 24; the slots at 64 ----------
+
+export func kon_v2_pool_create(block_size: u64, block_alignment: u64, block_count: u64, output: *u8): i32 {
+    if w.is_null8(output) { return INVALID_ARGUMENT }
+    var stride = layout(block_size, block_alignment, RECORD)
+    if stride == 0 { return layout_error(block_alignment) }
+    if stride > MAX - 7 { return LAYOUT_OVERFLOW }
+    stride = (stride + 7) & (MAX - 7)
+    if block_count > (MAX - HEADER) / stride { return LAYOUT_OVERFLOW }
+    let pool = raw(HEADER + block_count * stride)
+    if w.is_null8(pool) { return OUT_OF_MEMORY }
+    w.put64(pool, 0, 0)
+    w.put64(pool, 8, 0)
+    w.put64(pool, 16, block_size)
+    w.put64(pool, 24, block_alignment)
+    let region = w.address8(pool) + HEADER
+    var index = block_count
+    while index > 0 {
+        let slot = w.pointer8(region + (index - 1) * stride)
+        w.put64(slot, 0, w.get64(pool, 8))
+        w.put64(pool, 8, w.address8(slot))
+        index -= 1
+    }
+    w.put64(output, 0, w.address8(pool))
+    return OK
+}
+
+export func kon_v2_pool_allocate(pool: *u8, size: u64, alignment: u64, output: *u8): i32 {
+    if w.is_null8(pool) || w.is_null8(output) { return INVALID_ARGUMENT }
+    var checked = layout(size, alignment, RECORD)
+    if checked == 0 { return layout_error(alignment) }
+    if size > w.get64(pool, 16) || alignment > w.get64(pool, 24) { return UNSUPPORTED_LAYOUT }
+    let available = w.get64(pool, 8)
+    if available == 0 { return OUT_OF_MEMORY }
+    let record = w.pointer8(available)
+    w.put64(pool, 8, w.get64(record, 0))
+    let first = available + RECORD
+    w.put64(record, 8, first + padding_for(first, w.get64(pool, 24)))
+    w.put64(record, 16, size)
+    w.put64(record, 24, alignment)
+    w.put64(record, 0, w.get64(pool, 0))
+    w.put64(pool, 0, available)
+    publish_block(record, output)
+    return OK
+}
+
+export func kon_v2_pool_deallocate(pool: *u8, block: *u8): i32 {
+    if w.is_null8(pool) || w.is_null8(block) { return INVALID_ARGUMENT }
+    let link = find_block(w.address8(pool), block)
+    if link == 0 { return INVALID_PROVENANCE }
+    let record = unlink(link)
+    w.put64(record, 0, w.get64(pool, 8))
+    w.put64(pool, 8, w.address8(record))
+    consume_block(block)
+    return OK
+}
+
+export func kon_v2_pool_destroy(pool: *u8): i32 {
+    if w.is_null8(pool) || w.get64(pool, 0) == 0 { return INVALID_ARGUMENT }
+    let held = w.pointer8(w.get64(pool, 0))
+    if w.get64(held, 0) != 0 { return LIVE_ALLOCATIONS }
+    w.unheap(held)
+    w.put64(pool, 0, 0)
+    return OK
+}
+
+// ---------- lists on an arena or a pool: data 0, length 8, capacity 16, allocator 24 ----------
+
+func list_release(list: *u8, element_size: u64, alignment: u64, pool: bool): i32 {
+    if w.is_null8(list) || w.get64(list, 24) == 0 || w.get64(list, 8) > w.get64(list, 16) { return INVALID_ARGUMENT }
+    let capacity = w.get64(list, 16)
+    if element_size != 0 && capacity > MAX / element_size { return LAYOUT_OVERFLOW }
+    if w.get64(list, 0) != 0 {
+        let old = w.heap(24)
+        if w.is_null8(old) { return OUT_OF_MEMORY }
+        w.put64(old, 0, w.get64(list, 0))
+        w.put64(old, 8, capacity * element_size)
+        w.put64(old, 16, alignment)
+        var status = OK
+        if pool { status = kon_v2_pool_deallocate(w.pointer8(w.get64(list, 24)), old) }
+        else { status = kon_v2_arena_deallocate(w.pointer8(w.get64(list, 24)), old) }
+        w.unheap(old)
+        if status != OK { return status }
+    } else if capacity != 0 { return INVALID_ARGUMENT }
+    w.put64(list, 0, 0)
+    w.put64(list, 8, 0)
+    w.put64(list, 16, 0)
+    return OK
+}
+
+func region_allocate(allocator: *u8, size: u64, alignment: u64, output: *u8, pool: bool): i32 {
+    if pool { return kon_v2_pool_allocate(allocator, size, alignment, output) }
+    return kon_v2_arena_allocate(allocator, size, alignment, output)
+}
+func region_deallocate(allocator: *u8, block: *u8, pool: bool): i32 {
+    if pool { return kon_v2_pool_deallocate(allocator, block) }
+    return kon_v2_arena_deallocate(allocator, block)
+}
+
+func list_reserve(list: *u8, additional: u64, element_size: u64, alignment: u64, pool: bool): i32 {
+    if w.is_null8(list) || w.get64(list, 24) == 0 || w.get64(list, 8) > w.get64(list, 16) ||
+        w.get64(list, 16) != 0 && w.get64(list, 0) == 0 { return INVALID_ARGUMENT }
+    if !valid_alignment(alignment) { return INVALID_ALIGNMENT }
+    let length = w.get64(list, 8)
+    let old_capacity = w.get64(list, 16)
+    if additional > MAX - length { return LAYOUT_OVERFLOW }
+    let needed = length + additional
+    if needed <= old_capacity { return OK }
+    var capacity = needed
+    if old_capacity <= MAX / 2 && old_capacity * 2 > capacity { capacity = old_capacity * 2 }
+    if element_size != 0 && capacity > MAX / element_size { return LAYOUT_OVERFLOW }
+    let allocator = w.pointer8(w.get64(list, 24))
+    // next at 0, old at 24.
+    let blocks = w.heap(48)
+    if w.is_null8(blocks) { return OUT_OF_MEMORY }
+    let next = blocks
+    let old = w.at8(blocks, 24)
+    var status = region_allocate(allocator, capacity * element_size, alignment, next, pool)
+    // Geometric spare capacity must not reject a layout the pool can satisfy.
+    if pool && status == UNSUPPORTED_LAYOUT && capacity > needed {
+        capacity = needed
+        status = region_allocate(allocator, capacity * element_size, alignment, next, pool)
+    }
+    if status != OK {
+        w.unheap(blocks)
+        return status
+    }
+    if w.get64(list, 0) != 0 {
+        if element_size != 0 { w.copy(w.pointer8(w.get64(next, 0)), w.pointer8(w.get64(list, 0)), length * element_size) }
+        w.put64(old, 0, w.get64(list, 0))
+        w.put64(old, 8, old_capacity * element_size)
+        w.put64(old, 16, alignment)
+        status = region_deallocate(allocator, old, pool)
+        if status != OK {
+            // The private protocol is broken; do not publish duplicate owner bits.
+            let undone = region_deallocate(allocator, next, pool)
+            w.unheap(blocks)
+            return status
+        }
+    }
+    w.put64(list, 0, w.get64(next, 0))
+    w.put64(list, 16, capacity)
+    w.unheap(blocks)
+    return OK
+}
+
+export func kon_v2_arena_list_release(list: *u8, element_size: u64, alignment: u64): i32 {
+    return list_release(list, element_size, alignment, false)
+}
+export func kon_v2_arena_list_reserve(list: *u8, additional: u64, element_size: u64, alignment: u64): i32 {
+    return list_reserve(list, additional, element_size, alignment, false)
+}
+export func kon_v2_pool_list_release(list: *u8, element_size: u64, alignment: u64): i32 {
+    return list_release(list, element_size, alignment, true)
+}
+export func kon_v2_pool_list_reserve(list: *u8, additional: u64, element_size: u64, alignment: u64): i32 {
+    return list_reserve(list, additional, element_size, alignment, true)
+}
+
+// ---------- shared allocators ----------
+
+func lock_shared(allocator: *u8) { take_lock(w.address8(allocator) + 32) }
+func unlock_shared(allocator: *u8) { give_lock(w.address8(allocator) + 32) }
+
+export func kon_v2_shared_allocator_create(payload_size: u64, payload_alignment: u64, output: *u8): i32 {
+    if w.is_null8(output) { return INVALID_ARGUMENT }
+    var total = layout(payload_size, payload_alignment, SHARED)
+    if total == 0 { return layout_error(payload_alignment) }
+    let allocator = raw(total)
+    if w.is_null8(allocator) { return OUT_OF_MEMORY }
+    let first = w.address8(allocator) + SHARED
+    w.put64(allocator, 0, first + padding_for(first, payload_alignment))
+    w.put64(allocator, 8, 1)
+    w.put64(allocator, 16, 0)
+    w.put64(allocator, 24, 0)
+    w.put64(allocator, 32, 0)
+    w.put64(output, 0, w.address8(allocator))
+    return OK
+}
+
+export func kon_v2_shared_allocator_payload(allocator: *u8): *u8 {
+    if w.is_null8(allocator) { return w.null8() }
+    return w.pointer8(w.get64(allocator, 0))
+}
+
+export func kon_v2_shared_allocator_clone(allocator: *u8, output: *u8): i32 {
+    if w.is_null8(allocator) || w.is_null8(output) { return INVALID_ARGUMENT }
+    lock_shared(allocator)
+    if w.get64(allocator, 8) == MAX {
+        unlock_shared(allocator)
+        return LAYOUT_OVERFLOW
+    }
+    w.put64(allocator, 8, w.get64(allocator, 8) + 1)
+    unlock_shared(allocator)
+    w.put64(output, 0, w.address8(allocator))
+    return OK
+}
+
+export func kon_v2_shared_allocator_begin_allocation(allocator: *u8, size: u64, alignment: u64, payload: *u8): i32 {
+    if w.is_null8(allocator) || w.is_null8(payload) { return INVALID_ARGUMENT }
+    var checked = layout(size, alignment, 0)
+    if checked == 0 { return layout_error(alignment) }
+    lock_shared(allocator)
+    if w.get64(allocator, 16) == MAX {
+        unlock_shared(allocator)
+        return LAYOUT_OVERFLOW
+    }
+    w.put64(payload, 0, w.get64(allocator, 0))
+    return OK
+}
+
+export func kon_v2_shared_allocator_end_allocation(allocator: *u8, success: i32) {
+    if success != 0 { w.put64(allocator, 16, w.get64(allocator, 16) + 1) }
+    unlock_shared(allocator)
+}
+
+export func kon_v2_shared_allocator_begin_deallocation(allocator: *u8, payload: *u8): i32 {
+    if w.is_null8(allocator) || w.is_null8(payload) { return INVALID_ARGUMENT }
+    lock_shared(allocator)
+    if w.get64(allocator, 16) == 0 {
+        unlock_shared(allocator)
+        return INVALID_PROVENANCE
+    }
+    w.put64(payload, 0, w.get64(allocator, 0))
+    return OK
+}
+
+export func kon_v2_shared_allocator_end_deallocation(allocator: *u8, success: i32) {
+    if success != 0 { w.put64(allocator, 16, w.get64(allocator, 16) - 1) }
+    unlock_shared(allocator)
+}
+
+export func kon_v2_shared_allocator_begin_release(allocator: *u8, final_payload: *u8): i32 {
+    if w.is_null8(allocator) || w.is_null8(final_payload) { return INVALID_ARGUMENT }
+    lock_shared(allocator)
+    if w.get64(allocator, 8) > 1 {
+        w.put64(allocator, 8, w.get64(allocator, 8) - 1)
+        unlock_shared(allocator)
+        w.put64(final_payload, 0, 0)
+        return OK
+    }
+    if w.get64(allocator, 16) != 0 {
+        unlock_shared(allocator)
+        return LIVE_ALLOCATIONS
+    }
+    w.put64(allocator, 24, 1)
+    w.put64(final_payload, 0, w.get64(allocator, 0))
+    return OK
+}
+
+export func kon_v2_shared_allocator_finish_release(allocator: *u8): i32 {
+    if w.is_null8(allocator) || w.get64(allocator, 0) == 0 { return INVALID_ARGUMENT }
+    let held = w.pointer8(w.get64(allocator, 0))
+    if w.get64(held, 24) == 0 { return INVALID_ARGUMENT }
+    // The final reference owns the held lock and has already dropped the inner allocator.
+    w.unheap(held)
+    w.put64(allocator, 0, 0)
+    return OK
+}
+
+// Shared arenas and pools. The lock is kept across relocation and the old buffer's release. Live buffers are counted,
+// not reserve calls, so a failed or empty reserve never extends the region's lifetime. A shared list has the list
+// layout with the shared allocator in place of the region.
+func shared_create(inner: *u8, output: *u8): i32 {
+    if w.is_null8(inner) || w.is_null8(output) { return INVALID_ARGUMENT }
+    let made = w.heap(8)
+    if w.is_null8(made) { return OUT_OF_MEMORY }
+    let status = kon_v2_shared_allocator_create(8, 8, made)
+    if status != OK {
+        w.unheap(made)
+        return status
+    }
+    let shared = w.pointer8(w.get64(made, 0))
+    w.unheap(made)
+    w.put64(kon_v2_shared_allocator_payload(shared), 0, w.address8(inner))
+    w.put64(output, 0, w.address8(shared))
+    return OK
+}
+
+func shared_list_reserve(list: *u8, additional: u64, element_size: u64, alignment: u64, pool: bool): i32 {
+    if w.is_null8(list) || w.get64(list, 24) == 0 { return INVALID_ARGUMENT }
+    let allocator = w.pointer8(w.get64(list, 24))
+    // payload 0, then a local list at 8.
+    let scratch = w.heap(40)
+    if w.is_null8(scratch) { return OUT_OF_MEMORY }
+    var status = kon_v2_shared_allocator_begin_allocation(allocator, 0, 1, scratch)
+    if status != OK {
+        w.unheap(scratch)
+        return status
+    }
+    let local = w.at8(scratch, 8)
+    w.copy(local, list, 24)
+    w.put64(local, 24, w.get64(w.pointer8(w.get64(scratch, 0)), 0))
+    status = list_reserve(local, additional, element_size, alignment, pool)
+    let added = status == OK && w.get64(list, 0) == 0 && w.get64(local, 0) != 0
+    if status == OK { w.copy(list, local, 24) }
+    var success: i32 = 0
+    if added { success = 1 }
+    kon_v2_shared_allocator_end_allocation(allocator, success)
+    w.unheap(scratch)
+    return status
+}
+
+func shared_list_release(list: *u8, element_size: u64, alignment: u64, pool: bool): i32 {
+    if w.is_null8(list) || w.get64(list, 24) == 0 { return INVALID_ARGUMENT }
+    if w.get64(list, 0) == 0 {
+        if w.get64(list, 8) == 0 && w.get64(list, 16) == 0 { return OK }
+        return INVALID_ARGUMENT
+    }
+    let allocator = w.pointer8(w.get64(list, 24))
+    let scratch = w.heap(40)
+    if w.is_null8(scratch) { return OUT_OF_MEMORY }
+    var status = kon_v2_shared_allocator_begin_deallocation(allocator, scratch)
+    if status != OK {
+        w.unheap(scratch)
+        return status
+    }
+    let local = w.at8(scratch, 8)
+    w.copy(local, list, 24)
+    w.put64(local, 24, w.get64(w.pointer8(w.get64(scratch, 0)), 0))
+    status = list_release(local, element_size, alignment, pool)
+    var success: i32 = 0
+    if status == OK {
+        w.put64(list, 0, 0)
+        w.put64(list, 8, 0)
+        w.put64(list, 16, 0)
+        success = 1
+    }
+    kon_v2_shared_allocator_end_deallocation(allocator, success)
+    w.unheap(scratch)
+    return status
+}
+
+func shared_destroy(owner: *u8, pool: bool): i32 {
+    if w.is_null8(owner) || w.get64(owner, 0) == 0 { return INVALID_ARGUMENT }
+    let payload = w.heap(8)
+    if w.is_null8(payload) { return OUT_OF_MEMORY }
+    var status = kon_v2_shared_allocator_begin_release(w.pointer8(w.get64(owner, 0)), payload)
+    let inner = w.get64(payload, 0)
+    w.unheap(payload)
+    if status != OK { return status }
+    if inner != 0 {
+        if pool { status = kon_v2_pool_destroy(w.pointer8(inner)) } else { status = kon_v2_arena_destroy(w.pointer8(inner)) }
+        if status != OK { return status }
+        return kon_v2_shared_allocator_finish_release(owner)
+    }
+    w.put64(owner, 0, 0)
+    return OK
+}
+
+export func kon_v2_shared_arena_create(inner: *u8, output: *u8): i32 { return shared_create(inner, output) }
+export func kon_v2_shared_arena_list_reserve(list: *u8, additional: u64, element_size: u64, alignment: u64): i32 {
+    return shared_list_reserve(list, additional, element_size, alignment, false)
+}
+export func kon_v2_shared_arena_list_release(list: *u8, element_size: u64, alignment: u64): i32 {
+    return shared_list_release(list, element_size, alignment, false)
+}
+export func kon_v2_shared_arena_destroy(owner: *u8): i32 { return shared_destroy(owner, false) }
+export func kon_v2_shared_pool_create(inner: *u8, output: *u8): i32 { return shared_create(inner, output) }
+export func kon_v2_shared_pool_list_reserve(list: *u8, additional: u64, element_size: u64, alignment: u64): i32 {
+    return shared_list_reserve(list, additional, element_size, alignment, true)
+}
+export func kon_v2_shared_pool_list_release(list: *u8, element_size: u64, alignment: u64): i32 {
+    return shared_list_release(list, element_size, alignment, true)
+}
+export func kon_v2_shared_pool_destroy(owner: *u8): i32 { return shared_destroy(owner, true) }

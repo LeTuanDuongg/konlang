@@ -1,0 +1,858 @@
+// KonRender-AAA M5: a playable 1280 x 720 showcase of the hybrid ray-traced renderer, all Kon.
+//
+// The Cornell room of rt_scene (glass, mirror, gold, the moving emissive block, two area lights) on the ray-tracing
+// device, rendered at 75 % with SVGF and the temporal upscaler, presented in a window.
+//   W A S D, Space / Ctrl  fly (Shift faster); the mouse looks around (the cursor stays centred)
+//   left click             toss a ball; clicking a ball or a placed block breaks it (a ball bursts into three)
+//   right click            place a block of the current material where the centre ray hits
+//   1 - 5                  material: white, mirror, gold, glass, emissive
+//   F1 HUD (per-pass ms)   F2 SVGF   F3 hardware ray tracing vs CSM/SSR/voxel GI   F4 second GI bounce   F5 TAA
+//   P                      freeze the world and path trace it (P again plays on)
+//   F6 HDR sky   F7 AgX   F8 fog   F9 depth of field, focused where you aim (all off at the start)
+//   F12                    screenshot (a PNG made by std image.kon, in target/render_ng/shots/)
+//   Escape                 quit
+// Live reload while it runs: the ray-query shaders (rt/rt_direct, rt_gi, rt_reflect, rt_composite) are rebuilt by the
+// Kon compiler (in the background) when their source changes, and their pipelines swapped in; the tweak file
+// target/render_ng/aaa_showcase.tweak (lines `name value`: sun_cone, light_radius, gi, bloom, exposure) is applied
+// when it changes. The compiler is $KON or target/v2-selfhost/kon-stage3.exe.
+//
+// With target/render_ng/aaa_m5_frames.txt (a frame count) it plays a script instead of reading input (fly, toss,
+// break, place, every toggle, a tweak change, a forced shader rebuild, a screenshot) and checks the outcome: the
+// regression run of aaa_test.js. Prints RT_SKIPPED without a window or hardware ray queries.
+// link: v2/gpu/vulkan-1.def
+// link: v2/lib/sys.c
+// link: -luser32
+import "../../gpu/vk_raytrace.kon" as rt
+import "../../gpu/vk_window.kon" as win
+import "../../gpu/shader.kon" as s
+import "../../lib/sys.kon" as sys
+import "../../lib/image.kon" as im
+import "rhi.kon" as rhi
+import "graph.kon" as g
+import "mesh.kon" as mh
+import "math.kon" as mt
+import "pbr.kon" as p
+import "renderer.kon" as rn
+import "rt_hybrid.kon" as hy
+import "present.kon" as pr
+import "check.kon" as ck
+import "env.kon" as ev
+import "extras.kon" as ex
+
+extern "C" func GetCursorPos(point: *u8): i32
+extern "C" func SetCursorPos(x: i32, y: i32): i32
+extern "C" func ClientToScreen(window: u64, point: *u8): i32
+extern "C" func GetForegroundWindow(): u64
+
+pub const BALLS: u64 = 24
+pub const BLOCKS: u64 = 16
+pub const BALL_R: f32 = 0.25
+pub const BLOCK_H: f32 = 0.3
+pub const WATCHED: u64 = 5
+
+// The game: camera, balls and blocks (items of the scene), input edges, live-reload state.
+struct Game {
+    eye: s.Vec3
+    yaw: f32
+    pitch: f32
+    first_ball: u64
+    first_block: u64
+    // Per ball: position xyz, velocity xyz, alive (1 / 0), material.
+    balls: List<f32>
+    // Per block: position xyz, alive, material, unused.
+    blocks: List<f32>
+    next_ball: u64
+    next_block: u64
+    material: u32
+    held: List<bool>
+    tossed: u64
+    broken: u64
+    placed: u64
+    shots: u64
+    reloads: u64
+    tweaks: u64
+    point: List<u8>
+    watch_bytes: List<u8>
+    watch_hash: List<u64>
+    building: i32
+    building_which: u64
+    rebuild_failed: u64
+    kon: List<u8>
+    arg: List<u8>
+    shot_pending: bool
+}
+
+// What is watched: the ray-query passes' code, and the tweak file.
+func watched_path(i: u64): str {
+    if i == 0 { return "v2/engine/render_ng/passes/rt_direct.kon" }
+    if i == 1 { return "v2/engine/render_ng/passes/rt_gi.kon" }
+    if i == 2 { return "v2/engine/render_ng/passes/rt_reflect.kon" }
+    if i == 3 { return "v2/engine/render_ng/passes/rt_composite.kon" }
+    return "target/render_ng/aaa_showcase.tweak"
+}
+
+// The shader of pass i, and with i + 4 its version with the environment map and extended materials.
+func shader_name(i: u64): str {
+    if i == 0 { return "rt_direct_comp" }
+    if i == 1 { return "rt_gi_comp" }
+    if i == 2 { return "rt_reflect_comp" }
+    if i == 3 { return "rt_composite_comp" }
+    if i == 4 { return "rt_direct_rich_comp" }
+    if i == 5 { return "rt_gi_rich_comp" }
+    if i == 6 { return "rt_reflect_rich_comp" }
+    return "rt_composite_rich_comp"
+}
+
+func pass_of(r: view rn.Renderer, i: u64): u32 {
+    let k = i % 4
+    if k == 0 { return r.p_rt_direct }
+    if k == 1 { return r.p_rt_gi }
+    if k == 2 { return r.p_rt_reflect }
+    return r.p_rt_composite
+}
+
+// Material m on draw d (keeps its matrices and item id): 0 white, 1 mirror, 2 gold, 3 glass, 4 emissive.
+func set_material(d: edit p.Draw, m: u32) {
+    let zero = 0.0 as f32
+    var albedo = s.vec3(0.8 as f32, 0.8 as f32, 0.78 as f32)
+    var metal = zero
+    var rough = 0.6 as f32
+    var emit = s.vec4(zero, zero, zero, zero)
+    var strength = zero
+    if m == 1 {
+        albedo = s.vec3(0.95 as f32, 0.93 as f32, 0.9 as f32)
+        metal = 1.0 as f32
+        rough = 0.04 as f32
+    }
+    if m == 2 {
+        albedo = s.vec3(1.0 as f32, 0.78 as f32, 0.34 as f32)
+        metal = 1.0 as f32
+        rough = 0.3 as f32
+    }
+    if m == 3 {
+        albedo = s.vec3(0.92 as f32, 0.97 as f32, 0.95 as f32)
+        rough = 0.02 as f32
+        emit.w = 1.0 as f32
+    }
+    if m == 4 {
+        albedo = s.vec3(1.0 as f32, 0.5 as f32, 0.2 as f32)
+        emit = s.vec4(1.0 as f32, 0.45 as f32, 0.15 as f32, zero)
+        strength = 5.0 as f32
+    }
+    d.albedo = s.extend(albedo, metal)
+    d.params = s.vec4(rough, 1.0 as f32, strength, d.params.w)
+    d.emissive = emit
+}
+
+// rt_scene with the pools of balls and blocks appended (hidden far below until used).
+func build_scene(first_ball: edit List<u64>): rn.Scene {
+    var sc = rn.rt_scene()
+    let zero = s.vec3(0.0 as f32, 0.0 as f32, 0.0 as f32)
+    first_ball[0] = sc.items.length
+    for b in 0..BALLS {
+        let first = sc.mesh.indices.length as u32
+        mh.sphere(edit sc.mesh, zero, BALL_R, 12, 16)
+        rn.add_item(edit sc, first, rn.material(s.vec3(0.8 as f32, 0.8 as f32, 0.8 as f32), 0.0 as f32, 0.5 as f32, zero, 0.0 as f32))
+    }
+    let h = BLOCK_H
+    for k in 0..BLOCKS {
+        let first = sc.mesh.indices.length as u32
+        mh.box(edit sc.mesh, s.vec3(0.0 as f32 - h, 0.0 as f32 - h, 0.0 as f32 - h), s.vec3(h, h, h))
+        rn.add_item(edit sc, first, rn.material(s.vec3(0.8 as f32, 0.8 as f32, 0.8 as f32), 0.0 as f32, 0.5 as f32, zero, 0.0 as f32))
+    }
+    for i in 0..sc.items.length { sc.items[i].draw.params.w = (i + 1) as f32 }
+    return take sc
+}
+
+func forward(gm: view Game): s.Vec3 {
+    let cp = mt.cos(gm.pitch)
+    return s.vec3(mt.sin(gm.yaw) * cp, mt.sin(gm.pitch), (0.0 as f32) - mt.cos(gm.yaw) * cp)
+}
+
+// The nearest thing the ray (o, d) hits: kind 0 nothing, 1 ball, 2 block, 3 the room; its index, distance, normal.
+struct Hit {
+    kind: u32
+    index: u64
+    t: f32
+    n: s.Vec3
+}
+
+func box_hit(o: s.Vec3, d: s.Vec3, lo: s.Vec3, hi: s.Vec3, best: edit Hit, kind: u32, index: u64) {
+    let big = 1000000.0 as f32
+    var t0 = 0.0 as f32
+    var t1 = big
+    var n = s.vec3(0.0 as f32, 0.0 as f32, 0.0 as f32)
+    for axis in 0..(3 as u64) {
+        var oa = o.x
+        var da = d.x
+        var l = lo.x
+        var hh = hi.x
+        if axis == 1 {
+            oa = o.y
+            da = d.y
+            l = lo.y
+            hh = hi.y
+        }
+        if axis == 2 {
+            oa = o.z
+            da = d.z
+            l = lo.z
+            hh = hi.z
+        }
+        if s.abs(da) < (0.000001 as f32) {
+            if oa < l || oa > hh { return }
+            continue
+        }
+        var near = (l - oa) / da
+        var far = (hh - oa) / da
+        var sign = 0.0 as f32 - (1.0 as f32)
+        if near > far {
+            let tmp = near
+            near = far
+            far = tmp
+            sign = 1.0 as f32
+        }
+        if near > t0 {
+            t0 = near
+            n = s.vec3(0.0 as f32, 0.0 as f32, 0.0 as f32)
+            if axis == 0 { n.x = sign }
+            if axis == 1 { n.y = sign }
+            if axis == 2 { n.z = sign }
+        }
+        if far < t1 { t1 = far }
+        if t0 > t1 { return }
+    }
+    if t0 > (0.0 as f32) && t0 < best.t {
+        best.kind = kind
+        best.index = index
+        best.t = t0
+        best.n = n
+    }
+}
+
+func cast(gm: view Game, o: s.Vec3, d: s.Vec3): Hit {
+    var best = Hit { kind: 0, index: 0, t: 1000.0 as f32, n: s.vec3(0.0 as f32, 1.0 as f32, 0.0 as f32) }
+    for b in 0..BALLS {
+        if gm.balls[b * 8 + 6] < (0.5 as f32) { continue }
+        let c = s.vec3(gm.balls[b * 8], gm.balls[b * 8 + 1], gm.balls[b * 8 + 2])
+        let oc = s.sub3(o, c)
+        let bb = s.dot3(oc, d)
+        let cc = s.dot3(oc, oc) - BALL_R * BALL_R
+        let disc = bb * bb - cc
+        if disc > (0.0 as f32) {
+            let t = (0.0 as f32) - bb - s.sqrt(disc)
+            if t > (0.0 as f32) && t < best.t { best = Hit { kind: 1, index: b, t: t, n: s.normalize3(s.add3(oc, s.scale3(d, t))) } }
+        }
+    }
+    let h = BLOCK_H
+    for k in 0..BLOCKS {
+        if gm.blocks[k * 6 + 3] < (0.5 as f32) { continue }
+        let c = s.vec3(gm.blocks[k * 6], gm.blocks[k * 6 + 1], gm.blocks[k * 6 + 2])
+        box_hit(o, d, s.vec3(c.x - h, c.y - h, c.z - h), s.vec3(c.x + h, c.y + h, c.z + h), edit best, 2, k)
+    }
+    // The room: floor, back, left, right walls and the two white blocks.
+    box_hit(o, d, s.vec3(-5.4 as f32, -0.4 as f32, -5.4 as f32), s.vec3(5.4 as f32, 0.0 as f32, 5.0 as f32), edit best, 3, 0)
+    box_hit(o, d, s.vec3(-5.4 as f32, 0.0 as f32, -5.4 as f32), s.vec3(5.4 as f32, 8.0 as f32, -5.0 as f32), edit best, 3, 1)
+    box_hit(o, d, s.vec3(-5.4 as f32, 0.0 as f32, -5.0 as f32), s.vec3(-5.0 as f32, 8.0 as f32, 5.0 as f32), edit best, 3, 2)
+    box_hit(o, d, s.vec3(5.0 as f32, 0.0 as f32, -5.0 as f32), s.vec3(5.4 as f32, 8.0 as f32, 5.0 as f32), edit best, 3, 3)
+    box_hit(o, d, s.vec3(-3.0 as f32, 0.0 as f32, -3.2 as f32), s.vec3(-0.8 as f32, 5.0 as f32, -1.0 as f32), edit best, 3, 4)
+    box_hit(o, d, s.vec3(0.8 as f32, 0.0 as f32, -1.0 as f32), s.vec3(3.2 as f32, 2.4 as f32, 1.4 as f32), edit best, 3, 5)
+    return best
+}
+
+func spawn_ball(gm: edit Game, at: s.Vec3, v: s.Vec3, material: u32) {
+    let b = gm.next_ball % BALLS
+    gm.next_ball += 1
+    let k = b * 8
+    gm.balls[k] = at.x
+    gm.balls[k + 1] = at.y
+    gm.balls[k + 2] = at.z
+    gm.balls[k + 3] = v.x
+    gm.balls[k + 4] = v.y
+    gm.balls[k + 5] = v.z
+    gm.balls[k + 6] = 1.0 as f32
+    gm.balls[k + 7] = material as f32
+}
+
+// Left click: break what the centre ray hits (a ball bursts into three), or toss a ball.
+func click(gm: edit Game) {
+    let d = forward(gm)
+    let hit = cast(gm, gm.eye, d)
+    if hit.kind == 1 && hit.t < (30.0 as f32) {
+        let k = hit.index * 8
+        let at = s.vec3(gm.balls[k], gm.balls[k + 1], gm.balls[k + 2])
+        let m = gm.balls[k + 7] as u32
+        gm.balls[k + 6] = 0.0 as f32
+        for i in 0..(3 as u64) {
+            let a = (i as f32) * (2.094 as f32)
+            spawn_ball(edit gm, s.add3(at, s.vec3(mt.cos(a) * (0.3 as f32), 0.3 as f32, mt.sin(a) * (0.3 as f32))),
+                s.vec3(mt.cos(a) * (3.0 as f32), 4.0 as f32, mt.sin(a) * (3.0 as f32)), m)
+        }
+        gm.broken += 1
+        return
+    }
+    if hit.kind == 2 && hit.t < (30.0 as f32) {
+        gm.blocks[hit.index * 6 + 3] = 0.0 as f32
+        gm.broken += 1
+        return
+    }
+    spawn_ball(edit gm, s.add3(gm.eye, s.scale3(d, 0.6 as f32)), s.add3(s.scale3(d, 11.0 as f32), s.vec3(0.0 as f32, 2.0 as f32, 0.0 as f32)), gm.material)
+    gm.tossed += 1
+}
+
+// Right click: a block of the current material against what the centre ray hits.
+func place(gm: edit Game) {
+    let d = forward(gm)
+    let hit = cast(gm, gm.eye, d)
+    let kind = hit.kind
+    let far = hit.t > (40.0 as f32)
+    if kind < 2 || far { return }
+    let at = s.add3(s.add3(gm.eye, s.scale3(d, hit.t)), s.scale3(hit.n, BLOCK_H + (0.001 as f32)))
+    let k = (gm.next_block % BLOCKS) * 6
+    gm.next_block += 1
+    gm.blocks[k] = at.x
+    gm.blocks[k + 1] = at.y
+    gm.blocks[k + 2] = at.z
+    gm.blocks[k + 3] = 1.0 as f32
+    gm.blocks[k + 4] = gm.material as f32
+    gm.placed += 1
+}
+
+// A sphere at c against box (lo, hi): pushed out along the contact normal, its velocity reflected (damped).
+func collide_box(gm: edit Game, k: u64, lo: s.Vec3, hi: s.Vec3) {
+    let c = s.vec3(gm.balls[k], gm.balls[k + 1], gm.balls[k + 2])
+    let q = s.vec3(s.clamp(c.x, lo.x, hi.x), s.clamp(c.y, lo.y, hi.y), s.clamp(c.z, lo.z, hi.z))
+    let dv = s.sub3(c, q)
+    let d2 = s.dot3(dv, dv)
+    if d2 >= BALL_R * BALL_R || d2 < (0.0000001 as f32) { return }
+    let dist = s.sqrt(d2)
+    let n = s.scale3(dv, (1.0 as f32) / dist)
+    let push = BALL_R - dist
+    gm.balls[k] = c.x + n.x * push
+    gm.balls[k + 1] = c.y + n.y * push
+    gm.balls[k + 2] = c.z + n.z * push
+    let v = s.vec3(gm.balls[k + 3], gm.balls[k + 4], gm.balls[k + 5])
+    let vn = s.dot3(v, n)
+    if vn < (0.0 as f32) {
+        let out = s.sub3(v, s.scale3(n, vn * (1.55 as f32)))
+        gm.balls[k + 3] = out.x * (0.97 as f32)
+        gm.balls[k + 4] = out.y
+        gm.balls[k + 5] = out.z * (0.97 as f32)
+    }
+}
+
+func physics(gm: edit Game, dt: f32) {
+    let h = BLOCK_H
+    for step in 0..(2 as u64) {
+        let t = dt * (0.5 as f32)
+        for b in 0..BALLS {
+            let k = b * 8
+            if gm.balls[k + 6] < (0.5 as f32) { continue }
+            gm.balls[k + 4] = gm.balls[k + 4] - (9.8 as f32) * t
+            gm.balls[k] = gm.balls[k] + gm.balls[k + 3] * t
+            gm.balls[k + 1] = gm.balls[k + 1] + gm.balls[k + 4] * t
+            gm.balls[k + 2] = gm.balls[k + 2] + gm.balls[k + 5] * t
+            collide_box(edit gm, k, s.vec3(-5.4 as f32, -0.4 as f32, -5.4 as f32), s.vec3(5.4 as f32, 0.0 as f32, 5.0 as f32))
+            collide_box(edit gm, k, s.vec3(-5.4 as f32, 0.0 as f32, -5.4 as f32), s.vec3(5.4 as f32, 8.0 as f32, -5.0 as f32))
+            collide_box(edit gm, k, s.vec3(-5.4 as f32, 0.0 as f32, -5.0 as f32), s.vec3(-5.0 as f32, 8.0 as f32, 5.0 as f32))
+            collide_box(edit gm, k, s.vec3(5.0 as f32, 0.0 as f32, -5.0 as f32), s.vec3(5.4 as f32, 8.0 as f32, 5.0 as f32))
+            collide_box(edit gm, k, s.vec3(-3.0 as f32, 0.0 as f32, -3.2 as f32), s.vec3(-0.8 as f32, 5.0 as f32, -1.0 as f32))
+            collide_box(edit gm, k, s.vec3(0.8 as f32, 0.0 as f32, -1.0 as f32), s.vec3(3.2 as f32, 2.4 as f32, 1.4 as f32))
+            for q in 0..BLOCKS {
+                if gm.blocks[q * 6 + 3] < (0.5 as f32) { continue }
+                let c = s.vec3(gm.blocks[q * 6], gm.blocks[q * 6 + 1], gm.blocks[q * 6 + 2])
+                collide_box(edit gm, k, s.vec3(c.x - h, c.y - h, c.z - h), s.vec3(c.x + h, c.y + h, c.z + h))
+            }
+            if gm.balls[k + 1] < (0.0 as f32) - (20.0 as f32) { gm.balls[k + 6] = 0.0 as f32 }
+        }
+    }
+}
+
+// The balls and blocks into their scene items (hidden ones far below), and the camera.
+func write_scene(gm: view Game, r: edit rn.Renderer) {
+    let hidden = mt.translate(s.vec3(0.0 as f32, -60.0 as f32, 0.0 as f32))
+    for b in 0..BALLS {
+        let i = gm.first_ball + b
+        let k = b * 8
+        if gm.balls[k + 6] > (0.5 as f32) {
+            r.scene.items[i].draw.model = mt.translate(s.vec3(gm.balls[k], gm.balls[k + 1], gm.balls[k + 2]))
+            set_material(edit r.scene.items[i].draw, gm.balls[k + 7] as u32)
+        } else { r.scene.items[i].draw.model = hidden }
+    }
+    for q in 0..BLOCKS {
+        let i = gm.first_block + q
+        let k = q * 6
+        if gm.blocks[k + 3] > (0.5 as f32) {
+            r.scene.items[i].draw.model = mt.translate(s.vec3(gm.blocks[k], gm.blocks[k + 1], gm.blocks[k + 2]))
+            set_material(edit r.scene.items[i].draw, gm.blocks[k + 4] as u32)
+        } else { r.scene.items[i].draw.model = hidden }
+    }
+    r.free_cam = true
+    r.cam_eye = gm.eye
+    r.cam_target = s.add3(gm.eye, forward(gm))
+}
+
+// A key's press edge (slot `slot` of the held list).
+func pressed(gm: edit Game, handle: u64, code: i32, slot: u64, scripted: bool, script_down: bool): bool {
+    var down = script_down
+    if !scripted { down = win.key_down(handle, code) }
+    let edge = down && !gm.held[slot]
+    gm.held[slot] = down
+    return edge
+}
+
+@wraps
+func fnv(bytes: view List<u8>): u64 {
+    var h: u64 = 14695981039346656037
+    for i in 0..bytes.length { h = (h ^ (bytes[i] as u64)) * 1099511628211 }
+    return h
+}
+
+@wraps
+func fnv_step(h: u64, byte: u8): u64 { return (h ^ (byte as u64)) * 1099511628211 }
+
+// Reads the tweak file (already in gm.watch_bytes) and applies it.
+func apply_tweaks(gm: edit Game, r: edit rn.Renderer) {
+    var name: List<u8> = list[]
+    var number: List<u8> = list[]
+    var in_number = false
+    var at: u64 = 0
+    while at <= gm.watch_bytes.length {
+        var b: u8 = 10
+        if at < gm.watch_bytes.length { b = gm.watch_bytes[at] }
+        if b == 10 || b == 13 {
+            if name.length > 0 && number.length > 0 {
+                let v = sys.readFloat(view number) as f32
+                if same(view name, "sun_cone") { r.rt_cell[0].sun_cone = v }
+                if same(view name, "light_radius") { r.rt_cell[0].light_radius = v }
+                if same(view name, "gi") { r.rt_cell[0].gi = v }
+                if same(view name, "bloom") { r.bloom_strength = v }
+                if same(view name, "exposure") {
+                    r.exposure = v
+                    r.exposure_cell[0].fixed = v
+                }
+            }
+            name.clear()
+            number.clear()
+            in_number = false
+        } else if b == 32 || b == 9 {
+            if name.length > 0 { in_number = true }
+        } else if in_number { number.add(b) } else { name.add(b) }
+        at += 1
+    }
+    gm.tweaks += 1
+}
+
+func same(a: view List<u8>, b: str): bool {
+    if a.length != b.byteLength { return false }
+    for i in 0..a.length { if a[i] != b.byte(i) { return false } }
+    return true
+}
+
+func text_bytes(value: str, out: edit List<u8>) {
+    out.clear()
+    for i in 0..value.byteLength { out.add(value.byte(i)) }
+}
+
+func path_bytes(folder: str, name: str, ending: str, out: edit List<u8>) {
+    out.clear()
+    sys.addText(edit out, folder)
+    sys.addText(edit out, name)
+    sys.addText(edit out, ending)
+}
+
+// Starts rebuilding shader i in the background (one at a time).
+func start_build(gm: edit Game, i: u64) {
+    sys.commandBegin()
+    sys.commandArgument(view gm.kon)
+    text_bytes("build", edit gm.arg)
+    sys.commandArgument(view gm.arg)
+    path_bytes("v2/engine/render_ng/rt/", shader_name(i), ".kon", edit gm.arg)
+    sys.commandArgument(view gm.arg)
+    text_bytes("--target", edit gm.arg)
+    sys.commandArgument(view gm.arg)
+    text_bytes("spirv", edit gm.arg)
+    sys.commandArgument(view gm.arg)
+    text_bytes("-o", edit gm.arg)
+    sys.commandArgument(view gm.arg)
+    path_bytes("target/render_ng/", shader_name(i), ".spv", edit gm.arg)
+    sys.commandArgument(view gm.arg)
+    gm.building = sys.startCommand()
+    gm.building_which = i
+}
+
+// Every 30 frames: a changed watched file starts a shader rebuild or applies the tweaks; a finished rebuild swaps
+// the pipeline in. `force` (the script) rebuilds rt_composite without a change.
+func live_reload(gm: edit Game, r: edit rn.Renderer, dev: view rt.RtDevice, frame: u64, force: bool) {
+    if gm.building >= 0 {
+        let done = sys.commandDone(gm.building)
+        if done == -1 { return }
+        let which = gm.building_which
+        gm.building = 0 - 1
+        let pass = pass_of(view r, which)
+        if done == 0 && rn.reload_version(edit r, view dev.gpu, pass, shader_name(which), which >= 4) { gm.reloads += 1 } else { gm.rebuild_failed += 1 }
+        // Then its other version.
+        if which < 4 { start_build(edit gm, which + 4) }
+        return
+    }
+    if force {
+        start_build(edit gm, 3)
+        return
+    }
+    if frame % 30 != 0 { return }
+    for i in 0..WATCHED {
+        // A missing file counts as hash 1, so its appearance is a change.
+        var hash: u64 = 1
+        if sys.readFile(watched_path(i), edit gm.watch_bytes) { hash = fnv(view gm.watch_bytes) }
+        if gm.watch_hash[i] == 0 {
+            gm.watch_hash[i] = hash
+            continue
+        }
+        if hash == gm.watch_hash[i] { continue }
+        gm.watch_hash[i] = hash
+        if i == WATCHED - 1 { apply_tweaks(edit gm, r) } else {
+            start_build(edit gm, i)
+            return
+        }
+    }
+}
+
+func frames_from_file(): u64 {
+    var bytes: List<u8> = list[]
+    if !sys.readFile("target/render_ng/aaa_m5_frames.txt", edit bytes) { return 0 }
+    var n: u64 = 0
+    for i in 0..bytes.length {
+        let b = bytes[i]
+        if b >= 48 && b <= 57 {
+            let digit: u64 = (b as u64) - 48
+            n = n * 10 + digit
+        }
+    }
+    return n
+}
+
+func main(): i32 {
+    let script = frames_from_file()
+    let scripted = script > 0
+    let handle = win.make_window("KonRender-AAA showcase (pure Kon, hardware ray tracing)", 1280, 720, true)
+    if handle == 0 {
+        print("RT_SKIPPED no window")
+        return 0
+    }
+    let opened = rt.open_rt_window(handle)
+    if opened.isErr() {
+        win.destroy_window(handle)
+        print("RT_SKIPPED no presentable ray-tracing device")
+        return 0
+    }
+    let dev = (take opened).unwrap()
+    print("VK_DEVICE {dev.gpu.name}")
+    if !dev.has_rt {
+        rt.close_rt(take dev)
+        win.destroy_window(handle)
+        print("RT_SKIPPED no hardware ray query on this device")
+        return 0
+    }
+    var ch = pr.chain_for(view dev.gpu, dev.surface, dev.format, handle, 0)
+    var first: List<u64> = list[0]
+    var r = rn.renderer_rt_custom(view dev.gpu, ch.width, ch.height, rn.srgb_for(dev.format), true, 75, build_scene(edit first), true)
+    if ch.swapchain == 0 || r.failure != 0 {
+        let f = r.failure
+        print("FAIL setup swapchain {ch.swapchain} renderer {f}")
+        return 3
+    }
+    var h = hy.hybrid(view dev, edit r)
+    if h.failure != 0 {
+        let f = h.failure
+        print("FAIL hybrid {f}")
+        return 3
+    }
+    r.flags = rn.FLAG_ALL | rn.FLAG_RT | rn.FLAG_DENOISE | rn.FLAG_HUD
+    var gm = Game { eye: s.vec3(0.0 as f32, 3.5 as f32, 12.0 as f32), yaw: 0.0 as f32, pitch: -0.08 as f32, first_ball: first[0],
+        first_block: first[0] + BALLS, balls: list[], blocks: list[], next_ball: 0, next_block: 0, material: 0, held: list[], tossed: 0, broken: 0,
+        placed: 0, shots: 0, reloads: 0, tweaks: 0, point: list[], watch_bytes: list[], watch_hash: list[], building: 0 - 1, building_which: 0,
+        rebuild_failed: 0, kon: list[], arg: list[], shot_pending: false }
+    for i in 0..(BALLS * 8) { gm.balls.add(0.0 as f32) }
+    for i in 0..(BLOCKS * 6) { gm.blocks.add(0.0 as f32) }
+    for i in 0..(24 as u64) { gm.held.add(false) }
+    for i in 0..(8 as u64) { gm.point.add(0) }
+    for i in 0..WATCHED { gm.watch_hash.add(0) }
+    gm.watch_bytes.reserve(65536)
+    gm.arg.reserve(256)
+    if !sys.environment("KON", edit gm.kon) { text_bytes("target/v2-selfhost/kon-stage3.exe", edit gm.kon) }
+    // CreateProcess wants backslashes in the program path.
+    if sys.isWindows() { for i in 0..gm.kon.length { if gm.kon[i] == 47 { gm.kon[i] = 92 } } }
+    // For counting what frames allocate: no picture is saved (check.kon), so none is read.
+    var setting: List<u8> = list[]
+    let frames_only = sys.environment("KON_FRAMES_ONLY", edit setting)
+    let pixel_bytes = (ch.width as u64) * (ch.height as u64) * 4
+    let readback = rhi.buf(view dev.gpu, pixel_bytes, 2)
+    var hashes: List<u64> = list[0, 0, 0, 0, 0, 0]
+    var clock: List<i64> = list[0, 0]
+    let start = rhi.now_ns_in(edit clock)
+    var last = start
+    var frame: u64 = 0
+    // The world's time stands still while it is path traced.
+    var clock_time = 0.0 as f32
+    var held_frames: u64 = 0
+    r.aperture = 22.0 as f32
+    var failure: i32 = 0
+    var gpu_sum: f64 = 0.0
+    var gpu_frames: u64 = 0
+    var frame_ms: List<f64> = list[]
+    frame_ms.reserve(4096)
+    var copy_for: u64 = 0
+    var max_height = 0.0 as f32
+    var message: List<u8> = list[]
+    for i in 0..(48 as u64) { message.add(0) }
+    while win.pump_with(handle, edit message) && failure == 0 {
+        if scripted && frame >= script { break }
+        let now = rhi.now_ns_in(edit clock)
+        var dt = ((now - last) as f64 / 1000000000.0) as f32
+        last = now
+        if dt > (0.05 as f32) { dt = 0.05 as f32 }
+        if scripted { dt = 1.0 as f32 / (60.0 as f32) }
+        let frozen = (r.flags & rn.FLAG_PATHTRACE) != 0
+        if !frozen { clock_time = (frame - held_frames) as f32 / (60.0 as f32) } else { held_frames += 1 }
+        let time = clock_time
+        // Input (or the script).
+        let f = frame
+        var force_rebuild = false
+        copy_for = 0
+        if scripted {
+            gm.yaw = mt.sin((f as f32) * (0.01 as f32)) * (0.35 as f32)
+            gm.eye = s.vec3(mt.sin((f as f32) * (0.012 as f32)) * (2.5 as f32), 3.0 as f32, 11.0 as f32)
+            gm.pitch = -0.12 as f32
+            if f % 25 == 10 { click(edit gm) }
+            if f == 115 { gm.material = 4 }
+            if f == 120 {
+                gm.pitch = -0.4 as f32
+                place(edit gm)
+            }
+            if f == 150 && gm.placed > 0 {
+                // Aim at the placed block and click it.
+                let target = s.vec3(gm.blocks[0], gm.blocks[1], gm.blocks[2])
+                let d = s.normalize3(s.sub3(target, gm.eye))
+                gm.pitch = asin_of(d.y)
+                gm.yaw = atan2_of(d.x, (0.0 as f32) - d.z)
+                click(edit gm)
+            }
+            if f == 20 { r.flags = r.flags ^ rn.FLAG_HUD }
+            if f == 60 || f == 90 { r.flags = r.flags ^ rn.FLAG_DENOISE }
+            if f == 100 || f == 110 { r.flags = r.flags ^ rn.FLAG_RT }
+            if f == 130 || f == 140 { r.rt_cell[0].flags = r.rt_cell[0].flags ^ 4 }
+            if f == 160 || f == 170 { r.flags = r.flags ^ rn.FLAG_TAA }
+            if f == 190 {
+                var tweak: List<u8> = list[]
+                text_bytes("exposure 1.6\nsun_cone 0.05\n", edit tweak)
+                let written = sys.writeFile("target/render_ng/aaa_showcase.tweak", view tweak)
+            }
+            if f == 200 { force_rebuild = true }
+            if f == 59 { copy_for = 1 }
+            if f == 75 { copy_for = 2 }
+            if f == 99 { copy_for = 3 }
+            if f == 105 { copy_for = 4 }
+            if f + 1 == script { gm.shot_pending = true }
+        } else {
+            var foreground: u64 = 0
+            unsafe { foreground = GetForegroundWindow() }
+            let focused = foreground == handle
+            if focused {
+                let cx = (ch.width / 2) as i32
+                let cy = (ch.height / 2) as i32
+                unsafe {
+                    let got = GetCursorPos(gm.point.data())
+                    let mx = *(gm.point.data() as u64 as *i32)
+                    let my = *((gm.point.data() as u64 + 4) as *i32)
+                    *(gm.point.data() as u64 as *i32) = cx
+                    *((gm.point.data() as u64 + 4) as *i32) = cy
+                    let converted = ClientToScreen(handle, gm.point.data())
+                    let sx = *(gm.point.data() as u64 as *i32)
+                    let sy = *((gm.point.data() as u64 + 4) as *i32)
+                    if frame > 2 {
+                        gm.yaw = gm.yaw + ((mx - sx) as f32) * (0.0025 as f32)
+                        gm.pitch = s.clamp(gm.pitch - ((my - sy) as f32) * (0.0025 as f32), -1.5 as f32, 1.5 as f32)
+                    }
+                    let moved = SetCursorPos(sx, sy)
+                }
+                var speed = 4.0 as f32
+                if win.key_down(handle, 16) { speed = 12.0 as f32 }
+                let fw = forward(gm)
+                let flat = s.normalize3(s.vec3(fw.x, 0.0 as f32, fw.z))
+                let side = s.vec3((0.0 as f32) - flat.z, 0.0 as f32, flat.x)
+                var mv = s.vec3(0.0 as f32, 0.0 as f32, 0.0 as f32)
+                if win.key_down(handle, 87) { mv = s.add3(mv, fw) }
+                if win.key_down(handle, 83) { mv = s.sub3(mv, fw) }
+                if win.key_down(handle, 68) { mv = s.add3(mv, side) }
+                if win.key_down(handle, 65) { mv = s.sub3(mv, side) }
+                if win.key_down(handle, 32) { mv.y = mv.y + (1.0 as f32) }
+                if win.key_down(handle, 17) { mv.y = mv.y - (1.0 as f32) }
+                gm.eye = s.add3(gm.eye, s.scale3(mv, speed * dt))
+                if pressed(edit gm, handle, 1, 0, false, false) { click(edit gm) }
+                if pressed(edit gm, handle, 2, 1, false, false) { place(edit gm) }
+                for m in 0..(5 as u64) { if pressed(edit gm, handle, (49 + m) as i32, 2 + m, false, false) { gm.material = m as u32 } }
+                if pressed(edit gm, handle, 112, 8, false, false) { r.flags = r.flags ^ rn.FLAG_HUD }
+                if pressed(edit gm, handle, 113, 9, false, false) { r.flags = r.flags ^ rn.FLAG_DENOISE }
+                if pressed(edit gm, handle, 114, 10, false, false) { r.flags = r.flags ^ rn.FLAG_RT }
+                if pressed(edit gm, handle, 115, 11, false, false) { r.rt_cell[0].flags = r.rt_cell[0].flags ^ 4 }
+                if pressed(edit gm, handle, 116, 12, false, false) { r.flags = r.flags ^ rn.FLAG_TAA }
+                if pressed(edit gm, handle, 123, 13, false, false) { gm.shot_pending = true }
+                if pressed(edit gm, handle, 80, 14, false, false) { r.flags = r.flags ^ rn.FLAG_PATHTRACE }
+                if pressed(edit gm, handle, 117, 15, false, false) {
+                    // The sky is made the first time it is asked for.
+                    if r.env.source == 0 {
+                        let made = ev.procedural(512, 256, rn.cornell_sun(0.0 as f32), 1.0 as f32, 0.15 as f32)
+                        let lit = rn.set_environment(edit r, view dev.gpu, view made)
+                    } else { r.flags = r.flags ^ rn.FLAG_ENV }
+                }
+                if pressed(edit gm, handle, 118, 16, false, false) { r.flags = r.flags ^ rn.FLAG_AGX }
+                if pressed(edit gm, handle, 119, 17, false, false) { r.flags = r.flags ^ rn.FLAG_VOLUMETRIC }
+                if pressed(edit gm, handle, 120, 18, false, false) { r.flags = r.flags ^ rn.FLAG_DOF }
+            }
+        }
+        if !frozen { physics(edit gm, dt) }
+        if (r.flags & rn.FLAG_DOF) != 0 && !frozen {
+            let aim = ex.pick_item(view r, ex.Ray { origin: gm.eye, dir: forward(gm) })
+            if aim.found { r.focus = r.focus + (s.max(aim.t, 0.4 as f32) - r.focus) * s.min(dt * (6.0 as f32), 1.0 as f32) }
+        }
+        for b in 0..BALLS { if gm.balls[b * 8 + 6] > (0.5 as f32) && gm.balls[b * 8 + 1] > max_height { max_height = gm.balls[b * 8 + 1] } }
+        live_reload(edit gm, edit r, view dev, frame, force_rebuild)
+        write_scene(view gm, edit r)
+        // The frame.
+        let started = rhi.now_ns_in(edit clock)
+        rn.update(edit r, time)
+        hy.write_instances(edit h, view r)
+        if pr.acquire(view dev.gpu, edit ch) != 0 {
+            frame += 1
+            continue
+        }
+        if rhi.begin(edit r.graph.scratch, view r.cmds) != 0 {
+            failure = 6
+            break
+        }
+        rt.record_build(view dev, edit h.tlas, r.cmds.buffer)
+        rn.record(edit r)
+        let copy = copy_for != 0 || gm.shot_pending
+        if copy {
+            let k = g.physical(view r.graph, r.r_out) - 1
+            rhi.record_readback(r.cmds.buffer, view r.graph.images[k], 0, readback.buffer.buffer)
+        }
+        pr.record_copy(edit ch, r.cmds.buffer, g.image_handle(view r.graph, r.r_out))
+        rn.finish(edit r)
+        let status = pr.submit_present(view dev.gpu, edit ch, view r.cmds)
+        if status != 0 && status != 1000001003 {
+            failure = 7
+            break
+        }
+        let ended = rhi.now_ns_in(edit clock)
+        frame_ms.add(((ended - started) as f64) / 1000000.0)
+        let timed = rhi.collect(view dev.gpu, edit r.graph.timer, (r.graph.passes.length as u32) + 1)
+        if timed {
+            gpu_sum += rhi.elapsed_ms(view r.graph.timer, 0, r.graph.passes.length as u32)
+            gpu_frames += 1
+        }
+        rn.advance(edit r, timed)
+        if copy_for != 0 {
+            var hsh: u64 = 14695981039346656037
+            unsafe {
+                for i in 0..pixel_bytes { hsh = fnv_step(hsh, *((readback.mapped + i) as *u8)) }
+            }
+            hashes[copy_for as u64] = hsh
+        }
+        if gm.shot_pending {
+            gm.shot_pending = false
+            let pixels = rhi.read(view readback, 0, pixel_bytes)
+            let made = sys.makeDirectory("target/render_ng/shots")
+            var path = String("target/render_ng/shots/shot_")
+            path.append(digit((gm.shots / 10) % 10))
+            path.append(digit(gm.shots % 10))
+            path.append(".png")
+            let text = path.sliceBytes(0, path.byteLength)
+            if ck.save_png(text, view pixels, ch.width, ch.height) { gm.shots += 1 }
+        }
+        frame += 1
+        if !scripted && frame % 240 == 0 {
+            let mean = gpu_sum / (gpu_frames as f64)
+            print("frame {frame}: GPU mean {mean} ms; tossed {gm.tossed}, broken {gm.broken}, placed {gm.placed}, reloads {gm.reloads}")
+            gpu_sum = 0.0
+            gpu_frames = 0
+        }
+    }
+    // The script waits for a rebuild still running.
+    var waited: u64 = 0
+    while scripted && gm.building >= 0 && waited < 2000 {
+        sys.sleepMillis(50)
+        live_reload(edit gm, edit r, view dev, 1, false)
+        waited += 1
+    }
+    // A rebuild that ran into the last watch leaves the tweak file unread: look once more.
+    if scripted && gm.tweaks == 0 { live_reload(edit gm, edit r, view dev, 0, false) }
+    let mean_gpu = gpu_sum / (s_max64(gpu_frames as f64, 1.0))
+    ck.sort(edit frame_ms)
+    let cpu_mean = ck.mean(view frame_ms)
+    let cpu_p99 = ck.p99(view frame_ms)
+    print("showcase: {frame} frames at {ch.width}x{ch.height} (75 % internal); GPU mean {mean_gpu} ms; CPU frame mean {cpu_mean} ms p99 {cpu_p99} ms")
+    print("  play: tossed {gm.tossed}, broken {gm.broken}, placed {gm.placed}, highest ball {max_height} m; live reload: {gm.reloads} shader pipelines swapped ({gm.rebuild_failed} failed), {gm.tweaks} tweak files applied; {gm.shots} screenshots")
+    var verdict = failure == 0
+    if scripted {
+        let svgf_differs = hashes[1] != hashes[2]
+        let rt_differs = hashes[3] != hashes[4]
+        var shot_ok = frames_only
+        var shot: List<u8> = list[]
+        if !frames_only && sys.readFile("target/render_ng/shots/shot_00.png", edit shot) {
+            let decoded = im.pngDecode(view shot, 4000000)
+            if decoded.isOk() {
+                let img = (take decoded).unwrap()
+                shot_ok = img.width == ch.width && img.height == ch.height
+            }
+        }
+        print("  checks: F2 changes the frame {svgf_differs}, F3 changes the frame {rt_differs}, screenshot decodes at full size {shot_ok}")
+        verdict = verdict && frame == script && gm.tossed >= 5 && gm.broken >= 1 && gm.placed == 1 && gm.reloads == 2 && gm.tweaks >= 1 && svgf_differs &&
+            rt_differs && shot_ok && max_height > (0.5 as f32)
+        let removed = sys.removeFile("target/render_ng/aaa_showcase.tweak")
+    }
+    rhi.free_buf(view dev.gpu, view readback)
+    hy.free_hybrid(view dev, view h)
+    rn.free_renderer(view dev.gpu, view r)
+    pr.free_chain(view dev.gpu, view ch)
+    rt.close_rt_window(take dev)
+    win.destroy_window(handle)
+    if scripted {
+        if verdict { print("AAA M5 CHECK: PASS") } else { print("AAA M5 CHECK: FAIL") }
+    }
+    if !verdict { return 1 }
+    return 0
+}
+
+func s_max64(a: f64, b: f64): f64 {
+    if a > b { return a }
+    return b
+}
+
+extern "C" func asinf(x: f32): f32
+extern "C" func atan2f(y: f32, x: f32): f32
+
+func asin_of(x: f32): f32 {
+    var r: f32 = 0.0 as f32
+    unsafe { r = asinf(x) }
+    return r
+}
+
+func atan2_of(y: f32, x: f32): f32 {
+    var r: f32 = 0.0 as f32
+    unsafe { r = atan2f(y, x) }
+    return r
+}
+
+func digit(d: u64): str {
+    if d == 0 { return "0" }
+    if d == 1 { return "1" }
+    if d == 2 { return "2" }
+    if d == 3 { return "3" }
+    if d == 4 { return "4" }
+    if d == 5 { return "5" }
+    if d == 6 { return "6" }
+    if d == 7 { return "7" }
+    if d == 8 { return "8" }
+    return "9"
+}

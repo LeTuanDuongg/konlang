@@ -1,0 +1,214 @@
+// Pass `held` of --kon-opt: the vectors an innermost loop calculates with that never change stay in registers.
+//
+// `xs[i] * 0.5` in lanes reads the four halves from memory in every round. That is no instruction more, but a read more, and a
+// processor does two or three of those at once: a loop over four lists has enough to read. Here such a number is made once
+// in front of the loop, as `number | number`, as long as there are registers nobody in the loop needs. The others stay where
+// they are, those that are used least first.
+//
+// Only in loops that call nobody, and only where at least a third of what the loop does is reading. A loop that a question leads
+// to gets a block in front first (`fronts`). The rounds of SHA-256 wait for each other: there it would only be registers to save.
+import "opt_v2.kon" as opt
+import "spill_v2.kon" as spill
+import "ssa_lanes_v2.kon" as lanes
+import "ssa_v2.kon" as s
+
+// Registers for floats and vectors that the allocator gives away (regalloc_v2.kon keeps two of the sixteen for itself).
+const ROOM: u64 = 14
+// `por`.
+const OR: u64 = 235
+
+/// Whether `item` is a number that got a register of its own here: `number | number`.
+pub func itself(g: view s.Graph, item: s.Ins): bool {
+    return item.op == s.Lanes && item.imm == (lanes.Packed | OR << 8) && item.a == item.b && g.ins[item.a].op == s.Number
+}
+func worth(g: view s.Graph, id: u64): bool {
+    let item = g.ins[id]
+    return item.op == s.Number && item.ty >= 11 && (g.wides[item.imm] != 0 || g.wides[item.imm + 1] != 0)
+}
+// Whether operand a or b of `item` may be read from any register.
+func reads(item: s.Ins): bool {
+    if item.op >= s.Fadd && item.op <= s.Fdiv { return true }
+    let kind = item.imm & 255
+    return item.op == s.Lanes && (kind == lanes.Packed || kind == lanes.Single || kind == lanes.Ask)
+}
+// How many registers for floats and vectors the loop `body` needs at once, at most.
+func needed(g: view s.Graph, live: view spill.Lives, body: view List<u64>): u64 {
+    var most: u64 = 0
+    var there = List<u64>.filled(g.ins.length, 0)
+    for n in 0..body.length {
+        let b = body[n]
+        let mark = n + 1
+        var now: u64 = 0
+        for way in 0..(2 as u64) {
+            let to = if way == 0 { g.blocks[b].yes } else { g.blocks[b].no }
+            if to == s.none_() { continue }
+            for e in live.first[to]..live.first[to + 1] {
+                let v = live.vals[e]
+                if !s.is_float(g.ins[v].ty) || there[v] == mark { continue }
+                there[v] = mark
+                now += 1
+            }
+            for k in 0..g.blocks[to].items.length {
+                let phi = g.ins[g.blocks[to].items[k]]
+                if phi.op != s.Phi { break }
+                if !s.is_float(phi.ty) { continue }
+                for j in 0..phi.count / 2 {
+                    let v = g.args[phi.first + j * 2 + 1]
+                    if g.args[phi.first + j * 2] != b || !s.has_value(g.ins[v].op) && g.ins[v].op != s.Param || there[v] == mark { continue }
+                    there[v] = mark
+                    now += 1
+                }
+            }
+        }
+        if now > most { most = now }
+        var uses: List<spill.Use> = list[]
+        let none_ = List<bool>.filled(g.ins.length, false)
+        var k = g.blocks[b].items.length
+        while k > 0 {
+            k -= 1
+            let id = g.blocks[b].items[k]
+            if g.ins[id].op == s.Phi { break }
+            if there[id] == mark {
+                there[id] = 0
+                now -= 1
+            }
+            uses.clear()
+            spill.each_use(g, view none_, id, edit uses)
+            for j in 0..uses.length {
+                let v = uses[j].value
+                if !s.is_float(g.ins[v].ty) || there[v] == mark { continue }
+                there[v] = mark
+                now += 1
+            }
+            if now > most { most = now }
+        }
+    }
+    return most
+}
+struct Loops {
+    heads: List<u64>
+    bodies: List<List<u64>>
+    // The innermost loop of each block, plus one.
+    inner: List<u64>
+}
+func loops_of(g: view s.Graph): Loops {
+    var out = Loops { heads: list[], bodies: list[], inner: List<u64>.filled(g.blocks.length, 0) }
+    var seen = List<u64>.filled(g.blocks.length, 0)
+    for i in 0..g.order.length {
+        let body = s.loop_blocks(g, g.order[i], edit seen, i + 1)
+        if body.length == 0 { continue }
+        out.heads.add(g.order[i])
+        for k in 0..body.length { out.inner[body[k]] = out.heads.length }
+        out.bodies.add(take body)
+    }
+    return take out
+}
+// The numbers that loop `h` reads, and how often each; none when it is no loop for this.
+func wanted(g: view s.Graph, all_: view Loops, h: u64, often: edit List<u64>): List<u64> {
+    var numbers: List<u64> = list[]
+    var all: u64 = 0
+    var read: u64 = 0
+    for b in all_.bodies[h] {
+        if all_.inner[b] != h + 1 { return list[] }
+        for id in g.blocks[b].items {
+            let item = g.ins[id]
+            if spill.calls_out(item) && item.op != s.Stop { return list[] }
+            // Where to read is part of the read, and a question and its jump are one step.
+            if item.op != s.Phi && item.op != s.Offset && item.op != s.Index && item.op != s.Jump && item.op != s.Branch { all += 1 }
+            if item.op == s.Load { read += 1 }
+            if !reads(item) { continue }
+            for turn in 0..(2 as u64) {
+                let v = if turn == 0 { item.a } else { item.b }
+                if !worth(g, v) { continue }
+                var at = numbers.length
+                for j in 0..numbers.length { if numbers[j] == v { at = j } }
+                if at == numbers.length {
+                    numbers.add(v)
+                    often.add(0)
+                }
+                often[at] = often[at] + 1
+                read += 1
+            }
+        }
+    }
+    if read * 3 < all { return list[] }
+    return take numbers
+}
+/// Gives loops that want numbers in registers a block in front that leads nowhere else. By block, the one it belongs to; empty when nothing
+/// was to do.
+pub func fronts(g: edit s.Graph): List<u64> {
+    var of: List<u64> = list[]
+    if g.wides.length == 0 { return take of }
+    s.arrange(edit g)
+    let all_ = loops_of(view g)
+    for h in 0..all_.heads.length {
+        var often: List<u64> = list[]
+        if wanted(view g, view all_, h, edit often).length == 0 { continue }
+        let head = all_.heads[h]
+        let was = g.blocks.length
+        let made = opt.lead(edit g, head, view all_.bodies[h])
+        if g.blocks.length == was { continue }
+        while of.length < was { of.add(of.length) }
+        of.add(head)
+    }
+    if of.length > 0 { s.arrange(edit g) }
+    return take of
+}
+/// `fault` (KON_OPT_FAULT=73) takes the number that was found before.
+pub func held(g: edit s.Graph, fault: bool): bool {
+    if g.wides.length == 0 { return false }
+    s.arrange(edit g)
+    let all_ = loops_of(view g)
+    let heads = view all_.heads
+    let bodies = view all_.bodies
+    let inner = view all_.inner
+    var live = spill.Lives { first: list[], vals: list[] }
+    var changed = false
+    for h in 0..heads.length {
+        var often: List<u64> = list[]
+        var numbers = wanted(view g, view all_, h, edit often)
+        if numbers.length == 0 { continue }
+        var front = s.none_()
+        var ways: u64 = 0
+        for k in 0..g.blocks[heads[h]].before.length {
+            let p = g.blocks[heads[h]].before[k]
+            if inner[p] == h + 1 { continue }
+            front = p
+            ways += 1
+        }
+        if ways != 1 || g.blocks[front].no != s.none_() { continue }
+        if live.first.length == 0 {
+            let none_ = List<bool>.filled(g.ins.length, false)
+            live = spill.lives(view g, view none_)
+        }
+        let full = needed(view g, view live, view bodies[h])
+        while numbers.length > 0 && full + numbers.length > ROOM {
+            var least: u64 = 0
+            for j in 0..numbers.length { if often[j] <= often[least] { least = j } }
+            let a = numbers.remove(least)
+            let c = often.remove(least)
+        }
+        var made: List<u64> = list[]
+        for j in 0..numbers.length {
+            let last = g.blocks[front].items.pop().unwrap()
+            made.add(lanes.make(edit g, front, g.ins[numbers[j]].ty, lanes.Packed, OR, numbers[j], numbers[j], 0))
+            g.blocks[front].items.add(last)
+            changed = true
+        }
+        for n in 0..bodies[h].length {
+            let b = bodies[h][n]
+            for k in 0..g.blocks[b].items.length {
+                let id = g.blocks[b].items[k]
+                var item = g.ins[id]
+                if !reads(item) { continue }
+                for j in 0..numbers.length {
+                    let to = if fault && j > 0 { made[j - 1] } else { made[j] }
+                    if item.a == numbers[j] { item.a = to }
+                    if item.b == numbers[j] { item.b = to }
+                }
+                g.ins[id] = item
+            }
+        }
+    }
+    return changed
+}

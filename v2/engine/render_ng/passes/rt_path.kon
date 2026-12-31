@@ -1,0 +1,445 @@
+// KonRender fidelity, phase 4: the progressive reference path tracer. Its two shaders are rt/rt_path_comp.kon, for games, and
+// rt/rt_path_still_comp.kon, for still pictures. While the view and the scene stand still, every frame
+// adds `spp` whole light paths per output pixel to `sums` (the sum of radiance and, in alpha, of its squared luminance)
+// and the normal and distance of what they meet first to `guide`. Nothing is clamped or filtered. Into `target`: the
+// mean and the variance of its luminance, for the display filter (path_filter_comp).
+//
+// A path starts on the lens (focus, lens_radius) or the eye, and at each surface one lobe is drawn: the clearcoat, the
+// specular lobe or the diffuse one, or at glass its reflection or refraction (with dispersion, the path keeps one colour
+// channel from there on). The sun and one local light are sampled directly, each through a shadow ray, for the diffuse
+// lobe and for specular lobes rougher than SHARP; smoother lobes find the sun's disc and the lights' spheres by
+// themselves, so each kind of light is counted once. A glowing item (a neon tube) is both sampled directly and met by
+// bounces; the two are weighted by their densities (multiple importance sampling, balance heuristic). Light that a diffuse surface receives from the sun through
+// dispersive glass comes from the caustic pass's photons, gathered where the camera sees the surface.
+//
+// What it leaves out, as the real-time path does: glass that is not dispersive casts no shadow, and caustics seen in a
+// reflection or after a bounce are missing. The local lights keep the renderer's windowed falloff.
+import "../../../gpu/shader.kon" as s
+import "../pbr.kon" as p
+import "../rt_shared.kon" as rs
+import "../env_shared.kon" as es
+import "../fog_shared.kon" as fg
+import "../detail_shared.kon" as dt
+import "../water_shared.kon" as wt
+import "../path_shared.kon" as pt
+
+pub const SHARP: f32 = 0.1
+pub const ROUGH_GLASS: f32 = 0.06
+
+// The surface's answer to light from direction l, times n.l: the diffuse lobe, and the specular lobes that are not sharp,
+// with the density (per solid angle) the bounce draws l with in each.
+pub struct Answer implements Copy {
+    pub matte: s.Vec3
+    pub gloss: s.Vec3
+    pub matte_density: f32
+    pub gloss_density: f32
+}
+
+// How likely the bounce draws each lobe.
+pub struct Chances implements Copy {
+    pub over: f32
+    pub shine: f32
+    pub matte: f32
+}
+
+pub func chances(sf: p.Surface, nv: f32): Chances {
+    let one = 1.0 as f32
+    var over = 0.0 as f32
+    if sf.coat > (0.0 as f32) { over = p.coat_fresnel(sf, nv) }
+    let shine = (one - over) * p.luminance(rs.schlick3(sf.f0, nv))
+    let matte = (one - over) * p.luminance(sf.diffuse)
+    let all = s.max(over + shine + matte, 0.0001 as f32)
+    return Chances { over: over / all, shine: shine / all, matte: matte / all }
+}
+
+pub func ggx(rough: f32, nh: f32): f32 {
+    let one = 1.0 as f32
+    let a = rough * rough
+    let a2 = a * a
+    let dd = p.lobe_width(nh, a2)
+    return a2 / ((3.14159265 as f32) * dd * dd)
+}
+
+pub func answer(sf: p.Surface, ch: Chances, l: s.Vec3): Answer {
+    let one = 1.0 as f32
+    let zero = 0.0 as f32
+    let dark = s.vec3(zero, zero, zero)
+    let nl = s.dot3(sf.n, l)
+    if nl <= zero { return Answer { matte: dark, gloss: dark, matte_density: zero, gloss_density: zero } }
+    let h = s.normalize3(s.add3(sf.v, l))
+    let nv = s.max(s.dot3(sf.n, sf.v), 0.0001 as f32)
+    let nh = s.max(s.dot3(sf.n, h), zero)
+    let vh = s.max(s.dot3(sf.v, h), 0.0001 as f32)
+    let fr = rs.schlick3(sf.f0, vh)
+    let pi = 3.14159265 as f32
+    var under = one
+    if sf.coat > zero { under = one - p.coat_fresnel(sf, vh) }
+    let matte = s.scale3(s.mul3(sf.diffuse, s.vec3(one - fr.x, one - fr.y, one - fr.z)), under * nl / pi)
+    var gloss = dark
+    var density = zero
+    if sf.rough >= SHARP {
+        let d = ggx(sf.rough, nh)
+        gloss = s.scale3(fr, under * d * rs.smith_drawn(sf.rough, nv, nl) / ((4.0 as f32) * nv))
+        density = ch.shine * d * nh / ((4.0 as f32) * vh)
+    }
+    if sf.coat > zero && sf.coat_rough >= SHARP {
+        let top = p.coat_fresnel(sf, vh) * p.coat_lobe(sf, nv, nl, nh) * nl
+        gloss = s.add3(gloss, s.vec3(top, top, top))
+        density = density + ch.over * ggx(sf.coat_rough, nh) * nh / ((4.0 as f32) * vh)
+    }
+    return Answer { matte: matte, gloss: gloss, matte_density: ch.matte * nl / pi, gloss_density: density }
+}
+
+// The density, over the area of the glowing items, of a point in triangle (a, b, c) of an item of `triangles`.
+pub func area_density(pc: pt.PathPush, a: s.Vec3, b: s.Vec3, c: s.Vec3, triangles: f32): f32 {
+    let area = s.length3(p.cross3(s.sub3(b, a), s.sub3(c, a))) * (0.5 as f32)
+    return (1.0 as f32) / s.max((pc.emitters as f32) * triangles * area, 0.0000001 as f32)
+}
+
+// The colour the sun's light has at `from` after the panes it came through, whose faces are flat and parallel (water is no pane).
+func stained(tlas: s.AccelStruct, instances: ViewSlice<f32>, indices: ViewSlice<u32>, vertices: ViewSlice<f32>, from: s.Vec3, toward: s.Vec3): s.Vec3 {
+    var color = s.vec3(1.0 as f32, 1.0 as f32, 1.0 as f32)
+    var at = from
+    var n: u32 = 0
+    while n < 6 {
+        let h = rs.trace(tlas, instances, indices, vertices, at, toward, 200.0 as f32, rs.MASK_GLASS)
+        if !h.found { break }
+        if h.kind < (1.5 as f32) && !h.inside { color = s.mul3(color, h.albedo) }
+        at = s.add3(h.pos, s.scale3(toward, 0.003 as f32))
+        n += 1
+    }
+    return color
+}
+
+// The whole of the shader. `still`: what only a still picture pays for (Renderer.draw_still): leaves pass light on, the fog on the camera's own ray is
+// lit at four points a sample, and the sun takes the colour of the panes it comes through (flag 8). It is known while compiling, so the shader of the
+// games has none of that in it.
+pub func trace(still: bool, id: s.UVec3, tlas: s.AccelStruct, cam: p.Camera, lights: ViewSlice<f32>, instances: ViewSlice<f32>, indices: ViewSlice<u32>, vertices: ViewSlice<f32>,
+    sums: s.ImageRgba32f, target: s.ImageRgba16f, caustics: ViewSlice<u32>, guide: s.ImageRgba32f, env_map: s.TextureF, env: es.Env,
+    materials: ViewSlice<f32>, fog: fg.FogPush, surfaces: s.TextureF, extra: ViewSlice<f32>, pages: s.TextureF, water: ViewSlice<f32>, pc: pt.PathPush) {
+    if id.x >= pc.width || id.y < pc.first_row || id.y >= pc.last_row { return }
+    let px = id.x as i32
+    let py = id.y as i32
+    let one = 1.0 as f32
+    let zero = 0.0 as f32
+    let half = 0.5 as f32
+    let two = 2.0 as f32
+    var total = s.vec4(zero, zero, zero, zero)
+    var first = total
+    if pc.sample > 0 {
+        total = s.imageLoad(sums, px, py)
+        first = s.imageLoad(guide, px, py)
+    }
+    let pixel = pt.hash(id.x, id.y)
+    let eye = s.xyz(cam.eye)
+    var n: u32 = 0
+    while n < pc.spp {
+        let index = pc.sample + n
+        // The camera ray: a tent filter one pixel wide to each side, and a point of the lens.
+        let film = pt.pair(pixel, index, 0)
+        let fx = (id.x as f32) + half + tent(film.x)
+        let fy = (id.y as f32) + half + tent(film.y)
+        let far = unjittered(cam, fx / (pc.width as f32) * two - one, fy / (pc.height as f32) * two - one)
+        var dir = s.normalize3(s.sub3(far, eye))
+        var origin = eye
+        if (pc.flags & 1) != 0 {
+            let ahead = s.vec3(zero - cam.view.c0.z, zero - cam.view.c1.z, zero - cam.view.c2.z)
+            let right = s.vec3(cam.view.c0.x, cam.view.c1.x, cam.view.c2.x)
+            let up = s.vec3(cam.view.c0.y, cam.view.c1.y, cam.view.c2.y)
+            let lens = pt.pair(pixel, index, 1)
+            let r = pc.lens_radius * s.sqrt(lens.x)
+            let a = lens.y * (6.2831853 as f32)
+            let sharp = s.add3(eye, s.scale3(dir, pc.focus / s.max(s.dot3(dir, ahead), 0.0001 as f32)))
+            origin = s.add3(eye, s.add3(s.scale3(right, r * s.cos(a)), s.scale3(up, r * s.sin(a))))
+            dir = s.normalize3(s.sub3(sharp, origin))
+        }
+        var light = s.vec3(zero, zero, zero)
+        var weight = s.vec3(one, one, one)
+        // The last lobe was sharp and no rough one came before it: the lights and the sun's disc count when met.
+        var sharp_path = true
+        // The density of the last bounce's direction (0: a sharp lobe, which no direct sample stands in for).
+        var density = zero
+        var split = false
+        var channel: u32 = 0
+        var met: u32 = 0
+        var segment: u32 = 0
+        // How far the path has come, and how wide the pixel is out there per unit of it.
+        var way = zero
+        let pixel_width = (1.1547 as f32) / (pc.height as f32)
+        while segment < 14 {
+            var h = rs.trace(tlas, instances, indices, vertices, origin, dir, pc.max_dist, rs.MASK_ALL)
+            h = dt.on_hit(surfaces, pages, water, instances, indices, extra, h, (way + h.t) * pixel_width)
+            let base = 2 + segment * 8
+            if met < 2 && (pc.flags & 2) != 0 {
+                // Fog on the camera's ray and on what the first surface sees: points of it, lit (four on the camera's own ray, where every
+                // dot of a shaft would show), and what the rest of the ray loses.
+                var far_end = pc.max_dist
+                if h.found { far_end = h.t }
+                let part = fg.span(fog, origin, dir, far_end)
+                let length = s.max(part.y - part.x, zero)
+                let entry = origin.y + dir.y * part.x
+                var points: u32 = 1
+                if still && segment == 0 { points = 4 }
+                let along = pt.pair(pixel, index, 210 + segment).x
+                var j: u32 = 0
+                while j < points && length > zero {
+                    let t = length * ((j as f32) + along) / (points as f32)
+                    let at = s.add3(origin, s.scale3(dir, part.x + t))
+                    var sun = one
+                    if rs.occluded(tlas, at, s.xyz(cam.sun_dir), 200.0 as f32) { sun = zero }
+                    let k = fg.density_seen(fog, at.y, way + part.x + t) * fg.exp_neg(fg.optical_depth(fog, entry, dir.y, t, way + part.x)) * length / (points as f32)
+                    var air = fg.source(fog, cam, env, lights, at, dir, sun)
+                    if still && (pc.flags & 8) != 0 && sun > zero {
+                        let shade = fg.source(fog, cam, env, lights, at, dir, zero)
+                        air = s.add3(shade, s.mul3(s.sub3(air, shade), stained(tlas, instances, indices, vertices, at, s.xyz(cam.sun_dir))))
+                    }
+                    light = s.add3(light, s.mul3(weight, s.scale3(air, k)))
+                    j += 1
+                }
+                weight = s.scale3(weight, fg.exp_neg(fg.optical_depth(fog, entry, dir.y, length, way + part.x)))
+            }
+            if segment == 0 {
+                var reach = pc.max_dist
+                if h.found { reach = h.t }
+                first = s.add4(first, s.extend(h.n, reach))
+            }
+            if !h.found {
+                light = s.add3(light, s.mul3(weight, es.radiance(true, env_map, env, cam, dir, zero)))
+                if sharp_path { light = s.add3(light, s.mul3(weight, es.sun_disc(true, env, cam, dir))) }
+                break
+            }
+            way = way + h.t
+            if wt.below(water, s.add3(origin, s.scale3(dir, 0.004))) {
+                // This stretch lay under water.
+                let left = wt.through(water, h.t)
+                light = s.add3(light, s.mul3(weight, wt.veiled(water, s.vec3(zero, zero, zero), h.t, es.daylight(true, env_map, env, cam))))
+                weight = s.mul3(weight, left)
+            }
+            let record = (h.item * rs.INSTANCE_FLOATS) as u64
+            // A local light's sphere is counted only where the light itself was not sampled.
+            if sharp_path || instances[record + 30] < half {
+                var share = one
+                let place = instances[record + 31]
+                if place > half && density > zero {
+                    // A glowing item that was also sampled from the surface before.
+                    let a = rs.corner(instances, indices, vertices, record, h.prim, 0)
+                    let b = rs.corner(instances, indices, vertices, record, h.prim, 1)
+                    let c = rs.corner(instances, indices, vertices, record, h.prim, 2)
+                    let e = ((pc.emitter_first + (place as u32) - 1) * p.MATERIAL_FLOATS) as u64
+                    let facing = s.abs(s.dot3(s.normalize3(p.cross3(s.sub3(b, a), s.sub3(c, a))), dir))
+                    let direct = area_density(pc, a, b, c, materials[e + 1]) * h.t * h.t / s.max(facing, 0.0001 as f32)
+                    share = density / (density + direct)
+                }
+                light = s.add3(light, s.mul3(weight, s.scale3(h.emissive, share)))
+            }
+            var sf = rs.hit_surface(instances, h, dir)
+            let pick = pt.pair(pixel, index, base)
+            if h.kind > half {
+                // Glass.
+                var ior = h.ior
+                if h.dispersion > zero {
+                    if !split {
+                        split = true
+                        channel = s.min(pt.pair(pixel, index, 201).x * (3.0 as f32), two) as u32
+                        var only = s.vec3(3.0 as f32, zero, zero)
+                        if channel == 1 { only = s.vec3(zero, 3.0 as f32, zero) }
+                        if channel == 2 { only = s.vec3(zero, zero, 3.0 as f32) }
+                        weight = s.mul3(weight, only)
+                    }
+                    ior = rs.channel_ior(h.ior, h.dispersion, channel)
+                }
+                var m = h.n
+                if h.rough > ROUGH_GLASS {
+                    let u = pt.pair(pixel, index, base + 1)
+                    let turned = rs.ggx_half(h.n, h.rough, u.x, u.y)
+                    if s.dot3(turned, dir) < (-0.05 as f32) { m = turned }
+                }
+                var eta = one / ior
+                if h.inside { eta = ior }
+                let bent = rs.refract3(dir, m, eta)
+                let cos_in = s.max(zero - s.dot3(m, dir), zero)
+                let closed = bent.x == zero && bent.y == zero && bent.z == zero
+                let r0 = (one - ior) / (one + ior)
+                var cos_f = cos_in
+                if h.inside && !closed { cos_f = s.abs(s.dot3(m, bent)) }
+                let f = rs.schlick(r0 * r0, cos_f)
+                var mirror = s.vec3(f, f, f)
+                if !h.inside && instances[record + 26] > zero {
+                    let flat = s.vec3(r0 * r0, r0 * r0, r0 * r0)
+                    mirror = p.mix3(mirror, p.airy(flat, cos_in, instances[record + 27], instances[record + 28]), instances[record + 26])
+                }
+                let chance = s.clamp(p.luminance(mirror), 0.05 as f32, 0.95 as f32)
+                if closed || pick.x < chance {
+                    dir = p.reflect3(dir, m)
+                    if !closed { weight = s.scale3(s.mul3(weight, mirror), one / chance) }
+                } else {
+                    dir = bent
+                    let through = s.scale3(s.vec3(one - mirror.x, one - mirror.y, one - mirror.z), one / (one - chance))
+                    weight = s.mul3(weight, through)
+                    if !h.inside { weight = s.mul3(weight, h.albedo) }
+                }
+                origin = s.add3(h.pos, s.scale3(dir, 0.003 as f32))
+                // Direct samples do not pass through glass: what is met behind it counts in full.
+                density = zero
+                segment += 1
+                continue
+            }
+            // A leaf also passes light on: on nearly half of the paths it is seen from its other side, and what comes through is yellower.
+            let leaf = still && instances[record + 28] < (-1.5 as f32) && instances[record + 28] > (-2.5 as f32)
+            if leaf && pt.pair(pixel, index, base + 7).y < (0.45 as f32) {
+                sf.v = s.sub3(sf.v, s.scale3(sf.n, two * s.dot3(sf.n, sf.v)))
+                sf.n = s.scale3(sf.n, zero - one)
+                h.n = s.scale3(h.n, zero - one)
+                sf.f0 = s.vec3(zero, zero, zero)
+                sf.diffuse = s.mul3(sf.diffuse, s.vec3(1.15 as f32, one, 0.45 as f32))
+            }
+            let nv = s.max(s.dot3(sf.n, sf.v), 0.0001 as f32)
+            let ch = chances(sf, nv)
+            // The sun and one local light.
+            let above = s.add3(h.pos, s.scale3(h.n, 0.005 as f32))
+            let su = pt.pair(pixel, index, base + 1)
+            var blockers = rs.MASK_OPAQUE
+            if (pc.flags & 4) != 0 { blockers = rs.MASK_OPAQUE | rs.MASK_CASTER }
+            let toward = rs.cone_dir(s.xyz(cam.sun_dir), s.cos(pc.sun_cone), su.x, su.y)
+            if s.dot3(h.n, toward) > zero {
+                if !rs.occluded_by(tlas, blockers, above, toward, 1000.0 as f32) {
+                    let an = answer(sf, ch, toward)
+                    var color = s.xyz(cam.sun_color)
+                    if still && (pc.flags & 8) != 0 { color = s.mul3(color, stained(tlas, instances, indices, vertices, above, toward)) }
+                    light = s.add3(light, s.mul3(weight, s.mul3(s.add3(an.matte, an.gloss), s.scale3(color, cam.sun_dir.w * wt.caustic(water, h.pos, s.xyz(cam.sun_dir))))))
+                }
+            }
+            if pc.light_count > 0 {
+                let which = s.min(pick.y * (pc.light_count as f32), ((pc.light_count - 1) as f32)) as u32
+                let lu = pt.pair(pixel, index, base + 2)
+                let ls = rs.light_sample(tlas, lights, which, h.pos, h.n, pc.light_radius, lu.x, lu.y)
+                let an = answer(sf, ch, ls.l)
+                light = s.add3(light, s.mul3(weight, s.mul3(s.add3(an.matte, an.gloss), s.scale3(ls.radiance, pc.light_count as f32))))
+            }
+            if pc.emitters > 0 {
+                // A point of one glowing item: an item, one of its triangles, a place on it.
+                let which = pt.pair(pixel, index, base + 5)
+                let place = pt.pair(pixel, index, base + 6)
+                let e = ((pc.emitter_first + (s.min(which.x * (pc.emitters as f32), (pc.emitters - 1) as f32) as u32)) * p.MATERIAL_FLOATS) as u64
+                let triangles = materials[e + 1]
+                let prim = s.min(which.y * triangles, triangles - one) as u32
+                let item = ((materials[e] as u32) * rs.INSTANCE_FLOATS) as u64
+                let a = rs.corner(instances, indices, vertices, item, prim, 0)
+                let b = rs.corner(instances, indices, vertices, item, prim, 1)
+                let c = rs.corner(instances, indices, vertices, item, prim, 2)
+                let root = s.sqrt(place.x)
+                let at = s.add3(s.add3(s.scale3(a, one - root), s.scale3(b, root * (one - place.y))), s.scale3(c, root * place.y))
+                let to = s.sub3(at, h.pos)
+                let dist = s.length3(to)
+                let l = s.scale3(to, one / s.max(dist, 0.0001 as f32))
+                let across = p.cross3(s.sub3(b, a), s.sub3(c, a))
+                let facing = s.abs(s.dot3(across, l)) / s.max(s.length3(across), 0.0000001 as f32)
+                if s.dot3(h.n, l) > zero && facing > (0.0001 as f32) && dist > (0.02 as f32) {
+                    if !rs.occluded(tlas, above, l, dist - (0.012 as f32)) {
+                        let direct = area_density(pc, a, b, c, triangles) * dist * dist / facing
+                        let an = answer(sf, ch, l)
+                        let both = s.add3(s.scale3(an.matte, one / (direct + an.matte_density)), s.scale3(an.gloss, one / (direct + an.gloss_density)))
+                        let glow = s.vec3(instances[item + 20], instances[item + 21], instances[item + 22])
+                        light = s.add3(light, s.mul3(weight, s.mul3(both, glow)))
+                    }
+                }
+            }
+            if met == 0 && segment == 0 && (pc.flags & 4) != 0 {
+                // The photons that landed on this spot.
+                let clip = s.transform(cam.view_proj, s.extend(h.pos, one))
+                let cu = clip.x / clip.w * half + half
+                let cv = clip.y / clip.w * half + half
+                let seen = cu >= zero && cu < one && cv >= zero && cv < one
+                if seen {
+                    let word = ((((cv * (pc.in_height as f32)) as u32) * pc.in_width + ((cu * (pc.in_width as f32)) as u32)) * 3) as u64
+                    let k = (0.318309886 as f32) / (rs.CAUSTIC_SCALE * (pc.caustic_frames as f32))
+                    light = s.add3(light, s.mul3(sf.diffuse, s.scale3(s.vec3(caustics[word] as f32, caustics[word + 1] as f32, caustics[word + 2] as f32), k)))
+                }
+            }
+            met += 1
+            if met >= pc.bounces { break }
+            // The next direction: one lobe, by how much each reflects.
+            if ch.over + ch.shine + ch.matte < half { break }
+            let u = pt.pair(pixel, index, base + 3)
+            if pick.x < ch.over + ch.shine {
+                let coat = pick.x < ch.over
+                var rough = sf.rough
+                var chance = ch.shine
+                if coat {
+                    rough = sf.coat_rough
+                    chance = ch.over
+                }
+                let m = rs.ggx_half(sf.n, rough, u.x, u.y)
+                let next = p.reflect3(dir, m)
+                let nl = s.dot3(sf.n, next)
+                if nl <= zero { break }
+                let nh = s.max(s.dot3(sf.n, m), 0.0001 as f32)
+                let vh = s.max(s.dot3(sf.v, m), zero)
+                let k = rs.smith_drawn(rough, nv, nl) * vh / (nh * nv * chance)
+                if coat { weight = s.scale3(weight, p.coat_fresnel(sf, vh) * k) } else {
+                    var dim = one
+                    if sf.coat > zero { dim = one - p.coat_fresnel(sf, vh) }
+                    weight = s.mul3(weight, s.scale3(rs.schlick3(sf.f0, vh), dim * k))
+                }
+                dir = next
+                density = zero
+                if rough >= SHARP {
+                    sharp_path = false
+                    density = chance * ggx(rough, nh) * nh / ((4.0 as f32) * s.max(vh, 0.0001 as f32))
+                }
+            } else {
+                let next = rs.cosine_dir(sf.n, u.x, u.y)
+                let m = s.normalize3(s.add3(sf.v, next))
+                let vh = s.max(s.dot3(sf.v, m), zero)
+                let fr = rs.schlick3(sf.f0, vh)
+                var dim = one
+                if sf.coat > zero { dim = one - p.coat_fresnel(sf, vh) }
+                weight = s.mul3(weight, s.scale3(s.mul3(sf.diffuse, s.vec3(one - fr.x, one - fr.y, one - fr.z)), dim / ch.matte))
+                dir = next
+                sharp_path = false
+                density = ch.matte * s.dot3(sf.n, next) * (0.318309886 as f32)
+            }
+            origin = above
+            segment += 1
+            // Dim paths end early, the others carry their weight.
+            if met > 2 {
+                let keep = s.clamp(s.max(weight.x, s.max(weight.y, weight.z)), 0.05 as f32, one)
+                if pt.pair(pixel, index, base + 4).x >= keep { break }
+                weight = s.scale3(weight, one / keep)
+            }
+        }
+        // A path gone wrong (a NaN fails the comparison) counts as black.
+        let sum = light.x + light.y + light.z
+        if sum >= zero && sum < (1000000.0 as f32) {
+            let lum = p.luminance(light)
+            total = s.vec4(total.x + light.x, total.y + light.y, total.z + light.z, total.w + lum * lum)
+        }
+        n += 1
+    }
+    if pc.spp > 0 {
+        s.imageStore(sums, px, py, total)
+        s.imageStore(guide, px, py, first)
+    }
+    let count = s.max((pc.sample + pc.spp) as f32, one)
+    let mean = s.scale3(s.xyz(total), one / count)
+    let lum = p.luminance(mean)
+    // The variance of the mean; of a single sample, as much as its own brightness allows.
+    var variance = lum * lum
+    if count > (1.5 as f32) { variance = s.max(total.w / count - lum * lum, zero) / (count - one) }
+    s.imageStore(target, px, py, s.extend(mean, variance))
+}
+
+// u in [0, 1) to an offset in (-1, 1) with a tent's density.
+pub func tent(u: f32): f32 {
+    let one = 1.0 as f32
+    let x = u * (2.0 as f32)
+    if x < one { return s.sqrt(x) - one }
+    return one - s.sqrt(s.max((2.0 as f32) - x, 0.0 as f32))
+}
+
+// A far point of the camera ray through NDC (x, y), without this frame's jitter: inv_view_proj takes it out of points
+// that carry it.
+pub func unjittered(cam: p.Camera, x: f32, y: f32): s.Vec3 {
+    let h = s.transform(cam.inv_view_proj, s.vec4(x + cam.jitter.x, y + cam.jitter.y, 0.5 as f32, 1.0 as f32))
+    return s.vec3(h.x / h.w, h.y / h.w, h.z / h.w)
+}

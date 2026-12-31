@@ -1,0 +1,938 @@
+import "lexer.kon" as lexer
+import "parser.kon" as parser
+import "source_graph_v2.kon" as graph
+import "data_v2.kon" as data
+import "source_ir_v2.kon" as front
+import "syntax.kon" as syn
+import "teach_v2.kon" as teaching
+import "tokens.kon" as tok
+import "platform_v2.kon" as platform
+
+// All mistakes of a program in one check (docs/v3/roadmap/ALL_MISTAKES.md).
+//
+// The compiler stops at the first mistake it meets. Then the statement it stands in is laid over with spaces, and the
+// program is checked again, until nothing is found any more. The text keeps its length, so every place stays where it was,
+// and each message is the one that a check with only that mistake would give. A program without a mistake is checked once,
+// as before.
+//
+// What a mistake makes unknown is not complained about again: the names that a removed statement would have made are
+// remembered, and whatever mentions one goes without a word.
+
+const Most: u64 = 60
+
+struct Page {
+    path: String
+    text: List<u8>
+    changed: bool
+    // Something that gave names nobody can tell is gone, an import for one.
+    lost: bool
+    // The text ends in the middle of a declaration, so more may have stood there.
+    cut: bool
+}
+
+// A name that nothing gives any more, between two places of a page; page 0 is everywhere.
+struct Word {
+    text: List<u8>
+    page: u64
+    from: u64
+    to: u64
+}
+
+struct Area implements Copy {
+    page: u64
+    from: u64
+    to: u64
+}
+
+pub struct Mistakes {
+    pub told: List<front.Diagnostic>
+    pages: List<Page>
+    words: List<Word>
+    // Where the text is not the program's any more.
+    patches: List<Area>
+    // What stood there, for the names that lost a reader with it.
+    gone: List<Word>
+    // The functions that lost something, whose ownership says nothing certain.
+    hurt: List<Area>
+    // Texts with a syntax error whose brackets do not match.
+    torn: List<Area>
+    // A field, a variant or a method lost its name with the line it stood on.
+    vague: bool
+    // The lines with syntax errors: a name can be in pieces there.
+    damaged: List<List<u8>>
+    rounds: u64
+}
+
+pub func none_yet(given: List<graph.Overlay>): Mistakes {
+    var pages: List<Page> = list[]
+    for one in given { pages.add(Page { path: one.path.clone(), text: copy(one.bytes.slice(0, one.bytes.length)), changed: true, lost: false, cut: false }) }
+    return Mistakes { told: list[], pages: take pages, words: list[], patches: list[], gone: list[], hurt: list[], torn: list[], vague: false, damaged: list[], rounds: 0 }
+}
+
+// The texts to check next, in place of the files.
+pub func overlays(m: view Mistakes): List<graph.Overlay> {
+    var out: List<graph.Overlay> = list[]
+    for page in m.pages {
+        if page.changed { out.add(graph.Overlay { path: page.path.clone(), bytes: copy(page.text.slice(0, page.text.length)) }) }
+    }
+    return take out
+}
+
+func copy(bytes: ViewSlice<u8>): List<u8> {
+    var out: List<u8> = list[]
+    out.addAll(bytes)
+    return take out
+}
+
+func path_is(path: view String, bytes: view List<u8>): bool {
+    if path.byteLength != bytes.length { return false }
+    for i in 0..bytes.length { if path.byte(i) != bytes[i] { return false } }
+    return true
+}
+
+func page_of(m: edit Mistakes, path: view List<u8>): u64 {
+    for i in 0..m.pages.length { if path_is(view m.pages[i].path, path) { return i + 1 } }
+    let spelled = String.fromBytes(copy(path.slice(0, path.length)))
+    if spelled.isNone() { return 0 }
+    let name = (take spelled).unwrap()
+    let whole = platform.canonical(name.sliceBytes(0, name.byteLength))
+    if whole.isSome() {
+        let wanted = (take whole).unwrap()
+        for i in 0..m.pages.length {
+            let other = platform.canonical(m.pages[i].path.sliceBytes(0, m.pages[i].path.byteLength))
+            if other.isSome() && (take other).unwrap() == wanted { return i + 1 }
+        }
+    }
+    if graph.is_packed(name.sliceBytes(0, name.byteLength)) { return 0 }
+    let read = graph.text_of(name.sliceBytes(0, name.byteLength))
+    // A file of data that gives no type has no text of Kon (add_data).
+    if read.isNone() && !data.is_data(name.sliceBytes(0, name.byteLength)) { return 0 }
+    m.pages.add(Page { path: take name, text: (take read) ?: list[], changed: false, lost: false, cut: false })
+    return m.pages.length
+}
+
+// ---- the text as tokens in their brackets ------------------------------------------------------------------------------
+
+struct Scan {
+    tokens: List<tok.Token>
+    // For a bracket the other one of its pair, and for every token the bracket it stands in; from 1, 0 for none.
+    mate: List<u64>
+    inside: List<u64>
+    sound: bool
+    // The blocks of the syntax tree by the place of their brace, and whether they give a value.
+    blocks: List<u64>
+    giving: List<bool>
+    parsed: bool
+}
+
+func opens(kind: tok.Kind): bool { return kind == tok.Kind.LParen || kind == tok.Kind.LBracket || kind == tok.Kind.LBrace }
+
+func closes(kind: tok.Kind): bool { return kind == tok.Kind.RParen || kind == tok.Kind.RBracket || kind == tok.Kind.RBrace }
+
+func pair(open: tok.Kind, close: tok.Kind): bool {
+    return open == tok.Kind.LParen && close == tok.Kind.RParen || open == tok.Kind.LBracket && close == tok.Kind.RBracket ||
+        open == tok.Kind.LBrace && close == tok.Kind.RBrace
+}
+
+func scan(text: ViewSlice<u8>): Scan {
+    let read = lexer.lex_budget_large(text, 16777216)
+    var out = Scan { tokens: list[], mate: list[], inside: list[], sound: read.errors.length == 0, blocks: list[], giving: list[], parsed: false }
+    var open: List<u64> = list[]
+    for token in read.tokens {
+        if token.kind == tok.Kind.Eof { continue }
+        if out.tokens.length > 0 && ends_type(text, out.tokens[out.tokens.length - 1], token) {
+            let before = out.tokens[out.tokens.length - 1]
+            var end = token
+            end.kind = tok.Kind.Newline
+            end.start = before.end
+            end.end = before.end + 1
+            out.tokens.add(end)
+            out.mate.add(0)
+            out.inside.add(if open.length > 0 { open[open.length - 1] } else { 0 })
+        }
+        let at = out.tokens.length + 1
+        out.tokens.add(token)
+        out.mate.add(0)
+        if closes(token.kind) {
+            if open.length > 0 && pair(out.tokens[open[open.length - 1] - 1].kind, token.kind) {
+                let first = open.pop().unwrap()
+                out.mate.set(first - 1, at)
+                out.mate.set(at - 1, first)
+            } else { out.sound = false }
+        }
+        out.inside.add(if open.length > 0 { open[open.length - 1] } else { 0 })
+        if opens(token.kind) { open.add(at) }
+    }
+    if open.length > 0 { out.sound = false }
+    if read.errors.length > 0 || !out.sound { return take out }
+    let tree = parser.parse_program_large(text)
+    if tree.root == 0 { return take out }
+    out.parsed = true
+    for node in tree.nodes {
+        if node.kind != syn.Kind.Block { continue }
+        out.blocks.add(node.start)
+        out.giving.add(node.flags & 1 != 0)
+    }
+    return take out
+}
+
+// Behind a `>` the lexer sees no end of the line, for `a >` goes on; `items: List<i64>` does not when the next line begins a
+// field or a declaration.
+func ends_type(text: ViewSlice<u8>, before: tok.Token, next: tok.Token): bool {
+    if before.end == 0 || text[before.end - 1] != 62 || before.kind == tok.Kind.String { return false }
+    var line = false
+    for at in before.end..next.start { if text[at] == 10 { line = true } }
+    if !line { return false }
+    if next.kind == tok.Kind.Pub || next.kind == tok.Kind.Func || next.kind == tok.Kind.Let || next.kind == tok.Kind.Var || next.kind == tok.Kind.At { return true }
+    if next.kind != tok.Kind.Ident { return false }
+    var after = next.end
+    while after < text.length && text[after] == 32 { after += 1 }
+    return after < text.length && text[after] == 58
+}
+
+// The token at a place, or the one before it at the end of a line; from 1.
+func token_at(s: view Scan, place: u64): u64 {
+    var last: u64 = 0
+    for i in 0..s.tokens.length {
+        if s.tokens[i].kind == tok.Kind.Newline {
+            if s.tokens[i].start >= place && last != 0 { return last }
+            continue
+        }
+        last = i + 1
+        if s.tokens[i].end > place { return last }
+    }
+    return last
+}
+
+// A statement, a field, an arm or a declaration: the tokens between two line ends that stand in the same brace.
+struct Region implements Copy {
+    first: u64
+    last: u64
+    brace: u64
+}
+
+func region(s: view Scan, token: u64): Region {
+    var at = token
+    while s.inside[at - 1] != 0 && s.tokens[s.inside[at - 1] - 1].kind != tok.Kind.LBrace { at = s.inside[at - 1] }
+    let brace = s.inside[at - 1]
+    if closes(s.tokens[at - 1].kind) && s.mate[at - 1] != 0 { at = s.mate[at - 1] }
+    var first = at
+    while first - 1 > brace {
+        let kind = s.tokens[first - 2].kind
+        if kind == tok.Kind.Newline || kind == tok.Kind.Semicolon { break }
+        if closes(kind) && s.mate[first - 2] != 0 { first = s.mate[first - 2] } else { first -= 1 }
+    }
+    var last = at
+    while true {
+        if opens(s.tokens[last - 1].kind) && s.mate[last - 1] != 0 { last = s.mate[last - 1] }
+        if last >= s.tokens.length { break }
+        let kind = s.tokens[last].kind
+        if kind == tok.Kind.Newline || kind == tok.Kind.Semicolon || closes(kind) { break }
+        last += 1
+    }
+    return Region { first: first, last: last, brace: brace }
+}
+
+func from(s: view Scan, r: Region): u64 { return s.tokens[r.first - 1].start }
+
+func to(s: view Scan, r: Region): u64 { return s.tokens[r.last - 1].end }
+
+func is_last(s: view Scan, r: Region): bool {
+    var next = r.last
+    while next < s.tokens.length && s.tokens[next].kind == tok.Kind.Newline { next += 1 }
+    return next >= s.tokens.length || closes(s.tokens[next].kind)
+}
+
+func word_is(text: view List<u8>, token: tok.Token, word: str): bool {
+    if token.end - token.start != word.byteLength { return false }
+    for i in 0..word.byteLength { if text[token.start + i] != word.byte(i) { return false } }
+    return true
+}
+
+// The word that says what a region is, behind `pub`, attributes and the like: its token, from 1.
+func leading(s: view Scan, text: view List<u8>, r: Region): u64 {
+    var at = r.first
+    while at <= r.last {
+        let token = s.tokens[at - 1]
+        if token.kind == tok.Kind.At {
+            at += 2
+            if at <= r.last && s.tokens[at - 1].kind == tok.Kind.LParen && s.mate[at - 1] != 0 { at = s.mate[at - 1] + 1 }
+            continue
+        }
+        if token.kind == tok.Kind.Pub || token.kind == tok.Kind.Export || token.kind == tok.Kind.Async || token.kind == tok.Kind.Extern || token.kind == tok.Kind.Newline {
+            at += 1
+            continue
+        }
+        if token.kind == tok.Kind.Const && at < r.last && s.tokens[at].kind == tok.Kind.Func { at += 1 }
+        return at
+    }
+    return r.first
+}
+
+// What a brace holds: declarations of a type, statements, or parts of something larger.
+enum Holds implements Copy {
+    Members
+    Statements
+    Giving
+    Parts
+}
+
+func holds(s: view Scan, text: view List<u8>, brace: u64): Holds {
+    let around = region(s, brace)
+    if brace < 2 { return Holds.Parts }
+    let word = leading(s, text, around)
+    let kind = s.tokens[word - 1].kind
+    let before = s.tokens[brace - 2]
+    let top = around.brace == 0
+    if top && (kind == tok.Kind.Struct || kind == tok.Kind.Enum || kind == tok.Kind.Interface || word_is(text, s.tokens[word - 1], "actor")) && s.mate[brace - 1] == around.last {
+        return Holds.Members
+    }
+    if s.parsed {
+        let place = s.tokens[brace - 1].start
+        for i in 0..s.blocks.length { if s.blocks[i] == place { return if s.giving[i] { Holds.Giving } else { Holds.Statements } } }
+        return Holds.Parts
+    }
+    if before.kind == tok.Kind.FatArrow || before.kind == tok.Kind.Else { return Holds.Statements }
+    if kind == tok.Kind.Func || kind == tok.Kind.If || kind == tok.Kind.While || kind == tok.Kind.For || kind == tok.Kind.Unsafe || kind == tok.Kind.Defer { return Holds.Statements }
+    return Holds.Parts
+}
+
+// ---- names ---------------------------------------------------------------------------------------------------------------
+
+func same(a: ViewSlice<u8>, b: ViewSlice<u8>): bool {
+    if a.length != b.length { return false }
+    for i in 0..a.length { if a[i] != b[i] { return false } }
+    return true
+}
+
+func forget(m: edit Mistakes, page: u64, start: u64, end: u64, area: Area) {
+    let text = copy(m.pages[page - 1].text.slice(start, end))
+    m.words.add(Word { text: take text, page: area.page, from: area.from, to: area.to })
+}
+
+// The names of a pattern or of a declaration, between two tokens.
+func forget_names(m: edit Mistakes, s: view Scan, page: u64, first: u64, last: u64, area: Area) {
+    for i in first..last + 1 {
+        if s.tokens[i - 1].kind == tok.Kind.Ident { forget(edit m, page, s.tokens[i - 1].start, s.tokens[i - 1].end, area) }
+    }
+}
+
+func is_forgotten(m: view Mistakes, page: u64, start: u64, end: u64): bool {
+    let text = view m.pages[page - 1].text
+    for word in m.words {
+        if word.page != 0 && (word.page != page || start < word.from || start >= word.to) { continue }
+        if word.text.length == 0 { return true }
+        if same(word.text.slice(0, word.text.length), text.slice(start, end)) { return true }
+    }
+    return false
+}
+
+// A text with `{name}` inside is one token.
+func text_mentions(m: view Mistakes, page: u64, token: tok.Token): bool {
+    let text = view m.pages[page - 1].text
+    var at = token.start
+    var depth: u64 = 0
+    while at < token.end {
+        let byte = text[at]
+        if byte == 123 { depth += 1 }
+        if byte == 125 && depth > 0 { depth -= 1 }
+        if depth == 0 || !letter(byte) {
+            at += 1
+            continue
+        }
+        let start = at
+        while at < token.end && (letter(text[at]) || text[at] >= 48 && text[at] <= 57) { at += 1 }
+        if is_forgotten(m, page, start, at) { return true }
+    }
+    return false
+}
+
+func letter(byte: u8): bool { return byte == 95 || byte >= 65 && byte <= 90 || byte >= 97 && byte <= 122 || byte >= 128 }
+
+// Whether the statement says a name that is gone, up to the first block of it.
+func mentions(m: view Mistakes, s: view Scan, page: u64, r: Region, token: u64): bool {
+    for i in r.first..r.last + 1 {
+        let one = s.tokens[i - 1]
+        if one.kind == tok.Kind.LBrace && i > token && holds(s, view m.pages[page - 1].text, i) != Holds.Parts { return false }
+        if one.kind == tok.Kind.Ident && is_forgotten(m, page, one.start, one.end) { return true }
+        if one.kind == tok.Kind.String && text_mentions(m, page, one) { return true }
+    }
+    return false
+}
+
+// ---- what takes the place of a mistake -------------------------------------------------------------------------------------
+
+func blank(m: edit Mistakes, page: u64, start: u64, end: u64) {
+    let stood = copy(m.pages[page - 1].text.slice(start, end))
+    m.gone.add(Word { text: take stood, page: page, from: start, to: end })
+    let text = edit m.pages[page - 1].text
+    for at in start..end { if text[at] != 10 && text[at] != 13 { text[at] = 32 } }
+    m.pages[page - 1].changed = true
+    m.patches.add(Area { page: page, from: start, to: end })
+}
+
+// Writes `words` over the place, when they fit on it.
+func write(m: edit Mistakes, page: u64, start: u64, end: u64, words: str): bool {
+    if words.byteLength > end - start { return false }
+    blank(edit m, page, start, end)
+    let text = edit m.pages[page - 1].text
+    for i in 0..words.byteLength { text[start + i] = words.byte(i) }
+    return true
+}
+
+func is_patched(m: view Mistakes, page: u64, start: u64, end: u64): bool {
+    for area in m.patches { if area.page == page && start < area.to && end > area.from { return true } }
+    return false
+}
+
+// The function around a token, or the declaration when it is not in one: a region that stands at the top or in a type.
+func declaration(s: view Scan, text: view List<u8>, token: u64): Region {
+    var r = region(s, token)
+    while r.brace != 0 && holds(s, text, r.brace) != Holds.Members { r = region(s, r.brace) }
+    return r
+}
+
+// With the lines of attributes above it.
+func with_attributes(s: view Scan, r: Region): Region {
+    var out = r
+    while out.first > 2 && s.tokens[out.first - 2].kind == tok.Kind.Newline {
+        let above = region(s, out.first - 2)
+        if above.brace != r.brace || s.tokens[above.first - 1].kind != tok.Kind.At { break }
+        out.first = above.first
+    }
+    return out
+}
+
+func is_function(s: view Scan, text: view List<u8>, r: Region): bool {
+    let word = s.tokens[leading(s, text, r) - 1]
+    return word.kind == tok.Kind.Func || word_is(text, word, "on")
+}
+
+// What a piece with a bracket too many declares: the names behind `func`, `struct` and the like, and each that begins a line.
+func forget_declared(m: edit Mistakes, s: view Scan, page: u64) {
+    var typed = false
+    for i in 1..s.tokens.length {
+        let before = s.tokens[i - 1].kind
+        if before == tok.Kind.Struct || before == tok.Kind.Enum || before == tok.Kind.Interface { typed = true }
+        let declares = before == tok.Kind.Func || before == tok.Kind.Struct || before == tok.Kind.Enum || before == tok.Kind.Interface ||
+            before == tok.Kind.Type || before == tok.Kind.Const || before == tok.Kind.As || typed && (before == tok.Kind.Newline || before == tok.Kind.Pub)
+        if declares { forget_names(edit m, s, page, i + 1, i + 1, Area { page: 0, from: 0, to: 0 }) }
+    }
+}
+
+// Takes a whole declaration out, and the names it gives with it.
+func remove_declaration(m: edit Mistakes, s: view Scan, page: u64, r: Region) {
+    let word = leading(s, view m.pages[page - 1].text, r)
+    let kind = s.tokens[word - 1].kind
+    let everywhere = Area { page: 0, from: 0, to: 0 }
+    if kind == tok.Kind.Import {
+        var named = false
+        for i in word..r.last { if s.tokens[i - 1].kind == tok.Kind.As || s.tokens[i - 1].kind == tok.Kind.Ident { named = true } }
+        let size = m.pages[page - 1].text.length
+        if named { forget_names(edit m, s, page, r.last, r.last, Area { page: page, from: 0, to: size }) } else { m.pages[page - 1].lost = true }
+    } else {
+        // `fun main() {`: nobody knows which of the words before the bracket was to be the name.
+        var stop = word
+        while stop < r.last && !opens(s.tokens[stop - 1].kind) && s.tokens[stop - 1].kind != tok.Kind.Eq && s.tokens[stop - 1].kind != tok.Kind.Colon { stop += 1 }
+        let before = m.words.length
+        forget_names(edit m, s, page, word, stop, everywhere)
+        if m.words.length == before { if r.brace == 0 { m.pages[page - 1].lost = true } else { m.vague = true } }
+    }
+    let whole = with_attributes(s, r)
+    blank(edit m, page, from(s, whole), to(s, whole))
+}
+
+// The last way for a function: its body says `todo`, or it is gone.
+func empty_function(m: edit Mistakes, s: view Scan, page: u64, r: Region) {
+    let brace = r.last
+    if s.tokens[brace - 1].kind == tok.Kind.RBrace && s.mate[brace - 1] != 0 {
+        let start = s.tokens[s.mate[brace - 1] - 1].end
+        let end = s.tokens[brace - 1].start
+        if !is_patched_whole(m, page, start, end) && write(edit m, page, start, end, "todo(\"\")") { return }
+    }
+    remove_declaration(edit m, s, page, r)
+}
+
+func is_patched_whole(m: view Mistakes, page: u64, start: u64, end: u64): bool {
+    for area in m.patches { if area.page == page && area.from <= start && end <= area.to { return true } }
+    return false
+}
+
+// The head of an `if`, `while` or `for` around the token, when the mistake is in it: the block behind it stays to be checked.
+func mend_head(m: edit Mistakes, s: view Scan, page: u64, r: Region, token: u64): bool {
+    var word: u64 = 0
+    var at = r.first
+    while at <= r.last {
+        let kind = s.tokens[at - 1].kind
+        if kind == tok.Kind.If || kind == tok.Kind.While || kind == tok.Kind.For { word = at }
+        if kind == tok.Kind.LBrace && word != 0 && holds(s, view m.pages[page - 1].text, at) != Holds.Parts {
+            if token < at { break }
+            word = 0
+        }
+        if opens(kind) && s.mate[at - 1] != 0 { at = s.mate[at - 1] }
+        at += 1
+    }
+    if word == 0 || token <= word || at > r.last || token >= at || s.mate[at - 1] == 0 { return false }
+    let body = Area { page: page, from: s.tokens[at - 1].start, to: s.tokens[s.mate[at - 1] - 1].end }
+    let kind = s.tokens[word - 1].kind
+    let end = s.tokens[at - 1].start
+    if is_patched(m, page, s.tokens[word - 1].start, end) { return false }
+    var stop = word
+    for i in word..at {
+        if kind == tok.Kind.For && s.tokens[i - 1].kind == tok.Kind.In && stop == word { stop = i }
+        if kind != tok.Kind.For && s.tokens[i - 1].kind == tok.Kind.Eq && stop == word { stop = i }
+    }
+    let start = if kind == tok.Kind.For { s.tokens[word - 1].start } else { s.tokens[word - 1].end + 1 }
+    let words = if kind == tok.Kind.For { "while false" } else { "false" }
+    if start >= end || words.byteLength + 1 > end - start { return false }
+    if kind == tok.Kind.For {
+        let before = m.words.length
+        forget_names(edit m, s, page, word + 1, if stop > word { stop - 1 } else { at - 1 }, body)
+        if m.words.length == before { forget(edit m, page, start, start, body) }
+    } else if stop > word { forget_names(edit m, s, page, word + 1, stop - 1, body) }
+    return write(edit m, page, start, end, words)
+}
+
+// The value behind `return` or `=>`, when the mistake is in it.
+func mend_value(m: edit Mistakes, s: view Scan, page: u64, r: Region, token: u64): bool {
+    var start: u64 = 0
+    if s.tokens[r.first - 1].kind == tok.Kind.Return && token > r.first { start = s.tokens[r.first - 1].start }
+    for i in r.first..token {
+        if s.tokens[i - 1].kind == tok.Kind.FatArrow && s.inside[i - 1] == r.brace && i < r.last { start = s.tokens[i].start }
+    }
+    if start == 0 || is_patched(m, page, start, to(s, r)) { return false }
+    return write(edit m, page, start, to(s, r), "todo(\"\")")
+}
+
+// Lays over the smallest part around the token without which the rest can be read.
+func take_out(m: edit Mistakes, s: view Scan, page: u64, token: u64) {
+    var r = region(s, token)
+    var at = token
+    while true {
+        if r.brace == 0 { break }
+        if mend_head(edit m, s, page, r, at) { return }
+        let inside = holds(s, view m.pages[page - 1].text, r.brace)
+        if inside == Holds.Members { break }
+        if mend_value(edit m, s, page, r, at) { return }
+        let whole = is_patched_whole(m, page, from(s, r), to(s, r))
+        if inside == Holds.Giving && is_last(s, r) && !whole && !is_patched(m, page, from(s, r), to(s, r)) && write(edit m, page, from(s, r), to(s, r), "todo(\"\")") { return }
+        if inside == Holds.Statements && !whole {
+            let f = declaration(s, view m.pages[page - 1].text, token)
+            var i = r.first
+            while i <= r.last {
+                let kind = s.tokens[i - 1].kind
+                if kind == tok.Kind.LBrace { break }
+                if kind != tok.Kind.Let && kind != tok.Kind.Var {
+                    i += 1
+                    continue
+                }
+                var stop = i
+                while stop < r.last && s.tokens[stop].kind != tok.Kind.Eq && s.tokens[stop].kind != tok.Kind.Colon { stop += 1 }
+                let area = Area { page: page, from: from(s, r), to: to(s, f) }
+                let before = m.words.length
+                forget_names(edit m, s, page, i, stop, area)
+                // `let 2.5 = ...`: any name behind it may be the one.
+                if m.words.length == before { forget(edit m, page, from(s, r), from(s, r), area) }
+                break
+            }
+            blank(edit m, page, from(s, r), to(s, r))
+            return
+        }
+        at = r.brace
+        r = region(s, r.brace)
+    }
+    if is_function(s, view m.pages[page - 1].text, r) && token > leading(s, view m.pages[page - 1].text, r) {
+        // In the body; a mistake in the head takes the function with it.
+        let last = s.mate[r.last - 1]
+        if last != 0 && s.tokens[r.last - 1].kind == tok.Kind.RBrace && token > last {
+            empty_function(edit m, s, page, r)
+            return
+        }
+        if mend_value(edit m, s, page, r, token) { return }
+    }
+    remove_declaration(edit m, s, page, r)
+}
+
+// ---- syntax ---------------------------------------------------------------------------------------------------------------
+
+// From one declaration at the left edge to the next: how a file is cut when its brackets do not match. One begins with its
+// word, or with anything behind a line that is at the left edge itself, `}` for most.
+func piece(text: view List<u8>, place: u64): Area {
+    var start: u64 = 0
+    var end = text.length
+    var edge = true
+    var attribute = false
+    var at: u64 = 0
+    while at < text.length {
+        let first = text[at]
+        let empty = first == 10 || first == 13 || first == 32 || first == 9
+        if !empty && first != 125 && (edge || begins(text, at)) {
+            if at <= place { if !attribute { start = at } } else if end == text.length { end = at }
+            attribute = first == 64
+        }
+        if !empty { edge = true }
+        var blank_line = true
+        while at < text.length && text[at] != 10 {
+            if text[at] != 32 && text[at] != 13 && text[at] != 9 { blank_line = false }
+            at += 1
+        }
+        if empty && !blank_line { edge = false }
+        at += 1
+    }
+    return Area { page: 0, from: start, to: end }
+}
+
+func begins(text: view List<u8>, at: u64): bool {
+    for word in ["pub ", "func ", "struct ", "enum ", "interface ", "const ", "type ", "import ", "extern ", "export ", "async ", "actor ", "macro ", "@"] {
+        if at + word.byteLength > text.length { continue }
+        var same_ = true
+        for i in 0..word.byteLength { if text[at + i] != word.byte(i) { same_ = false } }
+        if same_ { return true }
+    }
+    return false
+}
+
+// The first syntax error of the page as it is now.
+func syntax_words(m: view Mistakes, page: u64, failure: edit front.Diagnostic) {
+    let text = view m.pages[page - 1].text
+    let source = text.slice(0, text.length)
+    let parsed = parser.parse_program_large(source)
+    if parsed.lexical_errors.length > 0 {
+        let one = parsed.lexical_errors[0]
+        failure.start = one.start
+        failure.end = one.end
+        failure.detail = teaching.lexical_detail(source, one.kind, one.start, one.end)
+    } else if parsed.errors.length > 0 {
+        let one = parsed.errors[0]
+        failure.start = one.start
+        failure.end = one.end
+        failure.detail = teaching.parse_detail(source, one.kind, one.expected, one.start, one.end)
+    }
+    let place = if failure.start < text.length { teaching.fault_at(source, failure.start) } else { failure.start }
+    if place != failure.start {
+        failure.start = place
+        failure.end = place + 4
+    }
+}
+
+func add_syntax(m: edit Mistakes, page: u64, given: front.Diagnostic): bool {
+    var failure = take given
+    if m.rounds > 1 || m.pages[page - 1].changed { syntax_words(m, page, edit failure) }
+    let area = piece(view m.pages[page - 1].text, failure.start)
+    for old in m.torn { if old.page == page && old.from <= failure.start && failure.start < old.to { return false } }
+    var part = copy(m.pages[page - 1].text.slice(0, area.to))
+    for at in 0..area.from { if part[at] != 10 { part[at] = 32 } }
+    // What is no token at all counts as a number, to see what stands around it.
+    var tries: u64 = 0
+    var strange = lexer.lex_budget_large(part.slice(0, part.length), 16777216)
+    var first = Area { page: page, from: 0, to: 0 }
+    if strange.errors.length > 0 { first = Area { page: page, from: strange.errors[0].start, to: strange.errors[0].end } }
+    while strange.errors.length > 0 && tries < 20 {
+        let one = strange.errors[0]
+        for at in one.start..one.end { if at < part.length && part[at] != 10 { part[at] = 48 } }
+        if one.end <= one.start { break }
+        strange = lexer.lex_budget_large(part.slice(0, part.length), 16777216)
+        tries += 1
+    }
+    let s = scan(part.slice(0, part.length))
+    if token_at(view s, failure.start) == 0 {
+        if !already(m, page, view failure) { m.told.add(take failure) }
+        tear(edit m, page, area)
+        m.pages[page - 1].lost = true
+        return true
+    }
+    let token = token_at(view s, failure.start)
+    let r = region(view s, token)
+    let known = already(m, page, view failure) || is_patched(m, page, failure.start, failure.end) ||
+        !has_block(view s, view part, r) && is_patched(m, page, from(view s, r), to(view s, r))
+    let place = failure.start
+    note_damage(edit m, page, place)
+    note_heads(edit m, page, area)
+    if !known { m.told.add(take failure) }
+    m.hurt.add(Area { page: page, from: area.from, to: area.to })
+    if s.sound && !known && place < area.to {
+        if first.to > first.from { blank(edit m, page, first.from, first.to) }
+        forget_left(edit m, view s, page, region(view s, token), token)
+        take_out(edit m, view s, page, token)
+        return true
+    }
+    // Where the brackets do not match, nobody knows what belongs to what: the whole declaration goes.
+    forget_declared(edit m, view s, page)
+    if area.to >= m.pages[page - 1].text.length { m.pages[page - 1].cut = true }
+    tear(edit m, page, area)
+    return true
+}
+
+func tear(m: edit Mistakes, page: u64, area: Area) {
+    m.torn.add(Area { page: page, from: area.from, to: area.to })
+    blank(edit m, page, area.from, area.to)
+}
+
+// `lett n = 5` was to make a name, whatever its first word was.
+func forget_left(m: edit Mistakes, s: view Scan, page: u64, r: Region, token: u64) {
+    var stop = r.first
+    while stop <= r.last && s.tokens[stop - 1].kind != tok.Kind.Eq && s.tokens[stop - 1].kind != tok.Kind.LBrace { stop += 1 }
+    if stop > r.last || s.tokens[stop - 1].kind != tok.Kind.Eq { return }
+    let around = Area { page: page, from: from(s, r), to: to(s, declaration(s, view m.pages[page - 1].text, token)) }
+    forget_names(edit m, s, page, r.first, stop - 1, if r.brace == 0 { Area { page: 0, from: 0, to: 0 } } else { around })
+}
+
+// ---- one mistake ------------------------------------------------------------------------------------------------------------
+
+/// "name: `x` is not defined here", or nothing when no short name stands there.
+pub func unknown(text: ViewSlice<u8>, start: u64, end: u64): List<u8> {
+    var out: List<u8> = list[]
+    if end <= start || end > text.length || end - start > 48 { return take out }
+    out.addAll("name: `")
+    for at in start..end {
+        if text[at] == 10 || text[at] == 13 { return list[] }
+        out.add(text[at])
+    }
+    out.addAll("` is not defined here")
+    return take out
+}
+
+// A constant is worked out through the `todo` that stands for what was taken out of a function.
+func of_a_todo(m: view Mistakes, failure: view front.Diagnostic): bool {
+    let words = "const: a `todo` is reached"
+    if m.patches.length == 0 || failure.detail.length < words.byteLength { return false }
+    for i in 0..words.byteLength { if failure.detail[i] != words.byte(i) { return false } }
+    return true
+}
+func already(m: view Mistakes, page: u64, failure: view front.Diagnostic): bool {
+    for old in m.told {
+        if old.start == failure.start && old.kind == failure.kind && path_is(view m.pages[page - 1].path, view old.path) { return true }
+    }
+    return false
+}
+
+func ends(name: view String, words: str): bool {
+    if name.byteLength < words.byteLength { return false }
+    for i in 0..words.byteLength { if name.byte(name.byteLength - words.byteLength + i) != words.byte(i) { return false } }
+    return true
+}
+
+// A file of data that gives no type is no text of Kon. What it would have given is asked of one that gives nothing anybody means, and not told.
+func add_data(m: edit Mistakes, page: u64, given: front.Diagnostic): bool {
+    if m.pages[page - 1].lost {
+        if m.told.length == 0 { m.told.add(take given) }
+        return false
+    }
+    m.told.add(take given)
+    var nothing: List<u8> = list[]
+    if ends(view m.pages[page - 1].path, ".json") { nothing.addAll("{{\"nothing_was_read\": 0}}") }
+    else { nothing.addAll("nothing_was_read\n0\n") }
+    m.pages[page - 1].text = take nothing
+    m.pages[page - 1].lost = true
+    m.pages[page - 1].changed = true
+    return true
+}
+
+// Whether the `let` at `token` lost the reader of its name with a line that was taken out: then `nothing reads it` is no
+// mistake of the program.
+func lost_reader(m: view Mistakes, s: view Scan, text: view List<u8>, page: u64, token: u64, f: Region): bool {
+    let kind = s.tokens[token - 1].kind
+    if kind != tok.Kind.Let && kind != tok.Kind.Var { return false }
+    var at = token + 1
+    while at <= s.tokens.length && s.tokens[at - 1].kind != tok.Kind.Ident { at += 1 }
+    if at > s.tokens.length { return false }
+    let name = text.slice(s.tokens[at - 1].start, s.tokens[at - 1].end)
+    for piece in m.gone {
+        if piece.page != page || piece.from < s.tokens[token - 1].start || piece.to > to(s, f) { continue }
+        var i: u64 = 0
+        while i + name.length <= piece.text.length {
+            let after = i + name.length
+            let whole = (i == 0 || !letter(piece.text[i - 1]) && !digit(piece.text[i - 1])) && (after == piece.text.length || !letter(piece.text[after]) && !digit(piece.text[after]))
+            if whole && same(piece.text.slice(i, after), name) { return true }
+            i += 1
+        }
+    }
+    return false
+}
+
+func digit(byte: u8): bool { return byte >= 48 && byte <= 57 }
+
+/// Takes in what a check found, and takes it out of the text. False when nothing more can be told.
+pub func add(m: edit Mistakes, given: front.Diagnostic): bool {
+    var failure = take given
+    m.rounds += 1
+    let page = page_of(edit m, view failure.path)
+    if page == 0 || m.rounds > Most {
+        if m.told.length == 0 { m.told.add(take failure) }
+        return false
+    }
+    if failure.kind == front.Error.Syntax || failure.kind == front.Error.StatementSeparator || failure.kind == front.Error.StatementBoundary {
+        return add_syntax(edit m, page, take failure)
+    }
+    if failure.kind == front.Error.DataFile { return add_data(edit m, page, take failure) }
+    if failure.kind == front.Error.Limit {
+        if m.told.length == 0 { m.told.add(take failure) }
+        return false
+    }
+    let text = copy(m.pages[page - 1].text.slice(0, m.pages[page - 1].text.length))
+    let s = scan(text.slice(0, text.length))
+    if !s.sound || token_at(view s, failure.start) == 0 {
+        if m.told.length == 0 { m.told.add(take failure) }
+        return false
+    }
+    let token = token_at(view s, failure.start)
+    let r = region(view s, token)
+    let f = declaration(view s, view text, token)
+    let in_function = is_function(view s, view text, f)
+    var lamed = false
+    for old in m.hurt { if old.page == page && old.from <= from(view s, f) && to(view s, f) <= old.to { lamed = true } }
+    let compound = has_block(view s, view text, r)
+    let echo = mentions(m, view s, page, r, token) || is_patched(m, page, failure.start, failure.end) ||
+        !compound && is_patched(m, page, from(view s, r), to(view s, r)) || r.first == f.first && lamed && failure.kind != front.Error.Name ||
+        lamed && (failure.kind == front.Error.ControlFlow || failure.kind == front.Error.LetElseDivergence || failure.kind == front.Error.MatchUnreachable) ||
+        // A `handle` whose call was taken out has none left.
+        compound && failure.kind == front.Error.Handle && is_patched(m, page, from(view s, r), to(view s, r)) ||
+        m.pages[page - 1].lost && failure.kind == front.Error.Name || any_lost(m, page) && is_member(view text, failure.start, failure.end) || m.vague && is_member(view text, failure.start, failure.end) || failure.kind == front.Error.Name && in_pieces(m, view text, failure.start, failure.end) || of_a_todo(m, view failure) || already(m, page, view failure) ||
+        failure.kind == front.Error.Dropped && lost_reader(m, view s, view text, page, token, f)
+    if failure.kind == front.Error.Name && !echo {
+        let area = if is_member(view text, failure.start, failure.end) { Area { page: 0, from: 0, to: 0 } } else if in_function { Area { page: page, from: from(view s, f), to: to(view s, f) } } else { Area { page: page, from: 0, to: text.length } }
+        if failure.end > failure.start && failure.end <= text.length { forget(edit m, page, failure.start, failure.end, area) }
+    }
+    if in_function { m.hurt.add(Area { page: page, from: from(view s, f), to: to(view s, f) }) }
+    var places: List<u64> = list[failure.start]
+    if failure.kind == front.Error.Borrow || failure.kind == front.Error.Dropped || failure.kind == front.Error.Unawaited {
+        for one in failure.related { if one.start < text.length && one.start != failure.start { places.add(one.start) } }
+    }
+    if failure.kind == front.Error.Name && failure.detail.length == 0 { failure.detail = unknown(text.slice(0, text.length), failure.start, failure.end) }
+    if !echo { m.told.add(take failure) }
+    if lamed && r.first == f.first && in_function {
+        empty_function(edit m, view s, page, f)
+        return true
+    }
+    let known = m.words.length
+    for place in places { if !is_patched(m, page, place, place + 1) || place == places[0] { take_out(edit m, view s, page, token_at(view s, place)) } }
+    if in_function { follow(edit m, page, known) }
+    return true
+}
+
+// Whether part of some other file could not be read: what this one asks of it may stand there.
+func any_lost(m: view Mistakes, page: u64): bool {
+    for i in 0..m.pages.length { if i + 1 != page && (m.pages[i].lost || m.pages[i].cut) { return true } }
+    return false
+}
+
+// `hen.egs` or `egs: 3`: a name that a type should have.
+func is_member(text: view List<u8>, start: u64, end: u64): bool {
+    if end > text.length { return false }
+    for at in start..end { if text[at] == 46 { return true } }
+    return start > 0 && text[start - 1] == 46 || end < text.length && text[end] == 58
+}
+
+// Whether a name that is not known, or the last one of `a.b.name`, stood on a line with a syntax error: whole, in pieces, or
+// with one letter more or less.
+func in_pieces(m: view Mistakes, text: view List<u8>, start: u64, end: u64): bool {
+    if end > text.length { return false }
+    var from_ = start
+    for at in start..end { if text[at] == 46 { from_ = at + 1 } }
+    if end < from_ + 2 { return false }
+    let name = copy(text.slice(from_, end))
+    for line in m.damaged {
+        for at in 0..line.length {
+            var same_ = at + name.length <= line.length
+            for i in 0..name.length { if same_ && line[at + i] != name[i] { same_ = false } }
+            if same_ { return true }
+            // Without its last letter, or without its first.
+            if name.length < 4 || at + name.length - 1 > line.length { continue }
+            var head = true
+            var tail = true
+            for i in 0..name.length - 1 {
+                if line[at + i] != name[i] { head = false }
+                if line[at + i] != name[i + 1] { tail = false }
+            }
+            if head || tail { return true }
+        }
+    }
+    return false
+}
+
+func note_damage(m: edit Mistakes, page: u64, place: u64) {
+    let text = view m.pages[page - 1].text
+    if place >= text.length { return }
+    var start = place
+    while start > 0 && text[start - 1] != 10 { start -= 1 }
+    var letters: List<u8> = list[]
+    while start < text.length && text[start] != 10 {
+        if letter(text[start]) || text[start] >= 48 && text[start] <= 57 { letters.add(text[start]) }
+        start += 1
+    }
+    m.damaged.add(take letters)
+}
+
+// Lines at the left edge of a piece that begin no declaration: the first word of one is spelled wrong, or something was
+// put into it.
+func note_heads(m: edit Mistakes, page: u64, area: Area) {
+    var heads: List<u64> = list[]
+    let text = view m.pages[page - 1].text
+    for at in area.from..area.to { if at < text.length && (at == 0 || text[at - 1] == 10) && letter(text[at]) && !begins(text, at) { heads.add(at) } }
+    for place in heads { note_damage(edit m, page, place) }
+}
+
+// Takes out what says the names that were just forgotten in a function, which is no mistake of its own; each would cost
+// one more check.
+func follow(m: edit Mistakes, page: u64, given: u64) {
+    var first = given
+    var tries: u64 = 0
+    while first < m.words.length && tries < 200 {
+        let area = Area { page: m.words[first].page, from: m.words[first].from, to: m.words[first].to }
+        if area.page != page || m.words[first].text.length == 0 {
+            first += 1
+            continue
+        }
+        let text = copy(m.pages[page - 1].text.slice(0, m.pages[page - 1].text.length))
+        let s = scan(text.slice(0, text.length))
+        if !s.parsed { return }
+        var found: u64 = 0
+        for i in 0..s.tokens.length {
+            let one = s.tokens[i]
+            if one.start < area.from || one.start >= area.to || found != 0 { continue }
+            if one.kind != tok.Kind.Ident || !same(m.words[first].text.slice(0, m.words[first].text.length), text.slice(one.start, one.end)) { continue }
+            if i > 0 && s.tokens[i - 1].kind == tok.Kind.Dot || i + 1 < s.tokens.length && s.tokens[i + 1].kind == tok.Kind.Colon { continue }
+            // Made again under the same name: what follows means that one.
+            if i > 0 && (s.tokens[i - 1].kind == tok.Kind.Let || s.tokens[i - 1].kind == tok.Kind.Var || s.tokens[i - 1].kind == tok.Kind.For) { break }
+            found = i + 1
+        }
+        if found == 0 {
+            first += 1
+            continue
+        }
+        let before = m.patches.length
+        take_out(edit m, view s, page, found)
+        if m.patches.length == before { first += 1 }
+        tries += 1
+    }
+}
+
+func has_block(s: view Scan, text: view List<u8>, r: Region): bool {
+    for i in r.first..r.last + 1 {
+        if s.tokens[i - 1].kind == tok.Kind.LBrace && s.inside[i - 1] == r.brace && holds(s, text, i) != Holds.Parts { return true }
+    }
+    return false
+}
+
+/// Whether an ownership finding at this place can be told: nothing was taken out of its function.
+pub func is_whole(m: edit Mistakes, path: view List<u8>, start: u64): bool {
+    if m.hurt.length == 0 { return true }
+    let page = page_of(edit m, path)
+    for area in m.hurt { if area.page == page && area.from <= start && start < area.to { return false } }
+    return true
+}
+
+/// Empties the functions with ownership findings, so that what they hid is looked at too. False when nothing changes.
+pub func add_found(m: edit Mistakes, path: view List<u8>, start: u64): bool {
+    let page = page_of(edit m, path)
+    if page == 0 { return false }
+    let text = copy(m.pages[page - 1].text.slice(0, m.pages[page - 1].text.length))
+    let s = scan(text.slice(0, text.length))
+    if !s.sound || start >= text.length || token_at(view s, start) == 0 { return false }
+    let f = declaration(view s, view text, token_at(view s, start))
+    if !is_function(view s, view text, f) { return false }
+    if is_patched_whole(m, page, from(view s, f), to(view s, f)) { return false }
+    m.hurt.add(Area { page: page, from: from(view s, f), to: to(view s, f) })
+    empty_function(edit m, view s, page, f)
+    return true
+}

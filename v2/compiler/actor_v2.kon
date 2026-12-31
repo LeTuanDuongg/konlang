@@ -1,0 +1,451 @@
+// `actor` (spec 26.83, docs/v3/language/COMPACT_SYNTAX.md): a declaration that becomes the three an actor is written as by
+// hand over std/actor.kon, before anything else reads the program:
+//
+//     actor Account {                          enum AccountMessage {
+//         gold: u64                                Deposit(u64)
+//         on Deposit(amount: u64) {                Close
+//             self.gold += amount              }
+//         }                                    struct Account implements actor.Behavior<AccountMessage> {
+//         on Close {                               gold: u64
+//             return sup.Outcome.Done    ->        func receive(edit self, message__: AccountMessage,
+//         }                                                here: view actor.Here<AccountMessage>): sup.Outcome {
+//         func restart(edit self) {                    match take message__ {
+//             self.gold = 0                                AccountMessage.Deposit(amount) => { self.gold += amount }
+//         }                                                AccountMessage.Close => { return sup.Outcome.Done }
+//     }                                                }
+//                                                      return sup.Outcome.Running
+//                                                  }
+//                                                  func restart(edit self) { self.gold = 0 }
+//                                              }
+//                                              func accountTurn(slot: edit sup.Slot<...>, group: view sup.Group<...>) { ... }
+//
+// The program's own text is copied as it stands and keeps its places, so every check is the one of the long form and
+// speaks of the line in the actor. Text written here has the place of the word it was written for.
+import "parser.kon" as parser
+import "syntax.kon" as syn
+import "tokens.kon" as tok
+import "derive_v2.kon" as derive
+import "names_v2.kon" as names
+
+pub struct Expansion {
+    bytes: List<u8>
+    origins: List<derive.Origin>
+    removed: List<u64>
+    // Of a refused actor: the bytes, what is wrong, and what to write; `wrong` is empty when all is well.
+    start: u64
+    end: u64
+    wrong: List<u8>
+    fix: str
+}
+
+func ast(tree: view syn.Output, id: u64): syn.Node { return tree.nodes[id - 1] }
+
+func put(out: edit List<u8>, words: str) {
+    out.addAll(words)
+}
+
+func put_bytes(out: edit List<u8>, source: ViewSlice<u8>, start: u64, end: u64) {
+    for i in start..end { out.add(source[i]) }
+}
+
+func put_token(out: edit List<u8>, source: ViewSlice<u8>, tree: view syn.Output, token: u64) {
+    let word = tree.tokens[token - 1]
+    put_bytes(edit out, source, word.start, word.end)
+}
+
+func says(source: ViewSlice<u8>, start: u64, end: u64, words: str): bool {
+    if end - start != words.byteLength { return false }
+    for i in 0..words.byteLength {
+        if source[start + i] != words.byte(i) { return false }
+    }
+    return true
+}
+
+func spelled(source: ViewSlice<u8>, tree: view syn.Output, token: u64, words: str): bool {
+    let word = tree.tokens[token - 1]
+    return says(source, word.start, word.end, words)
+}
+
+func same(source: ViewSlice<u8>, tree: view syn.Output, left: u64, right: u64): bool {
+    let a = tree.tokens[left - 1]
+    let b = tree.tokens[right - 1]
+    if a.end - a.start != b.end - b.start { return false }
+    for i in 0..a.end - a.start {
+        if source[a.start + i] != source[b.start + i] { return false }
+    }
+    return true
+}
+
+func members(tree: view syn.Output, head: u64): List<u64> {
+    var out: List<u64> = list[]
+    var next = head
+    while next != 0 {
+        let entry = tree.edges[next - 1]
+        out.add(entry.value)
+        next = entry.next
+    }
+    return take out
+}
+
+// Whether every way through the statement leaves it by `return`, `break` or `continue`.
+pub func leaves(tree: view syn.Output, id: u64): bool {
+    let nobody: List<u64> = list[]
+    return ends(tree, id, view nobody)
+}
+// The same, where the statements `stops` leave too.
+pub func ends(tree: view syn.Output, id: u64, stops: view List<u64>): bool {
+    let item = ast(tree, id)
+    if item.kind == syn.Kind.Return || item.kind == syn.Kind.Break || item.kind == syn.Kind.Continue { return true }
+    for i in 0..stops.length { if stops[i] == id { return true } }
+    if item.kind == syn.Kind.Unsafe || item.kind == syn.Kind.Handle || item.kind == syn.Kind.Transaction { return ends(tree, item.a, stops) }
+    if item.kind == syn.Kind.Region { return ends(tree, item.d, stops) }
+    if item.kind == syn.Kind.If { return item.c != 0 && ends(tree, item.b, stops) && ends(tree, item.c, stops) }
+    if item.kind == syn.Kind.Match {
+        if item.count == 0 { return false }
+        var next = item.head
+        while next != 0 {
+            let entry = tree.edges[next - 1]
+            let arm = ast(tree, entry.value)
+            if !ends(tree, arm.c, stops) { return false }
+            next = entry.next
+        }
+        return true
+    }
+    if item.kind == syn.Kind.Block {
+        var next = item.head
+        while next != 0 {
+            let entry = tree.edges[next - 1]
+            if ends(tree, entry.value, stops) { return true }
+            next = entry.next
+        }
+    }
+    return false
+}
+
+// A `return` without a value in the handler, outside its closures; 0 when there is none. The nodes of a handler were made
+// one after another, just before its own.
+func bare_return(tree: view syn.Output, handler: u64): u64 {
+    let whole = ast(tree, handler)
+    var found: u64 = 0
+    var closed: u64 = 0
+    var at = handler - 1
+    while at > 0 && ast(tree, at).start >= whole.start {
+        let node = ast(tree, at)
+        if node.kind == syn.Kind.Closure && (closed == 0 || node.start < closed) { closed = node.start }
+        if node.kind == syn.Kind.Return && node.a == 0 && (closed == 0 || node.start < closed) { found = at }
+        at -= 1
+    }
+    return found
+}
+
+// The name that the file of `item` gave to the library `file`: the token after `as`, or 0.
+func library(tree: view syn.Output, source: ViewSlice<u8>, unit: parser.SourceRange, file: str): u64 {
+    var next = ast(tree, tree.root).head
+    while next != 0 {
+        let entry = tree.edges[next - 1]
+        next = entry.next
+        let item = ast(tree, entry.value)
+        if item.kind != syn.Kind.Import || item.start < unit.start || item.end > unit.end { continue }
+        if names.library(tree, source, item, file.sliceBytes(0, file.byteLength - 4)) { return item.b }
+        let path = tree.tokens[item.a - 1]
+        if path.kind != tok.Kind.String { continue }
+        // `"actor.kon"` or `".../actor.kon"`, with its quotes.
+        if path.end - path.start < file.byteLength + 2 { continue }
+        let from = path.end - 1 - file.byteLength
+        if !says(source, from, path.end - 1, file) { continue }
+        if from == path.start + 1 || source[from - 1] == 47 || source[from - 1] == 92 { return item.b }
+    }
+    return 0
+}
+
+struct Writer {
+    out: Expansion
+    from: u64
+}
+
+// What was written since the last call has the place `start`..`end`.
+func placed(w: edit Writer, start: u64, end: u64) {
+    let last = w.out.bytes.length
+    if last > w.from { w.out.origins.add(derive.Origin { first: w.from, last: last, start: start, end: end, linear: false, made: 0 }) }
+    w.from = last
+}
+
+// The program's own text.
+func copied(w: edit Writer, source: ViewSlice<u8>, start: u64, end: u64) {
+    if end <= start { return }
+    let first = w.out.bytes.length
+    put_bytes(edit w.out.bytes, source, start, end)
+    w.out.origins.add(derive.Origin { first: first, last: w.out.bytes.length, start: start, end: end, linear: true, made: 0 })
+    w.from = w.out.bytes.length
+}
+
+func refuse(w: edit Writer, node: syn.Node, fix: str) {
+    w.out.start = node.start
+    w.out.end = node.end
+    w.out.fix = fix
+}
+
+pub func prepare(source: ViewSlice<u8>, tree: view syn.Output, ranges: edit List<parser.SourceRange>): Expansion {
+    var w = Writer { out: Expansion { bytes: list[], origins: list[], removed: list[], start: 0, end: 0, wrong: list[], fix: "" }, from: 0 }
+    var next = ast(tree, tree.root).head
+    let units = ranges.length
+    var led = false
+    while next != 0 {
+        let entry = tree.edges[next - 1]
+        next = entry.next
+        let item = ast(tree, entry.value)
+        if item.kind == syn.Kind.Attribute {
+            led = true
+            continue
+        }
+        let before = led
+        led = false
+        if item.kind != syn.Kind.Actor { continue }
+        if before {
+            put(edit w.out.wrong, "actor: an attribute cannot stand before an actor")
+            refuse(edit w, item, "write it before a method in the actor, or write the struct over std/actor.kon by hand")
+            return take w.out
+        }
+        if w.out.bytes.length == 0 { put_bytes(edit w.out.bytes, source, 0, source.length) }
+        let begin = w.out.bytes.length
+        w.from = begin
+        var unit = ranges[0]
+        for i in 0..units {
+            if ranges[i].start <= item.start && item.end <= ranges[i].end { unit = ranges[i] }
+        }
+        write(edit w, tree, source, item, unit)
+        if w.out.wrong.length > 0 { return take w.out }
+        ranges.add(parser.SourceRange { start: begin, end: w.out.bytes.length })
+        w.out.removed.add(item.start)
+    }
+    return take w.out
+}
+
+func write(w: edit Writer, tree: view syn.Output, source: ViewSlice<u8>, item: syn.Node, unit: parser.SourceRange) {
+    let name = item.a
+    let word = tree.tokens[name - 1]
+    let actors = library(tree, source, unit, "actor.kon")
+    let supervisor = library(tree, source, unit, "supervisor.kon")
+    let all = members(tree, item.head)
+    var handlers: u64 = 0
+    var restart = false
+    // The first member that is no field.
+    var code = tree.tokens[item.last - 1].start
+    var running = false
+    var held: u64 = 0
+    for i in 0..all.length {
+        let member = ast(tree, all[i])
+        if member.kind == syn.Kind.Field { continue }
+        if member.start < code { code = member.start }
+        if member.kind == syn.Kind.Attribute {
+            held += 1
+            continue
+        }
+        let attributed = held > 0
+        held = 0
+        if member.kind == syn.Kind.Function {
+            if spelled(source, tree, member.a, "restart") { restart = true }
+            if spelled(source, tree, member.a, "receive") {
+                put(edit w.out.wrong, "actor: `receive` is what the handlers become, so an actor cannot have a method of that name")
+                refuse(edit w, member, "give the method another name, or write the struct over std/actor.kon by hand")
+                return
+            }
+            continue
+        }
+        handlers += 1
+        if attributed {
+            put(edit w.out.wrong, "actor: an attribute cannot stand before a handler")
+            refuse(edit w, member, "move the work into a method with the attribute, and call it from the handler")
+            return
+        }
+        for j in 0..i {
+            let other = ast(tree, all[j])
+            if other.kind != syn.Kind.Handler || !same(source, tree, other.a, member.a) { continue }
+            put(edit w.out.wrong, "actor: a second handler for `")
+            put_token(edit w.out.wrong, source, tree, member.a)
+            put(edit w.out.wrong, "`")
+            refuse(edit w, member, "a message has one handler; put both in it, or give one another name")
+            return
+        }
+        let given = members(tree, member.head)
+        for j in 0..given.length {
+            let parameter = ast(tree, given[j])
+            if spelled(source, tree, parameter.a, "here") {
+                put(edit w.out.wrong, "actor: `here` is the actor's own place in every handler")
+                refuse(edit w, parameter, "give the parameter another name")
+                return
+            }
+            if parameter.flags != 0 || parameter.c != 0 {
+                put(edit w.out.wrong, "actor: a handler's parameter is a part of the message: a name and a type")
+                refuse(edit w, parameter, "leave out `var` or the default; `var mine = take name` in the handler gives a value to change")
+                return
+            }
+        }
+        for j in 0..given.length {
+            let parameter = ast(tree, given[j])
+            if ast(tree, parameter.b).kind != syn.Kind.BorrowType { continue }
+            put(edit w.out.wrong, "actor: a message is handled later, on another thread, so it cannot hold a loan")
+            refuse(edit w, parameter, "leave out `view` or `edit`: the sender gives the value away")
+            return
+        }
+        let bare = bare_return(tree, all[i])
+        if bare != 0 {
+            put(edit w.out.wrong, "actor: this `return` does not say how the handler ends")
+            refuse(edit w, ast(tree, bare), "write `return` with the supervisor's `Outcome.Running` to wait for the next message, `Outcome.Done` or `Outcome.Failed`")
+            return
+        }
+        if !leaves(tree, member.b) { running = true }
+    }
+    if handlers == 0 {
+        put(edit w.out.wrong, "actor: `")
+        put_token(edit w.out.wrong, source, tree, name)
+        put(edit w.out.wrong, "` has no handler, so nothing can be sent to it")
+        refuse(edit w, item, "write what it does with a message, as in `on Close {{ return sup.Outcome.Done }}`")
+        return
+    }
+    // Without one, every field gets its starting value again; so each has to have one.
+    var lacks: u64 = 0
+    for one in all {
+        let field = ast(tree, one)
+        if field.kind == syn.Kind.Field && field.c == 0 && lacks == 0 { lacks = field.a }
+    }
+    if !restart && lacks != 0 {
+        put(edit w.out.wrong, "actor: `")
+        put_token(edit w.out.wrong, source, tree, name)
+        put(edit w.out.wrong, "` does not say how it starts again after a failure")
+        refuse(edit w, item, "write `func restart(edit self) {{ ... }}`, which puts its fields back to a clean state, or give every field a starting value, as in `gold: i64 = 0`")
+        return
+    }
+    if actors == 0 || supervisor == 0 {
+        put(edit w.out.wrong, "actor: an actor runs on std/actor.kon and std/supervisor.kon, and this file does not import both")
+        refuse(edit w, item, "add `import actor` and `import supervisor as sup`")
+        return
+    }
+    let public = (item.flags & 1) != 0
+    // The messages.
+    if public { put(edit w.out.bytes, "pub ") }
+    put(edit w.out.bytes, "enum ")
+    put_token(edit w.out.bytes, source, tree, name)
+    put(edit w.out.bytes, "Message {{\n")
+    placed(edit w, word.start, word.end)
+    for i in 0..all.length {
+        let member = ast(tree, all[i])
+        if member.kind != syn.Kind.Handler { continue }
+        let message = tree.tokens[member.a - 1]
+        copied(edit w, source, message.start, message.end)
+        let given = members(tree, member.head)
+        for j in 0..given.length {
+            let ty = ast(tree, ast(tree, given[j]).b)
+            if j == 0 { put(edit w.out.bytes, "(") } else { put(edit w.out.bytes, ", ") }
+            placed(edit w, message.start, message.end)
+            copied(edit w, source, ty.start, ty.end)
+        }
+        if given.length > 0 { put(edit w.out.bytes, ")") }
+        put(edit w.out.bytes, "\n")
+        placed(edit w, message.start, message.end)
+    }
+    // The state.
+    put(edit w.out.bytes, "}}\n")
+    if public { put(edit w.out.bytes, "pub ") }
+    put(edit w.out.bytes, "struct ")
+    placed(edit w, word.start, word.end)
+    copied(edit w, source, word.start, word.end)
+    put(edit w.out.bytes, " implements ")
+    put_token(edit w.out.bytes, source, tree, actors)
+    put(edit w.out.bytes, ".Behavior<")
+    put_token(edit w.out.bytes, source, tree, name)
+    put(edit w.out.bytes, "Message> ")
+    placed(edit w, word.start, word.end)
+    copied(edit w, source, tree.tokens[name].start, code)
+    // The handlers.
+    put(edit w.out.bytes, "\nfunc receive(edit self, message__: ")
+    put_token(edit w.out.bytes, source, tree, name)
+    put(edit w.out.bytes, "Message, here: view ")
+    put_token(edit w.out.bytes, source, tree, actors)
+    put(edit w.out.bytes, ".Here<")
+    put_token(edit w.out.bytes, source, tree, name)
+    put(edit w.out.bytes, "Message>): ")
+    put_token(edit w.out.bytes, source, tree, supervisor)
+    put(edit w.out.bytes, ".Outcome {{\nmatch take message__ {{\n")
+    placed(edit w, word.start, word.end)
+    for i in 0..all.length {
+        let member = ast(tree, all[i])
+        if member.kind != syn.Kind.Handler { continue }
+        let message = tree.tokens[member.a - 1]
+        put_token(edit w.out.bytes, source, tree, name)
+        put(edit w.out.bytes, "Message.")
+        put_token(edit w.out.bytes, source, tree, member.a)
+        placed(edit w, message.start, message.end)
+        let given = members(tree, member.head)
+        for j in 0..given.length {
+            let part = tree.tokens[ast(tree, given[j]).a - 1]
+            if j == 0 { put(edit w.out.bytes, "(") } else { put(edit w.out.bytes, ", ") }
+            placed(edit w, message.start, message.end)
+            copied(edit w, source, part.start, part.end)
+        }
+        if given.length > 0 { put(edit w.out.bytes, ")") }
+        put(edit w.out.bytes, " => ")
+        placed(edit w, message.start, message.end)
+        let body = ast(tree, member.b)
+        copied(edit w, source, body.start, body.end)
+        put(edit w.out.bytes, "\n")
+        placed(edit w, message.start, message.end)
+    }
+    put(edit w.out.bytes, "}}\n")
+    if running {
+        put(edit w.out.bytes, "return ")
+        put_token(edit w.out.bytes, source, tree, supervisor)
+        put(edit w.out.bytes, ".Outcome.Running\n")
+    }
+    put(edit w.out.bytes, "}}\n")
+    placed(edit w, word.start, word.end)
+    // The methods, with their attributes.
+    for i in 0..all.length {
+        let member = ast(tree, all[i])
+        if member.kind != syn.Kind.Function && member.kind != syn.Kind.Attribute { continue }
+        copied(edit w, source, member.start, member.end)
+        put(edit w.out.bytes, "\n")
+        placed(edit w, member.start, member.end)
+    }
+    if !restart {
+        put(edit w.out.bytes, "func restart(edit self) {{\n")
+        for one in all {
+            let field = ast(tree, one)
+            if field.kind != syn.Kind.Field { continue }
+            put(edit w.out.bytes, "self.")
+            put_token(edit w.out.bytes, source, tree, field.a)
+            put(edit w.out.bytes, " = ")
+            placed(edit w, word.start, word.end)
+            let value = ast(tree, field.c)
+            copied(edit w, source, value.start, value.end)
+            put(edit w.out.bytes, "\n")
+            placed(edit w, value.start, value.end)
+        }
+        put(edit w.out.bytes, "}}\n")
+    }
+    // Threads start only from code that is not generic, so each actor has this line of its own.
+    put(edit w.out.bytes, "}}\n")
+    if public { put(edit w.out.bytes, "pub ") }
+    put(edit w.out.bytes, "func ")
+    let first = source[word.start]
+    if first >= 65 && first <= 90 { w.out.bytes.add(first + 32) } else { w.out.bytes.add(first) }
+    put_bytes(edit w.out.bytes, source, word.start + 1, word.end)
+    put(edit w.out.bytes, "Turn(slot: edit ")
+    put_token(edit w.out.bytes, source, tree, supervisor)
+    put(edit w.out.bytes, ".Slot<")
+    put_token(edit w.out.bytes, source, tree, actors)
+    put(edit w.out.bytes, ".Actor<")
+    put_token(edit w.out.bytes, source, tree, name)
+    put(edit w.out.bytes, ", ")
+    put_token(edit w.out.bytes, source, tree, name)
+    put(edit w.out.bytes, "Message>>, group: view ")
+    put_token(edit w.out.bytes, source, tree, supervisor)
+    put(edit w.out.bytes, ".Group<")
+    put_token(edit w.out.bytes, source, tree, actors)
+    put(edit w.out.bytes, ".Office<")
+    put_token(edit w.out.bytes, source, tree, name)
+    put(edit w.out.bytes, "Message>>) {{ ")
+    put_token(edit w.out.bytes, source, tree, supervisor)
+    put(edit w.out.bytes, ".step(edit slot, group) }}\n")
+    placed(edit w, word.start, word.end)
+}

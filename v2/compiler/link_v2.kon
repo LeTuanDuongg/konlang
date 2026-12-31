@@ -1,0 +1,1628 @@
+// Makes a Windows x86-64 program or library from COFF objects and archives, for --fast-dev
+// (docs/v3/research/FAST_DEV_BACKEND.md). It does what ld.lld does for such builds with llvm-mingw's libraries, in the
+// same order, so the same members and definitions are taken. Anything it does not know, a missing or a double
+// definition included, is a `problem`: the caller then runs ld.lld, which does the link or says what is wrong.
+//
+// `link_system` links with no llvm-mingw file (docs/v3/research/PURE_KON_RUNTIME.md §10): Kon's own start and C
+// library objects come in `files`, and a name nothing defines is imported from the first system DLL whose export
+// table has it. The stack probe and the thread-data directory, which compiler-rt and mingw's tlssup.o bring
+// otherwise, are made here.
+//
+// The same inputs give the same bytes: no time, and nothing depends on a path but the library's own name.
+
+import "linux_start_v2.kon" as linux_start
+
+pub struct Image {
+    bytes: List<u8>
+    // Empty when the image was made.
+    problem: String
+    // link_debug: the .debug$S sections of the objects, their relocations resolved (each as its size, then its bytes),
+    // the image's section headers, and the identity (GUID) the image's debug directory gives its PDB.
+    debug: List<u8>
+    headers: List<u8>
+    guid: List<u8>
+}
+
+// Where a section goes: these parts in this order, then the relocations for the loader.
+//   0 .text   1 .rdata   2 .data, with zeroed memory last   3 .pdata   4 .tls
+struct Section implements Copy {
+    file: u64
+    name_start: u64
+    name_end: u64
+    raw: u64
+    size: u64
+    align: u64
+    relocations: u64
+    count: u64
+    // Where its object's symbols begin in `refs`.
+    refs: u64
+    part: u64
+    zeroed: bool
+    dropped: bool
+    rva: u64
+    // Zeroed, but laid out with the rest: its bytes are zeros in the file. Thread data: Windows' loader copies a
+    // thread's data from the image and ignores the directory's count of zeros after it.
+    blank: bool
+}
+struct Symbol implements Copy {
+    file: u64
+    start: u64
+    end: u64
+    hash: u64
+    // 0 undefined                1 at `b` in section `a`      2 the number `b`
+    // 3 in an archive: file `a`, member at `b`                4 the slot of import `a`, 5 code that jumps there
+    // 6 `b` zeroed bytes         7 `a` unless defined         8 at `b` in the image
+    // 9 data of another library, which only a `.refptr.` section may name
+    kind: u64
+    a: u64
+    b: u64
+    align: u64
+    // Its archive member is already on the list.
+    pending: bool
+    global: bool
+}
+struct Import implements Copy {
+    file: u64
+    name_start: u64
+    name_end: u64
+    dll_start: u64
+    dll_end: u64
+    by_number: bool
+    hint: u64
+    library: u64
+    slot: u64
+}
+struct Member implements Copy {
+    file: u64
+    at: u64
+}
+struct Range implements Copy {
+    file: u64
+    start: u64
+    end: u64
+}
+struct Weak implements Copy {
+    symbol: u64
+    target: u64
+}
+struct Aligned implements Copy {
+    symbol: u64
+    align: u64
+}
+struct Pointer implements Copy {
+    section: u64
+    symbol: u64
+}
+struct Call implements Copy {
+    section: u64
+    at: u64
+    symbol: u64
+}
+// A system DLL to import from, read from the system folder by the caller.
+pub struct SystemDll {
+    // As the import table names it: kernel32.dll.
+    name: String
+    bytes: List<u8>
+    // When not empty, only these names are taken from it (ntdll's memory functions).
+    only: List<String>
+}
+struct Linking {
+    // File 0 holds names and bytes made here.
+    files: List<List<u8>>
+    // Linking with system DLLs and no import libraries; files[dlls..] are those DLLs.
+    pure: bool
+    dlls: u64
+    // A program for Linux: an ELF file, laid out as the other (docs/v3/research/KON_ON_LINUX.md).
+    linux: bool
+    // A Windows program without a runtime (`--no-runtime`): it starts at `main` itself, and nothing of kon-crt.a comes in unasked.
+    bare: bool
+    // Calls made here: the section, where in it the distance is, the symbol.
+    calls: List<Call>
+    // The section made for the thread-data directory, or missing().
+    tls: u64
+    sections: List<Section>
+    symbols: List<Symbol>
+    table: List<u64>
+    refs: List<u64>
+    imports: List<Import>
+    libraries: List<Range>
+    members: List<Member>
+    exports: List<Range>
+    aligned: List<Aligned>
+    pointers: List<Pointer>
+    problem: String
+    // link_debug: the PDB's path for the debug directory (empty: no debug information), the .debug$S sections.
+    pdb: List<u8>
+    debug: List<u64>
+}
+
+func missing(): u64 { return 18446744073709551615 }
+
+func fail(l: edit Linking, what: str) {
+    if l.problem.byteLength == 0 { l.problem.append(what) }
+}
+func fail_name(l: edit Linking, what: str, file: u64, start: u64, end: u64) {
+    if l.problem.byteLength != 0 { return }
+    l.problem.append(what)
+    append_name(edit l, file, start, end)
+}
+func append_name(l: edit Linking, file: u64, start: u64, end: u64) {
+    var name: List<u8> = list[]
+    for i in start..end { name.add(l.files[file][i]) }
+    if some(text) = String.fromBytes(take name) { l.problem.append(text.sliceBytes(0, text.byteLength)) }
+}
+
+// ---------- bytes ----------
+
+func u16_at(b: view List<u8>, at: u64): u64 { return (b[at] as u64) | (b[at + 1] as u64) << 8 }
+func u32_at(b: view List<u8>, at: u64): u64 { return u16_at(view b, at) | u16_at(view b, at + 2) << 16 }
+func u64_at(b: view List<u8>, at: u64): u64 { return u32_at(view b, at) | u32_at(view b, at + 4) << 32 }
+func big_at(b: view List<u8>, at: u64): u64 {
+    return (b[at] as u64) << 24 | (b[at + 1] as u64) << 16 | (b[at + 2] as u64) << 8 | (b[at + 3] as u64)
+}
+func put(out: edit List<u8>, at: u64, value: u64, count: u64) {
+    var left = value
+    for i in 0..count {
+        out[at + i] = (left & 255) as u8
+        left = left >> 8
+    }
+}
+func up(value: u64, to: u64): u64 { return (value + to - 1) / to * to }
+func zero_end(b: view List<u8>, start: u64): u64 {
+    var at = start
+    while at < b.length && b[at] != 0 { at += 1 }
+    return at
+}
+func starts(b: view List<u8>, start: u64, end: u64, text: str): bool {
+    if end - start < text.byteLength { return false }
+    for i in 0..text.byteLength {
+        if b[start + i] != text.byte(i) { return false }
+    }
+    return true
+}
+func decimal(b: view List<u8>, start: u64, end: u64): u64 {
+    var value: u64 = 0
+    var at = start
+    while at < end && b[at] >= 48 && b[at] <= 57 {
+        value = value * 10 + ((b[at] - 48) as u64)
+        at += 1
+    }
+    return value
+}
+// -1, 0 or 1 as the first name comes before, is, or comes after the second.
+func order(a: view List<u8>, a_start: u64, a_end: u64, b: view List<u8>, b_start: u64, b_end: u64): i32 {
+    var i: u64 = 0
+    while a_start + i < a_end && b_start + i < b_end {
+        let x = a[a_start + i]
+        let y = b[b_start + i]
+        if x < y { return -1 }
+        if x > y { return 1 }
+        i += 1
+    }
+    if a_start + i < a_end { return 1 }
+    if b_start + i < b_end { return -1 }
+    return 0
+}
+
+// ---------- symbols ----------
+
+func hashed(b: view List<u8>, start: u64, end: u64): u64 {
+    var h: u64 = 1469598103934665603
+    for i in start..end { h = ((h ^ (b[i] as u64)) & 72057594037927935) * 251 + (h >> 56) }
+    return h ^ h >> 29
+}
+func grow(l: edit Linking) {
+    let size = l.table.length * 2
+    var table: List<u64> = list[]
+    for i in 0..size { table.add(0) }
+    for i in 0..l.symbols.length {
+        if !l.symbols[i].global { continue }
+        var at = l.symbols[i].hash & (size - 1)
+        while table[at] != 0 { at = (at + 1) & (size - 1) }
+        table[at] = i + 1
+    }
+    l.table = take table
+}
+// The global symbol of this name, made when `add`; otherwise `missing()` when there is none.
+func named(l: edit Linking, file: u64, start: u64, end: u64, add: bool): u64 {
+    let hash = hashed(view l.files[file], start, end)
+    let mask = l.table.length - 1
+    var at = hash & mask
+    while l.table[at] != 0 {
+        let index = l.table[at] - 1
+        let old = l.symbols[index]
+        if old.hash == hash && order(view l.files[old.file], old.start, old.end, view l.files[file], start, end) == 0 { return index }
+        at = (at + 1) & mask
+    }
+    if !add { return missing() }
+    let index = l.symbols.length
+    l.symbols.add(Symbol { file: file, start: start, end: end, hash: hash, kind: 0, a: 0, b: 0, align: 1, pending: false, global: true })
+    l.table[at] = index + 1
+    if l.symbols.length * 2 > l.table.length { grow(edit l) }
+    return index
+}
+// A name made here: `before`, then a stretch of a file.
+func made_name(l: edit Linking, before: str, file: u64, start: u64, end: u64): Range {
+    let at = l.files[0].length
+    for i in 0..before.byteLength { l.files[0].add(before.byte(i)) }
+    for i in start..end {
+        let c = l.files[file][i]
+        l.files[0].add(c)
+    }
+    return Range { file: 0, start: at, end: l.files[0].length }
+}
+func literal(l: edit Linking, name: str): u64 {
+    let at = made_name(edit l, name, 0, 0, 0)
+    return named(edit l, 0, at.start, at.end, true)
+}
+func define(l: edit Linking, index: u64, kind: u64, a: u64, b: u64) {
+    var s = l.symbols[index]
+    if s.kind == 1 || s.kind == 2 || s.kind == 4 || s.kind == 5 || s.kind == 8 {
+        fail_name(edit l, "defined twice: ", s.file, s.start, s.end)
+        return
+    }
+    s.kind = kind
+    s.a = a
+    s.b = b
+    l.symbols[index] = s
+}
+// Something names the symbol: if an archive has it, that member is needed.
+func need(l: edit Linking, index: u64) {
+    var s = l.symbols[index]
+    if s.kind != 3 || s.pending { return }
+    l.members.add(Member { file: s.a, at: s.b })
+    s.kind = 0
+    s.pending = true
+    l.symbols[index] = s
+}
+
+// ---------- inputs ----------
+
+func read_archive(l: edit Linking, file: u64) {
+    // The first member lists every symbol: their count and the place of the member of each, high byte first, then names.
+    if l.files[file].length < 72 || l.files[file][8] != 47 || l.files[file][9] != 32 {
+        // An empty archive is eight bytes.
+        if l.files[file].length != 8 { fail(edit l, "an archive without an index") }
+        return
+    }
+    let count = big_at(view l.files[file], 68)
+    var next = 72 + count * 4
+    for i in 0..count {
+        let member = big_at(view l.files[file], 72 + i * 4)
+        let name = next
+        let end = zero_end(view l.files[file], name)
+        next = end + 1
+        let index = named(edit l, file, name, end, true)
+        var s = l.symbols[index]
+        if s.kind != 0 || s.pending { continue }
+        s.kind = 3
+        s.a = file
+        s.b = member
+        let asked = s.file != file || s.start != name
+        l.symbols[index] = s
+        if asked { need(edit l, index) }
+    }
+}
+func read_member(l: edit Linking, file: u64, at: u64) {
+    if at + 60 > l.files[file].length {
+        fail(edit l, "a damaged archive")
+        return
+    }
+    let size = decimal(view l.files[file], at + 48, at + 58)
+    read_object(edit l, file, at + 60, size)
+}
+// A library member that only names a function or data of a DLL.
+func read_import(l: edit Linking, file: u64, base: u64) {
+    if u16_at(view l.files[file], base + 4) != 0 {
+        fail(edit l, "an unusual object")
+        return
+    }
+    let hint = u16_at(view l.files[file], base + 16)
+    let flags = u16_at(view l.files[file], base + 18)
+    let start = base + 20
+    let end = zero_end(view l.files[file], start)
+    let dll_end = zero_end(view l.files[file], end + 1)
+    let form = flags >> 2 & 7
+    var name = Range { file: file, start: start, end: end }
+    if form == 2 || form == 3 {
+        let c = l.files[file][start]
+        if c == 63 || c == 64 || c == 95 { name.start += 1 }
+        if form == 3 {
+            var at = name.start
+            while at < end && l.files[file][at] != 64 { at += 1 }
+            name.end = at
+        }
+    } else if form == 4 {
+        name.start = dll_end + 1
+        name.end = zero_end(view l.files[file], name.start)
+    } else if form > 4 {
+        fail(edit l, "an unusual import")
+        return
+    }
+    let slot_name = made_name(edit l, "__imp_", file, start, end)
+    let slot = named(edit l, 0, slot_name.start, slot_name.end, true)
+    let kind = l.symbols[slot].kind
+    if kind == 4 || kind == 1 { return }
+    let index = l.imports.length
+    if flags & 3 != 1 {
+        // A function's plain name is code that jumps there; a constant's (`CONSTANT` in a .def) is the slot itself.
+        let direct = named(edit l, file, start, end, true)
+        let old = l.symbols[direct].kind
+        var way: u64 = 5
+        if flags & 3 == 2 { way = 4 }
+        if old != 1 && old != 2 && old != 4 && old != 5 && old != 8 { define(edit l, direct, way, index, 0) }
+    }
+    l.imports.add(Import { file: file, name_start: name.start, name_end: name.end, dll_start: end + 1, dll_end: dll_end,
+        by_number: form == 0, hint: hint, library: 0, slot: 0 })
+    define(edit l, slot, 4, index, 0)
+}
+func part_of(b: view List<u8>, start: u64, end: u64, flags: u64): u64 {
+    if starts(view b, start, end, ".pdata") { return 3 }
+    if starts(view b, start, end, ".tls") { return 4 }
+    if flags & 32 != 0 { return 0 }
+    if flags & 2147483648 != 0 && !starts(view b, start, end, ".CRT") { return 2 }
+    return 1
+}
+// Sections no build like this uses: notes for debuggers and tables for hardware guards.
+func unused(b: view List<u8>, start: u64, end: u64): bool {
+    let names: List<str> = list[".debug", ".llvm", ".gfids", ".giats", ".gljmp", ".gehcont", ".eh_frame", ".comment"]
+    for k in 0..names.length {
+        if starts(view b, start, end, names[k]) { return true }
+    }
+    return false
+}
+// Whether the relocation at `at` names `tsan.module_ctor`: a C file of a `--race` build (race_v2.kon) carries a list of
+// that one function, which would only start a runtime that Kon's does not need started.
+func detector_start(b: view List<u8>, base: u64, strings: u64, at: u64): bool {
+    if at + 10 > b.length { return false }
+    let symbol = base + u32_at(b, base + 8) + u32_at(b, at + 4) * 18
+    if symbol + 18 > b.length || u32_at(b, symbol) != 0 { return false }
+    let name = strings + u32_at(b, symbol + 4)
+    return name + 17 <= b.length && b[name + 16] == 0 && starts(b, name, name + 16, "tsan.module_ctor")
+}
+func read_sections(l: edit Linking, file: u64, base: u64, count: u64, strings: u64) {
+    let refs = l.refs.length
+    for i in 0..count {
+        let at = base + 20 + i * 40
+        var start = at
+        var end = at
+        if l.files[file][at] == 47 {
+            start = strings + decimal(view l.files[file], at + 1, at + 8)
+            end = zero_end(view l.files[file], start)
+        } else {
+            while end < at + 8 && l.files[file][end] != 0 { end += 1 }
+        }
+        let flags = u32_at(view l.files[file], at + 36)
+        let size = u32_at(view l.files[file], at + 16)
+        let raw = base + u32_at(view l.files[file], at + 20)
+        var relocations = base + u32_at(view l.files[file], at + 24)
+        var relocation_count = u16_at(view l.files[file], at + 32)
+        if flags & 16777216 != 0 && relocation_count == 65535 {
+            relocation_count = u32_at(view l.files[file], relocations) - 1
+            relocations += 10
+        }
+        var align: u64 = 16
+        let power = flags >> 20 & 15
+        if flags & 8 != 0 { align = 1 } else if power != 0 { align = 1 << (power - 1) }
+        var dropped = flags & 2560 != 0 || unused(view l.files[file], start, end)
+        if starts(view l.files[file], start, end, ".drectve") {
+            directives(edit l, file, raw, size)
+            dropped = true
+        }
+        let own_constructor = starts(view l.files[file], start, end, ".ctors.") && relocation_count == 1 && size == 8 &&
+            detector_start(view l.files[file], base, strings, relocations)
+        if own_constructor { dropped = true }
+        else if starts(view l.files[file], start, end, ".idata") || starts(view l.files[file], start, end, ".ctors.") ||
+            starts(view l.files[file], start, end, ".dtors.") || starts(view l.files[file], start, end, ".rsrc") {
+            fail(edit l, "a section of an unusual kind")
+        }
+        let part = part_of(view l.files[file], start, end, flags)
+        if l.pdb.length > 0 && end - start == 8 && starts(view l.files[file], start, end, ".debug$S") { l.debug.add(l.sections.length) }
+        var zeroed = flags & 128 != 0
+        var blank = false
+        // Each thread's data is a copy of the image's, zeros included (the loader ignores SizeOfZeroFill), and mingw's
+        // directory bounds it by names placed around it: zeroed thread data is zeros in the file, in its place.
+        if zeroed && part == 4 {
+            zeroed = false
+            blank = true
+        }
+        l.sections.add(Section { file: file, name_start: start, name_end: end, raw: raw, size: size, align: align,
+            relocations: relocations, count: relocation_count, refs: refs, part: part, zeroed: zeroed, dropped: dropped, rva: 0, blank: blank })
+    }
+}
+func drop_section(l: edit Linking, index: u64) {
+    var gone = l.sections[index]
+    gone.dropped = true
+    l.sections[index] = gone
+}
+func read_object(l: edit Linking, file: u64, base: u64, size: u64) {
+    if size < 20 || base + size > l.files[file].length {
+        fail(edit l, "a damaged object")
+        return
+    }
+    let machine = u16_at(view l.files[file], base)
+    let section_count = u16_at(view l.files[file], base + 2)
+    if machine == 0 && section_count == 65535 {
+        read_import(edit l, file, base)
+        return
+    }
+    if machine != 34404 || u16_at(view l.files[file], base + 16) != 0 {
+        fail(edit l, "an unusual object")
+        return
+    }
+    let symbols_at = base + u32_at(view l.files[file], base + 8)
+    let symbol_count = u32_at(view l.files[file], base + 12)
+    let strings = symbols_at + symbol_count * 18
+    let first = l.sections.length
+    let refs = l.refs.length
+    read_sections(edit l, file, base, section_count, strings)
+    // Sections that only one object may bring, until the symbol that decides has been seen.
+    var undecided: List<bool> = list[]
+    // For a section that goes with another one, that one's number.
+    var with: List<u64> = list[]
+    for i in 0..section_count {
+        undecided.add(u32_at(view l.files[file], base + 20 + i * 40 + 36) & 4096 != 0)
+        with.add(0)
+    }
+    var weak: List<Weak> = list[]
+    var i: u64 = 0
+    while i < symbol_count {
+        let at = symbols_at + i * 18
+        var start = at
+        var end = at
+        if u32_at(view l.files[file], at) == 0 {
+            start = strings + u32_at(view l.files[file], at + 4)
+            end = zero_end(view l.files[file], start)
+        } else {
+            while end < at + 8 && l.files[file][end] != 0 { end += 1 }
+        }
+        let value = u32_at(view l.files[file], at + 8)
+        let number = u16_at(view l.files[file], at + 12)
+        let class = l.files[file][at + 16]
+        let more = l.files[file][at + 17] as u64
+        var index: u64 = 0
+        if class == 2 || class == 105 {
+            index = named(edit l, file, start, end, true)
+            if class == 105 { weak.add(Weak { symbol: index, target: u32_at(view l.files[file], at + 18) }) }
+            else if number == 0 && value == 0 { need(edit l, index) }
+            else if number == 0 { common(edit l, index, value) }
+            else if number == 65535 { define(edit l, index, 2, 0, value) }
+            else if number > section_count { fail(edit l, "a damaged object") }
+            else {
+                if undecided[number - 1] {
+                    // The first definition stays, with its section.
+                    undecided[number - 1] = false
+                    let old = l.symbols[index].kind
+                    if old == 1 || old == 2 || old == 8 { drop_section(edit l, first + number - 1) }
+                }
+                if !l.sections[first + number - 1].dropped { define(edit l, index, 1, first + number - 1, value) }
+            }
+        } else {
+            var kind: u64 = 2
+            var section: u64 = 0
+            if number > 0 && number <= section_count {
+                kind = 1
+                section = first + number - 1
+                let s = l.sections[section]
+                if undecided[number - 1] {
+                    undecided[number - 1] = false
+                    if value == 0 && more > 0 && class == 3 && order(view l.files[file], start, end, view l.files[file], s.name_start, s.name_end) == 0 {
+                        // The section's own symbol says how one of several is chosen; the next symbol is the one to compare.
+                        let choice = l.files[file][at + 32]
+                        if choice == 5 { with[number - 1] = u16_at(view l.files[file], at + 30) }
+                        else if choice >= 2 && choice <= 4 { undecided[number - 1] = true }
+                        else { fail(edit l, "an unusual duplicate rule") }
+                    }
+                }
+            }
+            index = l.symbols.length
+            l.symbols.add(Symbol { file: file, start: start, end: end, hash: 0, kind: kind, a: section, b: value, align: 1, pending: false, global: false })
+        }
+        l.refs.add(index)
+        for k in 0..more { l.refs.add(missing()) }
+        i += 1 + more
+    }
+    // Twice, in case one goes with a section that goes with another.
+    for pass in 0..(2 as u64) {
+        for k in 0..with.length {
+            if with[k] == 0 || with[k] > section_count { continue }
+            if l.sections[first + with[k] - 1].dropped { drop_section(edit l, first + k) }
+        }
+    }
+    for k in 0..weak.length {
+        var s = l.symbols[weak[k].symbol]
+        if s.kind != 0 && s.kind != 3 { continue }
+        s.kind = 7
+        s.a = l.refs[refs + weak[k].target]
+        l.symbols[weak[k].symbol] = s
+    }
+}
+// Zeroed memory that several objects may ask for by name: the largest wish counts, and any definition goes before it.
+func common(l: edit Linking, index: u64, size: u64) {
+    var s = l.symbols[index]
+    if s.kind != 0 && s.kind != 3 && s.kind != 7 && (s.kind != 6 || s.b >= size) { return }
+    s.kind = 6
+    s.b = size
+    // As much as the size asks for, up to 32 bytes.
+    s.align = 1
+    while s.align < size && s.align < 32 { s.align = s.align * 2 }
+    l.symbols[index] = s
+}
+// Options in an object for the linker.
+func directives(l: edit Linking, file: u64, start: u64, size: u64) {
+    var at = start
+    let stop = start + size
+    while at < stop {
+        while at < stop && (l.files[file][at] == 32 || l.files[file][at] == 0) { at += 1 }
+        if at >= stop { break }
+        let begin = at
+        var quoted = false
+        while at < stop && l.files[file][at] != 0 && (quoted || l.files[file][at] != 32) {
+            if l.files[file][at] == 34 { quoted = !quoted }
+            at += 1
+        }
+        if starts(view l.files[file], begin, at, "-export:") || starts(view l.files[file], begin, at, "/EXPORT:") {
+            var name = begin + 8
+            if l.files[file][name] == 34 { name += 1 }
+            var end = name
+            while end < at && l.files[file][end] != 34 && l.files[file][end] != 44 {
+                if l.files[file][end] == 61 { fail(edit l, "a renamed export") }
+                end += 1
+            }
+            l.exports.add(Range { file: file, start: name, end: end })
+        } else if starts(view l.files[file], begin, at, "-aligncomm:\"") {
+            let name = begin + 12
+            var end = name
+            while end < at && l.files[file][end] != 34 { end += 1 }
+            let power = decimal(view l.files[file], end + 2, at)
+            if power > 12 {
+                fail(edit l, "an unusual alignment")
+                return
+            }
+            let index = named(edit l, file, name, end, true)
+            l.aligned.add(Aligned { symbol: index, align: 1 << power })
+        } else if !starts(view l.files[file], begin, at, "-exclude-symbols:") {
+            fail_name(edit l, "an unknown option: ", file, begin, at)
+        }
+    }
+}
+
+// ---------- what is still missing ----------
+
+func drain(l: edit Linking, done: u64): u64 {
+    var i = done
+    while i < l.members.length && l.problem.byteLength == 0 {
+        let member = l.members[i]
+        var seen = false
+        for k in 0..i {
+            if l.members[k].file == member.file && l.members[k].at == member.at { seen = true }
+        }
+        if !seen { read_member(edit l, member.file, member.at) }
+        i += 1
+    }
+    return i
+}
+// A section made here.
+func made(l: edit Linking, name: str, raw: u64, size: u64, part: u64): u64 {
+    let at = made_name(edit l, name, 0, 0, 0)
+    l.sections.add(Section { file: 0, name_start: at.start, name_end: at.end, raw: raw, size: size, align: 8, relocations: 0, count: 0,
+        refs: 0, part: part, zeroed: false, dropped: false, rva: 0, blank: false })
+    return l.sections.length - 1
+}
+// Gives undefined names the meanings ld.lld has for them. An archive member may be needed for one.
+func settle(l: edit Linking) {
+    for i in 0..l.symbols.length {
+        let s = l.symbols[i]
+        if s.kind != 0 || !s.global { continue }
+        if starts(view l.files[s.file], s.start, s.end, "__imp_") {
+            let direct = named(edit l, s.file, s.start + 6, s.end, false)
+            if direct == missing() { continue }
+            if l.symbols[direct].kind == 3 { need(edit l, direct) }
+            if l.symbols[direct].kind == 1 || l.symbols[direct].kind == 6 {
+                // Called as another library's, though it is here.
+                let raw = l.files[0].length
+                for k in 0..(8 as u64) { l.files[0].add(0) }
+                let section = made(edit l, ".rdata$pointer", raw, 8, 1)
+                l.pointers.add(Pointer { section: section, symbol: direct })
+                define(edit l, i, 1, section, 0)
+            }
+            continue
+        }
+        let name = made_name(edit l, "__imp_", s.file, s.start, s.end)
+        let slot = named(edit l, 0, name.start, name.end, false)
+        if slot == missing() { continue }
+        if l.symbols[slot].kind == 3 { need(edit l, slot) }
+        if l.symbols[slot].kind == 4 {
+            // Data of another library. Compilers name it through a pointer of its own, which the slot replaces.
+            let library = l.symbols[slot].a
+            let pointer_name = made_name(edit l, ".refptr.", s.file, s.start, s.end)
+            let pointer = named(edit l, 0, pointer_name.start, pointer_name.end, false)
+            if pointer != missing() && l.symbols[pointer].kind == 1 {
+                var changed = l.symbols[pointer]
+                drop_section(edit l, changed.a)
+                changed.kind = 4
+                changed.a = library
+                changed.b = 0
+                l.symbols[pointer] = changed
+            }
+            define(edit l, i, 9, library, 0)
+        }
+    }
+}
+// ---------- with no llvm-mingw file ----------
+
+// The global symbol of this name, or missing().
+func lookup(l: edit Linking, text: str): u64 {
+    let at = made_name(edit l, text, 0, 0, 0)
+    return named(edit l, 0, at.start, at.end, false)
+}
+func wanted(l: view Linking, index: u64): bool { return index != missing() && l.symbols[index].kind == 0 }
+// A section of bytes made here, and a symbol at its start.
+func made_with(l: edit Linking, name: str, symbol: str, bytes_: view List<u8>, part: u64, align: u64): u64 {
+    let raw = l.files[0].length
+    for i in 0..bytes_.length { l.files[0].add(bytes_[i]) }
+    let section = made(edit l, name, raw, bytes_.length, part)
+    var changed = l.sections[section]
+    changed.align = align
+    l.sections[section] = changed
+    let index = literal(edit l, symbol)
+    define(edit l, index, 1, section, 0)
+    return section
+}
+// What compiler-rt and mingw's tlssup.o bring otherwise, made when an object asks for it and nothing defines it.
+func own_helpers(l: edit Linking) {
+    let probe_name = lookup(edit l, "___chkstk_ms")
+    if wanted(view l, probe_name) {
+        // Touches each page from the caller's stack pointer down by rax bytes, so the guard page moves in order;
+        // changes no register (compiler-rt's chkstk.S):
+        //   push rcx; push rax; cmp rax, 4096; lea rcx, [rsp+24]; jb last
+        //   next: sub rcx, 4096; test [rcx], rcx; sub rax, 4096; cmp rax, 4096; ja next
+        //   last: sub rcx, rax; test [rcx], rcx; pop rax; pop rcx; ret
+        let code: List<u8> = list[0x51, 0x50, 0x48, 0x3d, 0x00, 0x10, 0x00, 0x00, 0x48, 0x8d, 0x4c, 0x24, 0x18, 0x72, 0x18,
+            0x48, 0x81, 0xe9, 0x00, 0x10, 0x00, 0x00, 0x48, 0x85, 0x09, 0x48, 0x2d, 0x00, 0x10, 0x00, 0x00, 0x48, 0x3d, 0x00,
+            0x10, 0x00, 0x00, 0x77, 0xe8, 0x48, 0x29, 0xc1, 0x48, 0x85, 0x09, 0x58, 0x59, 0xc3]
+        let probe = made_with(edit l, ".text$probe", "___chkstk_ms", view code, 0, 16)
+    }
+    if l.linux {
+        let pieces = linux_start.pieces()
+        for piece in pieces {
+            let asked = lookup(edit l, piece.name)
+            if !wanted(view l, asked) { continue }
+            let section = made_with(edit l, ".text$linux", piece.name, view piece.code, 0, 16)
+            if piece.calls.byteLength > 0 {
+                let symbol = literal(edit l, piece.calls)
+                l.calls.add(Call { section: section, at: piece.at, symbol: symbol })
+            }
+        }
+    }
+    let index_asked = lookup(edit l, "_tls_index")
+    var threads = wanted(view l, index_asked)
+    for i in 0..l.sections.length {
+        if !l.sections[i].dropped && l.sections[i].part == 4 && l.sections[i].size > 0 { threads = true }
+    }
+    let used = lookup(edit l, "_tls_used")
+    if !threads || used != missing() && l.symbols[used].kind != 0 { return }
+    let index_name = lookup(edit l, "_tls_index")
+    if index_name == missing() || l.symbols[index_name].kind == 0 {
+        let zeros: List<u8> = list[0, 0, 0, 0, 0, 0, 0, 0]
+        let index = made_with(edit l, ".data$tls", "_tls_index", view zeros, 2, 8)
+    }
+    // IMAGE_TLS_DIRECTORY64, written once the image is laid out, and the empty list of callbacks after it.
+    var directory: List<u8> = list[]
+    for i in 0..(48 as u64) { directory.add(0) }
+    l.tls = made_with(edit l, ".rdata$tls", "_tls_used", view directory, 1, 8)
+}
+// Each name still undefined, plain or as `__imp_` NAME, imported from the first DLL that exports it.
+func from_system(l: edit Linking, allowed: view List<List<String>>, dll_names: view List<Range>) {
+    let count = l.symbols.length
+    for i in 0..count {
+        let s = l.symbols[i]
+        if !s.global || s.kind != 0 { continue }
+        var start = s.start
+        if starts(view l.files[s.file], s.start, s.end, "__imp_") { start += 6 }
+        var dll = missing()
+        for k in 0..dll_names.length {
+            if dll != missing() { break }
+            if allowed[k].length > 0 && !listed(view allowed[k], view l.files[s.file], start, s.end) { continue }
+            if exported(view l.files[l.dlls + k], view l.files[s.file], start, s.end) { dll = k }
+        }
+        if dll == missing() { continue }
+        let name = made_name(edit l, "", s.file, start, s.end)
+        let slot_name = made_name(edit l, "__imp_", 0, name.start, name.end)
+        let slot = named(edit l, 0, slot_name.start, slot_name.end, true)
+        if l.symbols[slot].kind != 4 {
+            let index = l.imports.length
+            l.imports.add(Import { file: 0, name_start: name.start, name_end: name.end, dll_start: dll_names[dll].start,
+                dll_end: dll_names[dll].end, by_number: false, hint: 0, library: 0, slot: 0 })
+            define(edit l, slot, 4, index, 0)
+        }
+        let direct = named(edit l, 0, name.start, name.end, false)
+        if direct != missing() && l.symbols[direct].kind == 0 { define(edit l, direct, 5, l.symbols[slot].a, 0) }
+    }
+}
+func listed(names: view List<String>, b: view List<u8>, start: u64, end: u64): bool {
+    for k in 0..names.length {
+        if names[k].byteLength != end - start { continue }
+        var same = true
+        for i in 0..names[k].byteLength { if names[k].byte(i) != b[start + i] { same = false } }
+        if same { return true }
+    }
+    return false
+}
+// Where an address of a DLL's memory is in its file, or missing().
+func dll_offset(b: view List<u8>, nt: u64, rva: u64): u64 {
+    let first = nt + 24 + u16_at(view b, nt + 20)
+    for i in 0..u16_at(view b, nt + 6) {
+        let at = first + i * 40
+        if at + 40 > b.length { return missing() }
+        let start = u32_at(view b, at + 12)
+        var size = u32_at(view b, at + 8)
+        if u32_at(view b, at + 16) > size { size = u32_at(view b, at + 16) }
+        if rva >= start && rva < start + size { return u32_at(view b, at + 20) + rva - start }
+    }
+    return missing()
+}
+// The DLL's export table has this name. Its names are in order, as the loader looks them up by halving.
+func exported(dll: view List<u8>, b: view List<u8>, start: u64, end: u64): bool {
+    if dll.length < 64 { return false }
+    let nt = u32_at(view dll, 60)
+    if nt + 136 > dll.length || u32_at(view dll, nt) != 17744 || u16_at(view dll, nt + 24) != 523 { return false }
+    let table_rva = u32_at(view dll, nt + 24 + 112)
+    if table_rva == 0 { return false }
+    let table = dll_offset(view dll, nt, table_rva)
+    if table == missing() || table + 40 > dll.length { return false }
+    let names = dll_offset(view dll, nt, u32_at(view dll, table + 32))
+    var low: u64 = 0
+    var high = u32_at(view dll, table + 24)
+    if names == missing() || names + high * 4 > dll.length { return false }
+    while low < high {
+        let middle = (low + high) / 2
+        let at = dll_offset(view dll, nt, u32_at(view dll, names + middle * 4))
+        if at == missing() { return false }
+        let way = order(view dll, at, zero_end(view dll, at), view b, start, end)
+        if way == 0 { return true }
+        if way < 0 { low = middle + 1 } else { high = middle }
+    }
+    return false
+}
+
+// `symbol`, or what it stands for.
+func meant(l: view Linking, index: u64): u64 {
+    var at = index
+    for i in 0..(8 as u64) {
+        if l.symbols[at].kind != 7 { return at }
+        at = l.symbols[at].a
+    }
+    return at
+}
+func check_names(l: edit Linking) {
+    var more: u64 = 0
+    for i in 0..l.symbols.length {
+        let s = l.symbols[i]
+        if !s.global || s.kind != 0 && s.kind != 7 { continue }
+        let kind = l.symbols[meant(view l, i)].kind
+        if kind != 0 && kind != 3 && kind != 7 { continue }
+        // Tables of guards that such a build does not have.
+        if s.kind == 0 && starts(view l.files[s.file], s.start, s.end, "__guard_") { define(edit l, i, 2, 0, 0) }
+        else if l.problem.byteLength == 0 || more == 0 { fail_name(edit l, "undefined: ", s.file, s.start, s.end) }
+        else if more < 40 {
+            // The others too, so that one look is enough.
+            l.problem.append(", ")
+            append_name(edit l, s.file, s.start, s.end)
+        }
+        more += 1
+    }
+}
+
+// ---------- the image ----------
+
+struct Layout {
+    // Per part: where it starts in memory, its size there, and its place and size in the file.
+    rva: List<u64>
+    size: List<u64>
+    at: List<u64>
+    stored: List<u64>
+    // In .text, a jump for each imported function; the rest in .rdata.
+    thunks: u64
+    slots: u64
+    slot_bytes: u64
+    directory: u64
+    lookups: u64
+    names: u64
+    exports: u64
+    export_bytes: u64
+    // The debug directory and its CodeView record, in .rdata.
+    debug: u64
+    debug_bytes: u64
+    // The bytes of thread data stored in the file; the rest of the part is zeroed for each thread.
+    tls_stored: u64
+}
+// The sections of a part by name, those of one name in the order they came. Zeroed ones are last.
+func arranged(l: view Linking, part: u64): List<u64> {
+    // The first section of each name, and the rest in buckets.
+    var names: List<u64> = list[]
+    var buckets: List<List<u64>> = list[]
+    for i in 0..l.sections.length {
+        let s = l.sections[i]
+        if s.dropped || s.part != part { continue }
+        var low: u64 = 0
+        var high = names.length
+        var found = missing()
+        while low < high && found == missing() {
+            let middle = (low + high) / 2
+            let o = l.sections[names[middle]]
+            var way: i32 = 0
+            if s.zeroed && !o.zeroed { way = 1 }
+            else if o.zeroed && !s.zeroed { way = -1 }
+            else { way = order(view l.files[s.file], s.name_start, s.name_end, view l.files[o.file], o.name_start, o.name_end) }
+            if way == 0 { found = middle }
+            else if way < 0 { high = middle }
+            else { low = middle + 1 }
+        }
+        if found == missing() {
+            names.insert(low, i)
+            buckets.insert(low, list[i])
+        } else { buckets[found].add(i) }
+    }
+    var out: List<u64> = list[]
+    for n in 0..buckets.length {
+        for i in 0..buckets[n].length { out.add(buckets[n][i]) }
+    }
+    return take out
+}
+// Where a symbol is in memory, relative to the image. A plain number is relative to the image's usual address,
+// and may lie below it.
+@wraps
+func place_of(l: view Linking, plan: view Layout, base: u64, index: u64): u64 {
+    let s = l.symbols[index]
+    if s.kind == 1 { return l.sections[s.a].rva + s.b }
+    if s.kind == 2 { return s.b - base }
+    if s.kind == 4 { return plan.slots + l.imports[s.a].slot * 8 }
+    if s.kind == 5 { return plan.thunks + s.a * 8 }
+    return s.b
+}
+func sort(items: edit List<u64>) {
+    // Merging runs of growing length.
+    var width: u64 = 1
+    while width < items.length {
+        var out: List<u64> = list[]
+        var start: u64 = 0
+        while start < items.length {
+            var middle = start + width
+            if middle > items.length { middle = items.length }
+            var end = middle + width
+            if end > items.length { end = items.length }
+            var a = start
+            var b = middle
+            while a < middle || b < end {
+                if b >= end || a < middle && items[a] <= items[b] {
+                    out.add(items[a])
+                    a += 1
+                } else {
+                    out.add(items[b])
+                    b += 1
+                }
+            }
+            start = end
+        }
+        for i in 0..out.length { items[i] = out[i] }
+        width = width * 2
+    }
+}
+
+// `files` are the objects and archives in the order of a linker's command line; `name` is a library's own file name.
+pub func link(files: List<List<u8>>, shared: bool, name: view str): Image {
+    return link_with(take files, list[], false, false, false, shared, name, "")
+}
+// With no import library: a name no object or archive member defines comes from the first of `dlls` that exports it.
+pub func link_system(files: List<List<u8>>, dlls: List<SystemDll>, shared: bool, name: view str): Image {
+    return link_with(take files, take dlls, true, false, false, shared, name, "")
+}
+/// A program for Linux on x86-64 from the same objects: a whole ELF file that asks for no library.
+pub func link_linux(files: List<List<u8>>, name: view str): Image {
+    return link_with(take files, list[], true, true, false, false, name, "")
+}
+/// A Windows program with no runtime: `main` is called, and what it returns ends the process.
+pub func link_bare(files: List<List<u8>>, dlls: List<SystemDll>, name: view str, pdb: view str): Image {
+    return link_with(take files, take dlls, true, false, true, false, name, pdb)
+}
+// As `link` and `link_system`, and with `pdb` not empty the image names that PDB in a debug directory and
+// `Image.debug` holds the objects' CodeView for pdb_v2.kon (FAST_DEV_BACKEND.md, stage 6).
+pub func link_debug(files: List<List<u8>>, dlls: List<SystemDll>, pure: bool, shared: bool, name: view str, pdb: view str): Image {
+    return link_with(take files, take dlls, pure, false, false, shared, name, pdb)
+}
+func link_with(files: List<List<u8>>, dlls: List<SystemDll>, pure: bool, linux: bool, bare: bool, shared: bool, name: view str, pdb: view str): Image {
+    var l = Linking { files: list[], pure: pure, dlls: 0, linux: linux, bare: bare, calls: list[], tls: missing(), sections: list[], symbols: list[], table: list[], refs: list[],
+        imports: list[], libraries: list[], members: list[], exports: list[], aligned: list[], pointers: list[], problem: String(""),
+        pdb: list[], debug: list[] }
+    for i in 0..pdb.byteLength { l.pdb.add(pdb.byte(i)) }
+    for i in 0..(32768 as u64) { l.table.add(0) }
+    var rest = take files
+    rest.insert(0, list[])
+    l.dlls = rest.length
+    var system = take dlls
+    var allowed: List<List<String>> = list[]
+    var dll_names: List<Range> = list[]
+    var reversed: List<SystemDll> = list[]
+    while system.length > 0 { reversed.add(system.pop().unwrap()) }
+    while reversed.length > 0 {
+        var dll = reversed.pop().unwrap()
+        rest.add(take dll.bytes)
+        allowed.add(take dll.only)
+        let at = rest[0].length
+        for i in 0..dll.name.byteLength { rest[0].add(dll.name.byte(i)) }
+        dll_names.add(Range { file: 0, start: at, end: rest[0].length })
+    }
+    l.files = take rest
+    // The lists of functions to call before and after main: -1, the functions, 0. Nothing walks them without a runtime.
+    for i in 0..(8 as u64) { l.files[0].add(255) }
+    for i in 0..(8 as u64) { l.files[0].add(0) }
+    let ctors = made(edit l, ".ctors", 0, 8, 2)
+    let dtors = made(edit l, ".dtors", 0, 8, 2)
+    let empty = made(edit l, ".rdata", 0, 0, 1)
+    let ctor_list = literal(edit l, "__CTOR_LIST__")
+    define(edit l, ctor_list, 1, ctors, 0)
+    let dtor_list = literal(edit l, "__DTOR_LIST__")
+    define(edit l, dtor_list, 1, dtors, 0)
+    // Data of other libraries named without a pointer: none, as such a link is a problem.
+    let pseudo = literal(edit l, "__RUNTIME_PSEUDO_RELOC_LIST__")
+    define(edit l, pseudo, 1, empty, 0)
+    let pseudo_end = literal(edit l, "__RUNTIME_PSEUDO_RELOC_LIST_END__")
+    define(edit l, pseudo_end, 1, empty, 0)
+    let image = literal(edit l, "__ImageBase")
+    define(edit l, image, 8, 0, 0)
+    var entry: u64 = 0
+    if shared { entry = literal(edit l, "DllMainCRTStartup") }
+    else if linux {
+        let begin = literal(edit l, "kon_linux_begin")
+        entry = literal(edit l, "kon_linux_start")
+        // Where each function's way back is described; the places are known once the image is laid out.
+        let table = literal(edit l, "kon_linux_table")
+        define(edit l, table, 8, 0, 0)
+        let table_end = literal(edit l, "kon_linux_table_end")
+        define(edit l, table_end, 8, 0, 0)
+    } else if bare {
+        //   sub rsp, 40; call main; mov ecx, eax; call ExitProcess; int3
+        // Asked for before the files are read, so that `main` is taken and the process ends even while Windows keeps a thread of its own.
+        let start = made_with(edit l, ".text$start", "kon_bare_start", list[0x48, 0x83, 0xec, 0x28, 0xe8, 0, 0, 0, 0, 0x89, 0xc1, 0xe8, 0, 0, 0, 0, 0xcc], 0, 16)
+        let begins = literal(edit l, "main")
+        l.calls.add(Call { section: start, at: 5, symbol: begins })
+        let ends = literal(edit l, "ExitProcess")
+        l.calls.add(Call { section: start, at: 12, symbol: ends })
+        entry = literal(edit l, "kon_bare_start")
+    } else { entry = literal(edit l, "mainCRTStartup") }
+
+    for file in 1..l.dlls {
+        let size = l.files[file].length
+        if size < 8 { fail(edit l, "a damaged object") }
+        else if starts(view l.files[file], 0, 8, "!<arch>\n") { read_archive(edit l, file) }
+        else { read_object(edit l, file, 0, size) }
+        if l.problem.byteLength != 0 { break }
+    }
+    var done = drain(edit l, 0)
+    while l.problem.byteLength == 0 {
+        settle(edit l)
+        if done == l.members.length { break }
+        done = drain(edit l, done)
+    }
+    if pure && l.problem.byteLength == 0 {
+        own_helpers(edit l)
+        from_system(edit l, view allowed, view dll_names)
+    }
+    if bare {
+        drop_section(edit l, ctors)
+        drop_section(edit l, dtors)
+    }
+    let ctors_end = made(edit l, ".ctors~", 8, 8, 2)
+    let dtors_end = made(edit l, ".dtors~", 8, 8, 2)
+    if bare {
+        drop_section(edit l, ctors_end)
+        drop_section(edit l, dtors_end)
+    }
+    if l.problem.byteLength == 0 { check_names(edit l) }
+    if shared && l.exports.length == 0 { fail(edit l, "a library without exports") }
+    if l.problem.byteLength != 0 { return problem(view l) }
+
+    for i in 0..l.aligned.length {
+        let wish = l.aligned[i]
+        var s = l.symbols[wish.symbol]
+        if s.kind == 6 && s.align < wish.align { s.align = wish.align }
+        l.symbols[wish.symbol] = s
+    }
+    for i in 0..l.symbols.length {
+        var s = l.symbols[i]
+        if s.kind != 6 { continue }
+        let section = made(edit l, ".bss", 0, s.b, 2)
+        var changed = l.sections[section]
+        changed.align = s.align
+        changed.zeroed = true
+        l.sections[section] = changed
+        s.kind = 1
+        s.a = section
+        s.b = 0
+        l.symbols[i] = s
+    }
+    let plan = arrange(edit l, name)
+    if linux {
+        for end in 0..2 {
+            let index = if end == 0 { literal(edit l, "kon_linux_table") } else { literal(edit l, "kon_linux_table_end") }
+            var s = l.symbols[index]
+            s.b = plan.rva[3]
+            if end == 1 { s.b += plan.size[3] }
+            l.symbols[index] = s
+        }
+    }
+    return write(edit l, view plan, entry, shared, name)
+}
+func arrange(l: edit Linking, name: view str): Layout {
+    // Imports by library, each in the order first used.
+    var counts: List<u64> = list[]
+    for i in 0..l.imports.length {
+        var item = l.imports[i]
+        var library: u64 = 0
+        while library < l.libraries.length {
+            let o = l.libraries[library]
+            if order(view l.files[item.file], item.dll_start, item.dll_end, view l.files[o.file], o.start, o.end) == 0 { break }
+            library += 1
+        }
+        if library == l.libraries.length {
+            l.libraries.add(Range { file: item.file, start: item.dll_start, end: item.dll_end })
+            counts.add(0)
+        }
+        item.library = library
+        item.slot = counts[library]
+        counts[library] = counts[library] + 1
+        l.imports[i] = item
+    }
+    var begin: List<u64> = list[]
+    var slots: u64 = 0
+    var name_bytes: u64 = 0
+    for i in 0..counts.length {
+        begin.add(slots)
+        // Each library's slots end with an empty one.
+        slots += counts[i] + 1
+        name_bytes += l.libraries[i].end - l.libraries[i].start + 1
+    }
+    for i in 0..l.imports.length {
+        var item = l.imports[i]
+        item.slot += begin[item.library]
+        l.imports[i] = item
+        if !item.by_number { name_bytes += up(item.name_end - item.name_start + 3, 2) }
+    }
+    tidy_exports(edit l)
+    var export_bytes: u64 = 0
+    if l.exports.length > 0 {
+        export_bytes = 40 + l.exports.length * 10 + name.byteLength + 1
+        for i in 0..l.exports.length { export_bytes += l.exports[i].end - l.exports[i].start + 1 }
+    }
+    var plan = Layout { rva: list[], size: list[], at: list[], stored: list[], thunks: 0, slots: 0, slot_bytes: slots * 8, directory: 0,
+        lookups: 0, names: 0, exports: 0, export_bytes: export_bytes, tls_stored: 0, debug: 0, debug_bytes: 0 }
+    // IMAGE_DEBUG_DIRECTORY (28 bytes), then RSDS, the GUID, the age and the PDB's path.
+    if l.pdb.length > 0 { plan.debug_bytes = up(28 + 24 + l.pdb.length + 1, 4) }
+    var rva: u64 = 4096
+    // Linux maps whole pages of the file.
+    var at: u64 = 1024
+    var step: u64 = 512
+    if l.linux {
+        at = 4096
+        step = 4096
+    }
+    for part in 0..(5 as u64) {
+        var next = rva
+        var stored = rva
+        let items = arranged(view l, part)
+        for i in 0..items.length {
+            var s = l.sections[items[i]]
+            next = up(next, s.align)
+            s.rva = next
+            next += s.size
+            if !s.zeroed { stored = next }
+            l.sections[items[i]] = s
+        }
+        if part == 0 && l.imports.length > 0 {
+            plan.thunks = up(next, 16)
+            next = plan.thunks + l.imports.length * 8
+            stored = next
+        }
+        if part == 1 {
+            if slots > 0 {
+                plan.slots = up(next, 8)
+                plan.lookups = plan.slots + slots * 8
+                plan.directory = plan.lookups + slots * 8
+                plan.names = plan.directory + (l.libraries.length + 1) * 20
+                next = plan.names + name_bytes
+            }
+            if export_bytes > 0 {
+                plan.exports = up(next, 4)
+                next = plan.exports + export_bytes
+            }
+            if plan.debug_bytes > 0 {
+                plan.debug = up(next, 4)
+                next = plan.debug + plan.debug_bytes
+            }
+            stored = next
+        }
+        if part == 4 { plan.tls_stored = stored - rva }
+        plan.rva.add(rva)
+        plan.size.add(next - rva)
+        plan.at.add(at)
+        plan.stored.add(up(stored - rva, step))
+        at += up(stored - rva, step)
+        rva = up(next, 4096)
+    }
+    plan.rva.add(rva)
+    plan.at.add(at)
+    return take plan
+}
+// The loader looks names up by halving, so they are in order.
+func tidy_exports(l: edit Linking) {
+    var out: List<Range> = list[]
+    for i in 0..l.exports.length {
+        let e = l.exports[i]
+        var at: u64 = 0
+        var way: i32 = 1
+        while at < out.length {
+            way = order(view l.files[e.file], e.start, e.end, view l.files[out[at].file], out[at].start, out[at].end)
+            if way <= 0 { break }
+            at += 1
+        }
+        if way != 0 { out.insert(at, e) }
+    }
+    l.exports = take out
+}
+
+// The file offset of a place in memory.
+func offset(plan: view Layout, part: u64, rva: u64): u64 { return rva - plan.rva[part] + plan.at[part] }
+func copy(out: edit List<u8>, at: u64, bytes: view List<u8>, start: u64, size: u64) {
+    for i in 0..size { out[at + i] = bytes[start + i] }
+}
+func problem(l: view Linking): Image { return Image { bytes: list[], problem: l.problem.clone(), debug: list[], headers: list[], guid: list[] } }
+
+@wraps
+func write(l: edit Linking, plan: view Layout, entry: u64, shared: bool, name: view str): Image {
+    var base: u64 = 5368709120
+    if shared { base = 6442450944 }
+    if l.linux { base = LINUX_BASE }
+    var out: List<u8> = list[]
+    let total = plan.at[5]
+    out.reserve(total + 65536)
+    for i in 0..total { out.add(0) }
+    // Jumps to other libraries: jmp [slot].
+    for i in 0..l.imports.length {
+        let here = plan.thunks + i * 8
+        let at = offset(view plan, 0, here)
+        put(edit out, at, 9727, 2)
+        put(edit out, at + 2, (plan.slots + l.imports[i].slot * 8) - (here + 6), 4)
+        put(edit out, at + 6, 52428, 2)
+    }
+    // Where the image holds full addresses, which change with the place it is loaded at.
+    var absolute: List<u64> = list[]
+    for i in 0..l.sections.length {
+        let s = l.sections[i]
+        if s.dropped || s.zeroed || s.blank || s.size == 0 { continue }
+        let at = offset(view plan, s.part, s.rva)
+        copy(edit out, at, view l.files[s.file], s.raw, s.size)
+        relocate(edit l, view plan, edit out, edit absolute, s, at, base)
+        if l.problem.byteLength != 0 { return problem(view l) }
+    }
+    for i in 0..l.pointers.length {
+        let rva = l.sections[l.pointers[i].section].rva
+        put(edit out, offset(view plan, 1, rva), place_of(view l, view plan, base, l.pointers[i].symbol) + base, 8)
+        absolute.add(rva)
+    }
+    for i in 0..l.calls.length {
+        let c = l.calls[i]
+        let from = l.sections[c.section].rva + c.at
+        put(edit out, offset(view plan, 0, from), place_of(view l, view plan, base, c.symbol) + 4294967296 - (from + 4), 4)
+    }
+    if l.tls != missing() {
+        // The thread-data directory: the template, the index, the empty list of callbacks, the zeroed rest.
+        let rva = l.sections[l.tls].rva
+        let at = offset(view plan, 1, rva)
+        let index_name = lookup(edit l, "_tls_index")
+        let index = meant(view l, index_name)
+        put(edit out, at, base + plan.rva[4], 8)
+        put(edit out, at + 8, base + plan.rva[4] + plan.tls_stored, 8)
+        put(edit out, at + 16, base + place_of(view l, view plan, base, index), 8)
+        put(edit out, at + 24, base + rva + 40, 8)
+        put(edit out, at + 32, plan.size[4] - plan.tls_stored, 4)
+        for k in 0..(4 as u64) { absolute.add(rva + k * 8) }
+    }
+    write_imports(view l, view plan, edit out)
+    write_exports(edit l, view plan, edit out, base, name)
+    sort_unwinding(view plan, edit out)
+    var guid: List<u8> = list[]
+    var debug: List<u8> = list[]
+    if plan.debug_bytes > 0 {
+        write_debug_directory(view l, view plan, edit out)
+        for i in 0..l.debug.length {
+            resolve_debug(edit l, view plan, l.sections[l.debug[i]], edit debug)
+            if l.problem.byteLength != 0 { return problem(view l) }
+        }
+    }
+    if l.linux {
+        write_elf(edit l, view plan, edit out, entry)
+        if l.problem.byteLength != 0 { return problem(view l) }
+        return Image { bytes: take out, problem: String(""), debug: list[], headers: list[], guid: list[] }
+    }
+    let relocation_bytes = write_relocations(edit absolute, edit out)
+    write_headers(edit l, view plan, edit out, entry, shared, base, relocation_bytes)
+    if l.problem.byteLength != 0 { return problem(view l) }
+    if plan.debug_bytes > 0 {
+        guid = identity(view out, view debug)
+        let at = offset(view plan, 1, plan.debug) + 32
+        for i in 0..(16 as u64) { out[at + i] = guid[i] }
+    }
+    var headers: List<u8> = list[]
+    let count = u16_at(view out, 70)
+    for i in 0..count * 40 { headers.add(out[328 + i]) }
+    return Image { bytes: take out, problem: String(""), debug: take debug, headers: take headers, guid: take guid }
+}
+// The PDB's identity: two FNV-1a hashes of the finished image and of its debug information but the files' names and
+// where those start. The names are absolute, and the same tree in another folder is to give the same image.
+@wraps
+func identity(image: view List<u8>, debug: view List<u8>): List<u8> {
+    var a: u64 = 14695981039346656037
+    var b: u64 = 1469598103934665603
+    for i in 0..image.length {
+        let byte = image[i] as u64
+        a = (a ^ byte) * 1099511628211
+        b = (b ^ byte ^ 165) * 1099511628211
+    }
+    // Each object's part: its size, then CodeView's version and the subsections (kind, size, bytes, padding to 4).
+    var part: u64 = 0
+    while part + 4 <= debug.length {
+        let end = part + 4 + u32_at(view debug, part)
+        var at = part + 8
+        while at + 8 <= end {
+            let kind = u32_at(view debug, at)
+            let size = u32_at(view debug, at + 4)
+            if kind != 243 && kind != 244 {
+                for i in at..at + 8 + size {
+                    if i >= end { break }
+                    let byte = debug[i] as u64
+                    a = (a ^ byte) * 1099511628211
+                    b = (b ^ byte ^ 165) * 1099511628211
+                }
+            }
+            at = up(at + 8 + size - part - 8, 4) + part + 8
+        }
+        part = end
+    }
+    var guid: List<u8> = list[]
+    for i in 0..(8 as u64) { guid.add((a >> (i * 8) & 255) as u8) }
+    for i in 0..(8 as u64) { guid.add((b >> (i * 8) & 255) as u8) }
+    return take guid
+}
+// IMAGE_DEBUG_DIRECTORY of type CodeView, pointing at `RSDS`, room for the GUID, age 1 and the PDB's name.
+func write_debug_directory(l: view Linking, plan: view Layout, out: edit List<u8>) {
+    let at = offset(view plan, 1, plan.debug)
+    let record = plan.debug + 28
+    put(edit out, at + 12, 2, 4)
+    put(edit out, at + 16, 24 + l.pdb.length + 1, 4)
+    put(edit out, at + 20, record, 4)
+    put(edit out, at + 24, offset(view plan, 1, record), 4)
+    put(edit out, at + 28, 1396986706, 4)
+    put(edit out, at + 48, 1, 4)
+    for i in 0..l.pdb.length { out[at + 52 + i] = l.pdb[i] }
+}
+// The section number of a part in the image: parts with nothing in them have no section.
+func section_number(plan: view Layout, part: u64): u64 {
+    var number: u64 = 1
+    for p in 0..part { if plan.size[p] > 0 { number += 1 } }
+    return number
+}
+// A .debug$S section with its places (relative to their section) and section numbers filled in.
+func resolve_debug(l: edit Linking, plan: view Layout, s: Section, out: edit List<u8>) {
+    var bytes_: List<u8> = list[]
+    for i in 0..s.size { bytes_.add(l.files[s.file][s.raw + i]) }
+    for k in 0..s.count {
+        let r = s.relocations + k * 10
+        let where_ = u32_at(view l.files[s.file], r)
+        let ref = s.refs + u32_at(view l.files[s.file], r + 4)
+        let kind = u16_at(view l.files[s.file], r + 8)
+        if ref >= l.refs.length || l.refs[ref] == missing() || where_ + 4 > s.size {
+            fail(edit l, "a damaged object")
+            return
+        }
+        let index = meant(view l, l.refs[ref])
+        let symbol = l.symbols[index]
+        // A function the link left out has no place; its debug information names section 0.
+        if symbol.kind != 1 || l.sections[symbol.a].dropped { continue }
+        let part = l.sections[symbol.a].part
+        if kind == 11 {
+            let held = u32_at(view bytes_, where_)
+            put(edit bytes_, where_, held + l.sections[symbol.a].rva + symbol.b - plan.rva[part], 4)
+        } else if kind == 10 { put(edit bytes_, where_, section_number(view plan, part), 2) }
+    }
+    let size = bytes_.length
+    for i in 0..(4 as u64) { out.add((size >> (i * 8) & 255) as u8) }
+    for i in 0..bytes_.length { out.add(bytes_[i]) }
+}
+@wraps
+func relocate(l: edit Linking, plan: view Layout, out: edit List<u8>, absolute: edit List<u64>, s: Section, at: u64, base: u64) {
+    for k in 0..s.count {
+        let r = s.relocations + k * 10
+        let where_ = u32_at(view l.files[s.file], r)
+        let ref = s.refs + u32_at(view l.files[s.file], r + 4)
+        let kind = u16_at(view l.files[s.file], r + 8)
+        if kind == 0 { continue }
+        if ref >= l.refs.length || l.refs[ref] == missing() || where_ + 4 > s.size || kind == 1 && where_ + 8 > s.size {
+            fail(edit l, "a damaged object")
+            return
+        }
+        let index = meant(view l, l.refs[ref])
+        let symbol = l.symbols[index]
+        if symbol.kind == 0 || symbol.kind == 3 || symbol.kind == 9 || symbol.kind == 1 && l.sections[symbol.a].dropped {
+            fail_name(edit l, "cannot be used here: ", symbol.file, symbol.start, symbol.end)
+            return
+        }
+        let target = place_of(view l, view plan, base, index)
+        let here = at + where_
+        if kind == 1 {
+            let full = u64_at(view out, here) + target + base
+            put(edit out, here, full, 8)
+            if symbol.kind != 2 { absolute.add(s.rva + where_) }
+            continue
+        }
+        let held = u32_at(view out, here)
+        if kind == 3 { put(edit out, here, held + target, 4) }
+        else if kind >= 4 && kind <= 9 {
+            // From the end of the instruction, which is up to five bytes on.
+            var distance = held + target - (s.rva + where_ + kind)
+            if held >= 2147483648 { distance = distance - 4294967296 }
+            if distance + 2147483648 >= 4294967296 {
+                fail_name(edit l, "too far away: ", symbol.file, symbol.start, symbol.end)
+                return
+            }
+            put(edit out, here, distance, 4)
+        } else if kind == 11 && symbol.kind == 1 {
+            put(edit out, here, held + target - plan.rva[l.sections[symbol.a].part], 4)
+        } else {
+            fail(edit l, "an unusual relocation")
+            return
+        }
+    }
+}
+func write_imports(l: view Linking, plan: view Layout, out: edit List<u8>) {
+    if plan.slot_bytes == 0 { return }
+    var name = plan.names
+    var first: List<u64> = list[]
+    for i in 0..l.libraries.length { first.add(missing()) }
+    for i in 0..l.imports.length {
+        let item = l.imports[i]
+        if item.slot < first[item.library] { first[item.library] = item.slot }
+        var value = item.hint | 9223372036854775808
+        if !item.by_number {
+            value = name
+            let at = offset(view plan, 1, name)
+            put(edit out, at, item.hint, 2)
+            copy(edit out, at + 2, view l.files[item.file], item.name_start, item.name_end - item.name_start)
+            name += up(item.name_end - item.name_start + 3, 2)
+        }
+        put(edit out, offset(view plan, 1, plan.slots + item.slot * 8), value, 8)
+        put(edit out, offset(view plan, 1, plan.lookups + item.slot * 8), value, 8)
+    }
+    for i in 0..l.libraries.length {
+        let at = offset(view plan, 1, plan.directory + i * 20)
+        put(edit out, at, plan.lookups + first[i] * 8, 4)
+        put(edit out, at + 12, name, 4)
+        put(edit out, at + 16, plan.slots + first[i] * 8, 4)
+        let o = l.libraries[i]
+        copy(edit out, offset(view plan, 1, name), view l.files[o.file], o.start, o.end - o.start)
+        name += o.end - o.start + 1
+    }
+}
+func write_exports(l: edit Linking, plan: view Layout, out: edit List<u8>, base: u64, name: view str) {
+    let count = l.exports.length
+    if count == 0 { return }
+    let at = offset(view plan, 1, plan.exports)
+    let functions = plan.exports + 40
+    let names = functions + count * 4
+    let numbers = names + count * 4
+    var text = numbers + count * 2
+    put(edit out, at + 12, text, 4)
+    put(edit out, at + 16, 1, 4)
+    put(edit out, at + 20, count, 4)
+    put(edit out, at + 24, count, 4)
+    put(edit out, at + 28, functions, 4)
+    put(edit out, at + 32, names, 4)
+    put(edit out, at + 36, numbers, 4)
+    for i in 0..name.byteLength { out[offset(view plan, 1, text) + i] = name.byte(i) }
+    text += name.byteLength + 1
+    for i in 0..count {
+        let e = l.exports[i]
+        var found = named(edit l, e.file, e.start, e.end, false)
+        if found != missing() { found = meant(view l, found) }
+        if found == missing() || l.symbols[found].kind != 1 {
+            fail_name(edit l, "cannot be exported: ", e.file, e.start, e.end)
+            return
+        }
+        put(edit out, offset(view plan, 1, functions) + i * 4, place_of(view l, view plan, base, found), 4)
+        put(edit out, offset(view plan, 1, names) + i * 4, text, 4)
+        put(edit out, offset(view plan, 1, numbers) + i * 2, i, 2)
+        copy(edit out, offset(view plan, 1, text), view l.files[e.file], e.start, e.end - e.start)
+        text += e.end - e.start + 1
+    }
+}
+// Windows looks a function's unwind entry up by halving, so they go by address.
+func sort_unwinding(plan: view Layout, out: edit List<u8>) {
+    let count = plan.size[3] / 12
+    let at = plan.at[3]
+    var keys: List<u64> = list[]
+    for i in 0..count { keys.add(u32_at(view out, at + i * 12) << 32 | i) }
+    sort(edit keys)
+    var bytes: List<u8> = list[]
+    for i in 0..count {
+        let entry = at + (keys[i] & 4294967295) * 12
+        for k in 0..(12 as u64) {
+            let b = out[entry + k]
+            bytes.add(b)
+        }
+    }
+    copy(edit out, at, view bytes, 0, bytes.length)
+}
+// The addresses to change when the image is loaded elsewhere, by page. Returns the bytes they take.
+func write_relocations(places: edit List<u64>, out: edit List<u8>): u64 {
+    sort(edit places)
+    let start = out.length
+    var i: u64 = 0
+    while i < places.length {
+        let page = places[i] / 4096
+        let block = out.length
+        for k in 0..(8 as u64) { out.add(0) }
+        while i < places.length && places[i] / 4096 == page {
+            let item = places[i] & 4095 | 40960
+            out.add((item & 255) as u8)
+            out.add((item >> 8) as u8)
+            i += 1
+        }
+        if (out.length - start) & 3 != 0 {
+            out.add(0)
+            out.add(0)
+        }
+        put(edit out, block, page * 4096, 4)
+        let length = out.length - block
+        put(edit out, block + 4, length, 4)
+    }
+    let size = out.length - start
+    while out.length & 511 != 0 { out.add(0) }
+    return size
+}
+func write_headers(l: edit Linking, plan: view Layout, out: edit List<u8>, entry: u64, shared: bool, base: u64, relocation_bytes: u64) {
+    let started = l.symbols[meant(view l, entry)]
+    if started.kind != 1 {
+        fail(edit l, "no entry")
+        return
+    }
+    let relocations_rva = plan.rva[5]
+    put(edit out, 0, 23117, 2)
+    put(edit out, 60, 64, 4)
+    put(edit out, 64, 17744, 4)
+    put(edit out, 68, 34404, 2)
+    put(edit out, 84, 240, 2)
+    // An executable image that may lie above 2 GiB, without line numbers or symbols.
+    if shared { put(edit out, 86, 8238, 2) } else { put(edit out, 86, 46, 2) }
+    let h: u64 = 88
+    put(edit out, h, 523, 2)
+    put(edit out, h + 2, 14, 1)
+    put(edit out, h + 4, plan.stored[0], 4)
+    let data = out.length - 1024 - plan.stored[0]
+    put(edit out, h + 8, data, 4)
+    put(edit out, h + 16, l.sections[started.a].rva + started.b, 4)
+    put(edit out, h + 20, 4096, 4)
+    put(edit out, h + 24, base, 8)
+    put(edit out, h + 32, 4096, 4)
+    put(edit out, h + 36, 512, 4)
+    put(edit out, h + 40, 6, 2)
+    put(edit out, h + 48, 6, 2)
+    put(edit out, h + 56, up(relocations_rva + relocation_bytes, 4096), 4)
+    put(edit out, h + 60, 1024, 4)
+    // A console program. It may be loaded anywhere in 64 bits, data is not code, and a program knows of terminal servers.
+    put(edit out, h + 68, 3, 2)
+    if shared { put(edit out, h + 70, 352, 2) } else { put(edit out, h + 70, 33120, 2) }
+    // 8 MB of stack reserved, as on Linux, committed a page at a time, so what is not used costs nothing. The compiler's
+    // checked recursion (64 nested specializations) needs some 640 KB of it, and more than 1 MB in a --fast-dev build.
+    put(edit out, h + 72, 8388608, 8)
+    put(edit out, h + 80, 4096, 8)
+    put(edit out, h + 88, 1048576, 8)
+    put(edit out, h + 96, 4096, 8)
+    put(edit out, h + 108, 16, 4)
+    let table = h + 112
+    if plan.export_bytes > 0 { entry_of(edit out, table, plan.exports, plan.export_bytes) }
+    if plan.slot_bytes > 0 {
+        entry_of(edit out, table + 8, plan.directory, (l.libraries.length + 1) * 20)
+        entry_of(edit out, table + 96, plan.slots, plan.slot_bytes)
+    }
+    if plan.size[3] > 0 { entry_of(edit out, table + 24, plan.rva[3], plan.size[3]) }
+    if relocation_bytes > 0 { entry_of(edit out, table + 40, relocations_rva, relocation_bytes) }
+    if plan.debug_bytes > 0 { entry_of(edit out, table + 48, plan.debug, 28) }
+    let threads = literal(edit l, "_tls_used")
+    if l.symbols[threads].kind == 1 {
+        let s = l.symbols[threads]
+        let rva = l.sections[s.a].rva + s.b
+        entry_of(edit out, table + 72, rva, 40)
+        // How each thread's copy is aligned.
+        var align: u64 = 1
+        for i in 0..l.sections.length {
+            if !l.sections[i].dropped && l.sections[i].part == 4 && l.sections[i].align > align { align = l.sections[i].align }
+        }
+        var power: u64 = 1
+        while align > 1 {
+            align = align / 2
+            power += 1
+        }
+        put(edit out, offset(view plan, l.sections[s.a].part, rva) + 36, power << 20, 4)
+    } else if plan.size[4] > 0 { fail(edit l, "thread data without its table") }
+    let names: List<str> = list[".text", ".rdata", ".data", ".pdata", ".tls", ".reloc"]
+    let flags: List<u64> = list[1610612768, 1073741888, 3221225536, 1073741888, 3221225536, 1107296320]
+    var line = h + 240
+    var count: u64 = 0
+    for part in 0..(6 as u64) {
+        var size = relocation_bytes
+        if part < 5 { size = plan.size[part] }
+        if size == 0 { continue }
+        var stored = up(relocation_bytes, 512)
+        if part < 5 { stored = plan.stored[part] }
+        for i in 0..names[part].byteLength { out[line + i] = names[part].byte(i) }
+        put(edit out, line + 8, size, 4)
+        put(edit out, line + 12, plan.rva[part], 4)
+        put(edit out, line + 16, stored, 4)
+        if stored > 0 { put(edit out, line + 20, plan.at[part], 4) }
+        put(edit out, line + 36, flags[part], 4)
+        line += 40
+        count += 1
+    }
+    put(edit out, 70, count, 2)
+}
+// Where a program for Linux lies: always here, so nothing in it has to be moved.
+const LINUX_BASE: u64 = 4194304
+// An ELF file for x86-64: its header, then a line for each part and one that keeps the stack from being code.
+func write_elf(l: edit Linking, plan: view Layout, out: edit List<u8>, entry: u64) {
+    let started = l.symbols[meant(view l, entry)]
+    if started.kind != 1 {
+        fail(edit l, "no entry")
+        return
+    }
+    // ELF, 64 bits, little end first, version 1; a program for x86-64.
+    put(edit out, 0, 1179403647, 4)
+    put(edit out, 4, 65794, 4)
+    put(edit out, 16, 2, 2)
+    put(edit out, 18, 62, 2)
+    put(edit out, 20, 1, 4)
+    put(edit out, 24, LINUX_BASE + l.sections[started.a].rva + started.b, 8)
+    put(edit out, 32, 64, 8)
+    put(edit out, 52, 64, 2)
+    put(edit out, 54, 56, 2)
+    put(edit out, 58, 64, 2)
+    // Read 4, written 2, run 1. The page with these headers is read too, as the image's start.
+    let flags: List<u64> = list[5, 4, 6, 4, 4]
+    segment(edit out, 0, 1, 4, 0, 0, 4096, 4096)
+    var count: u64 = 1
+    for part in 0..(5 as u64) {
+        if plan.size[part] == 0 { continue }
+        var stored = plan.stored[part]
+        if stored > plan.size[part] { stored = plan.size[part] }
+        segment(edit out, count, 1, flags[part], plan.at[part], plan.rva[part], stored, plan.size[part])
+        count += 1
+    }
+    segment(edit out, count, 1685382481, 6, 0, 0, 0, 0)
+    put(edit out, 56, count + 1, 2)
+}
+func segment(out: edit List<u8>, index: u64, kind: u64, flags: u64, at: u64, rva: u64, stored: u64, size: u64) {
+    let line = 64 + index * 56
+    put(edit out, line, kind, 4)
+    put(edit out, line + 4, flags, 4)
+    put(edit out, line + 8, at, 8)
+    if size > 0 {
+        put(edit out, line + 16, LINUX_BASE + rva, 8)
+        put(edit out, line + 24, LINUX_BASE + rva, 8)
+    }
+    put(edit out, line + 32, stored, 8)
+    put(edit out, line + 40, size, 8)
+    put(edit out, line + 48, 4096, 8)
+}
+func entry_of(out: edit List<u8>, at: u64, rva: u64, size: u64) {
+    put(edit out, at, rva, 4)
+    put(edit out, at + 4, size, 4)
+}

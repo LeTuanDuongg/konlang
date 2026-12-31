@@ -1,0 +1,443 @@
+// KonRender: std/anim_graph.kon and sk.placeFeet on a whole glTF character. Two heroes go over the same steps, landing and ramp,
+// walking, running and stopping where a step or the slope is under their feet. The near one's feet are placed on the ground; the
+// far one plays the same clips as they are.
+//   - on the CPU: how far the soles go into the ground, and how far they hang over it when the hero stands, for both
+//   - with a Vulkan device: pictures in target/render_ng/shots/walk_*.png; with KON_WALK_FRAMES=1 every second frame of the walk
+//     too, in target/render_ng/walk/
+// link: v2/gpu/vulkan-1.def
+// link: v2/lib/sys.c
+// link: v2/runtime/scoped_thread.c
+// link: v2/runtime/scoped_channel.c
+// link: v2/runtime/task_scope.c
+import "../../gpu/vk_raytrace.kon" as rt
+import "../../gpu/shader.kon" as s
+import "../../lib/sys.kon" as sys
+import "../../lib/skin.kon" as sk
+import "../../lib/anim_graph.kon" as anim
+import "../../lib/math3d.kon" as m
+import "rhi.kon" as rhi
+import "mesh.kon" as mh
+import "math.kon" as mt
+import "renderer.kon" as rn
+import "check.kon" as ck
+import "rt_hybrid.kon" as hy
+import "surfaces.kon" as sf
+import "env.kon" as ev
+import "gltf_bridge.kon" as gb
+import "../model_file.kon" as mf
+import "hero_fixture.kon" as hero
+
+const WIDTH: u32 = 1280
+const HEIGHT: u32 = 720
+const BYTES: u64 = 3686400
+const DT: f64 = 0.016666666666666666
+const TICKS: u64 = 960
+
+// The course along x: level, six steps up, a landing, a ramp down, level.
+const STAIRS: f64 = 2.0
+const STEPS: u64 = 6
+const DEEP: f64 = 0.34
+const HIGH: f64 = 0.17
+const RAMP: f64 = 5.6
+const SLOPE: f64 = 0.3
+
+// The ankle over the sole, the toe before the ankle and the heel behind it, in the model's metres.
+const SOLE: f64 = 0.09
+const TOE: f64 = 0.15
+const HEEL: f64 = 0.06
+
+func top(): f64 { return (STEPS as f64) * HIGH }
+func foot_of_ramp(): f64 { return RAMP + top() / SLOPE }
+
+func ground(x: f64): f64 {
+    if x < STAIRS || x >= foot_of_ramp() { return 0.0 }
+    if x >= RAMP { return top() - (x - RAMP) * SLOPE }
+    return m.minF(m.floorF((x - STAIRS) / DEEP) + 1.0, STEPS as f64) * HIGH
+}
+
+func on_ramp(x: f64): bool { return x >= RAMP && x < foot_of_ramp() }
+
+// The height the body goes at: the ground's mean over a step each way, so it does not climb in jerks.
+func path(x: f64): f64 {
+    var sum = 0.0
+    for i in 0..17 { sum += ground(x + ((i as f64) / 8.0 - 1.0) * DEEP) }
+    return sum / 17.0
+}
+
+struct Legs {
+    pelvis: u64
+    legs: List<sk.Leg>
+    idle: u64
+    walk: u64
+    run: u64
+    // How fast each clip's standing foot goes back, which is how fast the body has to go forward.
+    walk_speed: f64
+    run_speed: f64
+}
+
+struct Walker {
+    graph: anim.Graph
+    speed: u64
+    x: f64
+    v: f64
+    placed: bool
+    grounds: List<sk.Ground>
+    // Where each ankle was along x the tick before.
+    feet: List<f64>
+    // Seconds since it stood still.
+    still: f64
+    events: List<u32>
+    scratch: List<sk.Trs>
+    // The deepest a sole has been in the ground; the highest one hung over it once the hero had stood for 0.6 s; the most an ankle was left
+    // from its place.
+    sunk: f64
+    hung: f64
+    missed: f64
+}
+
+// The lower end of the sole of a foot, as a height over the model's floor.
+func sole_low(foot: sk.Trs): f64 {
+    let toe = foot.pos.add(foot.rot.rotate(m.vec3(0.0, -SOLE, TOE)))
+    let heel = foot.pos.add(foot.rot.rotate(m.vec3(0.0, -SOLE, -HEEL)))
+    return m.minF(toe.y, heel.y)
+}
+
+// How fast the standing foot goes back in a clip: the mean over the time when it is the lower of the two.
+func pace(model: view mf.Model, clip: u64, legs: view List<sk.Leg>): f64 {
+    var pose: List<sk.Trs> = list[]
+    var world: List<sk.Trs> = list[]
+    let seconds = model.clips[clip].duration
+    let parts: u64 = 200
+    var gone = 0.0
+    var time = 0.0
+    var before: List<f64> = list[0.0, 0.0]
+    for i in 0..parts + 1 {
+        sk.sampleTrsClip(view model.clips[clip], view model.pose, seconds * (i as f64) / (parts as f64), false, edit pose)
+        sk.poseWorld(view model.parents, view pose, edit world)
+        let l = world[legs[0].ankle]
+        let r = world[legs[1].ankle]
+        var stands: u64 = 0
+        if sole_low(r) < sole_low(l) { stands = 1 }
+        let z = world[legs[stands].ankle].pos.z
+        if i > 0 && sole_low(world[legs[stands].ankle]) < 0.04 {
+            gone += before[stands] - z
+            time += seconds / (parts as f64)
+        }
+        before[0] = l.pos.z
+        before[1] = r.pos.z
+    }
+    if time <= 0.0 { return 0.0 }
+    return gone / time
+}
+
+// The file has no walk: one made from it, between the first idle pose and the run, with the lower sole always on the floor.
+func add_walk(model: edit mf.Model, idle: u64, run: u64, legs: view Legs): u64 {
+    let keys: u64 = 25
+    let seconds = 1.0
+    var still: List<sk.Trs> = list[]
+    sk.sampleTrsClip(view model.clips[idle], view model.pose, 0.0, false, edit still)
+    var tracks: List<sk.TrsTrack> = list[]
+    for j in 0..model.pose.length {
+        tracks.add(sk.TrsTrack { target: j as u32, path: sk.PATH_ROTATION, interp: sk.INTERP_LINEAR, times: list[], values: list[] })
+    }
+    tracks.add(sk.TrsTrack { target: legs.pelvis as u32, path: sk.PATH_TRANSLATION, interp: sk.INTERP_LINEAR, times: list[], values: list[] })
+    var fast: List<sk.Trs> = list[]
+    var pose: List<sk.Trs> = list[]
+    var world: List<sk.Trs> = list[]
+    for k in 0..keys {
+        let t = (k as f64) / ((keys - 1) as f64)
+        sk.sampleTrsClip(view model.clips[run], view model.pose, t * model.clips[run].duration, false, edit fast)
+        sk.blendPoses(view still, view fast, 0.55, edit pose)
+        sk.poseWorld(view model.parents, view pose, edit world)
+        let low = m.minF(sole_low(world[legs.legs[0].ankle]), sole_low(world[legs.legs[1].ankle]))
+        var hips = pose[legs.pelvis].pos
+        hips = hips.sub(m.vec3(0.0, low / world[model.parents[legs.pelvis] as u64].scale.y, 0.0))
+        for j in 0..pose.length {
+            let q = pose[j].rot
+            tracks[j].times.add(t * seconds)
+            tracks[j].values.add(q.x)
+            tracks[j].values.add(q.y)
+            tracks[j].values.add(q.z)
+            tracks[j].values.add(q.w)
+        }
+        let last = tracks.length - 1
+        tracks[last].times.add(t * seconds)
+        tracks[last].values.add(hips.x)
+        tracks[last].values.add(hips.y)
+        tracks[last].values.add(hips.z)
+    }
+    model.clips.add(sk.TrsClip { duration: seconds, tracks: take tracks, events: list[] })
+    model.clip_names.add(String("walk"))
+    return model.clips.length - 1
+}
+
+func same(a: view String, b: str): bool {
+    if a.byteLength != b.byteLength { return false }
+    for i in 0..a.byteLength { if a.byte(i) != b.byte(i) { return false } }
+    return true
+}
+
+func node(model: view mf.Model, name: str): u64 {
+    for i in 0..model.names.length { if same(view model.names[i], name) { return i } }
+    return 0
+}
+
+func clip(model: view mf.Model, name: str): u64 {
+    for i in 0..model.clip_names.length { if same(view model.clip_names[i], name) { return i } }
+    return 0
+}
+
+func legs_of(model: edit mf.Model): Legs {
+    let left = sk.Leg { hip: node(view model, "thigh_l"), knee: node(view model, "shin_l"), ankle: node(view model, "foot_l"), sole: SOLE }
+    let right = sk.Leg { hip: node(view model, "thigh_r"), knee: node(view model, "shin_r"), ankle: node(view model, "foot_r"), sole: SOLE }
+    let idle = clip(view model, "idle")
+    let run = clip(view model, "run")
+    var out = Legs { pelvis: node(view model, "hips"), legs: list[left, right], idle: idle, walk: 0, run: run, walk_speed: 0.0, run_speed: 0.0 }
+    out.walk = add_walk(edit model, idle, run, view out)
+    out.walk_speed = pace(view model, out.walk, view out.legs)
+    out.run_speed = pace(view model, run, view out.legs)
+    return take out
+}
+
+func walker(legs: view Legs, placed: bool): Walker {
+    var g = anim.graph()
+    let speed = g.param(0.0)
+    let idle = g.clip(legs.idle, 1.0, true)
+    let going = g.blend1(speed, list[legs.walk, legs.run], list[legs.walk_speed, legs.run_speed], 1.0)
+    g.when(idle, going, 0.25, list[anim.Test.Above(speed, 0.15)])
+    g.when(going, idle, 0.3, list[anim.Test.Below(speed, 0.15)])
+    let flat = sk.Ground { height: 0.0, normal: m.vec3(0.0, 1.0, 0.0) }
+    return Walker { graph: take g, speed: speed, x: 0.0, v: 0.0, placed: placed, grounds: list[flat, flat], feet: list[0.0, 0.0], still: 0.0, events: list[], scratch: list[],
+        sunk: 0.0, hung: 0.0, missed: 0.0 }
+}
+
+// Where the heroes want to go and when, in seconds: up two steps and stop, on, a run over the landing, a stop on the ramp, a run.
+func wish(legs: view Legs, t: f64, x: f64): f64 {
+    if t < 0.8 { return 0.0 }
+    if x < STAIRS + DEEP * 2.2 { return legs.walk_speed }
+    if t < 5.6 { return 0.0 }
+    if x < STAIRS + DEEP * 6.0 { return legs.walk_speed }
+    if x < RAMP + 1.1 { return legs.run_speed }
+    if t < 11.5 { return 0.0 }
+    if x < foot_of_ramp() + 2.6 { return legs.run_speed }
+    return 0.0
+}
+
+// One tick of one hero: where it goes, its pose, its feet, and how its soles lie.
+func tick(w: edit Walker, legs: view Legs, model: view mf.Model, t: f64, pose: edit List<sk.Trs>) {
+    let wanted = wish(legs, t, w.x)
+    w.v += m.clampF(wanted - w.v, -7.0 * DT, 5.0 * DT)
+    w.x += w.v * model.scale * DT
+    w.graph.set(w.speed, w.v)
+    anim.update(edit w.graph, view model.clips, view model.pose, DT, edit pose, edit w.events)
+    w.events.clear()
+    let k = model.scale
+    let base = path(w.x)
+    let floor = (base - model.shift.y) / k
+    sk.poseWorld(view model.parents, view pose, edit w.scratch)
+    for i in 0..2 {
+        // The highest of what is under the heel, under the toe, and where the toe will be in a tenth of a second, followed
+        // quickly: a swinging foot is up before it meets the next step.
+        let at = w.x + model.shift.z + w.scratch[legs.legs[i].ankle].pos.z * k
+        let ahead = m.clampF((at - w.feet[i]) / DT, 0.0, 6.0) * 0.1
+        w.feet[i] = at
+        var under = m.maxF(ground(at - HEEL * k), ground(at + TOE * k))
+        under = m.maxF(under, m.maxF(ground(at + TOE * k + ahead * 0.5), ground(at + TOE * k + ahead)))
+        var normal = m.vec3(0.0, 1.0, 0.0)
+        var height = under
+        if on_ramp(at) {
+            normal = m.vec3(0.0, 1.0, SLOPE).normalized()
+            height = ground(at)
+        }
+        let follow = 1.0 - m.expF(-22.0 * DT)
+        let old = w.grounds[i]
+        w.grounds[i] = sk.Ground { height: old.height + (height / k - model.shift.y / k - floor - old.height) * follow, normal: old.normal.lerp(normal, follow).normalized() }
+    }
+    w.still += DT
+    if w.v > 0.0 { w.still = 0.0 }
+    if w.placed {
+        let missed = sk.placeFeet(view model.parents, edit pose, legs.pelvis, view legs.legs, view w.grounds, m.vec3(0.0, 0.0, 1.0), 0.45, 0.6, edit w.scratch)
+        w.missed = m.maxF(w.missed, missed * k)
+    }
+    for i in 0..2 {
+        let foot = w.scratch[legs.legs[i].ankle]
+        let parts: List<f64> = list[-HEEL, TOE]
+        var over = 100.0
+        for q in 0..2 {
+            let p = foot.pos.add(foot.rot.rotate(m.vec3(0.0, -SOLE, parts[q])))
+            let gap = p.y * k + model.shift.y + base - ground(w.x + model.shift.z + p.z * k)
+            over = m.minF(over, gap)
+        }
+        w.sunk = m.maxF(w.sunk, -over)
+        if w.still > 0.6 { w.hung = m.maxF(w.hung, over) }
+    }
+}
+
+// ---------- the pictures ----------
+
+func slab(sc: edit rn.Scene, lo: s.Vec3, hi: s.Vec3, color: s.Vec3, cover: u32, repeat: f32) {
+    let first = sc.mesh.indices.length as u32
+    mh.box(edit sc.mesh, lo, hi)
+    rn.add_item(edit sc, first, rn.material(color, 0.0, 0.5, s.vec3(0.0, 0.0, 0.0), 0.0))
+    let last = sc.items.length - 1
+    sf.cover(edit sc, last, cover, repeat)
+}
+
+func course(): rn.Scene {
+    var sc = rn.empty_scene()
+    let stone = s.vec3(0.60, 0.58, 0.55)
+    slab(edit sc, s.vec3(-8.0, -0.4, -7.0), s.vec3(18.0, 0.0, 7.0), s.vec3(0.40, 0.40, 0.42), sf.TRAVERTINE, 3.8)
+    for i in 0..STEPS {
+        let x = STAIRS + (i as f64) * DEEP
+        var end = x + DEEP
+        if i + 1 == STEPS { end = RAMP }
+        // Light and dark in turn, so the steps can be told apart.
+        var shade = stone
+        if i % 2 == 1 { shade = s.vec3(0.24, 0.23, 0.22) }
+        slab(edit sc, s.vec3(x as f32, 0.0, -2.2), s.vec3(end as f32, (((i + 1) as f64) * HIGH) as f32, 2.2), shade, sf.TRAVERTINE, 1.6)
+    }
+    // The ramp: its top and its two sides.
+    let first = sc.mesh.indices.length as u32
+    let a = RAMP as f32
+    let b = foot_of_ramp() as f32
+    let h = top() as f32
+    let up = s.normalize3(s.vec3(SLOPE as f32, 1.0, 0.0))
+    mh.quad(edit sc.mesh, s.vec3(a, h, 2.2), s.vec3(b, 0.0, 2.2), s.vec3(b, 0.0, -2.2), s.vec3(a, h, -2.2), up)
+    mh.quad(edit sc.mesh, s.vec3(a, 0.0, 2.2), s.vec3(b, 0.0, 2.2), s.vec3(b, 0.0, 2.2), s.vec3(a, h, 2.2), s.vec3(0.0, 0.0, 1.0))
+    mh.quad(edit sc.mesh, s.vec3(b, 0.0, -2.2), s.vec3(a, 0.0, -2.2), s.vec3(a, h, -2.2), s.vec3(b, 0.0, -2.2), s.vec3(0.0, 0.0, -1.0))
+    rn.add_item(edit sc, first, rn.material(stone, 0.0, 0.6, s.vec3(0.0, 0.0, 0.0), 0.0))
+    let last = sc.items.length - 1
+    sf.cover(edit sc, last, sf.BRICK, 1.6)
+    return take sc
+}
+
+func digits(value: u64): String {
+    var out = "{value}"
+    while out.byteLength < 4 { out = "0{out}" }
+    return take out
+}
+
+func main(): i32 {
+    let bytes = hero.glb()
+    let made = mf.from_bytes(view bytes, "hero")
+    if made.isErr() { return 1 }
+    var model = (take made).unwrap()
+    let legs = legs_of(edit model)
+    print("  walk {legs.walk_speed} m/s, run {legs.run_speed} m/s")
+    var cast = gb.cast()
+    let number = gb.adopt(edit cast, take model)
+    gb.stand(edit cast, number, 1.8)
+
+    // On the CPU alone.
+    var near = walker(view legs, true)
+    var far = walker(view legs, false)
+    var pose: List<sk.Trs> = list[]
+    var other: List<sk.Trs> = list[]
+    for i in 0..TICKS {
+        let t = (i as f64) * DT
+        tick(edit near, view legs, view cast.models[number], t, edit pose)
+        tick(edit far, view legs, view cast.models[number], t, edit other)
+    }
+    print("  feet placed: a sole at most {near.sunk} m in the ground, {near.hung} m over it standing, {near.missed} m out of reach; stopped at x {near.x}")
+    print("  clips alone: a sole at most {far.sunk} m in the ground, {far.hung} m over it standing")
+    let good = near.sunk < 0.08 && near.hung < 0.03 && far.sunk > 0.12 && near.x > foot_of_ramp() + 2.0
+    if good { print("  feet on the ground: PASS") } else { print("  feet on the ground: FAIL") }
+
+    let opened = rt.open_rt()
+    if opened.isErr() {
+        print("WALK_SKIPPED no Vulkan device")
+        if good { return 0 }
+        return 1
+    }
+    var dev = (take opened).unwrap()
+    var setting: List<u8> = list[]
+    if sys.environment("KON_FORCE_RASTER", edit setting) && setting.length > 0 && setting[0] == 49 { dev.has_rt = false }
+    setting.clear()
+    let all = sys.environment("KON_WALK_FRAMES", edit setting) && setting.length > 0 && setting[0] == 49
+    var scene = course()
+    let a = gb.spawn(edit cast, edit scene, number)
+    let b = gb.spawn(edit cast, edit scene, number)
+    var r = rn.renderer_game(view dev.gpu, WIDTH, HEIGHT, 43, 75, take scene, true, rn.game_setup())
+    var h: List<hy.Hybrid> = list[]
+    if dev.has_rt && r.failure == 0 { h.add(hy.hybrid(view dev, edit r)) }
+    let stone = sf.attach(view dev.gpu, edit r)
+    let dressed = gb.attach(view dev.gpu, edit r, edit cast)
+    let sizes: List<f32> = list[24.0]
+    let letters = rn.hud_font(edit r, view dev.gpu, "", view sizes)
+    if r.failure != 0 || stone.failure != 0 || dressed != 0 {
+        print("WALK CHECK: FAIL (renderer {r.failure}, stone {stone.failure}, cast {dressed})")
+        return 1
+    }
+    let sun = s.normalize3(s.vec3(0.35, 0.72, 0.60))
+    let sky = ev.procedural(512, 256, sun, 1.0, 0.0)
+    let lit = rn.set_environment(edit r, view dev.gpu, view sky)
+    r.sun = s.extend(sun, 3.4)
+    r.ground = s.vec4(0.13, 0.155, 0.185, 1.0)
+    r.punch = 1.0
+    r.fog[0].density = 0.008
+    r.flags = rn.FLAG_ALL | rn.FLAG_ENV | rn.FLAG_AGX | rn.FLAG_PLANAR | rn.FLAG_GLASS_SSR
+    if h.length > 0 { r.flags = r.flags | rn.FLAG_RT | rn.FLAG_DENOISE }
+    r.free_cam = true
+    let rb = rhi.buf(view dev.gpu, BYTES, 2)
+    let d1 = sys.makeDirectory("target/render_ng/shots")
+    let d2 = sys.makeDirectory("target/render_ng/walk")
+    near = walker(view legs, true)
+    far = walker(view legs, false)
+    var failed: u64 = 0
+    var shots: u64 = 0
+    var eye_x = 0.0
+    var eye_y = 0.0
+    let white = s.vec4(1.0, 1.0, 1.0, 1.0)
+    for i in 0..TICKS {
+        let t = (i as f64) * DT
+        tick(edit near, view legs, view cast.models[number], t, edit cast.actors[a].pose)
+        tick(edit far, view legs, view cast.models[number], t, edit cast.actors[b].pose)
+        let turn = mt.rotate_y(1.5707964)
+        gb.place(view cast, edit r, a, mt.mul(mt.translate(s.vec3(near.x as f32, path(near.x) as f32, 1.15)), turn))
+        gb.place(view cast, edit r, b, mt.mul(mt.translate(s.vec3(far.x as f32, path(far.x) as f32, -1.2)), turn))
+        gb.bend(edit cast, edit r)
+        eye_x += (near.x - eye_x) * 0.06
+        eye_y += (path(near.x) - eye_y) * 0.06
+        r.cam_eye = s.vec3((eye_x - 1.6) as f32, (eye_y + 1.5) as f32, 4.6)
+        r.cam_target = s.vec3(eye_x as f32, (eye_y + 0.7) as f32, 0.0)
+        if letters {
+            let x1 = rn.draw_text(edit r, 40.0, 40.0, 24.0, white, "Near: feet placed on the ground")
+            let x2 = rn.draw_text(edit r, 40.0, 72.0, 24.0, white, "Far: the clips alone")
+        }
+        // Standing on the steps, running up to the ramp, standing on it.
+        let shot = i == 330 || i == 470 || i == 680
+        let copy = shot || (all && i % 2 == 0)
+        var status: i32 = 0
+        if h.length > 0 { status = hy.frame(view dev, edit r, edit h[0], t as f32, view rb, copy) } else {
+            status = ck.frame(view dev.gpu, edit r, t as f32, view rb, copy)
+        }
+        if status != 0 { failed += 1 }
+        if copy {
+            let pixels = rhi.read(view rb, 0, BYTES)
+            if shot {
+                let name: String = "target/render_ng/shots/walk_{shots}.png"
+                let file = name.sliceBytes(0, name.byteLength)
+                if !ck.save_png(file, view pixels, WIDTH, HEIGHT) { failed += 1 }
+                shots += 1
+            }
+            if all && i % 2 == 0 {
+                let at = digits(i / 2)
+                let name: String = "target/render_ng/walk/{at}.png"
+                let file = name.sliceBytes(0, name.byteLength)
+                if !ck.save_png(file, view pixels, WIDTH, HEIGHT) { failed += 1 }
+            }
+        }
+    }
+    print("  {shots} pictures in target/render_ng/shots")
+    rhi.free_buf(view dev.gpu, view rb)
+    if h.length > 0 { hy.free_hybrid(view dev, view h[0]) }
+    rn.free_renderer(view dev.gpu, view r)
+    sf.free(view dev.gpu, view stone)
+    rt.close_rt(take dev)
+    if failed > 0 || !good {
+        print("WALK CHECK: FAIL ({failed} frames)")
+        return 1
+    }
+    print("WALK CHECK: PASS")
+    return 0
+}

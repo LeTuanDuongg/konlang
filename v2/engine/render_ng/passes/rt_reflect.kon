@@ -1,0 +1,448 @@
+// KonRender-AAA M2: specular light through hardware ray queries.
+//   - Opaque pixels: one GGX importance-sampled reflection ray (the half vector drawn from D(h) (n.h), the
+//     reflected direction weighted by F G (v.h) / ((n.h) (n.v))), its hit shaded with emission and next-event
+//     estimation (plus a little sky for the light that leaves out), or the sky. A clearcoat adds a ray of its own and
+//     dims the base.
+//   - Glass pixels (kind 1): Schlick-weighted reflection (coloured by a thin film) plus Snell refraction into the glass,
+//     out through the far side (refracted again; up to two internal reflections on total internal reflection), on into
+//     the scene; the transmitted light is tinted by the glass colour. Dispersive glass refracts red, green and blue
+//     each on a path of its own; frosted glass (roughness over ROUGH_GLASS) turns both surfaces' normals at random.
+// Into `reflect`, with how far the ray went in alpha (opaque surfaces only, 0 otherwise: for the reflection filter); sky
+// pixels get zero. A glass surface met by a reflection ray is looked through straight (one more
+// ray among opaque instances), tinted.
+// `rich` false leaves out the environment map and the extended materials: the two entry points rt_reflect_comp.kon and
+// rt_reflect_rich_comp.kon are this function with the constant false and true, so frames without those features run the
+// smaller shader. A third, rt_reflect_deep_comp.kon, sets `deep` as well: the fog between a surface and what it mirrors, and the
+// surface textures on what the rays meet.
+import "../../../gpu/shader.kon" as s
+import "../pbr.kon" as p
+import "../rt_shared.kon" as rs
+import "../env_shared.kon" as es
+import "../fog_shared.kon" as fg
+import "../detail_shared.kon" as dt
+import "../water_shared.kon" as wt
+import "../within_shared.kon" as wi
+import "../surface_light.kon" as surface
+import "ddgi.kon" as dd
+import "../sky_world.kon" as sky
+
+// The angle a pixel covers, about: how wide a ray is per unit of its way.
+const PIXEL: f32 = 0.0014
+
+const ROUGH_GLASS: f32 = 0.06
+// What water mirrors when looked at straight down.
+const WATER_R0: f32 = 0.02
+
+// The light arriving at `origin` from direction `dir` at mip level `lod` of the environment (wider for rougher reflections, which
+// keeps their noise down); in w how far the ray went. `way` is the light's way from `origin` to the eye, `rough` how far the rays about
+// this one spread, `air` a random number for the fog, looked at in `taps` places. `wet`: the ray starts under a pool's surface.
+// (Written so that the hit shading appears once: drivers copy a function into every place that calls it, and take minutes to
+// compile a shader with many copies of this one.)
+func incoming(rich: bool, deep: bool, lake_ray: bool, wet: bool, fog: fg.FogPush, surfaces: s.TextureF, pages: s.TextureF, water: ViewSlice<f32>, extra: ViewSlice<f32>, grid: ViewSlice<f32>, volume: ViewSlice<f32>, way: f32,
+    rough: f32, air: f32, taps: u32, env_map: s.TextureF, env: es.Env, lod: f32, tlas: s.AccelStruct, instances: ViewSlice<f32>, indices: ViewSlice<u32>,
+    vertices: ViewSlice<f32>, lights: ViewSlice<f32>, cam: p.Camera, pc: rs.RtPush, origin: s.Vec3, dir: s.Vec3, u1: f32, u2: f32, u3: f32): s.Vec4 {
+    var front = s.vec3(0.0, 0.0, 0.0)
+    var pass = s.vec3(1.0, 1.0, 1.0)
+    var go = dir
+    var start = origin
+    var before = 0.0 as f32
+    var under = deep && wet
+    var mask = rs.MASK_ALL
+    if under { mask = rs.MASK_DIFFUSE }
+    var h = rs.no_hit()
+    // The ray, and once more from a glass or water surface it met.
+    var leg: u32 = 0
+    while leg < 2 {
+        h = rs.trace(tlas, instances, indices, vertices, start, go, pc.max_dist, mask)
+        if !h.found || h.kind < 0.5 { break }
+        before = h.t
+        var n = h.n
+        var r0 = 0.04 as f32
+        if deep && h.kind > 1.5 {
+            // A pool: on through its surface, bent.
+            n = wt.normal_of(wt.wave(water, h.pos.x, h.pos.z))
+            if s.dot3(n, dir) > 0.0 { n = s.scale3(n, -1.0) }
+            r0 = WATER_R0
+            under = true
+            go = rs.refract3(dir, n, 1.0 / wt.INDEX)
+        }
+        let f = rs.schlick(r0, s.abs(s.dot3(n, dir)))
+        front = s.scale3(es.radiance(rich, env_map, env, cam, p.reflect3(dir, n), lod), f)
+        pass = s.scale3(h.albedo, 1.0 - f)
+        start = s.add3(h.pos, s.scale3(go, 0.01))
+        mask = rs.MASK_DIFFUSE
+        leg += 1
+    }
+    var far = pc.max_dist
+    var color = s.vec3(0.0, 0.0, 0.0)
+    if h.found {
+        far = before + h.t
+        if deep { h = dt.on_hit(surfaces, pages, water, instances, indices, extra, h, (way + far) * PIXEL + far * rough * rough) }
+        // (Under water the sun's edge is sharp: no filter would spread its noise there, and the waves move on before it averages out.)
+        var lamps = pc
+        var v1 = u1
+        var v2 = u2
+        if under {
+            lamps.sun_cone = 0.0
+            v1 = 0.5
+            v2 = 0.5
+        }
+        // Replace the ambient fill as probes converge. Use the incoming ray, not the camera, for bias.
+        var bounce = s.vec4(0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32)
+        if (pc.flags & 512) != 0 && h.kind < (0.5 as f32) && h.metal < (1.0 as f32) {
+            bounce = dd.interpolate(h.pos, h.n, s.scale3(go, -1.0 as f32), grid, volume)
+        }
+        // Of the sky's light all that one ray towards it finds, a fifth where something stands in its way.
+        var fill = 0.3 as f32
+        if rich && env.mode.x > 0.5 {
+            fill = 1.0
+            let up = rs.cosine_dir(h.n, u1, s.fract(u2 + 0.5))
+            if rs.occluded(tlas, s.add3(h.pos, s.scale3(h.n, 0.002)), up, pc.max_dist) { fill = 0.2 }
+        }
+        color = es.shade(rich, tlas, instances, lights, cam, env, env_map, lamps, h, go, v1, v2, u3, fill * ((1.0 as f32) - bounce.w))
+        color = s.add3(color, s.scale3(s.mul3(h.albedo, s.xyz(bounce)), bounce.w * pc.gi * ((1.0 as f32) - h.metal)))
+        if (pc.flags & 16384) != 0 && instances[(h.item*rs.INSTANCE_FLOATS+28) as u64] == -(2.0 as f32) {
+            let leaf = rs.leaf_light(tlas,cam,pc,h.pos,h.n,s.scale3(go,-(1.0 as f32)))
+            color = s.add3(color,s.mul3(h.albedo,leaf))
+        }
+        if lake_ray && !under && (pc.flags & 24576) == 24576 {
+            if instances[(h.item*rs.INSTANCE_FLOATS+28) as u64] == -(7.0 as f32) {
+                color = s.mul3(color,sky.bank_tint(h.pos,h.n.y))
+            }
+            color = sky.aerial(color,go,s.xyz(cam.sun_dir),way+far)
+        }
+    } else if !under {
+        if deep && lake_ray && (pc.flags & 2048) != 0 && env.mode.x < (0.5 as f32) {
+            color = sky.reflected(origin, go, s.xyz(cam.sun_dir), cam.jitter.w, (pc.flags & 4096) != 0, (pc.flags & 8192) != 0)
+        } else { color = es.radiance(rich, env_map, env, cam, go, lod) }
+    }
+    if under {
+        // The pool's bottom or what stands in it, lit through the moving surface, dimmed and coloured by its way through the water.
+        var length = 20.0 as f32
+        if h.found {
+            length = h.t
+            color = wt.gathered(water, color, h.pos, s.xyz(cam.sun_dir), cam.sun_dir.w)
+        }
+        var illumination = es.daylight(rich, env_map, env, cam)
+        if lake_ray && (pc.flags & 2048) != 0 {
+            // Only a fraction of incident daylight scatters back out of clear water.
+            illumination *= (0.07 as f32) + (0.23 as f32) * s.max(cam.sun_dir.y, 0.0 as f32)
+        }
+        color = wt.veiled(water, color, length, illumination)
+        far = before
+    }
+    color = s.add3(front, s.mul3(pass, color))
+    if deep && (pc.flags & 256) != 0 && !wet { color = misty(fog, tlas, cam, env, lights, color, origin, dir, far, way, air, taps) }
+    return s.extend(color, far)
+}
+
+// `color` seen over a way of length `far` through the fog: what is left of it by the fog's depth in closed form, plus the light the air
+// itself sends, taken at `taps` points spread by how much of that reaches the surface (with one ray to the sun each).
+func misty(fog: fg.FogPush, tlas: s.AccelStruct, cam: p.Camera, env: es.Env, lights: ViewSlice<f32>, color: s.Vec3, origin: s.Vec3, dir: s.Vec3, far: f32,
+    way: f32, air: f32, taps: u32): s.Vec3 {
+    let part = fg.span(fog, origin, dir, far)
+    let length = part.y - part.x
+    if length <= (0.01 as f32) { return color }
+    let depth = fg.depth_between(fog, origin.y + dir.y * part.x, dir.y, length, way + part.x)
+    if depth <= (0.0005 as f32) { return color }
+    let one = 1.0 as f32
+    let left = fg.exp_neg(depth)
+    let share = one / (taps as f32)
+    var light = s.vec3(0.0 as f32, 0.0 as f32, 0.0 as f32)
+    var i: u32 = 0
+    while i < taps {
+        let u = ((i as f32) + air) * share
+        let t = part.x + length * s.min(s.log2(s.max(one - u * (one - left), 0.000001 as f32)) / ((0.0 as f32) - depth * (1.442695 as f32)), one)
+        let at = s.add3(origin, s.scale3(dir, t))
+        var sun = one
+        if rs.occluded(tlas, at, s.xyz(cam.sun_dir), 200.0 as f32) { sun = 0.0 as f32 }
+        light = s.add3(light, fg.source(fog, cam, env, lights, at, dir, sun))
+        i += 1
+    }
+    return s.add3(s.scale3(color, left), s.scale3(light, (one - left) * share))
+}
+
+// A microfacet normal about n for frosted glass, turned back to n where the ray `dir` would meet its back.
+func frosted(rich: bool, n: s.Vec3, dir: s.Vec3, rough: f32, u1: f32, u2: f32): s.Vec3 {
+    if !rich || rough <= ROUGH_GLASS { return n }
+    let m = rs.ggx_half(n, rough, u1, u2)
+    if s.dot3(m, dir) > (-0.05 as f32) { return n }
+    return m
+}
+
+// Where light leaves glass of index `ior` on its way to the point `start` of its surface (normal n) along the camera ray `view_dir`: in,
+// and out of the far side (after up to two total internal reflections). found false: past its edge; then `dir` is seen straight.
+struct Exit implements Copy {
+    found: bool
+    lost: bool
+    pos: s.Vec3
+    dir: s.Vec3
+    // How far it went inside: to the first face, and altogether; the way in.
+    first: f32
+    long: f32
+    into: s.Vec3
+}
+
+func through_glass(rich: bool, tlas: s.AccelStruct, instances: ViewSlice<f32>, indices: ViewSlice<u32>, vertices: ViewSlice<f32>, pc: rs.RtPush, start: s.Vec3,
+    n: s.Vec3, view_dir: s.Vec3, ior: f32, rough: f32, u1: f32, u2: f32): Exit {
+    let zero = 0.0 as f32
+    var out = Exit { found: false, lost: true, pos: start, dir: rs.refract3(view_dir, frosted(rich, n, view_dir, rough, u1, u2), (1.0 as f32) / ior), first: 0.0, long: 0.0, into: n }
+    out.into = out.dir
+    var bounce: u32 = 0
+    while bounce < 3 {
+        // From inside the glass to its far side.
+        let exit = rs.trace(tlas, instances, indices, vertices, s.add3(out.pos, s.scale3(out.dir, 0.005 as f32)), out.dir, pc.max_dist, rs.MASK_GLASS)
+        if !exit.found {
+            out.lost = false
+            return out
+        }
+        out.long += exit.t + 0.005
+        if bounce == 0 { out.first = out.long }
+        // exit.n faces the ray (inward): leave through it.
+        let bent = rs.refract3(out.dir, frosted(rich, exit.n, out.dir, rough, u2, u1), ior)
+        if bent.x == zero && bent.y == zero && bent.z == zero {
+            out.dir = p.reflect3(out.dir, exit.n)
+            out.pos = s.add3(exit.pos, s.scale3(exit.n, 0.002 as f32))
+            bounce += 1
+        } else {
+            out.found = true
+            out.lost = false
+            out.pos = s.sub3(exit.pos, s.scale3(exit.n, 0.01 as f32))
+            out.dir = bent
+            return out
+        }
+    }
+    // (Still inside after the last bounce: no light.)
+    return out
+}
+
+// How far frosted glass spreads the rays (clear glass: not at all).
+func spread(rough: f32): f32 {
+    if rough <= ROUGH_GLASS { return 0.0 as f32 }
+    return rough
+}
+
+// How a pixel's light is shared among its rays.
+struct Split4 implements Copy {
+    mirror: s.Vec3
+    ior: f32
+    dispersion: f32
+    dim: f32
+    nv: f32
+    // What is within glass; where in its own space the ray goes in; the light on its face; the numbers of its material begin here.
+    within: wi.Within
+    at: s.Vec3
+    bright: s.Vec3
+    slot: u64
+}
+
+// Ray `i` of a pixel (shade): the light it brings, weighted, and how far it went.
+func one_ray(rich: bool, deep: bool, i: u32, of: Split4, sf: p.Surface, b: u64, id: s.UVec3, f: u32, pool: bool, glass: bool, view_dir: s.Vec3, above: s.Vec3, way: f32, air: f32,
+    fog: fg.FogPush, surfaces: s.TextureF, pages: s.TextureF, water: ViewSlice<f32>, extra: ViewSlice<f32>, grid: ViewSlice<f32>, volume: ViewSlice<f32>, env_map: s.TextureF, env: es.Env, tlas: s.AccelStruct,
+    instances: ViewSlice<f32>, indices: ViewSlice<u32>, vertices: ViewSlice<f32>, lights: ViewSlice<f32>, cam: p.Camera, pc: rs.RtPush, u1: f32, u2: f32, u3: f32, u4: f32,
+    u5: f32, materials: ViewSlice<f32>): s.Vec4 {
+    let one = 1.0 as f32
+    let zero = 0.0 as f32
+    let mirror = of.mirror
+    let ior = of.ior
+    let dispersion = of.dispersion
+    let dim = of.dim
+    let nv = of.nv
+    var color = s.vec3(zero, zero, zero)
+    var far = zero
+    var weight = s.vec3(zero, zero, zero)
+    var start = above
+    var dir = p.reflect3(view_dir, sf.n)
+    var lod = zero
+    var rough = zero
+    var taps: u32 = 1
+    var wet = false
+    var run = true
+    if pool {
+        if i == 0 {
+            weight = mirror
+            start = s.add3(sf.pos, s.vec3(zero, 0.01, zero))
+            // The BLAS contains the rest plane. A trough must not trace back into it.
+            if (pc.flags & 1024) != 0 { start.y = s.max(start.y, water[6] + (0.01 as f32)) }
+            dir = s.normalize3(s.vec3(dir.x, s.max(dir.y, 0.02), dir.z))
+        } else {
+            weight = s.vec3(one - mirror.x, one - mirror.y, one - mirror.z)
+            dir = rs.refract3(view_dir, sf.n, one / wt.INDEX)
+            start = s.add3(sf.pos, s.scale3(dir, 0.005))
+            wet = true
+        }
+    } else if glass {
+        weight = mirror
+        if i > 0 {
+            let tint = s.vec3(instances[b + 12], instances[b + 13], instances[b + 14])
+            weight = s.mul3(tint, s.vec3(one - mirror.x, one - mirror.y, one - mirror.z))
+            // One path for all colours, or one per channel. (Split colours look at the fog once each.)
+            var index = ior
+            taps = 3
+            if dispersion > zero {
+                taps = 1
+                index = rs.channel_ior(ior, dispersion, i - 1)
+                if i != 1 { weight.x = zero }
+                if i != 2 { weight.y = zero }
+                if i != 3 { weight.z = zero }
+            }
+            let frost = instances[b + 16]
+            let exit = through_glass(rich, tlas, instances, indices, vertices, pc, sf.pos, sf.n, view_dir, index, frost, u1, u2)
+            if of.within.clear > 0.0 {
+                // (The colour for as far as the ray went, in place of the item's.)
+                let open = s.vec3(one - mirror.x, one - mirror.y, one - mirror.z)
+                weight = s.vec3(if dispersion > zero && i != 1 { zero } else { open.x }, if dispersion > zero && i != 2 { zero } else { open.y }, if dispersion > zero && i != 3 { zero } else { open.z })
+                let met = wi.crossed(of.at, wi.turned(materials, of.slot, exit.into), if exit.first > 0.0 { exit.first } else { of.within.size * 0.5 }, tint, of.within, u1)
+                color = s.add3(color, s.mul3(s.mul3(met.light, weight), of.bright))
+                weight = s.scale3(s.mul3(weight, wi.kept(tint, of.within.clear, if exit.first > 0.0 { exit.long } else { of.within.clear })), met.left)
+            }
+            // (Light that runs to and fro in there comes out at last.)
+            if exit.lost && of.within.clear > 0.0 { color = s.add3(color, s.mul3(weight, of.bright)) }
+            start = exit.pos
+            dir = exit.dir
+            rough = spread(frost)
+            run = exit.found
+            if !exit.found && !exit.lost { color = s.add3(color, s.mul3(weight, s.add3(es.radiance(rich, env_map, env, cam, dir, zero), es.sun_disc(rich, env, cam, dir)))) }
+        }
+    } else {
+        // GGX importance sampling of the reflection, of the base or the coat.
+        rough = sf.rough
+        var h = rs.ggx_half(sf.n, rough, u1, u2)
+        if i > 0 {
+            rough = sf.coat_rough
+            h = rs.ggx_half(sf.n, rough, rs.even(id.x, id.y, f, 45, 0.7548777 as f32), rs.even(id.x, id.y, f, 46, 0.5698403 as f32))
+        }
+        dir = p.reflect3(view_dir, h)
+        let nl = s.dot3(sf.n, dir)
+        run = nl > zero
+        if run {
+            let nh = s.max(s.dot3(sf.n, h), 0.0001 as f32)
+            let vh = s.max(s.dot3(sf.v, h), zero)
+            let k = rs.smith_drawn(rough, nv, nl) * vh / (nh * nv)
+            if i == 0 { weight = s.scale3(rs.schlick3(sf.f0, vh), k * dim) } else {
+                let top = p.coat_fresnel(sf, vh) * k
+                weight = s.vec3(top, top, top)
+            }
+            lod = es.rough_lod(env, rough) * (0.6 as f32)
+            // A mirror shows the fog's beams as they are, and no filter spreads its noise.
+            if i == 0 && rough < (0.1 as f32) { taps = 5 }
+        }
+    }
+    if run {
+        let li = incoming(rich, deep, pool, wet, fog, surfaces, pages, water, extra, grid, volume, way, rough, air, taps, env_map, env, lod, tlas, instances, indices, vertices, lights, cam, pc,
+            start, dir, u3, u4, u5)
+        color = s.add3(color, s.mul3(s.xyz(li), weight))
+        far = li.w
+    }
+    return s.extend(color, far)
+}
+
+pub func shade(rich: bool, deep: bool, id: s.UVec3, tlas: s.AccelStruct, cam: p.Camera, albedo: s.TextureF, normal: s.TextureF, emissive: s.TextureF,
+    depth: s.DepthTexture, lights: ViewSlice<f32>, instances: ViewSlice<f32>, indices: ViewSlice<u32>, vertices: ViewSlice<f32>, ids: s.DepthTexture,
+    env_map: s.TextureF, env: es.Env, materials: ViewSlice<f32>, fog: fg.FogPush, surfaces: s.TextureF, pages: s.TextureF, water: ViewSlice<f32>, extra: ViewSlice<f32>, grid: ViewSlice<f32>, volume: ViewSlice<f32>, pc: rs.RtPush): s.Vec4 {
+    let x = id.x as i32
+    let y = id.y as i32
+    let one = 1.0 as f32
+    let zero = 0.0 as f32
+    let zero4 = s.vec4(zero, zero, zero, zero)
+    let d = s.texelDepth(depth, x, y)
+    if d >= one || (pc.flags & 8) == 0 {
+        return zero4
+    }
+    let nb = s.texelF(normal, x, y, 0)
+    var sf = p.surface_if(rich, materials, p.surface(cam, x, y, d, s.texelF(albedo, x, y, 0), nb, s.texelF(emissive, x, y, 0)), nb.w)
+    // (A hair has no mirror: its shine is in its own light.)
+    if nb.w < -11.0 { return zero4 }
+    let item = rs.item_of(s.texelDepth(ids, x, y))
+    let b = (item * rs.INSTANCE_FLOATS) as u64
+    let kind = instances[b + 17]
+    // Rough earth has a broad low-energy lobe. A single grazing sky ray
+    // otherwise washes out the soil colour and aliases across blades.
+    if (pc.flags & 16384) != 0 && nb.w == -(6.0 as f32) {
+        return s.extend(s.scale3(s.xyz(cam.sky),(0.008 as f32)),(0.0 as f32))
+    }
+    // Matte leaves have a wide specular lobe. Integrate it against the sky
+    // instead of tracing a single unstable direction per subpixel leaf.
+    if (pc.flags & 16384) != 0 && nb.w <= -(2.0 as f32) && nb.w >= -(4.0 as f32) && sf.rough > (0.7 as f32) {
+        let grazing = (1.0 as f32)-s.clamp(s.abs(s.dot3(sf.v,sf.n)),(0.0 as f32),(1.0 as f32))
+        let sheen = (0.012 as f32)+(0.041 as f32)*grazing*grazing
+        return s.extend(s.scale3(s.xyz(cam.sky),sheen*((0.6 as f32)+(0.4 as f32)*sf.n.y)),(0.0 as f32))
+    }
+    let f = pc.frame
+    let u1 = rs.even(id.x, id.y, f, 40, 0.7548777 as f32)
+    let u2 = rs.even(id.x, id.y, f, 41, 0.5698403 as f32)
+    let u3 = rs.even(id.x, id.y, f, 42, 0.6180340 as f32)
+    let u4 = rs.even(id.x, id.y, f, 43, 0.8191725 as f32)
+    let u5 = rs.even(id.x, id.y, f, 44, 0.6710436 as f32)
+    let view_dir = s.scale3(sf.v, zero - one)
+    var color = s.vec3(zero, zero, zero)
+    var way = zero
+    var air = zero
+    if deep {
+        way = s.length3(s.sub3(sf.pos, s.xyz(cam.eye)))
+        // Spread evenly over neighbours and frames, so that few pixels average to the whole.
+        let shift = ((f % 64) as f32) * (5.588238 as f32)
+        air = p.ign((id.x as f32) + shift, (id.y as f32) + shift)
+    }
+    // How far the reflected ray went (opaque surfaces).
+    var far = zero
+    let pool = deep && kind > 1.5
+    if pool && (pc.flags & 1024) != 0 { sf.n = surface.water_normal(sf.pos, sf.n, cam.jitter.w, way) }
+    let glass = !pool && kind > (0.5 as f32) && (pc.flags & 16) != 0
+    let nv = s.max(s.dot3(sf.n, sf.v), 0.0001 as f32)
+    let above = s.add3(sf.pos, s.scale3(sf.n, 0.01 as f32))
+    // Up to four rays, one after the other: glass its reflection, then what comes through it (three colours each on a path of its
+    // own when it is dispersive); a pool its reflection, then what lies under it; anything else its reflection, then its clearcoat's.
+    var rays: u32 = 1
+    var mirror = s.vec3(zero, zero, zero)
+    var ior = one
+    var dispersion = zero
+    var dim = one
+    if pool {
+        rays = 2
+        let f = rs.schlick(WATER_R0, s.max(s.dot3(sf.n, sf.v), zero))
+        mirror = s.vec3(f, f, f)
+    } else if glass {
+        // Reflection and refraction, weighted by Schlick's Fresnel.
+        rays = 2
+        ior = instances[b + 18]
+        let r0 = (one - ior) / (one + ior)
+        let fresnel = rs.schlick(r0 * r0, s.max(s.dot3(sf.n, sf.v), zero))
+        mirror = s.vec3(fresnel, fresnel, fresnel)
+        if rich {
+            dispersion = instances[b + 29]
+            if dispersion > zero { rays = 4 }
+            if instances[b + 26] > zero {
+                let base = r0 * r0
+                mirror = p.mix3(mirror, p.airy(s.vec3(base, base, base), s.dot3(sf.n, sf.v), instances[b + 27], instances[b + 28]), instances[b + 26])
+            }
+        }
+    } else if rich && sf.coat > zero {
+        rays = 2
+        dim = one - p.coat_fresnel(sf, s.max(s.dot3(sf.n, sf.v), zero))
+    }
+    var of = Split4 { mirror: mirror, ior: ior, dispersion: dispersion, dim: dim, nv: nv, within: wi.nothing(), at: sf.pos, bright: s.vec3(zero, zero, zero), slot: 0 }
+    if rich && glass {
+        of.slot = (((nb.w + 0.5) as u32) * p.MATERIAL_FLOATS) as u64
+        of.within = wi.of(materials, of.slot)
+        if of.within.clear > 0.0 {
+            of.at = wi.placed(materials, of.slot, sf.pos)
+            let sun = s.xyz(cam.sun_dir)
+            of.bright = es.irradiance(env, cam, sf.n)
+            if !rs.occluded(tlas, above, sun, 200.0) { of.bright = s.add3(of.bright, s.scale3(s.xyz(cam.sun_color), cam.sun_dir.w * (s.max(s.dot3(sf.n, sun), 0.0) * 0.6 + 0.4) * 0.31831)) }
+        }
+    }
+    // (The first is not in the loop: copied in place with its number known it runs three times faster than one body for all. The others share one; with a body for each
+    // of those too the driver took five minutes in place of two and a half, and nothing ran faster.)
+    let first = one_ray(rich, deep, 0, of, sf, b, id, f, pool, glass, view_dir, above, way, air, fog, surfaces, pages, water, extra, grid, volume, env_map, env, tlas, instances, indices,
+        vertices, lights, cam, pc, u1, u2, u3, u4, u5, materials)
+    color = s.xyz(first)
+    if !glass && !pool { far = first.w }
+    var i: u32 = 1
+    while i < rays {
+        color = s.add3(color, s.xyz(one_ray(rich, deep, i, of, sf, b, id, f, pool, glass, view_dir, above, way, air, fog, surfaces, pages, water, extra, grid, volume, env_map, env, tlas, instances, indices,
+            vertices, lights, cam, pc, u1, u2, u3, u4, u5, materials)))
+        i += 1
+    }
+    return s.extend(color, far)
+}

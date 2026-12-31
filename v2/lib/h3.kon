@@ -1,0 +1,466 @@
+// Experimental, like crypto.kon: nobody outside has reviewed it.
+//
+// HTTP/3 (RFC 9114), both sides, with no network in it: requests and answers side by side over QUIC (quic.kon), so that one lost datagram holds up only the message it was of. Used like h2.kon, but with
+// datagrams and a clock: see quic.kon. No push.
+//
+//     var c = h3.server(view who, view chance, h2.limits(), quic.limits(), view first, now)
+//     for event in h3.receive(edit c, view datagram, now) {
+//         if event.kind == h2.MESSAGE { h3.respond(edit c, event.stream, view answer) }
+//     }
+//     for datagram in h3.output(edit c, now) { ... }
+import "h2.kon" as h2
+import "hpack.kon" as hpack
+import "http.kon" as http
+import "qpack.kon" as qpack
+import "quic.kon" as quic
+import "tls13.kon" as tls13
+import "x509.kon" as x509
+
+// Codes of the standard.
+pub const NO_ERROR: u64 = 0x100
+pub const CREATION: u64 = 0x103
+pub const CRITICAL: u64 = 0x104
+pub const UNEXPECTED: u64 = 0x105
+pub const FRAME: u64 = 0x106
+pub const TOO_MUCH: u64 = 0x107
+pub const WRONG_ID: u64 = 0x108
+pub const SETTINGS_ERROR: u64 = 0x109
+pub const NO_SETTINGS: u64 = 0x10a
+pub const REFUSED: u64 = 0x10b
+pub const CANCELLED: u64 = 0x10c
+pub const INCOMPLETE: u64 = 0x10d
+pub const MESSAGE_ERROR: u64 = 0x10e
+pub const COMPRESSION: u64 = 0x200
+pub const COMPRESSION_STREAM: u64 = 0x201
+
+const DATA: u64 = 0
+const HEADERS: u64 = 1
+const SETTINGS: u64 = 4
+const PUSH_PROMISE: u64 = 5
+const GOAWAY: u64 = 7
+const MAX_PUSH: u64 = 13
+
+// What a stream is for.
+const REQUEST: u8 = 0
+const UNKNOWN: u8 = 1
+const CONTROL: u8 = 2
+const ENCODER: u8 = 3
+const DECODER: u8 = 4
+const PASSED: u8 = 5
+
+struct Stream {
+    id: u64
+    role: u8
+    held: List<u8>
+    /// Inside a frame: its kind, and how much of it is still to come.
+    kind: u64
+    left: u64
+    headers: List<http.HttpHeader>
+    body: List<u8>
+    started: bool
+    trailed: bool
+    heard: bool
+    said: bool
+    headOnly: bool
+}
+
+pub struct Conn {
+    q: quic.Conn
+    client: bool
+    limits: h2.Limits
+    known: qpack.Known
+    streams: List<Stream>
+    greeted: bool
+    settled: bool
+    away: bool
+    resets: u64
+    finished: u64
+    /// Those given up here since the caller was told last, and why.
+    given: List<h2.Event>
+}
+func conn(q: quic.Conn, client: bool, limits: h2.Limits): Conn {
+    return Conn { q: take q, client: client, limits: limits, known: qpack.known(), streams: list[], greeted: false, settled: false, away: false, resets: 0, finished: 0, given: list[] }
+}
+func spoken(): List<String> { return list[String("h3")] }
+
+/// The server's side: see quic.server.
+pub func server(who: view tls13.Identity, chance: view List<u8>, limits: h2.Limits, way: quic.Limits, first: view List<u8>, now: i64): Conn { return conn(quic.server(who, spoken(), chance, way, first, now), false, limits) }
+/// The client's side: see quic.client.
+pub func client(host: view String, roots: view List<x509.Certificate>, seconds: i64, chance: view List<u8>, limits: h2.Limits, way: quic.Limits, now: i64): Conn {
+    return conn(quic.client(host, roots, seconds, spoken(), chance, way, now), true, limits)
+}
+
+pub func ready(c: view Conn): bool { return quic.ready(view c.q) }
+pub func ended(c: view Conn): bool { return quic.ended(view c.q) }
+pub func over(c: view Conn, now: i64): bool { return quic.over(view c.q, now) }
+pub func due(c: view Conn): i64 { return quic.due(view c.q) }
+pub func takes(c: view Conn, id: view List<u8>): bool { return quic.takes(view c.q, id) }
+pub func openStreams(c: view Conn): u64 {
+    var many: u64 = 0
+    for s in c.streams { if s.role == REQUEST { many += 1 } }
+    return many
+}
+pub func idOf(c: view Conn): List<u8> { return quic.idOf(view c.q) }
+/// What ended it, found here or told by the other side: see quic.kon and the codes above.
+pub func failure(c: view Conn): u64 { return if c.q.failure != quic.FINE { c.q.failure } else { c.q.told } }
+pub func output(c: edit Conn, now: i64): List<List<u8>> {
+    greet(c)
+    return quic.output(edit c.q, now)
+}
+/// Ends the connection in good order.
+pub func close(c: edit Conn) { fail(c, NO_ERROR) }
+func fail(c: edit Conn, code: u64) {
+    quic.close(edit c.q, code)
+    c.streams.clear()
+}
+
+func frame(out: edit List<u8>, kind: u64, body: view List<u8>) {
+    quic.putNumber(out, kind)
+    quic.putNumber(out, body.length)
+    out.addAll(body.slice(0, body.length))
+}
+/// The stream that tells how this side wants it, once there can be one.
+func greet(c: edit Conn) {
+    if c.greeted || !ready(c) { return }
+    let id = quic.open(edit c.q, false) ?: return
+    c.greeted = true
+    var most: List<u8> = list[]
+    quic.putNumber(edit most, 6)
+    quic.putNumber(edit most, c.limits.head)
+    var out: List<u8> = list[0]
+    frame(edit out, SETTINGS, view most)
+    let went = quic.send(edit c.q, id, view out, false)
+}
+
+func streamAt(c: view Conn, id: u64): Option<u64> {
+    for i, s in c.streams { if s.id == id { return some(i) } }
+    return none
+}
+func add(c: edit Conn, id: u64, role: u8) {
+    c.streams.add(Stream { id: id, role: role, held: list[], kind: 0, left: 0, headers: list[], body: list[], started: false, trailed: false, heard: false, said: false, headOnly: false })
+}
+/// Gives a stream up on both sides.
+func drop(c: edit Conn, id: u64, code: u64) {
+    quic.reset(edit c.q, id, code)
+    quic.stop(edit c.q, id, code)
+    let at = streamAt(c, id) ?: return
+    let gone = c.streams.remove(at)
+    if c.client { c.given.add(h2.nothingEvent(h2.RESET, id as u32, code as u32)) }
+}
+/// Gives a stream up: the other side is told, and nothing more of it comes.
+pub func cancel(c: edit Conn, stream: u32) {
+    drop(c, stream as u64, CANCELLED)
+    c.given.clear()
+}
+
+func say(c: edit Conn, id: u64, headers: view List<http.HttpHeader>, body: view List<u8>): bool {
+    var out: List<u8> = list[]
+    let block = qpack.encode(view c.known, headers)
+    frame(edit out, HEADERS, view block)
+    if body.length > 0 { frame(edit out, DATA, body) }
+    return quic.send(edit c.q, id, view out, true)
+}
+
+/// Answers the request of `stream`. False when the stream is gone or was answered.
+pub func respond(c: edit Conn, stream: u32, answer: view http.HttpResponse): bool {
+    if c.client || ended(c) { return false }
+    let at = streamAt(c, stream as u64) ?: return false
+    if !c.streams[at].heard || c.streams[at].said { return false }
+    let nothing: List<u8> = list[]
+    let headOnly = c.streams[at].headOnly
+    let gone = c.streams.remove(at)
+    c.finished += 1
+    return say(c, stream as u64, h2.answerFields(answer), if headOnly { view nothing } else { view answer.body })
+}
+/// Sends a request and gives its stream; none when no more can be begun now.
+pub func request(c: edit Conn, ask: view http.HttpRequest): Option<u32> {
+    if !c.client || c.away || !ready(c) { return none }
+    let id = quic.open(edit c.q, true) ?: return none
+    add(c, id, REQUEST)
+    let at = c.streams.length - 1
+    c.streams[at].headOnly = ask.method == "HEAD"
+    let went = say(c, id, h2.askFields(ask, "https"), view ask.body)
+    return some(id as u32)
+}
+
+/// Takes a datagram that came and gives what it brought: whole messages, and streams that were given up, by the other side or here, as when an answer is above the limits.
+pub func receive(c: edit Conn, datagram: view List<u8>, now: i64): List<h2.Event> {
+    var events: List<h2.Event> = list[]
+    quic.receive(edit c.q, datagram, now)
+    greet(c)
+    for id in quic.touched(edit c.q) {
+        if ended(c) { break }
+        let heard = quic.read(edit c.q, id)
+        // The two lowest bits: who began it, and whether it goes one way.
+        let known = streamAt(c, id)
+        if known.isNone() {
+            if id & 2 != 0 { add(c, id, UNKNOWN) } else {
+                // Forgotten before its end came, or new, which only a client begins.
+                if c.client { continue }
+                if id >= 4294967292 {
+                    fail(c, NO_ERROR)
+                    break
+                }
+                add(c, id, REQUEST)
+            }
+        }
+        let at = streamAt(c, id) ?: continue
+        if some(code) = heard.broken {
+            broken(c, at, code, edit events)
+            continue
+        }
+        c.streams[at].held.addAll(heard.bytes.slice(0, heard.bytes.length))
+        if c.streams[at].role == REQUEST { asked(c, id, heard.last, edit events) } else { oneWay(c, at, heard.last, edit events) }
+        while c.given.length > 0 { events.add(c.given.remove(0)) }
+    }
+    return take events
+}
+
+func broken(c: edit Conn, at: u64, code: u64, events: edit List<h2.Event>) {
+    let id = c.streams[at].id
+    if c.streams[at].role == REQUEST {
+        drop(c, id, CANCELLED)
+        c.given.clear()
+        events.add(h2.nothingEvent(h2.RESET, id as u32, (code & 4294967295) as u32))
+        // To begin and give up again and again costs the other side nothing, and this one much.
+        c.resets += 1
+        if c.resets > c.limits.resets + c.finished { fail(c, TOO_MUCH) }
+    } else if 2 <= c.streams[at].role <= 4 { fail(c, CRITICAL) } else { let gone = c.streams.remove(at) }
+}
+
+/// The head of the next frame, once it is there: false when more must come first.
+func next(s: edit Stream): bool {
+    var r = quic.reader(s.held.clone())
+    let kind = r.number()
+    let left = r.number()
+    if r.bad { return false }
+    s.kind = kind
+    s.left = left
+    skip(s, r.at)
+    return true
+}
+func skip(s: edit Stream, count: u64) {
+    var rest: List<u8> = list[]
+    rest.addAll(s.held.slice(count, s.held.length))
+    s.held = take rest
+}
+/// Takes a frame of which all is there.
+func whole(s: edit Stream): List<u8> {
+    var out: List<u8> = list[]
+    out.addAll(s.held.slice(0, s.left))
+    let size = s.left
+    skip(s, size)
+    s.left = 0
+    return take out
+}
+
+/// What came on the stream of a message.
+func asked(c: edit Conn, id: u64, last: bool, events: edit List<h2.Event>) {
+    var inFrame = false
+    while !ended(c) {
+        let at = streamAt(c, id) ?: return
+        if c.streams[at].heard { return }
+        if c.streams[at].left == 0 {
+            if c.streams[at].held.length == 0 || !next(edit c.streams[at]) { break }
+            let kind = c.streams[at].kind
+            if kind == 2 || kind == 3 || kind == SETTINGS || 6 <= kind <= 9 || kind == MAX_PUSH || (kind == DATA && (!c.streams[at].started || c.streams[at].trailed)) || (kind == HEADERS && c.streams[at].trailed) {
+                fail(c, UNEXPECTED)
+                return
+            }
+            // A push was never allowed: a client says so by the id, a server by the frame.
+            if kind == PUSH_PROMISE {
+                let code = if c.client { WRONG_ID } else { UNEXPECTED }
+                fail(c, code)
+                return
+            }
+            if kind == HEADERS && c.streams[at].left > c.limits.head {
+                drop(c, id, TOO_MUCH)
+                return
+            }
+        }
+        let kind = c.streams[at].kind
+        if kind == HEADERS {
+            if c.streams[at].held.length < c.streams[at].left {
+                inFrame = true
+                break
+            }
+            let block = whole(edit c.streams[at])
+            fields(c, id, view block)
+            continue
+        }
+        let size = if c.streams[at].held.length < c.streams[at].left { c.streams[at].held.length } else { c.streams[at].left }
+        if size == 0 && c.streams[at].left > 0 {
+            inFrame = true
+            break
+        }
+        if kind == DATA {
+            var all: u64 = size
+            for s in c.streams { all += s.body.length }
+            if c.streams[at].body.length + size > c.limits.body || all > c.limits.held {
+                drop(c, id, TOO_MUCH)
+                return
+            }
+            var piece: List<u8> = list[]
+            piece.addAll(c.streams[at].held.slice(0, size))
+            c.streams[at].body.addAll(piece.slice(0, size))
+        }
+        skip(edit c.streams[at], size)
+        c.streams[at].left -= size
+    }
+    if !last || ended(c) { return }
+    let at = streamAt(c, id) ?: return
+    if inFrame || c.streams[at].held.length > 0 {
+        fail(c, FRAME)
+        return
+    }
+    if !c.streams[at].started {
+        drop(c, id, INCOMPLETE)
+        return
+    }
+    if !h2.fits(view c.streams[at].headers, c.streams[at].body.length, c.streams[at].headOnly && c.client) {
+        drop(c, id, MESSAGE_ERROR)
+        return
+    }
+    let body = c.streams[at].body.clone()
+    c.streams[at].body.clear()
+    events.add(h2.messageOf(id as u32, view c.streams[at].headers, take body, c.client))
+    c.streams[at].heard = true
+    if c.client {
+        let gone = c.streams.remove(at)
+        c.finished += 1
+    } else { for h in c.streams[at].headers { if h.name == ":method" && h.value == "HEAD" { c.streams[at].headOnly = true } } }
+}
+
+func fields(c: edit Conn, id: u64, block: view List<u8>) {
+    let at = streamAt(c, id) ?: return
+    let found = qpack.decode(view c.known, block, c.limits.headers, c.limits.head)
+    match take found {
+        ok(headers) => {
+            if c.streams[at].started {
+                // Trailers: they name nothing of the message.
+                for h in headers {
+                    if h.name.byteLength == 0 || h.name.byte(0) == 58 {
+                        drop(c, id, MESSAGE_ERROR)
+                        return
+                    }
+                }
+                c.streams[at].trailed = true
+                return
+            }
+            if !h2.wellFormed(view headers, c.client) {
+                drop(c, id, MESSAGE_ERROR)
+                return
+            }
+            // A response of 1xx only says to wait.
+            if c.client && headers[0].value.byte(0) == 49 { return }
+            c.streams[at].headers = take headers
+            c.streams[at].started = true
+        }
+        err(why) => { match why { hpack.HpackError.TooMany => { drop(c, id, TOO_MUCH) } _ => { fail(c, COMPRESSION) } } }
+    }
+}
+
+/// What came on a stream of one way.
+func oneWay(c: edit Conn, at: u64, last: bool, events: edit List<h2.Event>) {
+    if c.streams[at].role == UNKNOWN {
+        var r = quic.reader(c.streams[at].held.clone())
+        let kind = r.number()
+        if r.bad {
+            if last { let gone = c.streams.remove(at) }
+            return
+        }
+        skip(edit c.streams[at], r.at)
+        let role = if kind == 0 { CONTROL } else if kind == 2 { ENCODER } else if kind == 3 { DECODER } else { PASSED }
+        if role != PASSED && twice(c, role) || kind == 1 {
+            let code = if kind == 1 && c.client { WRONG_ID } else { CREATION }
+            fail(c, code)
+            return
+        }
+        c.streams[at].role = role
+        let id = c.streams[at].id
+        if role == PASSED { quic.stop(edit c.q, id, CREATION) }
+    }
+    let role = c.streams[at].role
+    if role == PASSED || role == DECODER { c.streams[at].held.clear() }
+    // The table has no room, so all that may be said of it is that its room is nothing.
+    if role == ENCODER {
+        for b in c.streams[at].held {
+            if b != 32 {
+                fail(c, COMPRESSION_STREAM)
+                return
+            }
+        }
+        c.streams[at].held.clear()
+    }
+    while role == CONTROL && !ended(c) {
+        if c.streams[at].left == 0 && c.streams[at].kind == 0 {
+            if c.streams[at].held.length == 0 || !next(edit c.streams[at]) { break }
+            let kind = c.streams[at].kind
+            if !c.settled && kind != SETTINGS {
+                fail(c, NO_SETTINGS)
+                return
+            }
+            if kind <= 2 || kind == PUSH_PROMISE || kind == 6 || 8 <= kind <= 9 || (kind == SETTINGS && c.settled) || (kind == MAX_PUSH && c.client) {
+                fail(c, UNEXPECTED)
+                return
+            }
+            if (kind == SETTINGS || kind == GOAWAY || kind == MAX_PUSH || kind == 3) && c.streams[at].left > 4096 {
+                fail(c, TOO_MUCH)
+                return
+            }
+        }
+        let kind = c.streams[at].kind
+        if kind == SETTINGS || kind == GOAWAY {
+            if c.streams[at].held.length < c.streams[at].left { break }
+            let body = whole(edit c.streams[at])
+            if kind == SETTINGS { settings(c, take body) } else {
+                var r = quic.reader(take body)
+                let from = r.number()
+                if r.bad || !r.over() {
+                    fail(c, FRAME)
+                    return
+                }
+                c.away = true
+                events.add(h2.nothingEvent(h2.AWAY, (from & 4294967295) as u32, 0))
+            }
+        } else {
+            let size = if c.streams[at].held.length < c.streams[at].left { c.streams[at].held.length } else { c.streams[at].left }
+            skip(edit c.streams[at], size)
+            c.streams[at].left -= size
+            if c.streams[at].left > 0 { break }
+        }
+        if ended(c) { return }
+        c.streams[at].kind = 0
+    }
+    if last && !ended(c) { if role == PASSED { let gone = c.streams.remove(at) } else { fail(c, CRITICAL) } }
+}
+func twice(c: view Conn, role: u8): bool {
+    for s in c.streams { if s.role == role { return true } }
+    return false
+}
+
+func settings(c: edit Conn, body: List<u8>) {
+    var r = quic.reader(take body)
+    var seen: List<u64> = list[]
+    while !r.over() {
+        let key = r.number()
+        let value = r.number()
+        if r.bad {
+            fail(c, FRAME)
+            return
+        }
+        for one in seen {
+            if one == key {
+                fail(c, SETTINGS_ERROR)
+                return
+            }
+        }
+        seen.add(key)
+        // Those of HTTP/2 that mean nothing here must not come.
+        if 2 <= key <= 5 {
+            fail(c, SETTINGS_ERROR)
+            return
+        }
+    }
+    c.settled = true
+}

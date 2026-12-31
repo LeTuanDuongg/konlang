@@ -1,0 +1,246 @@
+// Windows completion-port reactor that wakes ready-queue tickets (docs/v3/language/ASYNC_MODEL.md).
+// Link: v2/async/reactor_win.c and -lws2_32.
+import "ready.kon" as asyncQueue
+import "std/future.kon" as future
+
+extern "C" func kon_reactor_open(capacity: u32): u64
+extern "C" func kon_reactor_close(handle: u64): u32
+extern "C" func kon_reactor_timer(handle: u64, millis: u32, a: u64, b: u64): u64
+extern "C" func kon_reactor_recv(handle: u64, sock: u64, a: u64, b: u64): u64
+extern "C" func kon_reactor_stage(handle: u64, bytes: *u8, length: u64): i32
+extern "C" func kon_reactor_send(handle: u64, sock: u64, a: u64, b: u64): u64
+extern "C" func kon_reactor_cancel(handle: u64, id: u64): i32
+extern "C" func kon_reactor_next(handle: u64, millis: i32): u64
+extern "C" func kon_reactor_status(handle: u64, id: u64): i32
+extern "C" func kon_reactor_user_a(handle: u64, id: u64): u64
+extern "C" func kon_reactor_user_b(handle: u64, id: u64): u64
+extern "C" func kon_reactor_bytes(handle: u64, id: u64): u64
+extern "C" func kon_reactor_take(handle: u64, id: u64, out: *u8, room: u64): u64
+extern "C" func kon_reactor_release(handle: u64, id: u64): i32
+extern "C" func kon_reactor_outstanding(handle: u64): u32
+extern "C" func kon_reactor_held(handle: u64): u32
+extern "C" func kon_reactor_listen(backlog: u32): u64
+extern "C" func kon_reactor_port_of(sock: u64): u32
+extern "C" func kon_reactor_connect(handle: u64, port: u32): u64
+extern "C" func kon_reactor_accept(handle: u64, listener: u64): u64
+extern "C" func kon_reactor_close_socket(sock: u64): i32
+extern "C" func kon_reactor_adopt(handle: u64, raw: u64): u64
+extern "C" func kon_reactor_retire(handle: u64, a: u64, b: u64): u32
+extern "C" func kon_reactor_now_us(): u64
+extern "C" func kon_reactor_peak_bytes(): u64
+
+pub struct Op implements Copy {
+    id: u64
+}
+
+pub enum Status implements Copy {
+    Pending
+    Done
+    Canceled
+    Failed
+    Unknown
+}
+
+// Opaque (spec 26.32): sockets and reactors come only from this file, so safe code cannot forge one.
+pub opaque struct Socket implements Copy {
+    handle: u64
+
+    pub func id(view self): u64 { return self.handle }
+}
+
+// A completion dequeued by `pump`. `woke` is false when the ticket was stale or retired.
+pub struct Event implements Copy {
+    op: Op
+    status: Status
+    ticket: asyncQueue.Ticket
+    woke: bool
+}
+
+pub opaque struct Reactor {
+    handle: u64
+    queue: u64
+
+    pub func timer(edit self, millis: u32, ticket: asyncQueue.Ticket): Option<Op> {
+        if ticket.queue != self.queue { return none }
+        var id: u64 = 0
+        unsafe { id = kon_reactor_timer(self.handle, millis, ticket.slot, ticket.generation) }
+        if id == 0 { return none }
+        return some(Op { id: id })
+    }
+
+    pub func recv(edit self, sock: Socket, ticket: asyncQueue.Ticket): Option<Op> {
+        if ticket.queue != self.queue { return none }
+        var id: u64 = 0
+        unsafe { id = kon_reactor_recv(self.handle, sock.handle, ticket.slot, ticket.generation) }
+        if id == 0 { return none }
+        return some(Op { id: id })
+    }
+
+    pub func send(edit self, sock: Socket, bytes: view List<u8>, ticket: asyncQueue.Ticket): Option<Op> {
+        if ticket.queue != self.queue || bytes.length > 4096 { return none }
+        var id: u64 = 0
+        unsafe {
+            let staged = kon_reactor_stage(self.handle, bytes.data(), bytes.length)
+            id = kon_reactor_send(self.handle, sock.handle, ticket.slot, ticket.generation)
+        }
+        if id == 0 { return none }
+        return some(Op { id: id })
+    }
+
+    pub func cancel(edit self, op: Op): bool {
+        var done: i32 = 0
+        unsafe { done = kon_reactor_cancel(self.handle, op.id) }
+        return done == 1
+    }
+
+    pub func status(view self, op: Op): Status {
+        var code: i32 = 0
+        unsafe { code = kon_reactor_status(self.handle, op.id) }
+        if code == 0 { return Status.Pending }
+        if code == 1 { return Status.Done }
+        if code == 2 { return Status.Canceled }
+        if code == 3 { return Status.Failed }
+        return Status.Unknown
+    }
+
+    // Received bytes of a completed receive. Empty for any other operation.
+    pub func received(view self, op: Op): List<u8> {
+        var count: u64 = 0
+        unsafe { count = kon_reactor_bytes(self.handle, op.id) }
+        var out = List<u8>.filled(count, 0)
+        var got: u64 = 0
+        unsafe { got = kon_reactor_take(self.handle, op.id, out.data(), count) }
+        if got != count { out.clear() }
+        return out
+    }
+
+    pub func transferred(view self, op: Op): u64 {
+        var count: u64 = 0
+        unsafe { count = kon_reactor_bytes(self.handle, op.id) }
+        return count
+    }
+
+    // Frees a slot whose completion was dequeued. Refuses pending, stale or released IDs.
+    pub func release(edit self, op: Op): bool {
+        var done: i32 = 0
+        unsafe { done = kon_reactor_release(self.handle, op.id) }
+        return done == 1
+    }
+
+    pub func outstanding(view self): u32 {
+        var count: u32 = 0
+        unsafe { count = kon_reactor_outstanding(self.handle) }
+        return count
+    }
+
+    pub func held(view self): u32 {
+        var count: u32 = 0
+        unsafe { count = kon_reactor_held(self.handle) }
+        return count
+    }
+
+    // Dequeues one completion and wakes its ticket. `millis < 0` waits without limit.
+    pub func pump(edit self, queue: edit asyncQueue.ReadyQueue, millis: i32): Option<Event> {
+        if queue.id != self.queue { return none }
+        var id: u64 = 0
+        var slot: u64 = 0
+        var generation: u64 = 0
+        unsafe {
+            id = kon_reactor_next(self.handle, millis)
+            if id != 0 {
+                slot = kon_reactor_user_a(self.handle, id)
+                generation = kon_reactor_user_b(self.handle, id)
+            }
+        }
+        if id == 0 { return none }
+        let op = Op { id: id }
+        let ticket = asyncQueue.Ticket { queue: self.queue, slot: slot, generation: generation }
+        let woke = queue.wake(ticket)
+        return some(Event { op: op, status: self.status(op), ticket: ticket, woke: woke })
+    }
+
+    pub func connect(edit self, port: u32): Option<Socket> {
+        var sock: u64 = 0
+        unsafe { sock = kon_reactor_connect(self.handle, port) }
+        if sock == 0 { return none }
+        return some(Socket { handle: sock })
+    }
+
+    pub func accept(edit self, listener: Socket): Option<Socket> {
+        var sock: u64 = 0
+        unsafe { sock = kon_reactor_accept(self.handle, listener.handle) }
+        if sock == 0 { return none }
+        return some(Socket { handle: sock })
+    }
+
+    // Points `cx` at this reactor and `ticket`, so I/O leaves polled under it register for that ticket.
+    pub func bind(view self, cx: edit future.Context, ticket: asyncQueue.Ticket) {
+        unsafe { cx.reactor = future.ReactorLink { raw: self.handle } }
+        cx.queue = ticket.queue
+        cx.slot = ticket.slot
+        cx.generation = ticket.generation
+    }
+
+    // Executor-owned retirement for a dropped frame: cancels every operation registered under
+    // `ticket` and frees each when its completion arrives. Call before `ReadyQueue.retired`.
+    pub func retire(edit self, ticket: asyncQueue.Ticket): u32 {
+        if ticket.queue != self.queue { return 0 }
+        var count: u32 = 0
+        unsafe { count = kon_reactor_retire(self.handle, ticket.slot, ticket.generation) }
+        return count
+    }
+
+    // Takes over an OS socket detached from std/net (`TcpStream.detach`). On failure the socket is closed.
+    pub func adopt(edit self, raw: u64): Option<Socket> {
+        var sock: u64 = 0
+        unsafe { sock = kon_reactor_adopt(self.handle, raw) }
+        if sock == 0 { return none }
+        return some(Socket { handle: sock })
+    }
+
+    // Cancels and drains every outstanding operation, then frees the port. Returns the drained count.
+    pub func close(edit self): u32 {
+        var drained: u32 = 0
+        unsafe { drained = kon_reactor_close(self.handle) }
+        self.handle = 0
+        return drained
+    }
+}
+
+pub func open(queue: view asyncQueue.ReadyQueue, capacity: u32): Option<Reactor> {
+    var handle: u64 = 0
+    unsafe { handle = kon_reactor_open(capacity) }
+    if handle == 0 { return none }
+    return some(Reactor { handle: handle, queue: queue.id })
+}
+
+pub func listen(backlog: u32): Option<Socket> {
+    var sock: u64 = 0
+    unsafe { sock = kon_reactor_listen(backlog) }
+    if sock == 0 { return none }
+    return some(Socket { handle: sock })
+}
+
+pub func portOf(sock: Socket): u32 {
+    var port: u32 = 0
+    unsafe { port = kon_reactor_port_of(sock.handle) }
+    return port
+}
+
+pub func closeSocket(sock: Socket): bool {
+    var done: i32 = 0
+    unsafe { done = kon_reactor_close_socket(sock.handle) }
+    return done == 1
+}
+
+pub func nowMicros(): u64 {
+    var now: u64 = 0
+    unsafe { now = kon_reactor_now_us() }
+    return now
+}
+
+pub func peakBytes(): u64 {
+    var peak: u64 = 0
+    unsafe { peak = kon_reactor_peak_bytes() }
+    return peak
+}

@@ -1,0 +1,185 @@
+// KonRender-AAA M3: temporal upscaling from the internal resolution to the output. Each output pixel gathers the
+// 3 x 3 internal samples around where it falls, each at the position it was actually rendered (its pixel centre
+// moved by the frame's jitter), weighted by a Gaussian of its distance (Blackman-Harris fit, exp(-2.29 d^2) in
+// internal pixels); the history (output resolution, bilinear) is fetched where the nearest sample's motion vector
+// says the pixel was, clamped to the 3 x 3 samples' range, and blended with this frame's estimate by a weight that
+// grows with how close this frame's nearest sample lies. Over the 8-frame Halton jitter the samples cover the
+// output pixels' grid.
+import "../../../gpu/shader.kon" as s
+import "../pbr.kon" as p
+import "../rt_shared.kon" as rs
+
+// Constrain a negative four-tap lobe to avoid clipping any channel.
+// The working space is HDR, so white must include highlights above unity.
+func lobe(a: f32,b: f32,c: f32,d: f32,center: f32): f32 {
+    let low = s.min(s.min(a,b),s.min(c,d))
+    let high = s.max(s.max(a,b),s.max(c,d))
+    let white = s.max((1.0 as f32),s.max(high,center)*(1.25 as f32))
+    let blackLimit = s.min(low,center)/s.max((0.0001 as f32),(4.0 as f32)*high)
+    let whiteLimit = (white-s.max(high,center))/s.max((0.0001 as f32),(4.0 as f32)*(white-low))
+    return s.clamp(s.min(blackLimit,whiteLimit),(0.0 as f32),(0.1875 as f32))
+}
+
+func edge(pixel: i32, extent: f32, tsr: bool): i32 {
+    if !tsr { return pixel }
+    if pixel < 0 { return 0 }
+    if pixel >= (extent as i32) { return (extent as i32)-1 }
+    return pixel
+}
+
+@compute(8, 8, 1)
+@binding("current", 0, 0)
+@binding("history", 0, 1)
+@binding("motion", 0, 2)
+@binding("target", 0, 3)
+@binding("normal", 0, 4)
+@push_constant("pc")
+pub func main(id: s.UVec3, current: s.TextureF, history: s.TextureF, motion: s.TextureF, target: s.ImageRgba16f, normal: s.TextureF, pc: rs.TaauPush) {
+    if id.x >= pc.width || id.y >= pc.height { return }
+    let x = id.x as i32
+    let y = id.y as i32
+    let zero = 0.0 as f32
+    let one = 1.0 as f32
+    let half = 0.5 as f32
+    let u = ((x as f32) + half) / (pc.width as f32)
+    let v = ((y as f32) + half) / (pc.height as f32)
+    // Where (u, v) lies in the internal image, in pixel units (a sample i shows the scene at uv (i + 0.5) / size - jitter / 2).
+    let cx = (u + pc.jitter_x * half) * pc.in_width - half
+    let cy = (v + pc.jitter_y * half) * pc.in_height - half
+    let tsr = (pc.flags & 8) != 0
+    let ix = edge(s.floor(cx + half) as i32,pc.in_width,tsr)
+    let iy = edge(s.floor(cy + half) as i32,pc.in_height,tsr)
+    let adaptive = (pc.flags & 16) != 0
+    var tag = zero
+    if adaptive { tag = s.texelF(normal,ix,iy,0).w }
+    var leaf = tag <= -(2.0 as f32) && tag >= -(4.0 as f32)
+    let water = tag == -(5.0 as f32)
+    var sum = s.vec3(zero, zero, zero)
+    var total = zero
+    var best = zero
+    let big = 65504.0 as f32
+    var lo = s.vec3(big, big, big)
+    var hi = s.vec3(zero - big, zero - big, zero - big)
+    // For games (flags 4): the neighbourhood's mean and spread under a wide kernel, which change smoothly from pixel to pixel.
+    let soft = (pc.flags & 4) != 0
+    var first = s.vec3(zero, zero, zero)
+    var second = first
+    var share = zero
+    var j: i32 = 0 - 1
+    while j <= 1 {
+        var i: i32 = 0 - 1
+        while i <= 1 {
+            let sx = ix + i
+            let sy = iy + j
+            let c = s.xyz(s.texelF(current, edge(sx,pc.in_width,tsr), edge(sy,pc.in_height,tsr), 0))
+            let dx = (sx as f32) - cx
+            let dy = (sy as f32) - cy
+            let w = rs.exp_neg((2.29 as f32) * (dx * dx + dy * dy))
+            sum = s.add3(sum, s.scale3(c, w))
+            total = total + w
+            best = s.max(best, w)
+            if soft {
+                let g = rs.exp_neg(dx * dx + dy * dy)
+                first = s.add3(first, s.scale3(c, g))
+                second = s.add3(second, s.scale3(s.mul3(c, c), g))
+                share = share + g
+            }
+            lo = s.vec3(s.min(lo.x, c.x), s.min(lo.y, c.y), s.min(lo.z, c.z))
+            hi = s.vec3(s.max(hi.x, c.x), s.max(hi.y, c.y), s.max(hi.z, c.z))
+            i += 1
+        }
+        j += 1
+    }
+    var cur = s.scale3(sum, one / s.max(total, 0.0001 as f32))
+    if soft {
+        // The last picture is held to that spread: a box of the nine samples' extremes is one and the same for all the output pixels
+        // over an internal one, and shows as blocks on whatever moves.
+        let k = one / s.max(share, 0.0001)
+        let mean = s.scale3(first, k)
+        let wide = s.scale3(second, k)
+        let sx = s.sqrt(s.max(wide.x - mean.x * mean.x, zero)) * 1.3
+        let sy = s.sqrt(s.max(wide.y - mean.y * mean.y, zero)) * 1.3
+        let sz = s.sqrt(s.max(wide.z - mean.z * mean.z, zero)) * 1.3
+        lo = s.vec3(s.max(mean.x - sx, lo.x), s.max(mean.y - sy, lo.y), s.max(mean.z - sz, lo.z))
+        hi = s.vec3(s.min(mean.x + sx, hi.x), s.min(mean.y + sy, hi.y), s.min(mean.z + sz, hi.z))
+    }
+    if (pc.flags & 1) == 0 || (pc.flags & 2) != 0 {
+        s.imageStore(target, x, y, s.extend(cur, one))
+        return
+    }
+    var mv = s.texelF(motion, ix, iy, 0)
+    if (pc.flags & 4) != 0 {
+        // The fastest motion around: the rim of something moving is followed with it, not left to what stands behind.
+        var most = mv.x * mv.x + mv.y * mv.y
+        var k: i32 = 0
+        while k < 9 {
+            let m = s.texelF(motion, edge(ix + (k % 3) - 1,pc.in_width,tsr), edge(iy + (k / 3) - 1,pc.in_height,tsr), 0)
+            if adaptive {
+                let q = s.texelF(normal,edge(ix+(k%3)-1,pc.in_width,true),edge(iy+(k/3)-1,pc.in_height,true),0).w
+                let foliage = q <= -(2.0 as f32) && q >= -(4.0 as f32)
+                // Include subpixel gaps in foliage coverage. Never dilate motion across water edges.
+                if foliage && !water { leaf = true }
+                if (q == -(5.0 as f32)) != water {
+                    k += 1
+                    continue
+                }
+            }
+            let speed = m.x * m.x + m.y * m.y
+            if speed > most {
+                most = speed
+                mv = m
+            }
+            k += 1
+        }
+    }
+    let pu = u - mv.x
+    let pv = v - mv.y
+    if pu < zero || pu > one || pv < zero || pv > one {
+        s.imageStore(target, x, y, s.extend(cur, one))
+        return
+    }
+    let h = s.xyz(s.sampleF(history, s.vec2(pu, pv)))
+    let hc = s.vec3(s.clamp(h.x, lo.x, hi.x), s.clamp(h.y, lo.y, hi.y), s.clamp(h.z, lo.z, hi.z))
+    var a = pc.blend * s.max(best, 0.2 as f32)
+    if soft {
+        // Where the last picture had to give way, this frame's smooth estimate takes over.
+        let off = s.max(s.abs(h.x - hc.x), s.max(s.abs(h.y - hc.y), s.abs(h.z - hc.z)))
+        let lost = s.clamp(off / (p.luminance(hc) + 0.05) - 0.1, zero, one)
+        let mean = s.scale3(first, one / s.max(share, 0.0001))
+        cur = p.mix3(cur, mean, lost)
+        a = s.mix(a, 0.35, lost)
+    }
+    if (pc.flags & 8) == 0 {
+        s.imageStore(target, x, y, s.vec4(s.mix(hc.x, cur.x, a), s.mix(hc.y, cur.y, a), s.mix(hc.z, cur.z, a), one))
+        return
+    }
+    // The resolved image is also next frame's history. Repeated high-gain
+    // sharpening there turns subpixel coverage changes into a crawling edge.
+    if leaf || water {
+        let mean = s.scale3(first,one/s.max(share,(0.0001 as f32)))
+        let speed = s.max(s.abs(mv.x)*(pc.width as f32),s.abs(mv.y)*(pc.height as f32))
+        let rejection = s.abs(p.luminance(h)-p.luminance(hc))/((0.04 as f32)+p.luminance(hc))
+        let reset = s.clamp((rejection-(0.09 as f32))*(1.6 as f32)+speed*(0.14 as f32),zero,one)
+        var mixIn = (0.075 as f32)+(0.1 as f32)*(one-best)
+        if water { mixIn = (0.17 as f32) }
+        let filtered = p.mix3(cur,mean,(0.38 as f32))
+        let stable = p.mix3(hc,filtered,s.mix(mixIn,(0.72 as f32),reset))
+        s.imageStore(target,x,y,s.extend(stable,one))
+        return
+    }
+    let resolved = p.mix3(hc,cur,a)
+    let north = s.xyz(s.texelF(current,ix,edge(iy-1,pc.in_height,true),0))
+    let south = s.xyz(s.texelF(current,ix,edge(iy+1,pc.in_height,true),0))
+    let west = s.xyz(s.texelF(current,edge(ix-1,pc.in_width,true),iy,0))
+    let east = s.xyz(s.texelF(current,edge(ix+1,pc.in_width,true),iy,0))
+    let cross = s.add3(s.add3(north,south),s.add3(west,east))
+    let red = lobe(north.x,south.x,west.x,east.x,resolved.x)
+    let green = lobe(north.y,south.y,west.y,east.y,resolved.y)
+    let blue = lobe(north.z,south.z,west.z,east.z,resolved.z)
+    let noise = s.abs(p.luminance(resolved)-p.luminance(cross)*(0.25 as f32))
+    let range = s.max((0.0001 as f32),p.luminance(hi)-p.luminance(lo))
+    var amount = s.min(red,s.min(green,blue))*(one-half*s.clamp(noise/range,zero,one))
+    if adaptive { amount = s.min(amount,0.047 as f32) }
+    let sharp = s.scale3(s.sub3(resolved,s.scale3(cross,amount)),one/(one-(4.0 as f32)*amount))
+    s.imageStore(target,x,y,s.vec4(s.clamp(sharp.x,lo.x,hi.x),s.clamp(sharp.y,lo.y,hi.y),s.clamp(sharp.z,lo.z,hi.z),one))
+}

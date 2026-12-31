@@ -1,0 +1,492 @@
+// `@tailcall` before a function (spec 26.99): every call at its end is a jump, in every kind of build, so a million such
+// calls take no more stack than one. A call at the end that something has to follow is K2-TAIL-001, which says what.
+//
+// Ownership has decided what is dropped where, and which local may hold a borrow of which (own_check_v2.kon); this
+// follows each call to the return through those decisions. The emitter asks the same walk which calls to write as jumps,
+// so what is accepted here and what is made there cannot differ.
+import "../ir/executable_v2.kon" as exec
+import "../ir/model_v2.kon" as ir
+import "../ownership/own_ir_v2.kon" as o
+import "../ownership/own_v2.kon" as own
+import "attributes_v2.kon" as attrs
+import "constant_bytes_v2.kon" as constants
+import "type_layout_v2.kon" as layouts
+
+pub enum Why implements Copy {
+    Fine
+    // Not at the end at all.
+    Other
+    Deferred
+    Freed
+    Borrowed
+    Promised
+    Parameters
+    Result
+    Lanes
+    Large
+    Unmarked
+    Dynamic
+    Closed
+    Absent
+    Recorded
+    Interrupt
+}
+
+pub struct Found implements Copy {
+    pub declaration: u64
+    // What is called; 0 for a call through a value.
+    pub callee: u64
+    pub why: Why
+    // The call, or the function when it has none at its end.
+    pub span: u64
+    // What comes after it, and the local that is about, where that has a name.
+    pub after: u64
+    pub name: u64
+}
+
+struct Step implements Copy {
+    why: Why
+    event: u64
+}
+
+func unit(m: view ir.Module, ty: u64): bool { return ty == 0 || m.types[ty - 1].kind == ir.TypeKind.Unit }
+
+func has(all: view List<u64>, one: u64): bool {
+    for i in 0..all.length { if all[i] == one { return true } }
+    return false
+}
+
+func input(f: view exec.Function, e: exec.Event, k: u64): u64 { return f.inputs[e.inputs.start + k] }
+
+func fed_by(f: view exec.Function, e: exec.Event, values: view List<u64>): bool {
+    for k in 0..e.inputs.count { if has(values, input(f, e, k)) { return true } }
+    return false
+}
+
+// Whether the code of `node` was written inside a `defer`.
+func in_defer(m: view ir.Module, node: u64): bool {
+    if node == 0 || m.nodes[node - 1].span == 0 { return false }
+    let at = m.spans[m.nodes[node - 1].span - 1]
+    for i in 0..m.nodes.length {
+        if m.nodes[i].kind != ir.NodeKind.Defer || m.nodes[i].span == 0 { continue }
+        let around = m.spans[m.nodes[i].span - 1]
+        if around.source == at.source && around.start <= at.start && at.end <= around.end { return true }
+    }
+    return false
+}
+
+// The kind of call that can be a jump: of a Kon function, or through a value. A C function and what the compiler has
+// built in do not call back, so a call of one stays a call.
+func of_kon(m: view ir.Module, f: view exec.Function, e: exec.Event): bool {
+    if e.kind != exec.EventKind.Evaluate || e.node == 0 { return false }
+    let node = m.nodes[e.node - 1]
+    if node.kind != ir.NodeKind.Call { return false }
+    if node.call_target != ir.CallTargetKind.Declaration { return e.inputs.count > 0 }
+    let kind = m.declarations[node.a - 1].kind
+    return kind == ir.DeclKind.Function || kind == ir.DeclKind.Method
+}
+
+// Whether what is computed from event `at` on (counted from 0) is asked in an `@ensures`.
+func promised_from(m: view ir.Module, f: view exec.Function, at: u64): bool {
+    for i in at..f.events.length {
+        let e = f.events[i]
+        if e.block != f.events[at].block || e.kind != exec.EventKind.Evaluate || e.node == 0 { continue }
+        let node = m.nodes[e.node - 1]
+        if node.kind == ir.NodeKind.Call && node.call_target == ir.CallTargetKind.Declaration && attrs.decl_named(m, node.a, "$postcondition") { return true }
+    }
+    return false
+}
+
+// Follows the call `call` to where the function returns what it gave. The first thing on the way that has to be done after
+// it, `Other` when the function goes on with something else.
+func follow(m: view ir.Module, f: view exec.Function, b: view o.Body, call: u64): Step {
+    let e = f.events[call - 1]
+    let nothing = unit(m, e.ty)
+    var values: List<u64> = list[call]
+    var locals: List<u64> = list[]
+    var found = Step { why: Why.Fine, event: 0 }
+    var work: List<u64> = list[e.block]
+    var seen: List<u64> = list[]
+    while work.length > 0 {
+        let block = work.pop().unwrap()
+        if has(view seen, block) { continue }
+        seen.add(block)
+        for i in 0..f.events.length {
+            let next = f.events[i]
+            if next.block != block || block == e.block && i < call { continue }
+            if next.kind == exec.EventKind.Ownership || next.kind == exec.EventKind.AddressPlace || next.kind == exec.EventKind.ReadPlace { continue }
+            if next.kind == exec.EventKind.ReadLocal {
+                if has(view locals, next.local) { values.add(i + 1) }
+                continue
+            }
+            if next.kind == exec.EventKind.WriteLocal {
+                // Of a local that goes with the frame, only one that holds the result matters.
+                if has(view values, input(f, next, 0)) { locals.add(next.local) } else if has(view locals, next.local) { return Step { why: Why.Other, event: i + 1 } }
+                continue
+            }
+            var why = Why.Other
+            if in_defer(m, next.node) { why = Why.Deferred }
+            if next.kind == exec.EventKind.Cleanup {
+                let cleanup = f.cleanups[next.cleanup - 1]
+                if cleanup.kind != exec.CleanupKind.Drop { continue }
+                let ty = place_type(m, f, b, cleanup.place)
+                if ty != 0 && m.types[ty - 1].drop == ir.DropState.Trivial { continue }
+                if why == Why.Other { why = Why.Freed }
+            }
+            if why == Why.Other && promised_from(m, f, i) { why = Why.Promised }
+            if why == Why.Other { return Step { why: why, event: i + 1 } }
+            if found.why == Why.Fine { found = Step { why: why, event: i + 1 } }
+        }
+        let exit = f.terminators[block - 1]
+        if exit.kind == exec.ExitKind.Jump { work.add(exit.yes) } else if exit.kind == exec.ExitKind.Branch {
+            // A `defer` may ask something; the program itself may not.
+            if found.why != Why.Deferred { return Step { why: Why.Other, event: 0 } }
+            work.add(exit.yes)
+            work.add(exit.no)
+        } else if exit.kind == exec.ExitKind.Return {
+            if exit.value == 0 {
+                if !nothing && found.why == Why.Fine { found = Step { why: Why.Result, event: 0 } }
+            } else if !has(view values, exit.value) && !(nothing && unit(m, f.events[exit.value - 1].ty)) { return Step { why: Why.Other, event: 0 } }
+        }
+    }
+    return found
+}
+
+func bare(m: view ir.Module, ty: u64): u64 {
+    var at = ty
+    while at != 0 && (m.types[at - 1].kind == ir.TypeKind.View || m.types[at - 1].kind == ir.TypeKind.Edit) { at = m.types[at - 1].element }
+    return at
+}
+
+func place_type(m: view ir.Module, f: view exec.Function, b: view o.Body, id: u64): u64 {
+    if id == 0 || id > b.places.length { return 0 }
+    let p = b.places[id - 1]
+    if p.parent == 0 {
+        if p.local == 0 || p.local > f.locals.length { return 0 }
+        return f.locals[p.local - 1].ty
+    }
+    if p.dynamic || p.field >= o.index_key() {
+        let owner = place_type(m, f, b, p.parent)
+        if owner == 0 { return 0 }
+        return m.types[bare(m, owner) - 1].element
+    }
+    if p.field == 0 || p.field > m.fields.length { return 0 }
+    return m.fields[p.field - 1].ty
+}
+
+// Whether a borrow of `place` points into this function's frame: a local, or a part of one that lies inside it.
+func in_frame(m: view ir.Module, f: view exec.Function, b: view o.Body, place: u64): bool {
+    if place == 0 { return false }
+    var at = b.places[place - 1]
+    if at.parent == 0 {
+        let class = b.locals[at.local - 1].class
+        return class != o.Class.View && class != o.Class.Edit
+    }
+    while at.parent != 0 {
+        let ty = place_type(m, f, b, at.parent)
+        // Not known: taken for the worst.
+        if ty == 0 { return true }
+        let kind = m.types[ty - 1].kind
+        if kind != ir.TypeKind.Struct && kind != ir.TypeKind.Enum && kind != ir.TypeKind.Array && kind != ir.TypeKind.Closure { return false }
+        at = b.places[at.parent - 1]
+    }
+    return true
+}
+
+// By local, a loan of something in the frame that it may hold at some point, or 0. Where in the function that is is not
+// asked, so a local that once held one counts to the end.
+func holders(m: view ir.Module, f: view exec.Function, b: view o.Body): List<u64> {
+    var out: List<u64> = list[]
+    for i in 0..b.locals.length { out.add(0) }
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..b.insts.length {
+            let inst = b.insts[i]
+            if inst.holder == 0 { continue }
+            let to = b.places[inst.holder - 1].local
+            if to == 0 || out[to - 1] != 0 { continue }
+            var loan: u64 = 0
+            if inst.op == o.Op.Access && inst.loan != 0 && in_frame(m, f, b, b.loans[inst.loan - 1].place) { loan = inst.loan }
+            if inst.op == o.Op.Flow && inst.source != 0 && b.places[inst.source - 1].local != 0 { loan = out[b.places[inst.source - 1].local - 1] }
+            if loan == 0 { continue }
+            out[to - 1] = loan
+            changed = true
+        }
+    }
+    return take out
+}
+
+// Whether a value of `ty` may have a borrow in it.
+func carries(m: view ir.Module, ty: u64, seen: edit List<u64>): bool {
+    if ty == 0 || has(view seen, ty) { return false }
+    seen.add(ty)
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.View || t.kind == ir.TypeKind.Edit || ir.slice_kind(t.kind) || t.kind == ir.TypeKind.Closure || t.kind == ir.TypeKind.Dyn { return true }
+    if t.element != 0 && carries(m, t.element, edit seen) { return true }
+    for i in 0..t.arguments.count { if carries(m, m.type_inputs[t.arguments.start + i], edit seen) { return true } }
+    for i in 0..t.fields.count { if carries(m, m.fields[t.fields.start + i].ty, edit seen) { return true } }
+    for i in 0..t.variants.count {
+        let payload = m.variants[t.variants.start + i].fields
+        for k in 0..payload.count { if carries(m, m.fields[payload.start + k].ty, edit seen) { return true } }
+    }
+    return false
+}
+
+// The local in the frame that the value `id` may borrow, or 0. `seen` are the locals already looked into.
+func borrows(m: view ir.Module, f: view exec.Function, b: view o.Body, held: view List<u64>, id: u64, seen: edit List<u64>): u64 {
+    let e = f.events[id - 1]
+    var types: List<u64> = list[]
+    if !carries(m, e.ty, edit types) { return 0 }
+    if e.kind == exec.EventKind.ReadLocal { return kept_in(m, f, b, held, e.local, edit seen) }
+    if e.place != 0 {
+        let root = b.places[e.place - 1].local
+        if e.kind == exec.EventKind.AddressPlace && in_frame(m, f, b, e.place) { return root }
+        return kept_in(m, f, b, held, root, edit seen)
+    }
+    for k in 0..e.inputs.count {
+        let found = borrows(m, f, b, held, input(f, e, k), edit seen)
+        if found != 0 { return found }
+    }
+    return 0
+}
+// The same for what `local` holds at some point: what ownership says of it, and what is stored in it.
+func kept_in(m: view ir.Module, f: view exec.Function, b: view o.Body, held: view List<u64>, local: u64, seen: edit List<u64>): u64 {
+    if held[local - 1] != 0 { return b.places[b.loans[held[local - 1] - 1].place - 1].local }
+    if has(view seen, local) { return 0 }
+    seen.add(local)
+    for i in 0..f.events.length {
+        let e = f.events[i]
+        if e.kind == exec.EventKind.WriteLocal && e.local != local || e.kind == exec.EventKind.WritePlace && b.places[e.place - 1].local != local ||
+            e.kind != exec.EventKind.WriteLocal && e.kind != exec.EventKind.WritePlace { continue }
+        let value = input(f, e, 0)
+        // Which of its arguments a call hands back is in the signature, and ownership has followed it.
+        let made = f.events[value - 1]
+        if made.kind == exec.EventKind.Evaluate && made.node != 0 && m.nodes[made.node - 1].kind == ir.NodeKind.Call { continue }
+        let found = borrows(m, f, b, held, value, edit seen)
+        if found != 0 { return found }
+    }
+    return 0
+}
+
+func count_of(m: view ir.Module, array: ir.Type): u64 {
+    if array.length == 0 || m.constants[array.length - 1].bytes.count == 0 { return 0 }
+    let bytes = m.constants[array.length - 1].bytes
+    let known = constants.decode_bits(m.bytes.slice(bytes.start, bytes.start + bytes.count), 64)
+    if known.isErr() { return 0 }
+    return known.unwrap()
+}
+// Whether a value of `ty` has a `[f32; 4]` or the like in it, which is a SIMD value and lies in memory of the caller's.
+func lanes(m: view ir.Module, ty: u64, depth: u64): bool {
+    if ty == 0 || depth > 8 { return false }
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Array {
+        let element = m.types[t.element - 1]
+        let count = count_of(m, t)
+        return element.bits == 32 && (element.kind == ir.TypeKind.Float || element.kind == ir.TypeKind.Integer) && (count == 4 || count == 8) || lanes(m, t.element, depth + 1)
+    }
+    if t.kind != ir.TypeKind.Struct { return false }
+    for i in 0..t.fields.count { if lanes(m, m.fields[t.fields.start + i].ty, depth + 1) { return true } }
+    return false
+}
+
+func least(a: u64, b: u64): u64 {
+    if a < b { return a }
+    return b
+}
+struct Pieces {
+    whole: u64
+    float: u64
+}
+// The numbers and pointers a value of `ty` consists of, more than any target has registers for where it is an array or unknown.
+func pieces(m: view ir.Module, attributes: view List<attrs.Attribute>, ty: u64, depth: u64): Pieces {
+    let t = m.types[ty - 1]
+    if depth > 8 { return Pieces { whole: 99, float: 0 } }
+    if t.kind == ir.TypeKind.Float { return Pieces { whole: 0, float: 1 } }
+    var all = Pieces { whole: 0, float: 0 }
+    if t.kind == ir.TypeKind.Struct {
+        for i in 0..t.fields.count {
+            let one = pieces(m, attributes, m.fields[t.fields.start + i].ty, depth + 1)
+            all.whole = least(99, all.whole + one.whole)
+            all.float = least(99, all.float + one.float)
+        }
+        return all
+    }
+    if t.kind == ir.TypeKind.Array {
+        let one = pieces(m, attributes, t.element, depth + 1)
+        let count = least(count_of(m, t), 99)
+        return Pieces { whole: least(99, one.whole * count), float: least(99, one.float * count) }
+    }
+    let size = layouts.of_with(m, attrs.layout_table(m, attributes), ty, 0)
+    if !size.valid { return Pieces { whole: 99, float: 0 } }
+    return Pieces { whole: least(99, (size.size + 7) / 8), float: 0 }
+}
+// Whether the target gives such a result back in registers: LLVM has three for whole numbers and four for the others on x86-64,
+// more on ARM, and gives back one value in WebAssembly. What does not fit is written where the caller says, by code LLVM puts
+// after the call, which then is no jump. A Kon function called by its name takes the place itself (llvm_native_v2.return_slot_type).
+pub func in_registers(m: view ir.Module, attributes: view List<attrs.Attribute>, ty: u64): bool {
+    if unit(m, ty) { return true }
+    let kind = m.types[ty - 1].kind
+    let size = layouts.of_with(m, attrs.layout_table(m, attributes), ty, 0)
+    if !size.valid || (kind == ir.TypeKind.Struct || kind == ir.TypeKind.Enum) && size.size >= 32 { return false }
+    let all = pieces(m, attributes, ty, 0)
+    if attrs.any(attributes, "$wasm") { return all.whole + all.float <= 1 }
+    return all.whole <= 3 && all.float <= 4
+}
+// Whether `declaration` can write its result where the caller says. One below 32 bytes is written so only with `@tailcall`.
+func places(m: view ir.Module, attributes: view List<attrs.Attribute>, declaration: u64): Why {
+    let d = m.declarations[declaration - 1]
+    let result = m.signatures[d.signature - 1].result
+    let t = m.types[result - 1]
+    if d.kind != ir.DeclKind.Function && d.kind != ir.DeclKind.Method || d.exported || d.imported { return Why.Large }
+    if t.kind != ir.TypeKind.Struct && t.kind != ir.TypeKind.Enum || t.drop != ir.DropState.Trivial && t.drop != ir.DropState.Structured { return Why.Large }
+    if lanes(m, result, 0) { return Why.Large }
+    let size = layouts.of_with(m, attrs.layout_table(m, attributes), result, 0)
+    if !size.valid { return Why.Large }
+    if size.size < 32 && !attrs.has(attributes, declaration, "tailcall") { return Why.Unmarked }
+    return Why.Fine
+}
+
+func through_dyn(m: view ir.Module, ty: u64): bool {
+    let t = m.types[ty - 1]
+    return (t.kind == ir.TypeKind.View || t.kind == ir.TypeKind.Edit || t.kind == ir.TypeKind.Box) && t.element != 0 && m.types[t.element - 1].kind == ir.TypeKind.Dyn
+}
+// Whether what is called takes and gives back what this function does: then its arguments fit where this function's are.
+func same_shape(m: view ir.Module, attributes: view List<attrs.Attribute>, f: view exec.Function, call: u64): Why {
+    let e = f.events[call - 1]
+    let node = m.nodes[e.node - 1]
+    let mine = m.functions[f.function - 1].declaration
+    let signature = m.signatures[m.declarations[mine - 1].signature - 1]
+    var first: u64 = 0
+    var plain = m.declarations[mine - 1].exported
+    if node.call_target == ir.CallTargetKind.Declaration {
+        let called = m.declarations[node.a - 1]
+        if called.signature != 0 {
+            let theirs = m.signatures[called.signature - 1]
+            if theirs.parameters.count > 0 && through_dyn(m, m.parameters[theirs.parameters.start].ty) { return Why.Dynamic }
+        }
+        if called.exported || called.imported { plain = true }
+    } else {
+        if m.types[bare(m, f.events[input(f, e, 0) - 1].ty) - 1].kind != ir.TypeKind.Function { return Why.Closed }
+        first = 1
+        plain = true
+    }
+    if e.inputs.count - first != signature.parameters.count { return Why.Parameters }
+    for k in 0..signature.parameters.count {
+        let ty = m.parameters[signature.parameters.start + k].ty
+        if f.events[input(f, e, first + k) - 1].ty != ty { return Why.Parameters }
+        if lanes(m, ty, 0) { return Why.Lanes }
+    }
+    if unit(m, e.ty) != unit(m, signature.result) || !unit(m, e.ty) && e.ty != signature.result { return Why.Result }
+    if in_registers(m, attributes, signature.result) { return Why.Fine }
+    if plain || places(m, attributes, mine) != Why.Fine { return Why.Large }
+    return places(m, attributes, node.a)
+}
+
+// The calls of `f` to write as jumps: event numbers. Nothing for a function without `@tailcall`.
+pub func jumps(m: view ir.Module, attributes: view List<attrs.Attribute>, f: view exec.Function, b: view o.Body): List<u64> {
+    var out: List<u64> = list[]
+    if !attrs.has(attributes, m.functions[f.function - 1].declaration, "tailcall") { return take out }
+    for i in 0..f.events.length {
+        if of_kon(m, f, f.events[i]) && follow(m, f, b, i + 1).why == Why.Fine && same_shape(m, attributes, f, i + 1) == Why.Fine { out.add(i + 1) }
+    }
+    return take out
+}
+
+func local_name(m: view ir.Module, f: view exec.Function, local: u64): u64 {
+    let source = f.locals[local - 1].source
+    if source == 0 { return 0 }
+    return m.locals[source - 1].name
+}
+
+func examine(m: view ir.Module, attributes: view List<attrs.Attribute>, item: view own.Checked, out: edit List<Found>) {
+    let f = view item.execution
+    let b = view item.body
+    let mine = m.functions[item.function - 1].declaration
+    let home = m.declarations[mine - 1].span
+    var one = Found { declaration: mine, callee: 0, why: Why.Fine, span: home, after: 0, name: 0 }
+    if attrs.has(attributes, mine, "boundary") { one.why = Why.Recorded }
+    if attrs.has(attributes, mine, "interrupt") { one.why = Why.Interrupt }
+    if one.why != Why.Fine {
+        out.add(one)
+        return
+    }
+    let held = holders(m, f, b)
+    var any = false
+    for i in 0..f.events.length {
+        let e = f.events[i]
+        if !of_kon(m, f, e) { continue }
+        let step = follow(m, f, b, i + 1)
+        if step.why == Why.Other { continue }
+        any = true
+        let node = m.nodes[e.node - 1]
+        one = Found { declaration: mine, callee: 0, why: step.why, span: node.span, after: 0, name: 0 }
+        if node.call_target == ir.CallTargetKind.Declaration { one.callee = node.a }
+        if step.event != 0 {
+            let next = f.events[step.event - 1]
+            if next.node != 0 { one.after = m.nodes[next.node - 1].span }
+            if next.kind == exec.EventKind.Cleanup {
+                let cleanup = f.cleanups[next.cleanup - 1]
+                if cleanup.plan != 0 { one.after = b.drops[cleanup.plan - 1].span }
+                if cleanup.place != 0 { one.name = local_name(m, f, b.places[cleanup.place - 1].local) }
+            }
+        }
+        if one.why == Why.Fine { one.why = same_shape(m, attributes, f, i + 1) }
+        if one.why == Why.Fine {
+            for k in 0..e.inputs.count {
+                var seen: List<u64> = list[]
+                let local = borrows(m, f, b, view held, input(f, e, k), edit seen)
+                if local == 0 { continue }
+                one.why = Why.Borrowed
+                one.name = local_name(m, f, local)
+                one.after = b.locals[local - 1].span
+                break
+            }
+        }
+        if one.why != Why.Fine { out.add(one) }
+    }
+    if !any { out.add(Found { declaration: mine, callee: 0, why: Why.Absent, span: home, after: 0, name: 0 }) }
+}
+
+pub func check(m: view ir.Module, attributes: view List<attrs.Attribute>, outcome: view own.Outcome): List<Found> {
+    var out: List<Found> = list[]
+    if !attrs.any(attributes, "tailcall") { return take out }
+    for i in 0..outcome.functions.length {
+        let d = m.functions[outcome.functions[i].function - 1].declaration
+        if d != 0 && attrs.has(attributes, d, "tailcall") { examine(m, attributes, view outcome.functions[i], edit out) }
+    }
+    return take out
+}
+
+// What follows "the call of `g` at the end of `f` cannot be a jump: ". `named` is the local in question, if it has a name.
+pub func words(found: Found, named: view str): String {
+    var out = String("")
+    if found.why == Why.Freed {
+        if named.byteLength == 0 { out.append("a value made for it is freed after it") } else { out = "`{named}` is freed after it" }
+    }
+    if found.why == Why.Borrowed {
+        if named.byteLength == 0 { out.append("it is handed a borrow of a value that ends with this function") } else { out = "it is handed a borrow of `{named}`, which ends with this function" }
+    }
+    if found.why == Why.Deferred { out.append("a `defer` runs after it") }
+    if found.why == Why.Promised { out.append("a promise is asked after it, of `@ensures` or `@invariant`") }
+    if found.why == Why.Parameters { out.append("it does not take the parameters this function takes") }
+    if found.why == Why.Result { out.append("it does not give back what this function gives back") }
+    if found.why == Why.Lanes { out.append("one of the parameters holds an array of 32-bit numbers, which travels as a SIMD value") }
+    if found.why == Why.Large { out.append("its result does not fit in registers, and only a Kon function called by its name can write such a one where the caller wants it") }
+    if found.why == Why.Unmarked { out.append("its result does not fit in registers, and it is not `@tailcall` itself") }
+    if found.why == Why.Dynamic { out.append("it goes through `dyn`") }
+    if found.why == Why.Closed { out.append("it calls a closure, which has values of its own to take along") }
+    return take out
+}
+// What to do about it.
+pub func advice(why: Why): str {
+    if why == Why.Freed { return "hand the value to the call with `take`, or make and use it in a function of its own" }
+    if why == Why.Borrowed { return "pass the value itself, or let the caller keep it and hand it down" }
+    if why == Why.Deferred { return "do what the `defer` does before the call, or in the function that calls this one" }
+    if why == Why.Promised { return "state the promise on a function around this one" }
+    if why == Why.Absent { return "make the call the whole of the `return`: hand on what is still to be added as a parameter" }
+    if why == Why.Recorded { return "put `@boundary` on a function around this one" }
+    if why == Why.Large { return "call the function by its name, or give back a smaller value" }
+    if why == Why.Unmarked { return "mark the called function `@tailcall` too, or give back a smaller value" }
+    return "give both functions the same parameters and result, or leave out `@tailcall`"
+}

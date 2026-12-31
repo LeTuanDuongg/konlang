@@ -1,0 +1,461 @@
+// Live hot-reloadable Vulkan RTX game host wrapper (starter_rtx).
+// Pairs KonLive's background hot-reloader (live_host.kon) with KonRender-NG/AAA + Fidelity:
+//   - Hardware VK_KHR_ray_query RT + roughness-aware reflection/glass denoiser + TAAU; on a GPU without ray queries (or with
+//     KON_FORCE_RASTER=1) cascaded shadows, voxel GI, mirrored views and screen-space glass instead, chosen by itself
+//   - A skinned glTF hero, a pool that answers to what moves in it, GPU sparks and mist, a TrueType overlay
+//   - Procedural HDRI sky & IBL, clearcoat, thin-film iridescence, dispersive prism caustics
+//   - Volumetric sunbeams cutting across textured brick/travertine/marble colonnade
+//   - AgX tone mapping, Lens effects, DoF [F9], and [P] Progressive Path Tracing
+// Edit rules.kon while running and save: KonLive hot-swaps your new code in place with zero GPU state loss!
+import "../../../gpu/vk_raytrace.kon" as rt
+import "../../../gpu/vk_window.kon" as win
+import "../../../gpu/shader.kon" as s
+import "../../../lib/math3d.kon" as m
+import "../../../lib/sys.kon" as sys
+import "../../../lib/image.kon" as im
+import "../../render_ng/rhi.kon" as rhi
+import "../../render_ng/graph.kon" as g
+import "../../render_ng/math.kon" as mt
+import "../../render_ng/renderer.kon" as rn
+import "../../render_ng/present.kon" as pr
+import "../../render_ng/rt_hybrid.kon" as hy
+import "../../render_ng/check.kon" as ck
+import "../../render_ng/env.kon" as ev
+import "../../render_ng/extras.kon" as ex
+import "../../render_ng/surfaces.kon" as sf
+import "../../render_ng/gltf_bridge.kon" as gb
+import "../../render_ng/water.kon" as wa
+import "../../game3d/desk.kon" as desk
+import "rules.kon" as rules
+
+extern "C" func GetCursorPos(point: *u8): i32
+extern "C" func SetCursorPos(x: i32, y: i32): i32
+extern "C" func ClientToScreen(window: u64, point: *u8): i32
+extern "C" func GetForegroundWindow(): u64
+extern "C" func kon_live_set_number(which: i32, value: f64)
+extern "C" func kon_live_number(which: i32): f64
+
+@link_name("EncodePointer")
+extern "C" func encodeGoing(f: Func<u64, u64, u32>): u64
+extern "C" func DecodePointer(p: u64): u64
+@call_pointer
+extern "C" func callGoing(f: u64, at: u64, window: u64): u32
+
+func title(): str { return "GAME_NAME - KonEngine RTX Live (P Path Trace | F6-F9 | L | Tab Mouse)" }
+func savePath(): str { return "target/konengine/starter_rtx.save" }
+
+pub struct Game {
+    devices: List<rt.RtDevice>
+    chains: List<pr.Chain>
+    renderers: List<rn.Renderer>
+    hybrids: List<hy.Hybrid>
+    surfacesList: List<sf.Surfaces>
+    worlds: List<rules.World>
+    casts: List<gb.Cast>
+    pools: List<wa.Pool>
+    readback: List<rhi.Buf>
+    handle: u64
+    rehearsal: bool
+    freeCursor: bool
+    frame: u64
+    shots: u64
+    shotPending: bool
+    held: List<bool>
+    point: List<u8>
+    message: List<u8>
+    clock: List<i64>
+    simTime: f32
+}
+
+func keyEdge(held: edit List<bool>, handle: u64, code: i32, slot: u64): bool {
+    let down = win.key_down(handle, code)
+    let edge = down && !held[slot]
+    held[slot] = down
+    return edge
+}
+
+/// Lets go of the window this program left behind when its state was made anew, with all that the card holds for it, and gives its place on
+/// the desktop. That happens when a change gives Game another shape, and when one goes back to an earlier moment.
+func closeOld(): List<u32> {
+    let old = desk.ownWindow("KonVulkanWindow", title())
+    if old == 0 { return list[] }
+    let place = desk.place(old)
+    unsafe {
+        let word = desk.takeWord(old, DecodePointer(encodeGoing(goAway)))
+        let gone = word.length == 2 && callGoing(word[1], word[0], old) == 1
+        if !gone { win.destroy_window(old) }
+    }
+    return take place
+}
+/// Leaves on the window where this Game is, and what lets go of it.
+func standBy(game: view Game) { unsafe { desk.leaveWord(game.handle, game as *Game as u64, DecodePointer(encodeGoing(goAway))) } }
+/// Gives back what the Game at `at` holds, whose window is `handle`; 1 when it was that one.
+func goAway(at: u64, handle: u64): u32 {
+    var done: u32 = 0
+    let nothing: List<Game> = list[]
+    unsafe {
+        // The state still owns it. A list of this one shows it for a moment, and lets go of it again without freeing.
+        var parts = (take nothing).intoRawParts()
+        parts.data = at as *Game
+        parts.len = 1
+        parts.capacity = 1
+        var shown: List<Game> = List.fromRawParts(parts)
+        if shown[0].handle == handle {
+            closeGraphics(edit shown[0])
+            done = 1
+        }
+        let still = (take shown).intoRawParts()
+    }
+    return done
+}
+
+func closeGraphics(game: edit Game) {
+    if game.hybrids.length > 0 {
+        let h = game.hybrids.remove(0)
+        if game.devices.length > 0 { hy.free_hybrid(game.devices[0], h) }
+    }
+    if game.readback.length > 0 {
+        let rb = game.readback.remove(0)
+        if game.devices.length > 0 { rhi.free_buf(game.devices[0].gpu, rb) }
+    }
+    if game.surfacesList.length > 0 {
+        let sfc = game.surfacesList.remove(0)
+        if game.devices.length > 0 { sf.free(game.devices[0].gpu, sfc) }
+    }
+    if game.renderers.length > 0 {
+        let rr = game.renderers.remove(0)
+        if game.devices.length > 0 { rn.free_renderer(game.devices[0].gpu, rr) }
+    }
+    if game.chains.length > 0 {
+        let c = game.chains.remove(0)
+        if game.devices.length > 0 { pr.free_chain(game.devices[0].gpu, c) }
+    }
+    if game.devices.length > 0 {
+        let dev = game.devices.remove(0)
+        rt.close_rt_window(take dev)
+    }
+    if game.handle != 0 {
+        win.destroy_window(game.handle)
+        game.handle = 0
+    }
+}
+
+pub func init(): Game {
+    var rehearsal = false
+    var hidden = false
+    unsafe {
+        rehearsal = kon_live_number(5) != 0.0
+        hidden = kon_live_number(15) != 0.0
+    }
+    var gm = Game {
+        devices: list[], chains: list[], renderers: list[], hybrids: list[], surfacesList: list[], worlds: list[], casts: list[], pools: list[],
+        readback: list[], handle: 0, rehearsal: rehearsal, freeCursor: rehearsal, frame: 0, shots: 0,
+        shotPending: false, held: list[], point: list[], message: list[], clock: list[0, 0], simTime: 0.0 as f32
+    }
+    for i in 0..(24 as u64) { gm.held.add(false) }
+    for i in 0..(8 as u64) { gm.point.add(0) }
+    for i in 0..(48 as u64) { gm.message.add(0) }
+
+    let place = closeOld()
+    let handle = win.make_window(title(), 1280, 720, false)
+    if handle == 0 {
+        print("GAME_NAME: RT_SKIPPED no window")
+        return take gm
+    }
+    if !rehearsal && !hidden { desk.show(handle, take place) }
+    let opened = rt.open_rt_window(handle)
+    if opened.isErr() {
+        win.destroy_window(handle)
+        print("GAME_NAME: RT_SKIPPED no presentable ray-tracing device")
+        return take gm
+    }
+    var dev = (take opened).unwrap()
+    var setting: List<u8> = list[]
+    if sys.environment("KON_FORCE_RASTER", edit setting) && setting.length > 0 && setting[0] == 49 { dev.has_rt = false }
+    let rays = dev.has_rt
+    if !rays { print("GAME_NAME: no hardware ray queries here: the raster renderer plays") }
+    var ch = pr.chain_for(dev.gpu, dev.surface, dev.format, handle, 0)
+    var w = rules.world()
+    if !rehearsal {
+        var data: List<u8> = list[]
+        if sys.readFile(savePath(), edit data) && data.length > 0 {
+            if rules.load(edit w, data) { print("GAME_NAME: world read back") }
+        }
+    }
+    var cast = gb.cast()
+    var sc = rules.buildScene(edit w, edit cast, edit gm.pools)
+    var r = rn.renderer_game(dev.gpu, ch.width, ch.height, rn.srgb_for(dev.format), 75, take sc, true, rn.game_setup())
+    if ch.swapchain == 0 || r.failure != 0 {
+        print("GAME_NAME: RTX setup failed ({r.failure})")
+        rn.free_renderer(dev.gpu, r)
+        pr.free_chain(dev.gpu, ch)
+        rt.close_rt_window(take dev)
+        win.destroy_window(handle)
+        return take gm
+    }
+    if rays {
+        let h = hy.hybrid(dev, edit r)
+        if h.failure != 0 {
+            print("GAME_NAME: hybrid acceleration setup failed")
+            hy.free_hybrid(dev, h)
+            rn.free_renderer(dev.gpu, r)
+            pr.free_chain(dev.gpu, ch)
+            rt.close_rt_window(take dev)
+            win.destroy_window(handle)
+            return take gm
+        }
+        gm.hybrids.add(take h)
+    }
+    let sfc = sf.attach(dev.gpu, edit r)
+    let dressed = gb.attach(dev.gpu, edit r, edit cast)
+    var filled: u32 = 0
+    if gm.pools.length > 0 { filled = wa.attach(dev.gpu, edit r, gm.pools[0]) }
+    let k = s.max((ch.height as f32) / 720.0, 0.6)
+    let sizes: List<f32> = list[16.0 * k, 34.0 * k]
+    if !rn.hud_font(edit r, dev.gpu, "", sizes) { print("GAME_NAME: no TrueType font found, the overlay has no letters") }
+    if sfc.failure != 0 || dressed != 0 || filled != 0 {
+        print("GAME_NAME: textures {sfc.failure}, characters {dressed}, pool {filled} failed")
+        sf.free(dev.gpu, sfc)
+        if gm.hybrids.length > 0 {
+            let h = gm.hybrids.remove(0)
+            hy.free_hybrid(dev, h)
+        }
+        rn.free_renderer(dev.gpu, r)
+        pr.free_chain(dev.gpu, ch)
+        rt.close_rt_window(take dev)
+        win.destroy_window(handle)
+        return take gm
+    }
+    let sunDir = s.normalize3(s.vec3(-0.35 as f32, 0.72 as f32, -0.60 as f32))
+    let sky = ev.procedural(512, 256, sunDir, 1.0 as f32, 0.0 as f32)
+    let _lit = rn.set_environment(edit r, dev.gpu, sky)
+    r.sun = s.extend(sunDir, 3.6)
+    r.env.intensity = 1.0 as f32
+    r.flags = rn.FLAG_ALL | rn.FLAG_DENOISE | rn.FLAG_ENV | rn.FLAG_AGX | rn.FLAG_VOLUMETRIC | rn.FLAG_LENS | rn.FLAG_PLANAR | rn.FLAG_GLASS_SSR
+    if rays { r.flags = r.flags | rn.FLAG_RT }
+    r.punch = 1.0
+    // A pale haze where the island ends, instead of bare ground.
+    r.ground = s.vec4(0.13, 0.155, 0.185, 1.0)
+    r.sky = s.vec4(0.16, 0.24, 0.42, 1.0)
+    r.exposure = 1.12
+    r.aperture = 20.0 as f32
+    r.fog[0].low = s.vec4(-200.0, -2.0, -200.0, 6.0)
+    r.fog[0].high = s.vec4(200.0, 40.0, 200.0, 0.75)
+    r.fog[0].density = 0.028 as f32
+    r.fog[0].g = 0.62 as f32
+    r.fog[0].ambient = 0.25 as f32
+    r.fog[0].lights = 0.25 as f32
+    r.fog[0].albedo = s.vec4(1.0 as f32, 0.96 as f32, 0.90 as f32, 0.85 as f32)
+    r.fog[0].max_dist = 34.0 as f32
+
+    let pixelBytes = (ch.width as u64) * (ch.height as u64) * 4
+    let rb = rhi.buf(dev.gpu, pixelBytes, 2)
+    gm.readback.add(take rb)
+    gm.devices.add(take dev)
+    gm.chains.add(take ch)
+    gm.renderers.add(take r)
+    gm.casts.add(take cast)
+    gm.surfacesList.add(take sfc)
+    gm.worlds.add(take w)
+    gm.handle = handle
+    if rays { print("GAME_NAME: Vulkan RTX live session ready ({gm.devices[0].gpu.name})") } else { print("GAME_NAME: Vulkan raster live session ready ({gm.devices[0].gpu.name})") }
+    return take gm
+}
+
+pub func onReload(game: edit Game) {
+    if game.worlds.length == 0 { return }
+    print("GAME_NAME: hot-reloaded in place on live Vulkan RTX window! score={game.worlds[0].score}, rules={rules.RULES}")
+}
+
+pub func save(game: view Game): List<u8> {
+    var out: List<u8> = list[]
+    if game.worlds.length > 0 { rules.save(game.worlds[0], edit out) }
+    return out
+}
+
+pub func load(game: edit Game, data: view List<u8>) {
+    if game.worlds.length == 0 || data.length == 0 { return }
+    if !rules.load(edit game.worlds[0], data) { return }
+    print("GAME_NAME: state carried over, clock {game.worlds[0].clock} s, score {game.worlds[0].score}, rules {rules.RULES}")
+}
+
+/// The picture a host asked for, where it looks for it.
+func tellHost(pixels: view List<u8>, width: u32, height: u32) {
+    var plain: List<u8> = list[]
+    plain.reserve(pixels.length / 4 * 3 + 32)
+    let head = "P6 {width} {height} 255\n"
+    sys.addText(edit plain, head.sliceBytes(0, head.byteLength))
+    for i in 0..pixels.length { if i % 4 != 3 { plain.add(pixels[i]) } }
+    if !sys.writeFile("target/konengine/shot.ppm", plain) { print("GAME_NAME: the picture could not be written") }
+}
+
+pub func step(game: edit Game, dt: f64) {
+    if game.devices.length == 0 || game.renderers.length == 0 || game.worlds.length == 0 {
+        unsafe { kon_live_set_number(14, 1.0) }
+        return
+    }
+    // Said at the first step of each state and each library.
+    if desk.heard() != game.handle { standBy(view game) }
+    if !win.pump_with(game.handle, edit game.message) {
+        if !game.rehearsal {
+            let saved = save(game)
+            let _wrote = sys.saveFile(savePath(), saved)
+        }
+        closeGraphics(edit game)
+        unsafe { kon_live_set_number(14, 1.0) }
+        return
+    }
+
+    var ahead = 0.0
+    var side = 0.0
+    var jump = false
+    var sprint = false
+    let handle = game.handle
+
+    if game.rehearsal {
+        ahead = 1.0
+        var best = 1000000.0
+        var aim = game.worlds[0].lookYaw
+        for coin in game.worlds[0].coins {
+            let dx = coin.x - game.worlds[0].x
+            let dz = coin.z - game.worlds[0].z
+            let away = dx * dx + dz * dz
+            if away < best {
+                best = away
+                aim = m.degrees(m.atan2F(dx, dz))
+            }
+        }
+        var turn = aim - game.worlds[0].lookYaw
+        while turn > 180.0 { turn -= 360.0 }
+        while turn < -180.0 { turn += 360.0 }
+        game.worlds[0].lookYaw += m.clampF(turn, -240.0 * dt, 240.0 * dt)
+        jump = (game.frame % 90) == 0
+    } else {
+        var fg: u64 = 0
+        unsafe { fg = GetForegroundWindow() }
+        if fg == handle {
+            if keyEdge(edit game.held, handle, 27, 0) {
+                let saved = save(game)
+                let _wrote = sys.saveFile(savePath(), saved)
+                closeGraphics(edit game)
+                unsafe { kon_live_set_number(14, 1.0) }
+                return
+            }
+            if keyEdge(edit game.held, handle, 9, 1) || keyEdge(edit game.held, handle, 77, 2) {
+                game.freeCursor = !game.freeCursor
+            }
+            if !game.freeCursor {
+                let cx = (game.chains[0].width / 2) as i32
+                let cy = (game.chains[0].height / 2) as i32
+                unsafe {
+                    let got = GetCursorPos(game.point.data())
+                    let mx = *(game.point.data() as u64 as *i32)
+                    let my = *((game.point.data() as u64 + 4) as *i32)
+                    *(game.point.data() as u64 as *i32) = cx
+                    *((game.point.data() as u64 + 4) as *i32) = cy
+                    let conv = ClientToScreen(handle, game.point.data())
+                    let sx = *(game.point.data() as u64 as *i32)
+                    let sy = *((game.point.data() as u64 + 4) as *i32)
+                    if game.frame > 2 {
+                        game.worlds[0].lookYaw += ((mx - sx) as f64) * 0.16
+                        game.worlds[0].lookPitch = m.clampF(game.worlds[0].lookPitch + ((my - sy) as f64) * 0.16, 4.0, 68.0)
+                    }
+                    let moved = SetCursorPos(sx, sy)
+                }
+            }
+            if win.key_down(handle, 87) || win.key_down(handle, 38) { ahead += 1.0 }
+            if win.key_down(handle, 83) || win.key_down(handle, 40) { ahead -= 1.0 }
+            if win.key_down(handle, 68) || win.key_down(handle, 39) { side += 1.0 }
+            if win.key_down(handle, 65) || win.key_down(handle, 37) { side -= 1.0 }
+            jump = win.key_down(handle, 32)
+            sprint = win.key_down(handle, 16)
+
+            if keyEdge(edit game.held, handle, 80, 3) && game.hybrids.length > 0 { game.renderers[0].flags = game.renderers[0].flags ^ rn.FLAG_PATHTRACE }
+            if keyEdge(edit game.held, handle, 112, 4) { game.renderers[0].flags = game.renderers[0].flags ^ rn.FLAG_HUD }
+            if keyEdge(edit game.held, handle, 113, 5) { game.renderers[0].flags = game.renderers[0].flags ^ rn.FLAG_DENOISE }
+            if keyEdge(edit game.held, handle, 114, 6) && game.hybrids.length > 0 { game.renderers[0].flags = game.renderers[0].flags ^ rn.FLAG_RT }
+            if keyEdge(edit game.held, handle, 117, 7) { game.renderers[0].flags = game.renderers[0].flags ^ rn.FLAG_ENV }
+            if keyEdge(edit game.held, handle, 118, 8) { game.renderers[0].flags = game.renderers[0].flags ^ rn.FLAG_AGX }
+            if keyEdge(edit game.held, handle, 119, 9) { game.renderers[0].flags = game.renderers[0].flags ^ rn.FLAG_VOLUMETRIC }
+            if keyEdge(edit game.held, handle, 120, 10) { game.renderers[0].flags = game.renderers[0].flags ^ rn.FLAG_DOF }
+            if keyEdge(edit game.held, handle, 76, 11) { game.renderers[0].flags = game.renderers[0].flags ^ rn.FLAG_LENS }
+            if keyEdge(edit game.held, handle, 123, 12) { game.shotPending = true }
+            if win.key_down(handle, 219) {
+                game.renderers[0].sun_time -= (dt as f32) * (1.5 as f32)
+                game.renderers[0].sun = s.extend(s.normalize3(rn.cornell_sun(game.renderers[0].sun_time)), 2.8 as f32)
+            }
+            if win.key_down(handle, 221) {
+                game.renderers[0].sun_time += (dt as f32) * (1.5 as f32)
+                game.renderers[0].sun = s.extend(s.normalize3(rn.cornell_sun(game.renderers[0].sun_time)), 2.8 as f32)
+            }
+        }
+    }
+
+    let frozen = (game.renderers[0].flags & rn.FLAG_PATHTRACE) != 0
+    if !frozen {
+        rules.step(edit game.worlds[0], dt, ahead, side, jump, sprint)
+        game.simTime += dt as f32
+    }
+    if (game.renderers[0].flags & rn.FLAG_DOF) != 0 {
+        let dir = s.normalize3(s.sub3(game.renderers[0].cam_target, game.renderers[0].cam_eye))
+        let aim = ex.pick_item(game.renderers[0], ex.Ray { origin: game.renderers[0].cam_eye, dir: dir })
+        if aim.found && !frozen {
+            game.renderers[0].focus = game.renderers[0].focus + (s.max(aim.t, 0.5 as f32) - game.renderers[0].focus) * s.min((dt as f32) * (6.0 as f32), 1.0 as f32)
+        }
+    }
+
+    let moved = if frozen { 0.0 } else { dt }
+    rules.stage(edit game.worlds[0], edit game.renderers[0], edit game.casts[0], edit game.pools, moved, game.frame)
+    rn.update(edit game.renderers[0], game.simTime)
+    if game.hybrids.length > 0 { hy.write_instances(edit game.hybrids[0], game.renderers[0]) }
+    let flags = game.renderers[0].flags
+    let modes = rules.Modes { rays: rn.rt_active(game.renderers[0]), canRays: game.hybrids.length > 0, path: game.renderers[0].path_on, fog: (flags & rn.FLAG_VOLUMETRIC) != 0,
+        agx: (flags & rn.FLAG_AGX) != 0, samples: game.renderers[0].path_samples as u64 }
+    rules.hud(game.worlds[0], edit game.renderers[0], modes)
+
+    if pr.acquire(game.devices[0].gpu, edit game.chains[0]) == 0 {
+        if rhi.begin(edit game.renderers[0].graph.scratch, game.renderers[0].cmds) == 0 {
+            if game.hybrids.length > 0 { hy.record_geometry(game.devices[0], edit game.hybrids[0], edit game.renderers[0]) }
+            rn.record(edit game.renderers[0])
+            var hostShot = false
+            unsafe { hostShot = kon_live_number(7) != 0.0 }
+            if game.shotPending || hostShot {
+                let k = g.physical(game.renderers[0].graph, game.renderers[0].r_out) - 1
+                rhi.record_readback(game.renderers[0].cmds.buffer, game.renderers[0].graph.images[k], 0, game.readback[0].buffer.buffer)
+            }
+            pr.record_copy(edit game.chains[0], game.renderers[0].cmds.buffer, g.image_handle(game.renderers[0].graph, game.renderers[0].r_out))
+            rn.finish(edit game.renderers[0])
+            let status = pr.submit_present(game.devices[0].gpu, edit game.chains[0], game.renderers[0].cmds)
+            if status == 0 || status == 1000001003 {
+                let timed = rhi.collect(game.devices[0].gpu, edit game.renderers[0].graph.timer, (game.renderers[0].graph.passes.length as u32) + 1)
+                rn.advance(edit game.renderers[0], timed)
+                if game.shotPending || hostShot {
+                    game.shotPending = false
+                    let pixelBytes = (game.chains[0].width as u64) * (game.chains[0].height as u64) * 4
+                    let pixels = rhi.read(game.readback[0], 0, pixelBytes)
+                    if hostShot {
+                        unsafe { kon_live_set_number(7, 0.0) }
+                        tellHost(pixels, game.chains[0].width, game.chains[0].height)
+                    }
+                    let _made = sys.makeDirectory("target/render_ng/shots")
+                    let tens = (game.shots / 10) % 10
+                    let ones = game.shots % 10
+                    let path = "target/render_ng/shots/live_rtx_{tens}{ones}.png"
+                    let pStr: view str = path.sliceBytes(0, path.byteLength)
+                    if ck.save_png(pStr, pixels, game.chains[0].width, game.chains[0].height) { game.shots += 1 }
+                }
+            }
+        }
+    }
+
+    game.frame += 1
+    unsafe {
+        kon_live_set_number(8, game.renderers[0].scene.items.length as f64)
+        kon_live_set_number(12, game.frame as f64)
+        kon_live_set_number(13, game.worlds[0].clock)
+    }
+}
+
+pub func render(game: view Game) {
+    // Vulkan RTX frame already recorded and presented synchronously in step().
+}

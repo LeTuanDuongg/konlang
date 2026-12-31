@@ -1,0 +1,527 @@
+// Physically based shading and post-processing in pure Kon, as a deterministic CPU
+// reference (f64) for soft rendering and for checking GPU shaders.
+//
+// Shading: Cook-Torrance with the GGX distribution, Schlick Fresnel and the
+// Smith/Schlick-GGX geometry term, metallic-roughness materials, Lambert diffuse
+// scaled by (1 - metallic) and by what the specular lobe leaves at the view angle
+// (1 - (F0 A + B), Karis' split-sum fit), which keeps the sum within 1; directional, point (windowed inverse square)
+// and spot (smooth cone) lights; tangent-space normal maps through a
+// Gram-Schmidt TBN basis; PCF shadow-map filtering; and image-based ambient
+// approximated by a sky/ground hemisphere with Karis' analytic split-sum term.
+// Post: ACES filmic tone mapping (Narkowicz fit), exact sRGB transfer, bloom
+// (soft threshold, 2x downsample chain, separable Gaussian blur, upsample-add),
+// vignette and an FXAA-style edge blend.
+//
+// v2/gpu/examples/pbr_frame.kon holds the same lighting in f32 for Kon shaders,
+// with its uniform block laid out for std140; render_pbr.kon checks the GPU
+// against this module.
+import "math3d.kon" as m
+
+pub const LIGHT_DIRECTIONAL: u32 = 0
+pub const LIGHT_POINT: u32 = 1
+pub const LIGHT_SPOT: u32 = 2
+const CHANNELS: u64 = 3
+
+pub struct Material derive(Copy) {
+    /// Base colour (linear): the diffuse colour of dielectrics, the reflectance of metals.
+    pub albedo: m.Vec3
+    pub metallic: f64
+    pub roughness: f64
+    pub ao: f64
+    pub emissive: m.Vec3
+}
+
+pub struct Light derive(Copy) {
+    pub kind: u32
+    /// Directional and spot: the direction the light travels.
+    pub dir: m.Vec3
+    pub pos: m.Vec3
+    pub color: m.Vec3
+    pub intensity: f64
+    /// Point and spot: distance where the light reaches zero.
+    pub range: f64
+    /// Spot: cosines of the inner (full) and outer (zero) cone angles.
+    pub innerCos: f64
+    pub outerCos: f64
+}
+
+pub struct Ambient derive(Copy) {
+    pub sky: m.Vec3
+    pub ground: m.Vec3
+    pub intensity: f64
+}
+
+pub struct Basis derive(Copy) {
+    pub t: m.Vec3
+    pub b: m.Vec3
+    pub n: m.Vec3
+}
+
+pub struct ShadowMap {
+    pub width: u32
+    pub height: u32
+    /// Depth per texel, row by row.
+    pub depth: List<f64>
+}
+
+/// An HDR (or display-range) RGB image, three f64 per pixel, row by row.
+pub struct Hdr {
+    pub width: u32
+    pub height: u32
+    pub rgb: List<f64>
+}
+
+func v3(x: f64, y: f64, z: f64): m.Vec3 {
+    return m.vec3(x, y, z)
+}
+
+func mul3(a: m.Vec3, b: m.Vec3): m.Vec3 {
+    return v3(a.x * b.x, a.y * b.y, a.z * b.z)
+}
+
+func saturate(x: f64): f64 {
+    return m.clampF(x, 0.0, 1.0)
+}
+
+pub func material(albedo: m.Vec3, metallic: f64, roughness: f64): Material {
+    return Material { albedo: albedo, metallic: metallic, roughness: roughness, ao: 1.0, emissive: v3(0.0, 0.0, 0.0) }
+}
+
+// ---- BRDF ---------------------------------------------------------------------
+
+/// Reflectance at normal incidence: 4% for dielectrics, the albedo for metals.
+pub func f0Of(mat: Material): m.Vec3 {
+    let d = 0.04
+    return v3(d + (mat.albedo.x - d) * mat.metallic, d + (mat.albedo.y - d) * mat.metallic, d + (mat.albedo.z - d) * mat.metallic)
+}
+
+/// GGX / Trowbridge-Reitz normal distribution, with alpha = roughness^2.
+pub func ggx(nDotH: f64, roughness: f64): f64 {
+    let a = m.maxF(roughness * roughness, 1e-4)
+    let a2 = a * a
+    let d = nDotH * nDotH * (a2 - 1.0) + 1.0
+    return a2 / (m.pi() * d * d)
+}
+
+/// Schlick's Fresnel approximation.
+pub func fresnelSchlick(cosTheta: f64, f0: m.Vec3): m.Vec3 {
+    let c = 1.0 - saturate(cosTheta)
+    let c5 = c * c * c * c * c
+    return v3(f0.x + (1.0 - f0.x) * c5, f0.y + (1.0 - f0.y) * c5, f0.z + (1.0 - f0.z) * c5)
+}
+
+/// Smith's geometry term with Schlick-GGX, k = (roughness + 1)^2 / 8 for direct light.
+pub func smith(nDotV: f64, nDotL: f64, roughness: f64): f64 {
+    let r = roughness + 1.0
+    let k = r * r / 8.0
+    let gv = nDotV / (nDotV * (1.0 - k) + k)
+    let gl = nDotL / (nDotL * (1.0 - k) + k)
+    return gv * gl
+}
+
+/// The reflected radiance factor for unit light from l seen from v: (diffuse + specular) * n.l.
+pub func cookTorrance(n: m.Vec3, v: m.Vec3, l: m.Vec3, mat: Material): m.Vec3 {
+    let nDotL = n.dot(l)
+    let nDotV = n.dot(v)
+    if nDotL <= 0.0 || nDotV <= 0.0 {
+        return v3(0.0, 0.0, 0.0)
+    }
+    let h = v.add(l).normalized()
+    let nDotH = saturate(n.dot(h))
+    let vDotH = saturate(v.dot(h))
+    let f0 = f0Of(mat)
+    let f = fresnelSchlick(vDotH, f0)
+    let spec = ggx(nDotH, mat.roughness) * smith(nDotV, nDotL, mat.roughness) / (4.0 * nDotV * nDotL)
+    // Diffuse gets what specular reflection leaves at this view angle (its directional albedo,
+    // F0 * A + B from the split-sum fit), so the two together stay within the light received.
+    let env = envBrdf(nDotV, mat.roughness)
+    let kd = 1.0 - mat.metallic
+    let dr = (1.0 - (f0.x * env.x + env.y)) * kd * mat.albedo.x
+    let dg = (1.0 - (f0.y * env.x + env.y)) * kd * mat.albedo.y
+    let db = (1.0 - (f0.z * env.x + env.y)) * kd * mat.albedo.z
+    let diffuse = v3(dr, dg, db).scale(1.0 / m.pi())
+    return diffuse.add(f.scale(spec)).scale(nDotL)
+}
+
+/// Light arriving at `pos` and the unit direction towards the light (written to `toLight`).
+pub func incoming(light: Light, pos: m.Vec3, toLight: edit m.Vec3): m.Vec3 {
+    let radiance = light.color.scale(light.intensity)
+    if light.kind == LIGHT_DIRECTIONAL {
+        toLight = light.dir.scale(-1.0).normalized()
+        return radiance
+    }
+    let d = light.pos.sub(pos)
+    let dist = d.length()
+    if dist < 1e-9 {
+        toLight = v3(0.0, 1.0, 0.0)
+        return v3(0.0, 0.0, 0.0)
+    }
+    toLight = d.scale(1.0 / dist)
+    // Inverse square, windowed to reach exactly zero at the range.
+    let ratio = dist / m.maxF(light.range, 1e-9)
+    let r4 = ratio * ratio * ratio * ratio
+    let window = saturate(1.0 - r4)
+    var falloff = window * window / (dist * dist + 1.0)
+    if light.kind == LIGHT_SPOT {
+        let cosAngle = toLight.scale(-1.0).dot(light.dir.normalized())
+        let t = saturate((cosAngle - light.outerCos) / m.maxF(light.innerCos - light.outerCos, 1e-9))
+        falloff = falloff * t * t * (3.0 - 2.0 * t)
+    }
+    return radiance.scale(falloff)
+}
+
+/// Karis' analytic fit of the split-sum environment BRDF: (scale, bias) for F0 * scale + bias.
+pub func envBrdf(nDotV: f64, roughness: f64): m.Vec2 {
+    let rx = 1.0 - roughness
+    let ry = 0.0425 - 0.0275 * roughness
+    let rz = 1.04 - 0.572 * roughness
+    let rw = 0.022 * roughness - 0.04
+    let a004 = m.minF(rx * rx, m.expF(-9.28 * nDotV * 0.6931471805599453)) * rx + ry
+    return m.vec2(a004 * -1.04 + rz, a004 * 1.04 + rw)
+}
+
+/// Sky/ground hemisphere light for the normal (diffuse) and the reflection (specular), with the split-sum term.
+pub func ambientLight(n: m.Vec3, v: m.Vec3, mat: Material, amb: Ambient): m.Vec3 {
+    let nDotV = m.maxF(n.dot(v), 1e-4)
+    let up = saturate(n.y * 0.5 + 0.5)
+    let irradiance = amb.ground.lerp(amb.sky, up).scale(amb.intensity)
+    let r = n.scale(2.0 * n.dot(v)).sub(v)
+    let reflectUp = saturate(r.y * 0.5 + 0.5)
+    // Rough surfaces see the average of the hemisphere, smooth ones the reflected direction.
+    let sharp = amb.ground.lerp(amb.sky, reflectUp)
+    let blurred = amb.ground.lerp(amb.sky, 0.5)
+    let prefiltered = sharp.lerp(blurred, mat.roughness).scale(amb.intensity)
+    let env = envBrdf(nDotV, mat.roughness)
+    let f0 = f0Of(mat)
+    let specular = mul3(prefiltered, v3(f0.x * env.x + env.y, f0.y * env.x + env.y, f0.z * env.x + env.y))
+    let kd = (1.0 - mat.metallic)
+    let diffuse = mul3(irradiance, mat.albedo).scale(kd)
+    return diffuse.add(specular).scale(mat.ao)
+}
+
+/// Lit colour (linear HDR) of a surface point: every light, ambient and emission.
+/// `shadow` scales the first directional light (1 lit, 0 in shadow).
+pub func shade(pos: m.Vec3, n: m.Vec3, eye: m.Vec3, mat: Material, lights: view List<Light>, amb: Ambient, shadow: f64): m.Vec3 {
+    let v = eye.sub(pos).normalized()
+    var total = ambientLight(n, v, mat, amb).add(mat.emissive)
+    var firstSun = true
+    for light in lights {
+        var l = v3(0.0, 1.0, 0.0)
+        var radiance = incoming(light, pos, edit l)
+        if light.kind == LIGHT_DIRECTIONAL && firstSun {
+            radiance = radiance.scale(shadow)
+            firstSun = false
+        }
+        total = total.add(mul3(cookTorrance(n, v, l, mat), radiance))
+    }
+    return total
+}
+
+// ---- Normal maps --------------------------------------------------------------
+
+/// An orthonormal tangent frame from a normal and a tangent whose w is the bitangent sign (glTF convention).
+pub func tbn(normal: m.Vec3, tangent: m.Vec4): Basis {
+    let n = normal.normalized()
+    let raw = v3(tangent.x, tangent.y, tangent.z)
+    var t = raw.sub(n.scale(n.dot(raw)))
+    if t.lengthSq() < 1e-18 {
+        var helper = v3(1.0, 0.0, 0.0)
+        if m.absF(n.x) > 0.9 {
+            helper = v3(0.0, 1.0, 0.0)
+        }
+        t = helper.sub(n.scale(n.dot(helper)))
+    }
+    t = t.normalized()
+    var sign = 1.0
+    if tangent.w < 0.0 {
+        sign = -1.0
+    }
+    let b = n.cross(t).scale(sign)
+    return Basis { t: t, b: b, n: n }
+}
+
+/// The world normal for a normal-map texel (each channel 0..1, 0.5 is zero), scaled in x/y by `scale`.
+pub func applyNormalMap(basis: Basis, texel: m.Vec3, scale: f64): m.Vec3 {
+    let x = (texel.x * 2.0 - 1.0) * scale
+    let y = (texel.y * 2.0 - 1.0) * scale
+    let z = texel.z * 2.0 - 1.0
+    return basis.t.scale(x).add(basis.b.scale(y)).add(basis.n.scale(z)).normalized()
+}
+
+// ---- Shadows ------------------------------------------------------------------
+
+/// The fraction of a (2r+1)^2 texel neighbourhood around (u, v) in 0..1 that is lit at `depth`.
+pub func pcf(map: view ShadowMap, u: f64, v: f64, depth: f64, bias: f64, radius: i64): f64 {
+    let w = map.width as i64
+    let h = map.height as i64
+    if w == 0 || h == 0 { return 1.0 }
+    let cx = m.floorF(u * (w as f64)) as i64
+    let cy = m.floorF(v * (h as f64)) as i64
+    var lit = 0.0
+    var count = 0.0
+    for dy in -radius..radius + 1 {
+        for dx in -radius..radius + 1 {
+            let x = m.clampF((cx + dx) as f64, 0.0, (w - 1) as f64) as u64
+            let y = m.clampF((cy + dy) as f64, 0.0, (h - 1) as f64) as u64
+            if depth - bias <= map.depth[y * (w as u64) + x] { lit += 1.0 }
+            count += 1.0
+        }
+    }
+    return lit / count
+}
+
+// ---- Tone and colour ----------------------------------------------------------
+
+/// ACES filmic tone mapping (Narkowicz' fit), clamped to [0, 1].
+/// ```kon
+/// import "pbr.kon" as pbr
+/// func main(): i32 {
+///     if pbr.acesFilm(0.0) != 0.0 { return 1 }
+///     if pbr.acesFilm(1.0) >= pbr.acesFilm(2.0) { return 2 }
+///     if pbr.acesFilm(1000.0) > 1.0 { return 3 }
+///     return 0
+/// }
+/// ```
+pub func acesFilm(x: f64): f64 {
+    let v = m.maxF(x, 0.0)
+    return saturate(v * (2.51 * v + 0.03) / (v * (2.43 * v + 0.59) + 0.14))
+}
+
+pub func acesRgb(c: m.Vec3): m.Vec3 {
+    return v3(acesFilm(c.x), acesFilm(c.y), acesFilm(c.z))
+}
+
+/// Linear to sRGB-encoded (IEC 61966-2-1).
+pub func linearToSrgb(x: f64): f64 {
+    let c = saturate(x)
+    if c <= 0.0031308 {
+        return 12.92 * c
+    }
+    return 1.055 * m.powF(c, 1.0 / 2.4) - 0.055
+}
+
+pub func srgbToLinear(x: f64): f64 {
+    let c = saturate(x)
+    if c <= 0.04045 {
+        return c / 12.92
+    }
+    return m.powF((c + 0.055) / 1.055, 2.4)
+}
+
+pub func luminance(c: m.Vec3): f64 {
+    return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+// ---- Images and post ----------------------------------------------------------
+
+pub func hdrNew(width: u32, height: u32): Hdr {
+    return Hdr { width: width, height: height, rgb: List<f64>.filled((width as u64) * (height as u64) * 3, 0.0) }
+}
+
+pub func pixel(img: view Hdr, x: u64, y: u64): m.Vec3 {
+    let i = (y * (img.width as u64) + x) * 3
+    return v3(img.rgb[i], img.rgb[i + 1], img.rgb[i + 2])
+}
+
+pub func setPixel(img: edit Hdr, x: u64, y: u64, c: m.Vec3) {
+    let i = (y * (img.width as u64) + x) * 3
+    img.rgb[i] = c.x
+    img.rgb[i + 1] = c.y
+    img.rgb[i + 2] = c.z
+}
+
+func clampedPixel(img: view Hdr, x: i64, y: i64): m.Vec3 {
+    let cx = m.clampF(x as f64, 0.0, ((img.width as i64) - 1) as f64) as u64
+    let cy = m.clampF(y as f64, 0.0, ((img.height as i64) - 1) as f64) as u64
+    return pixel(img, cx, cy)
+}
+
+func downsample(src: view Hdr): Hdr {
+    let w = m.maxF(((src.width / 2) as f64), 1.0) as u32
+    let h = m.maxF(((src.height / 2) as f64), 1.0) as u32
+    var out = hdrNew(w, h)
+    for y in 0..(h as u64) {
+        for x in 0..(w as u64) {
+            let sx = (x * 2) as i64
+            let sy = (y * 2) as i64
+            let c = clampedPixel(src, sx, sy).add(clampedPixel(src, sx + 1, sy)).add(clampedPixel(src, sx, sy + 1)).add(clampedPixel(src, sx + 1, sy + 1))
+            setPixel(edit out, x, y, c.scale(0.25))
+        }
+    }
+    return take out
+}
+
+/// A separable 5-tap Gaussian (1 4 6 4 1)/16 in x then y; edges repeat.
+pub func blur(img: edit Hdr) {
+    let w = img.width as i64
+    let h = img.height as i64
+    let weights: [f64; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625]
+    var tmp = hdrNew(img.width, img.height)
+    for y in 0..h {
+        for x in 0..w {
+            var c = v3(0.0, 0.0, 0.0)
+            for k in 0..5 {
+                c = c.add(clampedPixel(img, x + k - 2, y).scale(weights[k]))
+            }
+            setPixel(edit tmp, x as u64, y as u64, c)
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            var c = v3(0.0, 0.0, 0.0)
+            for k in 0..5 {
+                c = c.add(clampedPixel(tmp, x, y + k - 2).scale(weights[k]))
+            }
+            setPixel(edit img, x as u64, y as u64, c)
+        }
+    }
+}
+
+func sampleBilinear(img: view Hdr, u: f64, v: f64): m.Vec3 {
+    let x = u * (img.width as f64) - 0.5
+    let y = v * (img.height as f64) - 0.5
+    let x0 = m.floorF(x)
+    let y0 = m.floorF(y)
+    let fx = x - x0
+    let fy = y - y0
+    let ix = x0 as i64
+    let iy = y0 as i64
+    let a = clampedPixel(img, ix, iy).lerp(clampedPixel(img, ix + 1, iy), fx)
+    let b = clampedPixel(img, ix, iy + 1).lerp(clampedPixel(img, ix + 1, iy + 1), fx)
+    return a.lerp(b, fy)
+}
+
+/// The bright part of a colour above `threshold` luminance, with a soft knee.
+pub func brightPass(c: m.Vec3, threshold: f64): m.Vec3 {
+    let lum = luminance(c)
+    if lum <= threshold || lum <= 0.0 {
+        return v3(0.0, 0.0, 0.0)
+    }
+    return c.scale((lum - threshold) / lum)
+}
+
+/// Adds bloom to `img`: bright pass, `levels` halvings each blurred, then upsampled and summed back.
+pub func bloom(img: edit Hdr, threshold: f64, intensity: f64, levels: u64) {
+    var bright = hdrNew(img.width, img.height)
+    for y in 0..(img.height as u64) {
+        for x in 0..(img.width as u64) {
+            setPixel(edit bright, x, y, brightPass(pixel(img, x, y), threshold))
+        }
+    }
+    var chain: List<Hdr> = list[]
+    var current = take bright
+    for k in 0..levels {
+        var next = downsample(view current)
+        blur(edit next)
+        chain.add(take current)
+        current = take next
+    }
+    // From the smallest level up: each level adds the one below it, upsampled.
+    var k = chain.length
+    while k > 1 {
+        k -= 1
+        var target = chain.remove(k)
+        let w = target.width as u64
+        let h = target.height as u64
+        for y in 0..h {
+            for x in 0..w {
+                let u = ((x as f64) + 0.5) / (w as f64)
+                let v = ((y as f64) + 0.5) / (h as f64)
+                let sum = pixel(target, x, y).add(sampleBilinear(current, u, v))
+                setPixel(edit target, x, y, sum)
+            }
+        }
+        current = take target
+    }
+    let w = img.width as u64
+    let h = img.height as u64
+    for y in 0..h {
+        for x in 0..w {
+            let u = ((x as f64) + 0.5) / (w as f64)
+            let v = ((y as f64) + 0.5) / (h as f64)
+            let sum = pixel(img, x, y).add(sampleBilinear(current, u, v).scale(intensity))
+            setPixel(edit img, x, y, sum)
+        }
+    }
+}
+
+/// Darkens towards the corners: 1 inside `radius` (fraction of the half-diagonal), falling by `strength` at the corner.
+pub func vignette(img: edit Hdr, strength: f64, radius: f64) {
+    let w = img.width as f64
+    let h = img.height as f64
+    for y in 0..(img.height as u64) {
+        for x in 0..(img.width as u64) {
+            let dx = ((x as f64) + 0.5) / w * 2.0 - 1.0
+            let dy = ((y as f64) + 0.5) / h * 2.0 - 1.0
+            let d = m.sqrtF((dx * dx + dy * dy) * 0.5)
+            let t = saturate((d - radius) / m.maxF(1.0 - radius, 1e-9))
+            let f = 1.0 - strength * t * t * (3.0 - 2.0 * t)
+            let darker = pixel(img, x, y).scale(f)
+            setPixel(edit img, x, y, darker)
+        }
+    }
+}
+
+/// An FXAA-style pass on a display-range image: where local luma contrast is high, blend each pixel
+/// towards its neighbour across the edge by how far it stands out. Flat regions are untouched.
+pub func fxaa(src: view Hdr, out: edit Hdr) {
+    out.width = src.width
+    out.height = src.height
+    out.rgb.clear()
+    for i in 0..src.rgb.length {
+        out.rgb.add(src.rgb[i])
+    }
+    let w = src.width as i64
+    let h = src.height as i64
+    for y in 0..h {
+        for x in 0..w {
+            let c = clampedPixel(src, x, y)
+            let north = clampedPixel(src, x, y - 1)
+            let south = clampedPixel(src, x, y + 1)
+            let west = clampedPixel(src, x - 1, y)
+            let east = clampedPixel(src, x + 1, y)
+            let lm = luminance(c)
+            let ln = luminance(north)
+            let ls = luminance(south)
+            let lw = luminance(west)
+            let le = luminance(east)
+            let hi = m.maxF(lm, m.maxF(m.maxF(ln, ls), m.maxF(lw, le)))
+            let lo = m.minF(lm, m.minF(m.minF(ln, ls), m.minF(lw, le)))
+            let range = hi - lo
+            if range >= m.maxF(0.0312, 0.125 * hi) {
+                let vertical = m.absF(ln + ls - 2.0 * lm) >= m.absF(lw + le - 2.0 * lm)
+                var a = west
+                var b = east
+                var la = lw
+                var lb = le
+                if vertical {
+                    a = north
+                    b = south
+                    la = ln
+                    lb = ls
+                }
+                var across = b
+                if m.absF(la - lm) >= m.absF(lb - lm) {
+                    across = a
+                }
+                let average = (ln + ls + lw + le) * 0.25
+                let sub = saturate(m.absF(average - lm) / range)
+                let blend = sub * sub * 0.5
+                setPixel(edit out, x as u64, y as u64, c.lerp(across, blend))
+            }
+        }
+    }
+}
+
+/// Exposure, ACES and sRGB to 8-bit RGBA.
+pub func toRgba8(img: view Hdr, exposure: f64, out: edit List<u8>) {
+    out.clear()
+    let n = (img.width as u64) * (img.height as u64)
+    for i in 0..n {
+        for c in 0..CHANNELS {
+            let v = linearToSrgb(acesFilm(img.rgb[i * 3 + c] * exposure))
+            out.add(m.floorF(v * 255.0 + 0.5) as u8)
+        }
+        out.add(255)
+    }
+}

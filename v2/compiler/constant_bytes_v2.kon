@@ -1,0 +1,262 @@
+import "../ir/model_v2.kon" as ir
+
+import "../ir/envelope_v2.kon" as envelope
+
+import "lexer.kon" as lexer
+
+
+// Encoding checks only; these helpers neither evaluate const graphs nor certify IR.
+pub enum Error implements Copy { Envelope
+ Width
+ Boolean
+ Utf8
+ Type }
+pub struct Diagnostic implements Copy { kind:Error
+ table:envelope.Table
+ id:u64
+ offset:u64 }
+
+func width(bits:u32):bool { return bits==8 || bits==16 || bits==32 || bits==64
+ }
+func scalar(ty:ir.Type):bool {
+    return ty.kind==ir.TypeKind.Bool || ty.kind==ir.TypeKind.Integer && width(ty.bits)
+
+}
+pub func same_scalar(left:ir.Type, right:ir.Type):bool {
+    if left.kind!=right.kind { return false
+ }
+    if left.kind==ir.TypeKind.Bool { return true
+ }
+    return left.kind==ir.TypeKind.Integer && left.bits==right.bits && left.signed==right.signed
+
+}
+func bad(kind:Error, table:envelope.Table, id:u64, offset:u64):Result<bool,Diagnostic> {
+    return err(Diagnostic{kind:kind,table:table,id:id,offset:offset})
+
+}
+
+pub func encode_bits(value:u64, bits:u32):Result<List<u8>,Error> {
+    if !width(bits) { return err(Error.Width)
+ }
+    var  bytes:List<u8> =list[]
+var  remaining:u64=value
+var  i:u64=0
+
+    while i<(bits as u64)/8 {
+        (bytes).add((remaining%256) as u8)
+remaining=remaining/256
+i=i+1
+
+    }
+    if remaining!=0 { return err(Error.Width)
+ }
+    return ok(take bytes)
+
+}
+
+pub func decode_bits(bytes:ViewSlice<u8>, bits:u32):Result<u64,Error> {
+    if !width(bits) || (bytes).length!=(bits as u64)/8 { return err(Error.Width)
+ }
+    var  value:u64=0
+var  i:u64=(bytes).length
+
+    while i>0 { i=i-1
+value=value*256+((bytes)[i] as u64)
+ }
+    return ok(value)
+
+}
+
+// Fixed byte arrays use exactly their declared length as raw payload.
+// Keep this separate from StaticText, whose payload must be UTF-8.
+pub func byte_array(module: view ir.Module, ty: ir.Type): bool {
+    if ty.kind != ir.TypeKind.Array || ty.element == 0 || ty.element > module.types.length { return false }
+    let element = module.types[ty.element-1]
+    return element.kind == ir.TypeKind.Integer && element.bits == 8 && !element.signed
+}
+
+// A fixed array of integers, bools or floats stored as raw little-endian bytes: an embedded file, an array constant a
+// constant expression makes (spec 26.33), or the zeros a gradient starts with (spec 26.57). Byte arrays are the case of 8-bit unsigned elements.
+// The elements may be such arrays themselves, one row behind the other, or structs of numbers and bools, whose leaves lie
+// one behind the other here (`packed`) and are laid out as the type is when the program is written.
+pub func data_array(module: view ir.Module, ty: ir.Type): bool {
+    let last = leaf(module, ty)
+    if last == 0 { return false }
+    return packed(module, last, 0) != 0
+}
+
+// The bytes of the numbers and bools a value of the type `id` holds, one behind the other without the room a layout leaves
+// between them; through structs, field by field. 0 for a type that holds anything else.
+pub func packed(module: view ir.Module, id: u64, depth: u64): u64 {
+    if id == 0 || id > module.types.length || depth > 16 { return 0 }
+    let ty = module.types[id-1]
+    if ty.kind == ir.TypeKind.Bool { return 1 }
+    if ty.kind == ir.TypeKind.Integer || ty.kind == ir.TypeKind.Float {
+        if ty.kind == ir.TypeKind.Float && ty.bits < 32 || !width(ty.bits) { return 0 }
+        return (ty.bits as u64) / 8
+    }
+    if ty.kind != ir.TypeKind.Struct { return 0 }
+    var total: u64 = 0
+    for i in 0..ty.fields.count {
+        let one = packed(module, module.fields[ty.fields.start+i].ty, depth + 1)
+        if one == 0 { return 0 }
+        total += one
+    }
+    return total
+}
+
+// What the innermost rows of an array hold, or 0 when `ty` is none or has more than eight levels.
+pub func leaf(module: view ir.Module, ty: ir.Type): u64 {
+    var at = ty
+    for level in 0..8 {
+        if at.kind != ir.TypeKind.Array || at.element == 0 || at.element > module.types.length { return 0 }
+        let element = module.types[at.element-1]
+        if element.kind != ir.TypeKind.Array { return at.element }
+        at = element
+    }
+    return 0
+}
+// How many elements an array type has, or 0 while that is not known.
+pub func array_length(module: view ir.Module, ty: ir.Type): u64 {
+    if ty.length == 0 || ty.length > module.constants.length { return 0 }
+    let size = module.constants[ty.length-1]
+    if size.kind != ir.ConstantKind.Value || size.bytes.count != 8 { return 0 }
+    let decoded = decode_bits(module.bytes.slice(size.bytes.start, size.bytes.start+8), 64)
+    return if decoded.isOk() { decoded.unwrap() } else { 0 }
+}
+// The bytes of one element of a data array, a whole row when it is an array; 0 for one that is larger than a program may be.
+pub func element_bytes(module: view ir.Module, ty: ir.Type): u64 {
+    var id = ty.element
+    var at = module.types[id-1]
+    var rows: u64 = 1
+    while at.kind == ir.TypeKind.Array {
+        let count = array_length(module, at)
+        if count == 0 || count > 4294967296 / rows { return 0 }
+        rows *= count
+        id = at.element
+        at = module.types[id-1]
+    }
+    return rows * packed(module, id, 0)
+}
+
+// The bytes of `[0; 65536]`, the literal `input` (the last node, which goes) `count` times, or none. A read for each element
+// would be followed one by one by every pass behind this one (attack round 7, g19). The few are cheaper as stores. `spent` is
+// what such data takes together.
+pub func repeated(m:edit ir.Module, ty:u64, input:u64, count:u64, spent:edit u64):List<u8> {
+    var bytes:List<u8> =list[]
+    if count<=4096 || input!=m.nodes.length { return take bytes }
+    let item=m.nodes[input-1]
+    if item.kind!=ir.NodeKind.Literal || m.constants[item.a-1].kind!=ir.ConstantKind.Value { return take bytes }
+    let element=m.types[m.types[ty-1].element-1].kind
+    if element!=ir.TypeKind.Integer && element!=ir.TypeKind.Float && element!=ir.TypeKind.Bool { return take bytes }
+    let held=m.constants[item.a-1].bytes
+    if held.count==0 || held.count>16 || spent+count*held.count>1048576 { return take bytes }
+    spent+=count*held.count
+    bytes.reserve(count*held.count)
+    for i in 0..count { for k in 0..held.count { bytes.add(m.bytes[held.start+k]) } }
+    m.nodes.pop()
+    return take bytes
+}
+
+pub func validate(module:view ir.Module):Result<bool,Diagnostic> {
+    let checked:Result<bool,envelope.Diagnostic> =envelope.validate(view module)
+
+    if checked.isErr() {
+        let error:envelope.Diagnostic=checked.unwrapError()
+
+        return bad(Error.Envelope,error.table,error.id,0)
+
+    }
+    var  i:u64=0
+
+    while i<(module.names).length {
+        let range:ir.Range=(module.names)[i]
+
+        let bytes:ViewSlice<u8> =(module.bytes).slice(range.start,range.start+range.count)
+
+        let invalid:u64=lexer.invalid_utf8(bytes)
+
+        if invalid!=(bytes).length { return bad(Error.Utf8,envelope.Table.Name,i+1,range.start+invalid)
+ }
+        i=i+1
+
+    }
+    i=0
+while i<(module.generic_parameters).length {
+        let parameter:ir.GenericParameter=(module.generic_parameters)[i]
+
+        if parameter.kind==ir.GenericKind.Value {
+            if parameter.ty==0 || parameter.ty>(module.types).length { return bad(Error.Type,envelope.Table.GenericParameter,i+1,0)
+ }
+            if !scalar((module.types)[parameter.ty-1]) { return bad(Error.Type,envelope.Table.GenericParameter,i+1,0)
+ }
+        }
+        i=i+1
+
+    }
+    i=0
+while i<(module.constants).length {
+        let value:ir.Constant=(module.constants)[i]
+let ty:ir.Type=(module.types)[value.ty-1]
+
+        if value.kind==ir.ConstantKind.Parameter {
+            let parameter:ir.GenericParameter=(module.generic_parameters)[value.parameter-1]
+
+            if !same_scalar(ty,(module.types)[parameter.ty-1]) { return bad(Error.Type,envelope.Table.Constant,i+1,0)
+ }
+        } else if value.kind==ir.ConstantKind.Expression && value.expression==0 {
+            if !scalar(ty) { return bad(Error.Type,envelope.Table.Constant,i+1,0)
+ }
+        } else if value.kind==ir.ConstantKind.Expression {
+            let expression:ir.Node=(module.nodes)[value.expression-1]
+
+            if !scalar(ty) || !same_scalar(ty,(module.types)[expression.ty-1]) { return bad(Error.Type,envelope.Table.Constant,i+1,0)
+ }
+        } else {
+            if ty.kind==ir.TypeKind.Unit {
+                if value.bytes.count!=0 { return bad(Error.Width,envelope.Table.Constant,i+1,value.bytes.start)
+ }
+            } else if ty.kind==ir.TypeKind.Bool {
+                if value.bytes.count!=1 { return bad(Error.Width,envelope.Table.Constant,i+1,value.bytes.start)
+ }
+                if (module.bytes)[value.bytes.start]>1 { return bad(Error.Boolean,envelope.Table.Constant,i+1,value.bytes.start)
+ }
+            } else if ty.kind==ir.TypeKind.Float {
+                if (ty.bits!=32 && ty.bits!=64) || value.bytes.count!=(ty.bits as u64)/8 {
+                    return bad(Error.Width,envelope.Table.Constant,i+1,value.bytes.start)
+
+                }
+            } else if ty.kind==ir.TypeKind.Integer {
+                if !width(ty.bits) || value.bytes.count!=(ty.bits as u64)/8 {
+                    return bad(Error.Width,envelope.Table.Constant,i+1,value.bytes.start)
+
+                }
+            } else if data_array(view module,ty) {
+                if ty.length==0 || ty.length>module.constants.length { return bad(Error.Type,envelope.Table.Constant,i+1,0) }
+                let size=module.constants[ty.length-1]
+                let size_type=module.types[size.ty-1]
+                if size.kind!=ir.ConstantKind.Value || size_type.kind!=ir.TypeKind.Integer ||
+                    size_type.signed || size_type.bits!=64 || size.bytes.count!=8 {
+                    return bad(Error.Type,envelope.Table.Constant,i+1,0)
+                }
+                let decoded=decode_bits(module.bytes.slice(size.bytes.start,size.bytes.start+8),64)
+                let one=element_bytes(view module,ty)
+                if decoded.isErr() || one==0 || decoded.unwrap()>value.bytes.count/one || decoded.unwrap()*one!=value.bytes.count {
+                    return bad(Error.Width,envelope.Table.Constant,i+1,value.bytes.start)
+                }
+            } else if ty.kind==ir.TypeKind.StaticText {
+                let bytes:ViewSlice<u8> =(module.bytes).slice(value.bytes.start,value.bytes.start+value.bytes.count)
+
+                let invalid:u64=lexer.invalid_utf8(bytes)
+
+                if invalid!=(bytes).length { return bad(Error.Utf8,envelope.Table.Constant,i+1,value.bytes.start+invalid)
+ }
+            } else { return bad(Error.Type,envelope.Table.Constant,i+1,0)
+ }
+        }
+        i=i+1
+
+    }
+    return ok(true)
+
+}

@@ -1,0 +1,273 @@
+// Bytes next to each other that are put together to one number are read as that number.
+//
+// `data[at] as u32 | data[at + 1] as u32 << 8 | data[at + 2] as u32 << 16 | data[at + 3] as u32 << 24` is one load of four bytes: every
+// check of an index stays, and the bytes are the same as long as nothing is stored between the first load and the last. The other way
+// round, with the first byte at the top, it is that load and a Swap, and so is a number whose own bytes are turned by shifts.
+import "ssa_v2.kon" as s
+
+// One thing read: which load, how many bits up it goes, and how many bits it has.
+struct Piece implements Copy {
+    load: u64
+    up: u64
+    bits: u64
+}
+func width(ty: u64): u64 { return s.size_of(ty) * 8 }
+func number(g: view s.Graph, id: u64): bool { return g.ins[id].op == s.Number && g.ins[id].ty <= 6 }
+// The loads that `id` puts together, each in bits of its own; false when it is something else, or a bit falls out at the top.
+func pieces(g: view s.Graph, id: u64, deep: u64, out: edit List<Piece>): bool {
+    let item = g.ins[id]
+    if deep > 12 || out.length > 8 { return false }
+    if item.op == s.Load && item.ty >= 2 && item.ty <= 5 {
+        out.add(Piece { load: id, up: 0, bits: width(item.ty) })
+        return true
+    }
+    if item.op == s.Zext { return g.ins[item.a].ty >= 2 && pieces(g, item.a, deep + 1, edit out) }
+    if item.op == s.Or { return pieces(g, item.a, deep + 1, edit out) && pieces(g, item.b, deep + 1, edit out) }
+    if item.op != s.Shl || !number(g, item.b) || g.ins[item.b].imm >= width(item.ty) { return false }
+    let first = out.length
+    if !pieces(g, item.a, deep + 1, edit out) { return false }
+    for k in first..out.length {
+        out[k].up = out[k].up + g.ins[item.b].imm
+        if out[k].up + out[k].bits > width(item.ty) { return false }
+    }
+    return true
+}
+// An address as a sum: values, how often each is in it, and a number.
+struct Sum {
+    values: List<u64>
+    times: List<u64>
+    more: u64
+}
+@wraps
+func put(sum: edit Sum, x: u64, by: u64) {
+    for k in 0..sum.values.length {
+        if sum.values[k] == x {
+            sum.times[k] = times_(sum.times[k], by, true)
+            return
+        }
+    }
+    sum.values.add(x)
+    sum.times.add(by)
+}
+// a + b, or a * b, of 64 bits.
+@wraps
+func times_(a: u64, b: u64, plus: bool): u64 { return if plus { a + b } else { a * b } }
+@wraps
+func add_up(g: view s.Graph, sum: edit Sum, id: u64, by: u64, deep: u64) {
+    let item = g.ins[id]
+    if number(g, id) {
+        sum.more = sum.more + item.imm * by
+        return
+    }
+    if deep < 8 && s.size_of(item.ty) == 8 {
+        if item.op == s.Offset {
+            sum.more = sum.more + item.imm * by
+            add_up(g, edit sum, item.a, by, deep + 1)
+            return
+        }
+        if item.op == s.Index || item.op == s.Add {
+            add_up(g, edit sum, item.a, by, deep + 1)
+            add_up(g, edit sum, item.b, if item.op == s.Index { by * item.imm } else { by }, deep + 1)
+            return
+        }
+        if item.op == s.Sub && number(g, item.b) {
+            sum.more = sum.more - g.ins[item.b].imm * by
+            add_up(g, edit sum, item.a, by, deep + 1)
+            return
+        }
+        if item.op == s.Shl && number(g, item.b) && g.ins[item.b].imm < 32 {
+            add_up(g, edit sum, item.a, by << g.ins[item.b].imm, deep + 1)
+            return
+        }
+    }
+    put(edit sum, id, by)
+}
+// How many bytes the place that `y` reads is behind that of `x`; none when that is not known.
+@wraps
+func apart(g: view s.Graph, x: u64, y: u64): Option<u64> {
+    var one = Sum { values: list[], times: list[], more: g.ins[x].imm }
+    var two = Sum { values: list[], times: list[], more: g.ins[y].imm }
+    add_up(g, edit one, g.ins[x].a, 1, 0)
+    add_up(g, edit two, g.ins[y].a, 1, 0)
+    if one.values.length != two.values.length { return none }
+    for k in 0..one.values.length {
+        var there = false
+        for n in 0..two.values.length { if two.values[n] == one.values[k] && two.times[n] == one.times[k] { there = true } }
+        if !there { return none }
+    }
+    return some(two.more - one.more)
+}
+func changes(op: u64): bool { return op == s.Store || op == s.Copy || op == s.Call || op == s.Atomic }
+// The first in memory of the loads that lie one behind the other: the lowest bits first, or the highest when `turned`.
+func in_a_row(g: view s.Graph, all_: view List<Piece>, bits: u64, turned: bool): Option<Piece> {
+    var first = all_[0]
+    for n in 1..all_.length { if turned == (all_[n].up > first.up) { first = all_[n] } }
+    var at: u64 = 0
+    while at < bits {
+        var next = at
+        for n in 0..all_.length {
+            if all_[n].up != at || turned && all_[n].bits != 8 { continue }
+            match apart(g, first.load, all_[n].load) {
+                some(far) => { if far != (if turned { bits - 8 - at } else { at }) / 8 { return none } }
+                none => { return none }
+            }
+            next = at + all_[n].bits
+        }
+        if next == at { return none }
+        at = next
+    }
+    return some(first)
+}
+// Byte `j` of a value: byte `at` of `of`, or 0 when `of` is none_().
+struct Byte implements Copy {
+    of: u64
+    at: u64
+}
+func byte_of(g: view s.Graph, id: u64, j: u64, deep: u64): Byte {
+    let item = g.ins[id]
+    let here = Byte { of: id, at: j }
+    let zero = Byte { of: s.none_(), at: 0 }
+    if deep > 10 || item.ty < 2 || item.ty > 5 { return here }
+    let size = s.size_of(item.ty)
+    if item.op == s.Or {
+        let one = byte_of(g, item.a, j, deep + 1)
+        let two = byte_of(g, item.b, j, deep + 1)
+        return if one.of == s.none_() { two } else if two.of == s.none_() { one } else { here }
+    }
+    if item.op == s.Zext && g.ins[item.a].ty >= 2 {
+        return if j < s.size_of(g.ins[item.a].ty) { byte_of(g, item.a, j, deep + 1) } else { zero }
+    }
+    if item.op == s.Trunc { return byte_of(g, item.a, j, deep + 1) }
+    if item.op != s.And && item.op != s.Shl && item.op != s.Lshr || !number(g, item.b) { return here }
+    let by = g.ins[item.b].imm
+    if item.op == s.And {
+        let mask = by >> j * 8 & 255
+        return if mask == 255 { byte_of(g, item.a, j, deep + 1) } else if mask == 0 { zero } else { here }
+    }
+    if by & 7 != 0 || by / 8 >= size { return here }
+    if item.op == s.Lshr { return if j + by / 8 < size { byte_of(g, item.a, j + by / 8, deep + 1) } else { zero } }
+    return if j < by / 8 { zero } else { byte_of(g, item.a, j - by / 8, deep + 1) }
+}
+// The value whose bytes are those of `id` the other way round, or none_(). It may be wider: then its lowest bytes are meant.
+func other_way(g: view s.Graph, id: u64): u64 {
+    let ty = g.ins[id].ty
+    let size = s.size_of(ty)
+    let first = byte_of(g, id, 0, 0)
+    if first.of == s.none_() || first.of == id || first.at != size - 1 { return s.none_() }
+    let from = g.ins[first.of].ty
+    if from < ty || from > 5 { return s.none_() }
+    for j in 1..size {
+        let one = byte_of(g, id, j, 0)
+        if one.of != first.of || one.at != size - 1 - j { return s.none_() }
+    }
+    return first.of
+}
+// The value number `k` of block `b` as one load.
+func one_load(g: edit s.Graph, b: u64, k: u64, fault: bool): bool {
+    let id = g.blocks[b].items[k]
+    let item = g.ins[id]
+    if item.op != s.Or || item.ty < 3 || item.ty > 5 { return false }
+    var all_: List<Piece> = list[]
+    if !pieces(view g, id, 0, edit all_) || all_.length < 2 || all_.length > 8 { return false }
+    // In the order of their bits, without a gap.
+    var bits: u64 = 0
+    for n in 0..all_.length { bits += all_[n].bits }
+    if bits != 16 && bits != 32 && bits != 64 { return false }
+    var turned = false
+    var lies = in_a_row(view g, view all_, bits, false)
+    if lies.isNone() {
+        turned = true
+        lies = in_a_row(view g, view all_, bits, true)
+    }
+    if lies.isNone() { return false }
+    let first = lies.unwrap()
+    // From here back over the blocks that each lead to the next alone (a check of an index stands between two bytes): all
+    // of them are met, and nothing is stored between the first met and the last.
+    var at = b
+    var j = k
+    var met: u64 = 0
+    var where_ = s.none_()
+    var last: u64 = 0
+    for turn in 0..(24 as u64) {
+        while j > 0 && met < all_.length {
+            j -= 1
+            let one = g.blocks[at].items[j]
+            if met > 0 && changes(g.ins[one].op) { return false }
+            for n in 0..all_.length {
+                if all_[n].load != one { continue }
+                met += 1
+                if where_ == s.none_() {
+                    where_ = at
+                    last = j
+                }
+                break
+            }
+        }
+        if met == all_.length || g.blocks[at].before.length != 1 { break }
+        at = g.blocks[at].before[0]
+        j = g.blocks[at].items.length
+    }
+    if met != all_.length { return false }
+    var whole = g.ins[first.load]
+    whole.ty = if bits == 16 { 3 } else if bits == 32 { 4 } else { 5 }
+    if fault { whole.imm = whole.imm + 1 }
+    g.ins.add(whole)
+    let made = g.ins.length - 1
+    var read = made
+    if turned && whole.ty != item.ty {
+        var other = s.ins(s.Swap, whole.ty)
+        other.a = made
+        other.block = b
+        g.ins.add(other)
+        read = g.ins.length - 1
+        g.blocks[b].items.insert(k, read)
+    }
+    // Behind the last of them its address is there too.
+    g.blocks[where_].items.insert(last + 1, made)
+    whole.block = where_
+    g.ins[made] = whole
+    var now = item
+    if whole.ty != item.ty { now = s.ins(s.Zext, item.ty) } else if turned { now = s.ins(s.Swap, item.ty) } else {
+        now = s.ins(s.Same, item.ty)
+    }
+    now.a = read
+    now.block = b
+    g.ins[id] = now
+    return true
+}
+/// True when something is read at once. `fault` (KON_OPT_FAULT=57) reads one byte further, and leaves a value as it is.
+pub func words(g: edit s.Graph, fault: bool): bool {
+    var any = false
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        // The largest first: what puts together comes behind its parts.
+        var k = g.blocks[b].items.length
+        while k > 0 {
+            k -= 1
+            if one_load(edit g, b, k, fault) {
+                any = true
+                continue
+            }
+            let id = g.blocks[b].items[k]
+            var item = g.ins[id]
+            if item.op != s.Or || item.ty < 3 || item.ty > 5 { continue }
+            let of = other_way(view g, id)
+            if of == s.none_() { continue }
+            item.op = if fault { s.Same } else { s.Swap }
+            item.a = of
+            if g.ins[of].ty != item.ty {
+                var low = s.ins(s.Trunc, item.ty)
+                low.a = of
+                low.block = b
+                g.ins.add(low)
+                item.a = g.ins.length - 1
+                g.blocks[b].items.insert(k, item.a)
+            }
+            item.b = 0
+            g.ins[id] = item
+            any = true
+        }
+    }
+    if any { s.resolve(edit g) }
+    return any
+}

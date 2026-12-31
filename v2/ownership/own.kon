@@ -1,0 +1,540 @@
+// Public entry of the ownership module (v2/ir/CONTRACT.md "Checker result").
+//
+//   check(module) -> Outcome: Rejected (problems or diagnostics) | AnalysisOnly | Checked
+//
+// 1. Handoff validation (own_validate): malformed modules are rejected unread.
+// 2. Origin inference: every function is lowered and its returned loans traced
+//    to parameters (and to a field of a parameter when only that field is
+//    returned); callers without a `from` bound use the callee's summary.
+//    Imported callees use their Known ImportedSummary; unknown ones borrow from
+//    every borrowed argument. Iterated to a fixed point, so recursion converges.
+// 3. Each function's canonical CFG (own_lower) is checked (own_check) and kept
+//    with its cleanup plan, OriginSummary and effects.
+// 4. The same lowering yields each function's execution facts (own_exec); forms
+//    the native backend cannot take yet leave the function incomplete.
+// 5. The Outcome records the SHA-256 of the module's canonical bytes and of the
+//    facts; it is valid only for that exact module and those facts. Templates
+//    never certify, and certified_for is the only native-emission gate.
+//
+// Bridge limitation: frozen v1 has no private fields, so importers can build an
+// Outcome literally. Consumers must accept only certified_for(fresh check, module).
+import "../ir/model.kon" as ir;
+import "own_ir.kon" as o;
+import "own_check.kon" as k;
+import "own_lower.kon" as lw;
+import "own_validate.kon" as ov;
+import "own_digest.kon" as dg;
+import "own_effects.kon" as ef;
+import "own_exec.kon" as ex;
+import "../ir/executable.kon" as exec;
+
+pub enum Status { Rejected, AnalysisOnly, Checked }
+// complete: execution holds every obligation for native emission. unsupported:
+// spans of forms it cannot represent yet.
+pub struct Checked { function:u64, body:o::Body, execution:exec::Function, complete:bool, unsupported:Vec<u64>, facts_digest:ir::Fingerprint }
+pub struct Outcome {
+    status:Status, version:u32, interface_ok:bool, digest:ir::Fingerprint,
+    problems:Vec<ov::Problem>, functions:Vec<Checked>,
+    // Checker-derived facts (contract "Origins, effects and imports").
+    origin_roots:Vec<ir::OriginRoot>, origin_summaries:Vec<ir::OriginSummary>,
+    projections:Vec<ir::Projection>, effects:Vec<ir::Effect>, effect_ranges:Vec<ir::Range>
+}
+// A diagnostic with the typed-IR function it belongs to.
+pub struct Reported { function:u64, code:o::Code, span:u64, related:u64 }
+pub struct Inference { masks:Vec<u64>, projections:Vec<lw::Projected>, flags:Vec<u64> }
+
+// 2: interface 2 and execution facts version 1.
+pub fn checker_version()->u32 { return 2; }
+
+fn zero()->ir::Fingerprint { return ir::Fingerprint{a:0,b:0,c:0,d:0}; }
+
+// Parameter index of CFG local `id` (parameters are created first, in order).
+fn parameter_index(b:Ref<o::Body>, id:u64)->u64 {
+    let mut index:u64=0;
+    let mut i:u64=1;
+    while i<id {
+        if o::local_at(b,i).param { index=index+1; }
+        i=i+1;
+    }
+    return index;
+}
+
+fn parameter_count(b:Ref<o::Body>)->u64 {
+    let mut count:u64=0;
+    let mut i:u64=1;
+    while i<=len(b.locals) {
+        if o::local_at(b,i).param { count=count+1; }
+        i=i+1;
+    }
+    return count;
+}
+
+// Parameters whose loans reach a returned value (bit i = parameter i), from the
+// per-output origins own_check recorded.
+pub fn origin_mask(b:Ref<o::Body>)->u64 {
+    let mut mask:u64=0;
+    let mut i:u64=0;
+    while i<len(b.outputs) {
+        let value:o::Output=get(b.outputs,i);
+        if value.parameter<63 { mask=mask | (1<<value.parameter); }
+        i=i+1;
+    }
+    return mask;
+}
+
+fn has_body(m:Ref<ir::Module>, declaration:u64)->bool {
+    let mut f:u64=0;
+    while f<len(m.functions) {
+        if get(m.functions,f).declaration==declaration { return true; }
+        f=f+1;
+    }
+    return false;
+}
+
+fn verified(hash:ir::Fingerprint)->bool { return !dg::same(hash,zero()); }
+
+// Known imported summary of a declaration (verified hashes), or 0.
+fn imported_summary(m:Ref<ir::Module>, declaration:u64)->u64 {
+    let mut i:u64=0;
+    while i<len(m.imported_summaries) {
+        let value:ir::ImportedSummary=get(m.imported_summaries,i);
+        if value.declaration==declaration && value.knowledge==ir::Knowledge::Known &&
+           verified(value.module_hash) && verified(value.interface_hash) && verified(value.target_hash) {
+            return i+1;
+        }
+        i=i+1;
+    }
+    return 0;
+}
+
+// Field path of a typed-IR projection range, stopping at the first non-field.
+fn path_of_range(m:Ref<ir::Module>, range:ir::Range)->o::Path {
+    let mut path:o::Path=o::no_path();
+    let mut i:u64=0;
+    while i<range.count && i<4 && range.start+i<len(m.projections) {
+        let step:ir::Projection=get(m.projections,range.start+i);
+        if step.kind!=ir::ProjectionKind::Field { return path; }
+        if i==0 { path.a=step.field; }
+        if i==1 { path.b=step.field; }
+        if i==2 { path.c=step.field; }
+        if i==3 { path.d=step.field; }
+        i=i+1;
+    }
+    return path;
+}
+
+// Field of the first projection in a typed-IR projection range, or 0.
+fn first_field_of(m:Ref<ir::Module>, range:ir::Range)->u64 {
+    if range.count==0 || range.start>=len(m.projections) { return 0; }
+    let step:ir::Projection=get(m.projections,range.start);
+    if step.kind!=ir::ProjectionKind::Field { return 0; }
+    return step.field;
+}
+
+// Origins of an imported summary: mask, plus field projections appended to `out`.
+fn imported_mask(m:Ref<ir::Module>, declaration:u64, summary_id:u64, out:RefMut<Vec<lw::Projected>>)->u64 {
+    let value:ir::ImportedSummary=get(m.imported_summaries,summary_id-1);
+    let mut mask:u64=lw::known_bit();
+    let mut i:u64=0;
+    while i<value.origins.count && value.origins.start+i<len(m.origin_summaries) {
+        let summary:ir::OriginSummary=get(m.origin_summaries,value.origins.start+i);
+        let mut j:u64=0;
+        while j<summary.roots.count && summary.roots.start+j<len(m.origin_roots) {
+            let root:ir::OriginRoot=get(m.origin_roots,summary.roots.start+j);
+            if root.kind==ir::OriginRootKind::Parameter && root.parameter_index<63 {
+                mask=mask | (1<<root.parameter_index);
+                let output:o::Path=path_of_range(m,summary.output);
+                let field:u64=first_field_of(m,root.projection);
+                push(out,lw::Projected{declaration:declaration,output:output,parameter:root.parameter_index,field:field});
+            }
+            j=j+1;
+        }
+        i=i+1;
+    }
+    return mask;
+}
+
+fn empty_lowered()->lw::Lowered {
+    return lw::Lowered{body:o::body(),execution:exec::Function{version:0,function:0,locals:vec(),events:vec(),inputs:vec(),
+        terminators:vec(),cleanups:vec()},unsupported:vec()};
+}
+
+pub fn infer(m:Ref<ir::Module>)->Inference {
+    let flags:Vec<u64>=ef::infer(m);
+    let mut masks:Vec<u64>=vec();
+    let mut imported:Vec<lw::Projected>=vec();
+    let mut d:u64=0;
+    while d<len(m.declarations) {
+        let mut value:u64=0;
+        if has_body(m,d+1) { value=lw::known_bit(); }
+        else {
+            let summary_id:u64=imported_summary(m,d+1);
+            if summary_id!=0 {
+                let out:RefMut<Vec<lw::Projected>>=borrow_mut(imported);
+                value=imported_mask(m,d+1,summary_id,out);
+            }
+        }
+        push(masks,value);
+        d=d+1;
+    }
+    let mut projections:Vec<lw::Projected>=vec();
+    let mut changed:bool=true;
+    let mut rounds:u64=0;
+    while changed && rounds<=len(m.functions) {
+        changed=false;
+        let mut next:Vec<lw::Projected>=vec();
+        let mut x:u64=0;
+        while x<len(imported) { push(next,get(imported,x));x=x+1; }
+        let mut f:u64=1;
+        while f<=len(m.functions) {
+            let mut lowered:lw::Lowered=empty_lowered();
+            {
+                let current:Ref<Vec<u64>>=borrow(masks);
+                let fields:Ref<Vec<lw::Projected>>=borrow(projections);
+                let effect_flags:Ref<Vec<u64>>=borrow(flags);
+                lowered=lw::function(m,f,current,fields,effect_flags);
+            }
+            let mut body:o::Body=lowered.body;
+            let declaration:u64=get(m.functions,f-1).declaration;
+            let mut mask:u64=0;
+            { let checked:RefMut<o::Body>=borrow_mut(body);k::check(checked); }
+            {
+                let view:Ref<o::Body>=borrow(body);
+                mask=origin_mask(view);
+                let mut q:u64=0;
+                while q<len(view.outputs) {
+                    let value:o::Output=get(view.outputs,q);
+                    push(next,lw::Projected{declaration:declaration,output:value.output,parameter:value.parameter,field:value.field});
+                    q=q+1;
+                }
+            }
+            let old:u64=get(masks,declaration-1);
+            if (old | mask)!=old { set(masks,declaration-1,old | mask);changed=true; }
+            f=f+1;
+        }
+        if len(next)!=len(projections) { changed=true; }
+        else {
+            let mut y:u64=0;
+            while y<len(next) {
+                let a:lw::Projected=get(next,y);
+                let b:lw::Projected=get(projections,y);
+                if a.declaration!=b.declaration || !o::same_path(a.output,b.output) || a.parameter!=b.parameter || a.field!=b.field { changed=true; }
+                y=y+1;
+            }
+        }
+        projections=next;
+        rounds=rounds+1;
+    }
+    return Inference{masks:masks,projections:projections,flags:flags};
+}
+
+fn effect(r:RefMut<Outcome>, kind:ir::EffectKind, parameter:u64, span:u64) {
+    push(r.effects,ir::Effect{kind:kind,parameter_index:parameter,projection:ir::empty_range(),span:span});
+}
+
+fn closure_declaration(m:Ref<ir::Module>, declaration:u64)->bool {
+    let mut i:u64=0;
+    while i<len(m.nodes) {
+        let n:ir::Node=get(m.nodes,i);
+        if n.kind==ir::NodeKind::Closure && n.a!=0 && n.a<=len(m.functions) &&
+           get(m.functions,n.a-1).declaration==declaration { return true; }
+        i=i+1;
+    }
+    return false;
+}
+
+fn listed(values:Ref<Vec<u64>>, value:u64)->bool {
+    let mut i:u64=0;
+    while i<len(values) {
+        if get(values,i)==value { return true; }
+        i=i+1;
+    }
+    return false;
+}
+
+// Per-parameter Edit/Transfer effects, destructors run, callbacks invoked and
+// unknown calls of one checked body.
+fn effects(m:Ref<ir::Module>, r:RefMut<Outcome>, b:Ref<o::Body>, flags:u64) {
+    let start:u64=len(r.effects);
+    if (flags & ef::io())!=0 { effect(r,ir::EffectKind::Io,0,0); }
+    if (flags & ef::allocate())!=0 { effect(r,ir::EffectKind::Allocate,0,0); }
+    if (flags & ef::unknown())!=0 { effect(r,ir::EffectKind::Unsafe,0,0); }
+    let mut id:u64=1;
+    while id<=len(b.locals) {
+        let value:o::Local=o::local_at(b,id);
+        if value.param {
+            let index:u64=parameter_index(b,id);
+            let mut edit:u64=0;
+            let mut moved:u64=0;
+            let mut i:u64=0;
+            while i<len(b.insts) {
+                let inst:o::Inst=get(b.insts,i);
+                if inst.op==o::Op::Access && inst.local==id {
+                    if (inst.access==o::Access::Write || inst.access==o::Access::EditLoan) && edit==0 { edit=inst.span; }
+                    if inst.access==o::Access::Move && moved==0 { moved=inst.span; }
+                }
+                i=i+1;
+            }
+            if edit!=0 { effect(r,ir::EffectKind::Edit,index,edit); }
+            if moved!=0 { effect(r,ir::EffectKind::Transfer,index,moved); }
+        }
+        id=id+1;
+    }
+    let mut d:u64=0;
+    while d<len(b.drops) {
+        let plan:o::DropPlan=get(b.drops,d);
+        let custom:Ref<Vec<u64>>=borrow(b.destructors);
+        if plan.kind!=o::DropKind::Skip && listed(custom,plan.local) { effect(r,ir::EffectKind::Destructor,0,plan.span); }
+        d=d+1;
+    }
+    let mut c:u64=0;
+    while c<len(b.calls) {
+        let callee:u64=get(b.calls,c);
+        if callee==0 { effect(r,ir::EffectKind::Callback,0,0); }
+        else {
+            let declaration:ir::Declaration=get(m.declarations,callee-1);
+            if closure_declaration(m,callee) { effect(r,ir::EffectKind::Callback,0,declaration.span); }
+            let foreign:bool=declaration.kind==ir::DeclKind::Foreign;
+            if (foreign || declaration.imported) && imported_summary(m,callee)==0 && !has_body(m,callee) {
+                effect(r,ir::EffectKind::UnknownCall,0,declaration.span);
+            }
+        }
+        c=c+1;
+    }
+    push(r.effect_ranges,ir::Range{start:start,count:len(r.effects)-start});
+}
+
+fn path_range(r:RefMut<Outcome>, path:o::Path)->ir::Range {
+    let start:u64=len(r.projections);
+    let mut steps:Vec<u64>=vec();
+    if path.a!=0 { push(steps,path.a); }
+    if path.b!=0 { push(steps,path.b); }
+    if path.c!=0 { push(steps,path.c); }
+    if path.d!=0 { push(steps,path.d); }
+    if len(steps)==0 { return ir::empty_range(); }
+    let mut i:u64=0;
+    while i<len(steps) {
+        push(r.projections,ir::Projection{kind:ir::ProjectionKind::Field,field:get(steps,i),index_node:0,constant:0,ty:0,span:0});
+        i=i+1;
+    }
+    return ir::Range{start:start,count:len(steps)};
+}
+
+fn field_range(r:RefMut<Outcome>, field:u64)->ir::Range {
+    if field==0 { return ir::empty_range(); }
+    push(r.projections,ir::Projection{kind:ir::ProjectionKind::Field,field:field,index_node:0,constant:0,ty:0,span:0});
+    return ir::Range{start:len(r.projections)-1,count:1};
+}
+
+// One OriginSummary per output field (0 = the whole result) of a checked body.
+fn summary(r:RefMut<Outcome>, declaration:u64, b:Ref<o::Body>) {
+    let mut i:u64=0;
+    while i<len(b.outputs) {
+        let output:o::Path=get(b.outputs,i).output;
+        let mut repeated:bool=false;
+        let mut earlier:u64=0;
+        while earlier<i {
+            if o::same_path(get(b.outputs,earlier).output,output) { repeated=true; }
+            earlier=earlier+1;
+        }
+        if !repeated {
+            let start:u64=len(r.origin_roots);
+            let mut j:u64=0;
+            while j<len(b.outputs) {
+                let value:o::Output=get(b.outputs,j);
+                if o::same_path(value.output,output) {
+                    let projection:ir::Range=field_range(r,value.field);
+                    push(r.origin_roots,ir::OriginRoot{kind:ir::OriginRootKind::Parameter,parameter_index:value.parameter,projection:projection});
+                }
+                j=j+1;
+            }
+            let target:ir::Range=path_range(r,output);
+            push(r.origin_summaries,ir::OriginSummary{declaration:declaration,output:target,
+                roots:ir::Range{start:start,count:len(r.origin_roots)-start},capability:ir::Capability::View,
+                knowledge:ir::Knowledge::Known});
+        }
+        i=i+1;
+    }
+}
+
+pub fn check(m:Ref<ir::Module>)->Outcome {
+    let mut result:Outcome=Outcome{status:Status::Rejected,version:checker_version(),interface_ok:false,
+        digest:zero(),problems:vec(),functions:vec(),origin_roots:vec(),origin_summaries:vec(),
+        projections:vec(),effects:vec(),effect_ranges:vec()};
+    let report:ov::Report=ov::validate(m);
+    if len(report.problems)>0 { result.problems=report.problems;return result; }
+    result.interface_ok=true;
+    result.digest=dg::module(m);
+    let inference:Inference=infer(m);
+    let mut rejected:bool=false;
+    let mut f:u64=1;
+    while f<=len(m.functions) {
+        let mut lowered:lw::Lowered=empty_lowered();
+        {
+            let masks:Ref<Vec<u64>>=borrow(inference.masks);
+            let fields:Ref<Vec<lw::Projected>>=borrow(inference.projections);
+            let effect_flags:Ref<Vec<u64>>=borrow(inference.flags);
+            lowered=lw::function(m,f,masks,fields,effect_flags);
+        }
+        let mut body:o::Body=lowered.body;
+        let raw:exec::Function=lowered.execution;
+        let unsupported:Vec<u64>=lowered.unsupported;
+        {
+            let b:RefMut<o::Body>=borrow_mut(body);
+            k::check(b);
+            if len(b.diagnostics)>0 { rejected=true; }
+        }
+        {
+            let r:RefMut<Outcome>=borrow_mut(result);
+            let view:Ref<o::Body>=borrow(body);
+            let declaration:u64=get(m.functions,f-1).declaration;
+            effects(m,r,view,get(inference.flags,declaration-1));
+            summary(r,get(m.functions,f-1).declaration,view);
+        }
+        let mut finished:ex::Finalized=ex::Finalized{facts:exec::Function{version:0,function:0,locals:vec(),events:vec(),inputs:vec(),
+            terminators:vec(),cleanups:vec()},partial:false};
+        {
+            let b:RefMut<o::Body>=borrow_mut(body);
+            let view:Ref<exec::Function>=borrow(raw);
+            finished=ex::finalize(m,b,view);
+        }
+        let facts:exec::Function=finished.facts;
+        let mut complete:bool=!finished.partial && len(unsupported)==0;
+        let mut facts_digest:ir::Fingerprint=zero();
+        {
+            let view:Ref<exec::Function>=borrow(facts);
+            let checked:Ref<o::Body>=borrow(body);
+            if complete { complete=ex::verify(m,checked,view); }
+            facts_digest=dg::execution(view);
+        }
+        push(result.functions,Checked{function:f,body:body,execution:facts,complete:complete,unsupported:unsupported,facts_digest:facts_digest});
+        f=f+1;
+    }
+    if rejected { result.status=Status::Rejected; }
+    else if m.stage==ir::Stage::Concrete { result.status=Status::Checked; }
+    else { result.status=Status::AnalysisOnly; }
+    return result;
+}
+
+pub fn diagnostics(r:Ref<Outcome>)->Vec<Reported> {
+    let mut out:Vec<Reported>=vec();
+    let mut i:u64=0;
+    while i<len(r.functions) {
+        let item:Ref<Checked>=borrow(r.functions[i]);
+        let mut j:u64=0;
+        while j<len(item.body.diagnostics) {
+            let value:o::Diagnostic=get(item.body.diagnostics,j);
+            push(out,Reported{function:item.function,code:value.code,span:value.span,related:value.related});
+            j=j+1;
+        }
+        i=i+1;
+    }
+    return out;
+}
+
+// Cleanup plan of one function (FunctionId), in CFG order.
+pub fn cleanup(r:Ref<Outcome>, function:u64)->Vec<o::DropPlan> {
+    let mut out:Vec<o::DropPlan>=vec();
+    let mut i:u64=0;
+    while i<len(r.functions) {
+        let item:Ref<Checked>=borrow(r.functions[i]);
+        if item.function==function {
+            let mut j:u64=0;
+            while j<len(item.body.drops) { push(out,get(item.body.drops,j));j=j+1; }
+        }
+        i=i+1;
+    }
+    return out;
+}
+
+// Inferred origin parameters of a declaration's returned loans (bit i = parameter i).
+pub fn origins(r:Ref<Outcome>, declaration:u64)->u64 {
+    let mut mask:u64=0;
+    let mut i:u64=0;
+    while i<len(r.origin_summaries) {
+        let value:ir::OriginSummary=get(r.origin_summaries,i);
+        if value.declaration==declaration {
+            let mut j:u64=0;
+            while j<value.roots.count {
+                mask=mask | (1<<get(r.origin_roots,value.roots.start+j).parameter_index);
+                j=j+1;
+            }
+        }
+        i=i+1;
+    }
+    return mask;
+}
+
+// Field (FieldId) a declaration's result borrows from parameter `parameter`, or 0 (whole).
+pub fn origin_field(r:Ref<Outcome>, declaration:u64, parameter:u64)->u64 {
+    let mut i:u64=0;
+    while i<len(r.origin_summaries) {
+        let value:ir::OriginSummary=get(r.origin_summaries,i);
+        if value.declaration==declaration {
+            let mut j:u64=0;
+            while j<value.roots.count {
+                let root:ir::OriginRoot=get(r.origin_roots,value.roots.start+j);
+                if root.parameter_index==parameter && root.projection.count>0 {
+                    return get(r.projections,root.projection.start).field;
+                }
+                j=j+1;
+            }
+        }
+        i=i+1;
+    }
+    return 0;
+}
+
+// Effects of one function (FunctionId).
+pub fn function_effects(r:Ref<Outcome>, function:u64)->Vec<ir::Effect> {
+    let mut out:Vec<ir::Effect>=vec();
+    if function==0 || function>len(r.effect_ranges) { return out; }
+    let range:ir::Range=get(r.effect_ranges,function-1);
+    let mut i:u64=0;
+    while i<range.count { push(out,get(r.effects,range.start+i));i=i+1; }
+    return out;
+}
+
+// Spans of forms in one function that execution facts cannot represent yet.
+pub fn unsupported_spans(r:Ref<Outcome>, function:u64)->Vec<u64> {
+    let mut out:Vec<u64>=vec();
+    let mut i:u64=0;
+    while i<len(r.functions) {
+        let item:Ref<Checked>=borrow(r.functions[i]);
+        if item.function==function {
+            let mut j:u64=0;
+            while j<len(item.unsupported) { push(out,get(item.unsupported,j));j=j+1; }
+        }
+        i=i+1;
+    }
+    return out;
+}
+
+// Every function has complete execution facts, unchanged since they were checked.
+pub fn execution_complete(r:Ref<Outcome>)->bool {
+    let mut i:u64=0;
+    while i<len(r.functions) {
+        let item:Ref<Checked>=borrow(r.functions[i]);
+        if !item.complete || item.execution.function!=item.function { return false; }
+        let facts:Ref<exec::Function>=borrow(item.execution);
+        if !dg::same(item.facts_digest,dg::execution(facts)) { return false; }
+        i=i+1;
+    }
+    return true;
+}
+
+// Ownership accepted a concrete module. Not sufficient for native emission.
+pub fn certified(r:Ref<Outcome>)->bool {
+    return r.status==Status::Checked && r.version==checker_version() && r.interface_ok;
+}
+
+// The Outcome was produced for exactly this module (canonical-bytes SHA-256).
+pub fn matches(r:Ref<Outcome>, m:Ref<ir::Module>)->bool {
+    return r.interface_ok && dg::same(r.digest,dg::module(m));
+}
+
+// Native-emission gate: ownership accepted exactly this module and every function
+// has complete, verified, unchanged execution facts.
+pub fn certified_for(r:Ref<Outcome>, m:Ref<ir::Module>)->bool {
+    return certified(r) && matches(r,m) && execution_complete(r) && len(r.functions)==len(m.functions);
+}

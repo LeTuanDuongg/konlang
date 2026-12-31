@@ -1,0 +1,1714 @@
+// `kon build --kon-opt --superopt` (extra roadmap X1.8, docs/v3/research/KON_OPTIMIZER.md): shorter code for small pieces of
+// whole-number arithmetic, found by trying, and used only when z3 proves it equal.
+//
+// A piece is one value with up to MOST calculations that lead to it, without memory, calls, divisions or floats. It says
+// nothing of where it stands, so what is found for it holds wherever it comes up, and one search does for all of them.
+//   1. `cut` takes the pieces out of a finished graph.
+//   2. `search` makes calculations from what goes into the piece, the cheap ones first, and keeps those that give what the
+//      piece gives for some inputs, then for many. The last step is not tried but solved: which number, or which other
+//      value, would make it right.
+//   3. `proved` asks the translation validator (tv_v2.kon) whether the piece and the shorter one are the same function.
+//      What it does not prove is not used.
+// What was found, and that nothing was, stands in a sidecar (.kon/superopt/NAME.txt beside the source): see `load`.
+// Without the flag nothing here runs.
+import "../lib/crypto.kon" as crypto
+import "../lib/sys.kon" as sys
+import "../lib/text.kon" as text
+import "cli_host_v2.kon" as host
+import "prove_v2.kon" as prove
+import "smt_v2.kon" as smt
+import "ssa_eval_v2.kon" as eval
+import "ssa_v2.kon" as s
+import "tv_v2.kon" as tv
+
+// Calculations in a piece, values that go into it, and pieces looked at for one value.
+const MOST: u64 = 5
+const INPUTS: u64 = 4
+const CUTS: u64 = 32
+// Inputs a calculation is tried with while it is made, and those a candidate is tried with after.
+const TRIES: u64 = 24
+const MORE: u64 = 4000
+// Calculations made in one search.
+const POOL: u64 = 6000
+// More than twice that, and a power of two.
+const TABLE: u64 = 16384
+// Of those, how many are set against each other in the last step.
+const PAIRS: u64 = 600
+const ALL: u64 = 18446744073709551615
+// What an instruction costs; less is for what often takes none (a widening in place).
+const STEP: u64 = 4
+
+/// One line of a piece: a value that goes in (`Param`), a number, or a calculation on the lines before it.
+pub struct Node implements Copy {
+    op: u64
+    ty: u64
+    a: u64
+    b: u64
+    c: u64
+    imm: u64
+    // It is there anyway: something else uses it, or it stands in another block.
+    stays: bool
+}
+/// A piece, or what is known to be shorter: `root` is the line that is the result.
+struct Piece {
+    nodes: List<Node>
+    // The values of the graph the lines are.
+    ids: List<u64>
+    // The result is a truth value that only branches and choices ask for.
+    asked: bool
+}
+// What is known of one piece. Its shorter form's lines are counted on from the piece's own.
+struct Found {
+    key: String
+    // 0 nothing shorter, 1 `form` is, 2 the sidecar says `form` is, not yet looked at, 3 it says so and z3 had no time
+    state: u64
+    form: List<Node>
+    root: u64
+    // How often it was put in, and how often with the loops counted eight times each.
+    used: u64
+    weight: u64
+    was: u64
+    now: u64
+}
+pub struct Store {
+    on: bool
+    path: String
+    compiler: String
+    // z3's version, or `none`.
+    z3: String
+    ctx: tv.Context
+    known: List<Found>
+    // By key, an index into `known` plus one.
+    table: List<u64>
+    // Hashes of keys the sidecar says have no shorter form, and where each is, plus one.
+    nothing: List<u64>
+    skip: List<u64>
+    looked: u64
+    asked: u64
+    refused: u64
+    changed: bool
+    fault: String
+    log: String
+    // What z3 did not prove, for the same file.
+    told: String
+    // Of `refused`, those that z3 found an input against.
+    wrong: u64
+}
+
+func setting(key: str): String {
+    let found = host.env_var(key)
+    if found.isErr() { return String("") }
+    let option = (take found).unwrap()
+    if option.isNone() { return String("") }
+    return (take option).unwrap()
+}
+func say(line: view String) { let _ = host.print_text(line.sliceBytes(0, line.byteLength)) }
+func bits_of(ty: u64): u64 {
+    if ty == 1 { return 1 }
+    return s.size_of(ty) * 8
+}
+func is_whole(ty: u64): bool { return ty >= 1 && ty <= 5 }
+// What a piece is made of.
+func taken(op: u64): bool { return op >= s.Add && op <= s.Ashr || op == s.Compare || op == s.Select || op >= s.Zext && op <= s.Trunc }
+func one_side(op: u64): bool { return op >= s.Zext && op <= s.Trunc }
+func swaps(op: u64): bool { return op == s.Add || op == s.Mul || op >= s.And && op <= s.Xor }
+func shifts(op: u64): bool { return op >= s.Shl && op <= s.Ashr }
+func condition(imm: u64): bool { return imm >= 2 && imm <= 7 || imm >= 12 && imm <= 15 }
+func node(op: u64, ty: u64, a: u64, b: u64, c: u64, imm: u64): Node { return Node { op: op, ty: ty, a: a, b: b, c: c, imm: imm, stays: false } }
+
+// ---------- what a line gives ----------
+
+@wraps
+func gives(n: Node, from_: u64, a: u64, b: u64, c: u64): u64 {
+    if n.op == s.Select {
+        if a & 1 == 1 { return b }
+        return c
+    }
+    let made = eval.result_of(n.op, bits_of(n.ty), bits_of(from_), n.imm, a, b)
+    if made.isNone() { return 0 }
+    return made.unwrap() & s.mask_of(n.ty)
+}
+// All lines for these inputs.
+func run(nodes: view List<Node>, form: view List<Node>, given: view List<u64>, out: edit List<u64>) {
+    out.clear()
+    for i in 0..nodes.length + form.length {
+        var n = node(0, 0, 0, 0, 0, 0)
+        if i < nodes.length { n = nodes[i] } else { n = form[i - nodes.length] }
+        if n.op == s.Param { out.add(given[n.imm] & s.mask_of(n.ty)) }
+        else if n.op == s.Number { out.add(n.imm) }
+        else {
+            var from_: u64 = 0
+            if n.a < nodes.length { from_ = nodes[n.a].ty } else { from_ = form[n.a - nodes.length].ty }
+            out.add(gives(n, from_, out[n.a], out[n.b], out[n.c]))
+        }
+    }
+}
+// Whether each line has operands before it, of the types it takes: what is read from a file is not believed.
+func sound(nodes: view List<Node>, form: view List<Node>, root: u64): bool {
+    let count = nodes.length + form.length
+    if root >= count || form.length > MOST { return false }
+    for i in 0..form.length {
+        let n = form[i]
+        if !is_whole(n.ty) { return false }
+        if n.op == s.Number {
+            if n.imm > s.mask_of(n.ty) { return false }
+            continue
+        }
+        if !taken(n.op) { return false }
+        let at = nodes.length + i
+        if n.a >= at || n.b >= at || n.c >= at { return false }
+        let a = line_of(nodes, form, n.a)
+        let b = line_of(nodes, form, n.b)
+        if one_side(n.op) {
+            if n.op == s.Trunc && bits_of(a.ty) <= bits_of(n.ty) || n.op != s.Trunc && bits_of(a.ty) >= bits_of(n.ty) { return false }
+        } else if n.op == s.Compare {
+            if n.ty != 1 || a.ty != b.ty || !condition(n.imm) || a.ty == 1 { return false }
+        } else if n.op == s.Select {
+            if a.ty != 1 || b.ty != n.ty || line_of(nodes, form, n.c).ty != n.ty { return false }
+        } else {
+            if a.ty != n.ty || b.ty != n.ty { return false }
+            if shifts(n.op) && (n.ty == 1 || b.op != s.Number || b.imm >= bits_of(n.ty)) { return false }
+        }
+    }
+    return line_of(nodes, form, root).ty == nodes[nodes.length - 1].ty
+}
+func line_of(nodes: view List<Node>, form: view List<Node>, at: u64): Node {
+    if at < nodes.length { return nodes[at] }
+    return form[at - nodes.length]
+}
+
+// ---------- what lines cost ----------
+
+// About the instructions regalloc_v2.kon makes of the lines from `from_` on that do not stay, four for each. Not the
+// truth, which depends on registers: a form has to be cheaper by most of an instruction.
+func cost(nodes: view List<Node>, form: view List<Node>, from_: u64, root: u64, asked: bool): u64 {
+    var total: u64 = 0
+    let count = nodes.length + form.length
+    for i in from_..count {
+        let n = line_of(nodes, form, i)
+        if n.stays || n.op == s.Param || n.op == s.Number { continue }
+        total += price(nodes, form, n, i, root, asked)
+    }
+    return total
+}
+func price(nodes: view List<Node>, form: view List<Node>, n: Node, at: u64, root: u64, asked: bool): u64 {
+    let bits = bits_of(n.ty)
+    let a = line_of(nodes, form, n.a)
+    if n.op == s.Zext { return 1 + as_value(a) * 2 }
+    if n.op == s.Trunc {
+        if bits == 32 { return 1 }
+        if bits == 1 { return STEP * 2 }
+        return STEP
+    }
+    if n.op == s.Sext {
+        if bits < 64 || a.ty == 1 { return STEP * 2 + as_value(a) }
+        return STEP
+    }
+    let b = line_of(nodes, form, n.b)
+    var more: u64 = as_value(b)
+    // A truth value that is no comparison is tested, unless the flags are there from making it.
+    if at == root && asked && n.op != s.Compare && !(n.op >= s.And && n.op <= s.Xor) { more += STEP }
+    if n.op == s.Select {
+        // A move and a conditional move; a number is put in a register first.
+        if b.op == s.Number { more += STEP }
+        let c = line_of(nodes, form, n.c)
+        if c.op == s.Number { more += STEP }
+        return STEP + 2 + more + as_value(c)
+    }
+    more += as_value(a)
+    // `0 - x` is one `neg`.
+    if a.op == s.Number && !(n.op == s.Sub && a.imm == 0) { more += STEP }
+    // A number no instruction holds.
+    if b.op == s.Number && bits_of(b.ty) == 64 && b.imm >= 2147483648 && b.imm < ALL - 2147483647 { more += STEP }
+    if n.op == s.Compare {
+        // Whether what was just made is zero, the flags say, and `test` takes the place of a mask.
+        let zero = b.op == s.Number && (b.imm == 0 && (n.imm == 4 || n.imm == 5) || b.imm == 1 && (n.imm == 2 || n.imm == 3))
+        let there = zero && !a.stays && a.op >= s.Add && a.op <= s.Xor && a.op != s.Mul
+        if there && (at == root && asked || at != root && only_chosen(nodes, form, at)) { return 0 }
+        // Part of the branch or the choice that asks, or a value of its own: made, set, widened.
+        if n.imm >= 12 && bits_of(a.ty) < 32 { more += STEP * 2 }
+        if at == root { if asked { return STEP + more } } else if only_chosen(nodes, form, at) { return STEP + more }
+        return STEP * 3 + more
+    }
+    if shifts(n.op) {
+        if b.op != s.Number { more += STEP }
+        if bits < 32 { more += STEP }
+        if bits < 32 && n.op == s.Ashr { more += STEP }
+        return STEP + more
+    }
+    if n.op == s.Mul {
+        more += 2
+        if bits < 32 { more += STEP }
+        return STEP + more
+    }
+    if (n.op == s.Add || n.op == s.Sub) && bits < 32 { more += STEP }
+    // Two shifts and what joins them are one turn.
+    if (n.op == s.Or || n.op == s.Add || n.op == s.Xor) && bits >= 32 && turn(nodes, form, a, b) && !a.stays && !b.stays { return 0 }
+    return STEP + more
+}
+// A truth value from outside, or one that something else asks too, is mostly a comparison whose flags its branch or its choice takes. As a value it has to be
+// put in a register first.
+func as_value(n: Node): u64 {
+    if n.ty == 1 && (n.op == s.Param || n.stays) { return STEP }
+    return 0
+}
+func turn(nodes: view List<Node>, form: view List<Node>, x: Node, y: Node): bool {
+    if x.op != s.Shl || y.op != s.Lshr {
+        if x.op != s.Lshr || y.op != s.Shl { return false }
+    }
+    let by = line_of(nodes, form, x.b)
+    let rest = line_of(nodes, form, y.b)
+    return x.a == y.a && by.op == s.Number && rest.op == s.Number && by.imm + rest.imm == bits_of(x.ty)
+}
+// Whether only choices of the piece ask line `at`.
+func only_chosen(nodes: view List<Node>, form: view List<Node>, at: u64): bool {
+    var any = false
+    for i in at + 1..nodes.length + form.length {
+        let n = line_of(nodes, form, i)
+        if n.op == s.Param || n.op == s.Number { continue }
+        if n.b == at || n.op == s.Select && n.c == at { return false }
+        if n.a == at {
+            if n.op != s.Select { return false }
+            any = true
+        }
+    }
+    return any
+}
+
+// ---------- as text ----------
+
+func type_name(ty: u64): str {
+    let names: [str; 5] = ["i1", "i8", "i16", "i32", "i64"]
+    return names[ty - 1]
+}
+func name_of(op: u64): str {
+    let names: [str; 9] = ["add", "sub", "mul", "and", "or", "xor", "shl", "shr", "sar"]
+    if op >= s.Add && op <= s.Ashr { return names[op - s.Add] }
+    if op == s.Compare { return "cmp" }
+    if op == s.Select { return "pick" }
+    if op == s.Zext { return "zext" }
+    if op == s.Sext { return "sext" }
+    if op == s.Trunc { return "trunc" }
+    if op == s.Param { return "in" }
+    return "num"
+}
+// `in.i64 num.i64#7 and.i64(0,1)`; a line that stays has a `~` before it.
+func write_line(out: edit String, n: Node) {
+    if n.stays && n.op != s.Param && n.op != s.Number { out.append("~") }
+    out.append(name_of(n.op))
+    out.append(".")
+    out.append(type_name(n.ty))
+    if n.op == s.Param { return }
+    if n.op == s.Number {
+        let number = "#{n.imm}"
+        out.append(number.sliceBytes(0, number.byteLength))
+        return
+    }
+    var tail = "({n.a})"
+    if n.op == s.Select { tail = "({n.a},{n.b},{n.c})" } else if !one_side(n.op) { tail = "({n.a},{n.b})" }
+    out.append(tail.sliceBytes(0, tail.byteLength))
+    if n.op == s.Compare {
+        let how = "#{n.imm}"
+        out.append(how.sliceBytes(0, how.byteLength))
+    }
+}
+func write_lines(nodes: view List<Node>): String {
+    var out = String("")
+    for i in 0..nodes.length {
+        if i > 0 { out.append(" ") }
+        write_line(edit out, nodes[i])
+    }
+    return take out
+}
+func key_of(p: view Piece): String {
+    var out = write_lines(view p.nodes)
+    if p.asked { out.append(" ?") }
+    return take out
+}
+func form_text(form: view List<Node>, root: u64): String {
+    var out = write_lines(form)
+    if form.length > 0 { out.append(" ") }
+    let tail = "={root}"
+    out.append(tail.sliceBytes(0, tail.byteLength))
+    return take out
+}
+struct Reader {
+    line: String
+    at: u64
+    bad: bool
+}
+func peek(r: view Reader): u8 {
+    if r.at >= r.line.byteLength { return 0 }
+    return r.line.byte(r.at)
+}
+func number(r: edit Reader): u64 {
+    var out: u64 = 0
+    let from_ = r.at
+    while peek(view r) >= 48 && peek(view r) <= 57 {
+        let digit = (peek(view r) - 48) as u64
+        if out > (ALL - digit) / 10 { r.bad = true } else { out = out * 10 + digit }
+        r.at += 1
+    }
+    if r.at == from_ || r.at - from_ > 20 { r.bad = true }
+    return out
+}
+func want(r: edit Reader, c: u8) { if peek(view r) == c { r.at += 1 } else { r.bad = true } }
+func word_in(r: edit Reader): String {
+    let from_ = r.at
+    while peek(view r) >= 97 && peek(view r) <= 122 || r.at > from_ && peek(view r) >= 48 && peek(view r) <= 57 { r.at += 1 }
+    return String(r.line.sliceBytes(from_, r.at))
+}
+// The lines of a form and its root, or `bad`.
+func read_form(line: view String, form: edit List<Node>, bad: edit bool): u64 {
+    var r = Reader { line: line.clone(), at: 0, bad: false }
+    while !r.bad && peek(view r) != 61 {
+        let word = word_in(edit r)
+        var op: u64 = 0
+        for k in s.Add..s.Bits { if (taken(k) || k == s.Compare) && String(name_of(k)) == word { op = k } }
+        if word == String("num") { op = s.Number }
+        want(edit r, 46)
+        let kind = word_in(edit r)
+        var ty: u64 = 0
+        for k in 0..(5 as u64) { if String(type_name(k + 1)) == kind { ty = k + 1 } }
+        if op == 0 || ty == 0 || form.length >= MOST { r.bad = true }
+        if r.bad { break }
+        var n = node(op, ty, 0, 0, 0, 0)
+        if op != s.Number {
+            want(edit r, 40)
+            n.a = number(edit r)
+            if !one_side(op) {
+                want(edit r, 44)
+                n.b = number(edit r)
+            }
+            if op == s.Select {
+                want(edit r, 44)
+                n.c = number(edit r)
+            }
+            want(edit r, 41)
+        }
+        if op == s.Number || op == s.Compare {
+            want(edit r, 35)
+            n.imm = number(edit r)
+        }
+        want(edit r, 32)
+        form.add(n)
+    }
+    want(edit r, 61)
+    let root = number(edit r)
+    if r.at != r.line.byteLength { r.bad = true }
+    bad = r.bad
+    return root
+}
+
+// ---------- the sidecar ----------
+
+// kon-superopt 1
+// compiler SHA-256 of the compiler
+// z3 ITS VERSION
+// piece KEY
+// form LINES =ROOT
+// ...
+// none HASH OF A KEY (a piece that has no shorter form; two of the same hash would only leave one as it is)
+// ...
+// sum SHA-256 of all lines above
+//
+// The sum shows a file that was changed by hand, and then none of it is used. It is no signature: anyone can write a new
+// one. So no form is believed for standing here. z3 proves each again before a build uses it, and a build without z3 uses
+// none. What the file saves is the search.
+func digest(all: view String): String {
+    let bytes = text.toBytes(all)
+    let sum = crypto.sha256(view bytes)
+    return crypto.hexEncode(view sum)
+}
+@wraps
+func hash_of(key: view String): u64 {
+    var h: u64 = 14695981039346656037
+    for i in 0..key.byteLength { h = (h ^ (key.byte(i) as u64)) * 1099511628211 }
+    return h ^ h >> 32
+}
+// Where `key` is in `known`, or its length.
+func find(all: view Store, key: view String): u64 {
+    if all.table.length == 0 { return all.known.length }
+    let mask = all.table.length - 1
+    var at = hash_of(key) & mask
+    while all.table[at] != 0 {
+        if all.known[all.table[at] - 1].key == key { return all.table[at] - 1 }
+        at = (at + 1) & mask
+    }
+    return all.known.length
+}
+func keep(all: edit Store, found: Found): u64 {
+    all.known.add(take found)
+    if all.known.length * 2 > all.table.length {
+        var size = all.table.length * 2
+        if size == 0 { size = 1024 }
+        all.table = List<u64>.filled(size, 0)
+        for i in 0..all.known.length - 1 { enter(edit all, i) }
+    }
+    let last = all.known.length - 1
+    enter(edit all, last)
+    return last
+}
+// Whether nothing shorter is known for a key of this hash.
+func skipped(all: view Store, h: u64): bool {
+    if all.skip.length == 0 { return false }
+    let mask = all.skip.length - 1
+    var at = h & mask
+    while all.skip[at] != 0 {
+        if all.nothing[all.skip[at] - 1] == h { return true }
+        at = (at + 1) & mask
+    }
+    return false
+}
+func skip_these(all: edit Store) {
+    var size: u64 = 64
+    while size < all.nothing.length * 2 + 2 { size *= 2 }
+    all.skip = List<u64>.filled(size, 0)
+    for i in 0..all.nothing.length {
+        var at = all.nothing[i] & (size - 1)
+        while all.skip[at] != 0 { at = (at + 1) & (size - 1) }
+        all.skip[at] = i + 1
+    }
+}
+func hex_number(line: view String, from_: u64, bad: edit bool): u64 {
+    var out: u64 = 0
+    if line.byteLength != from_ + 16 {
+        bad = true
+        return 0
+    }
+    for i in from_..line.byteLength {
+        let c = line.byte(i)
+        var digit: u64 = 16
+        if c >= 48 && c <= 57 { digit = (c - 48) as u64 }
+        if c >= 97 && c <= 102 { digit = (c - 87) as u64 }
+        if digit == 16 { bad = true } else { out = out << 4 | digit }
+    }
+    return out
+}
+func as_hex(x: u64): String {
+    let digits = "0123456789abcdef"
+    var out = String("")
+    for i in 0..(16 as u64) {
+        let d = x >> (60 - i * 4) & 15
+        out.append(digits.sliceBytes(d, d + 1))
+    }
+    return take out
+}
+func enter(all: edit Store, i: u64) {
+    let mask = all.table.length - 1
+    var at = hash_of(view all.known[i].key) & mask
+    while all.table[at] != 0 { at = (at + 1) & mask }
+    all.table[at] = i + 1
+}
+func starts(line: view String, word: str): bool {
+    if line.byteLength < word.byteLength { return false }
+    for i in 0..word.byteLength { if line.byte(i) != word.byte(i) { return false } }
+    return true
+}
+func rest(line: view String, from_: u64): String { return String(line.sliceBytes(from_, line.byteLength)) }
+func lines_of(body: view String): List<String> {
+    var out: List<String> = list[]
+    var from_: u64 = 0
+    for i in 0..body.byteLength {
+        if body.byte(i) != 10 { continue }
+        var end = i
+        if end > from_ && body.byte(end - 1) == 13 { end -= 1 }
+        out.add(String(body.sliceBytes(from_, end)))
+        from_ = i + 1
+    }
+    return take out
+}
+// Why the sidecar is not used, or nothing.
+func load(all: edit Store): String {
+    var bytes: List<u8> = list[]
+    let where_ = all.path.sliceBytes(0, all.path.byteLength)
+    if !sys.readFile(where_, edit bytes) { return String("") }
+    var said = text.fromBytes(view bytes)
+    if said.isNone() { return String("it is not text") }
+    let body = (take said).unwrap()
+    let lines = lines_of(view body)
+    let count = lines.length
+    if count < 4 || lines[0] != String("kon-superopt 1") || !starts(view lines[1], "compiler ") || !starts(view lines[2], "z3 ") || !starts(view lines[count - 1], "sum ") { return String("it is not a kon-superopt 1 file") }
+    var above = String("")
+    for i in 0..count - 1 {
+        above.append(lines[i].sliceBytes(0, lines[i].byteLength))
+        above.append("\n")
+    }
+    if rest(view lines[count - 1], 4) != digest(view above) { return String("it was changed by hand: its sum does not match") }
+    if all.compiler == String("unknown") || rest(view lines[1], 9) != all.compiler { return String("it was made by another compiler") }
+    if rest(view lines[2], 3) != all.z3 { return String("it was made with another z3") }
+    var i: u64 = 3
+    var bad = false
+    while i + 2 < count && starts(view lines[i], "piece ") && starts(view lines[i + 1], "form ") {
+        let key = rest(view lines[i], 6)
+        let told = rest(view lines[i + 1], 5)
+        i += 2
+        var form: List<Node> = list[]
+        let root = read_form(view told, edit form, edit bad)
+        if bad { return String("a line of it cannot be read") }
+        if find(view all, view key) < all.known.length { return String("a piece is in it twice") }
+        let at = keep(edit all, Found { key: key.clone(), state: 2, form: take form, root: root, used: 0, weight: 0, was: 0, now: 0 })
+    }
+    while i + 1 < count && starts(view lines[i], "none ") {
+        all.nothing.add(hex_number(view lines[i], 5, edit bad))
+        i += 1
+    }
+    if bad || i + 1 != count { return String("a line of it cannot be read") }
+    skip_these(edit all)
+    return String("")
+}
+func folder(path: view String): String {
+    var cut = path.byteLength
+    while cut > 0 && path.byte(cut - 1) != 47 && path.byte(cut - 1) != 92 { cut -= 1 }
+    if cut == 0 { return String("") }
+    return String(path.sliceBytes(0, cut - 1))
+}
+func save(all: view Store): bool {
+    var out = "kon-superopt 1\ncompiler {all.compiler}\nz3 {all.z3}\n"
+    for i in 0..all.known.length {
+        let found = view all.known[i]
+        if found.state == 0 { continue }
+        let told = form_text(view found.form, found.root)
+        let lines = "piece {found.key}\nform {told}\n"
+        out.append(lines.sliceBytes(0, lines.byteLength))
+    }
+    for i in 0..all.nothing.length {
+        let h = as_hex(all.nothing[i])
+        let line = "none {h}\n"
+        out.append(line.sliceBytes(0, line.byteLength))
+    }
+    for i in 0..all.known.length {
+        if all.known[i].state != 0 { continue }
+        let h = as_hex(hash_of(view all.known[i].key))
+        let line = "none {h}\n"
+        out.append(line.sliceBytes(0, line.byteLength))
+    }
+    let sum = digest(view out)
+    let last = "sum {sum}\n"
+    out.append(last.sliceBytes(0, last.byteLength))
+    let inner = folder(view all.path)
+    let outer = folder(view inner)
+    let _ = host.create_dir_view(outer.sliceBytes(0, outer.byteLength))
+    let _ = host.create_dir_view(inner.sliceBytes(0, inner.byteLength))
+    let bytes = text.toBytes(view out)
+    let where_ = all.path.sliceBytes(0, all.path.byteLength)
+    return sys.writeFile(where_, view bytes)
+}
+/// Beside the source, as proofs are: DIR/.kon/superopt/NAME.txt for DIR/NAME.kon.
+pub func sidecar_path(source: view str): String {
+    let whole = String(source)
+    var cut = whole.byteLength
+    while cut > 0 && whole.byte(cut - 1) != 47 && whole.byte(cut - 1) != 92 { cut -= 1 }
+    var end = whole.byteLength
+    if end > cut + 4 && String(whole.sliceBytes(end - 4, end)) == String(".kon") { end -= 4 }
+    var sep = "/"
+    if cut > 0 && whole.byte(cut - 1) == 92 { sep = "\\" }
+    let dir = whole.sliceBytes(0, cut)
+    let name = whole.sliceBytes(cut, end)
+    return "{dir}.kon{sep}superopt{sep}{name}.txt"
+}
+
+// ---------- cutting ----------
+
+func uses_of(g: view s.Graph): List<u64> {
+    var out = List<u64>.filled(g.ins.length, 0)
+    for i in 0..g.order.length {
+        let items = view g.blocks[g.order[i]].items
+        for k in 0..items.length {
+            let item = g.ins[items[k]]
+            if item.op != s.Result { out[item.a] = out[item.a] + 1 }
+            if item.op != s.Call { out[item.b] = out[item.b] + 1 }
+            if item.op == s.Select || item.op == s.Lanes || item.op == s.Atomic { out[item.c] = out[item.c] + 1 }
+            for j in 0..item.count {
+                if item.op == s.Phi && j & 1 == 0 { continue }
+                let y = g.args[item.first + j]
+                out[y] = out[y] + 1
+            }
+        }
+    }
+    return take out
+}
+// How often a branch or a choice asks each value.
+func asks_of(g: view s.Graph): List<u64> {
+    var out = List<u64>.filled(g.ins.length, 0)
+    for i in 0..g.order.length {
+        let items = view g.blocks[g.order[i]].items
+        for k in 0..items.length {
+            let item = g.ins[items[k]]
+            if item.op == s.Branch || item.op == s.Select { out[item.a] = out[item.a] + 1 }
+        }
+    }
+    return take out
+}
+func can_open(g: view s.Graph, id: u64): bool {
+    let item = g.ins[id]
+    if !taken(item.op) || !is_whole(item.ty) || !is_whole(g.ins[item.a].ty) { return false }
+    if one_side(item.op) { return g.ins[item.a].op != s.Number }
+    if !is_whole(g.ins[item.b].ty) { return false }
+    let b = g.ins[item.b]
+    if shifts(item.op) { return item.ty != 1 && b.op == s.Number && b.imm < bits_of(item.ty) }
+    if item.op == s.Compare { return condition(item.imm) && g.ins[item.a].ty == b.ty && b.ty != 1 }
+    if item.op == s.Select { return b.ty == item.ty && g.ins[item.c].ty == item.ty }
+    // `opt_v2.constants` made it on purpose.
+    if item.op == s.Or && g.ins[item.a].op == s.Number && b.op == s.Number { return false }
+    return g.ins[item.a].ty == item.ty && b.ty == item.ty
+}
+func has(all: view List<u64>, x: u64): bool {
+    for i in 0..all.length { if all[i] == x { return true } }
+    return false
+}
+func side(item: s.Ins, k: u64): u64 {
+    if k == 0 { return item.a }
+    if k == 1 && !one_side(item.op) { return item.b }
+    if k == 2 && item.op == s.Select { return item.c }
+    return 0
+}
+// The sets of calculations that end in `root`, each closed towards it: the smallest first.
+func cuts(g: view s.Graph, root: u64): List<List<u64>> {
+    var out: List<List<u64>> = list[]
+    out.add(list[root])
+    var at: u64 = 0
+    while at < out.length && out.length < CUTS {
+        let now = out[at].clone()
+        at += 1
+        if now.length >= MOST { continue }
+        for i in 0..now.length {
+            let item = g.ins[now[i]]
+            for k in 0..(3 as u64) {
+                let x = side(item, k)
+                if x == 0 || has(view now, x) || !can_open(g, x) || out.length >= CUTS { continue }
+                var next = now.clone()
+                next.add(x)
+                var known = false
+                for q in 0..out.length { if same_set(view out[q], view next) { known = true } }
+                if !known { out.add(take next) }
+            }
+        }
+    }
+    return take out
+}
+func same_set(a: view List<u64>, b: view List<u64>): bool {
+    if a.length != b.length { return false }
+    for i in 0..a.length { if !has(b, a[i]) { return false } }
+    return true
+}
+// The lines of a set, each after what it needs. False when too much goes in.
+func write_piece(g: view s.Graph, set: view List<u64>, id: u64, out: edit Piece, inputs: edit u64): u64 {
+    for i in 0..out.ids.length { if out.ids[i] == id { return i } }
+    let item = g.ins[id]
+    if !has(set, id) {
+        if item.op == s.Number { out.nodes.add(node(s.Number, item.ty, 0, 0, 0, item.imm)) } else {
+            out.nodes.add(node(s.Param, item.ty, 0, 0, 0, inputs))
+            inputs += 1
+        }
+        out.ids.add(id)
+        return out.ids.length - 1
+    }
+    var n = node(item.op, item.ty, 0, 0, 0, 0)
+    n.a = write_piece(g, set, item.a, edit out, edit inputs)
+    if !one_side(item.op) { n.b = write_piece(g, set, item.b, edit out, edit inputs) }
+    if item.op == s.Select { n.c = write_piece(g, set, item.c, edit out, edit inputs) }
+    if item.op == s.Compare { n.imm = item.imm }
+    out.nodes.add(n)
+    out.ids.add(id)
+    return out.ids.length - 1
+}
+// Marks the lines that are there anyway.
+func mark_stays(g: view s.Graph, uses: view List<u64>, p: edit Piece) {
+    let last = p.nodes.length - 1
+    let block = g.ins[p.ids[last]].block
+    var k = last
+    while k > 0 {
+        k -= 1
+        var n = p.nodes[k]
+        if n.op == s.Param || n.op == s.Number { continue }
+        // Uses by lines that go.
+        var inside: u64 = 0
+        for j in k + 1..p.nodes.length {
+            let user = p.nodes[j]
+            if user.stays || user.op == s.Param || user.op == s.Number { continue }
+            if user.a == k { inside += 1 }
+            if !one_side(user.op) && user.b == k { inside += 1 }
+            if user.op == s.Select && user.c == k { inside += 1 }
+        }
+        n.stays = g.ins[p.ids[k]].block != block || inside != uses[p.ids[k]]
+        p.nodes[k] = n
+    }
+}
+
+// ---------- searching ----------
+
+struct Entry implements Copy {
+    line: Node
+    // Lines it takes besides those of the piece, itself included, and what they cost.
+    lines: u64
+    cost: u64
+}
+struct Pool {
+    entries: List<Entry>
+    // What each gives for the TRIES inputs, one after another.
+    gives: List<u64>
+    table: List<u64>
+    full: bool
+    // Where each number is.
+    numbers: List<u64>
+    count: u64
+}
+struct Candidate {
+    form: List<Node>
+    root: u64
+    cost: u64
+}
+// One of the piece's inputs or a turned number, never the same twice: xorshift.
+@wraps
+func next_of(seed: edit u64): u64 {
+    seed = seed ^ seed << 13
+    seed = seed ^ seed >> 7
+    seed = seed ^ seed << 17
+    return seed
+}
+// Inputs of many sizes: ends of ranges, small ones, what the piece's numbers, their sums and differences are and what is
+// near them, and any. `x + 257 < 144` holds for 144 inputs of all there are: by chance none is ever tried.
+@wraps
+func some_input(seed: edit u64, numbers: view List<u64>, bits: u64): u64 {
+    let how = next_of(edit seed) >> 20 & 7
+    let x = next_of(edit seed)
+    let one: u64 = 1
+    if how == 0 { return x & 1 }
+    if how == 1 { return ALL - (x & 3) }
+    if how == 2 { return (one << (x & 63)) - (x >> 8 & 1) }
+    if how == 3 { return x >> 40 & 255 }
+    if how == 4 && numbers.length > 0 { return numbers[x % numbers.length] + (x >> 32 & 3) - 1 }
+    if how == 5 { return (one << (bits - 1)) + (x >> 9 & 3) - 1 }
+    // Somewhere from one number up to the next few hundred, or as far as another is.
+    if how == 6 && numbers.length > 0 {
+        let from_ = numbers[x % numbers.length]
+        let far = numbers[(x >> 8) % numbers.length] | 255
+        return from_ + next_of(edit seed) % far
+    }
+    return x
+}
+@wraps
+func numbers_of(p: view Piece): List<u64> {
+    var out: List<u64> = list[]
+    for i in 0..p.nodes.length { if p.nodes[i].op == s.Number && !has(view out, p.nodes[i].imm) { out.add(p.nodes[i].imm) } }
+    let own = out.length
+    for i in 0..own {
+        let x = out[i]
+        if !has(view out, 0 - x) { out.add(0 - x) }
+        for k in 0..own {
+            let y = out[k]
+            if k < i && !has(view out, x + y) { out.add(x + y) }
+            if k < i && !has(view out, 0 - x - y) { out.add(0 - x - y) }
+            if k != i && !has(view out, x - y) { out.add(x - y) }
+        }
+    }
+    return take out
+}
+@wraps
+func inputs_for(p: view Piece, numbers: view List<u64>, seed: edit u64, turn_: u64): List<u64> {
+    var given: List<u64> = list[]
+    for i in 0..p.nodes.length {
+        if p.nodes[i].op != s.Param { continue }
+        if turn_ == 0 {
+            given.add(0)
+            continue
+        }
+        if turn_ == 1 {
+            given.add(ALL)
+            continue
+        }
+        var x = some_input(edit seed, numbers, bits_of(p.nodes[i].ty))
+        // Every fourth stands near the one before it, or as far below zero.
+        let how = next_of(edit seed) >> 13
+        if given.length > 0 && (how & 3) == 0 {
+            var near = given[given.length - 1]
+            if (how & 4) == 0 { near = 0 - near }
+            x = near + (how >> 3 & 3) - 1
+            if numbers.length > 0 && (how & 64) == 0 { x += numbers[(how >> 8) % numbers.length] }
+        }
+        given.add(x)
+    }
+    return take given
+}
+@wraps
+func hash_gives(row: view List<u64>, ty: u64): u64 {
+    var h = ty * 11400714819323198485
+    for i in 0..row.length {
+        h = (h ^ row[i]) * 1099511628211
+        h = h ^ h >> 29
+    }
+    return h
+}
+func same_row(pool: view Pool, at: u64, row: view List<u64>): bool {
+    for i in 0..row.length { if pool.gives[at * TRIES + i] != row[i] { return false } }
+    return true
+}
+// Where a value that gives `row` is, or the length of the pool.
+func look_up(pool: view Pool, row: view List<u64>, ty: u64): u64 {
+    let mask = pool.table.length - 1
+    var at = hash_gives(row, ty) & mask
+    while pool.table[at] != 0 {
+        let k = pool.table[at] - 1
+        if pool.entries[k].line.ty == ty && same_row(pool, k, row) { return k }
+        at = (at + 1) & mask
+    }
+    return pool.entries.length
+}
+// Into the pool, unless something there gives the same and was made for no more (what comes first is the cheapest so far).
+func put(pool: edit Pool, entry: Entry, row: view List<u64>) {
+    if pool.entries.length >= POOL {
+        pool.full = true
+        return
+    }
+    let mask = pool.table.length - 1
+    var at = hash_gives(row, entry.line.ty) & mask
+    while pool.table[at] != 0 {
+        let k = pool.table[at] - 1
+        if pool.entries[k].line.ty == entry.line.ty && same_row(view pool, k, row) {
+            if pool.entries[k].cost > entry.cost && pool.entries[k].lines >= entry.lines && entry.line.op != s.Number { pool.entries[k] = entry }
+            return
+        }
+        at = (at + 1) & mask
+    }
+    pool.entries.add(entry)
+    for i in 0..row.length { pool.gives.add(row[i]) }
+    pool.table[at] = pool.entries.length
+}
+func wide_number(ty: u64, imm: u64): u64 {
+    if ty == 5 && imm >= 2147483648 && imm < ALL - 2147483647 { return STEP }
+    return 0
+}
+// About what one line costs, before it is known what asks for it.
+func line_cost(pool: view Pool, n: Node): u64 {
+    var none_: List<Node> = list[]
+    var few: List<Node> = list[]
+    // Only what type they are and which are numbers or come from outside: their operands are not here.
+    let sides: [u64; 3] = [n.a, n.b, n.c]
+    for i in 0..(3 as u64) {
+        var line = pool.entries[sides[i]].line
+        if line.op != s.Number && line.op != s.Param { line = node(s.Same, line.ty, 0, 0, 0, 0) }
+        few.add(line)
+    }
+    var here = n
+    here.a = 0
+    here.b = 1
+    here.c = 2
+    few.add(here)
+    return price(view few, view none_, here, 3, 3, true)
+}
+func calculated(pool: view Pool, n: Node): List<u64> {
+    var row: List<u64> = list[]
+    let from_ = pool.entries[n.a].line.ty
+    for i in 0..TRIES { row.add(gives(n, from_, pool.gives[n.a * TRIES + i], pool.gives[n.b * TRIES + i], pool.gives[n.c * TRIES + i])) }
+    return take row
+}
+func grow(pool: edit Pool, n: Node, most: u64) {
+    var lines = pool.entries[n.a].lines + 1
+    var much = pool.entries[n.a].cost
+    if !one_side(n.op) && n.b != n.a {
+        lines += pool.entries[n.b].lines
+        much += pool.entries[n.b].cost
+    }
+    if n.op == s.Select && n.c != n.a && n.c != n.b {
+        lines += pool.entries[n.c].lines
+        much += pool.entries[n.c].cost
+    }
+    much += line_cost(view pool, n)
+    if much > most || lines > MOST { return }
+    let row = calculated(view pool, n)
+    put(edit pool, Entry { line: n, lines: lines, cost: much }, view row)
+}
+@wraps
+func spread(ty: u64, imm: u64): u64 {
+    let h = (imm ^ ty * 1099511628211) * 11400714819323198485
+    return h ^ h >> 32
+}
+func a_number(pool: edit Pool, ty: u64, value: u64): u64 {
+    let imm = value & s.mask_of(ty)
+    // By what it is, not by what it gives: an input can look like a number.
+    let mask = pool.numbers.length - 1
+    var at = spread(ty, imm) & mask
+    while pool.numbers[at] != 0 {
+        let k = pool.numbers[at] - 1
+        if pool.entries[k].line.ty == ty && pool.entries[k].line.imm == imm { return k }
+        at = (at + 1) & mask
+    }
+    pool.entries.add(Entry { line: node(s.Number, ty, 0, 0, 0, imm), lines: 0, cost: 0 })
+    for i in 0..TRIES { pool.gives.add(imm) }
+    pool.count += 1
+    // A table that is nearly full forgets: the same number then stands there twice.
+    if pool.count * 2 > pool.numbers.length {
+        pool.numbers = List<u64>.filled(pool.numbers.length, 0)
+        pool.count = 0
+    }
+    pool.numbers[at] = pool.entries.length
+    return pool.entries.length - 1
+}
+// The lines behind an entry, written after the piece's own; the place of each entry that was written is in `at`.
+func write_form(pool: view Pool, k: u64, base: u64, at: edit List<u64>, form: edit List<Node>): u64 {
+    if k < base { return k }
+    if at[k] != 0 { return at[k] - 1 }
+    var n = pool.entries[k].line
+    if n.op != s.Number {
+        n.a = write_form(pool, n.a, base, edit at, edit form)
+        if one_side(n.op) { n.b = 0 } else { n.b = write_form(pool, n.b, base, edit at, edit form) }
+        if n.op == s.Select { n.c = write_form(pool, n.c, base, edit at, edit form) } else { n.c = 0 }
+    }
+    form.add(n)
+    at[k] = base + form.length
+    return base + form.length - 1
+}
+// What could be it: the value `n` would give, when its operands are in the pool.
+func propose(pool: edit Pool, p: view Piece, n: Node, wrapped: u64, goal: view List<u64>, most: u64, out: edit List<Candidate>) {
+    if out.length >= 200 { return }
+    let from_ = pool.entries[n.a].line.ty
+    for i in 0..TRIES { if gives(n, from_, pool.gives[n.a * TRIES + i], pool.gives[n.b * TRIES + i], pool.gives[n.c * TRIES + i]) != goal[i] { return } }
+    pool.entries.add(Entry { line: n, lines: 0, cost: 0 })
+    var last = pool.entries.length - 1
+    if wrapped != 0 {
+        pool.entries.add(Entry { line: node(s.Zext, wrapped, last, 0, 0, 0), lines: 0, cost: 0 })
+        last += 1
+    }
+    offer(view pool, p, last, most, edit out)
+    let a = pool.entries.pop()
+    if wrapped != 0 { let b = pool.entries.pop() }
+}
+func offer(pool: view Pool, p: view Piece, last: u64, most: u64, out: edit List<Candidate>) {
+    var at = List<u64>.filled(pool.entries.length, 0)
+    var form: List<Node> = list[]
+    let root = write_form(pool, last, p.nodes.length, edit at, edit form)
+    if form.length > MOST { return }
+    let much = cost(view p.nodes, view form, p.nodes.length, root, p.asked)
+    // A number as the whole result has to be made too, most often by what uses it.
+    if much + STEP > most { return }
+    out.add(Candidate { form: take form, root: root, cost: much })
+}
+// The numbers of the program that is built wrap, those of this file do not: these three are its calculations.
+@wraps
+func sum_of(x: u64, y: u64): u64 { return x + y }
+@wraps
+func less(x: u64, y: u64): u64 { return x - y }
+@wraps
+func odd_quotient(x: u64, y: u64): u64 { return x * odd_inverse(y) }
+@wraps
+func odd_inverse(x: u64): u64 {
+    var y = x
+    for i in 0..(6 as u64) { y = y * (2 - x * y) }
+    return y
+}
+// The last step, solved: `goal` is e OP number, number - e, or e OP e2, or a comparison with a number.
+func finish(pool: edit Pool, p: view Piece, goal: view List<u64>, ty: u64, wrapped: u64, most: u64, out: edit List<Candidate>) {
+    let mask = s.mask_of(ty)
+    let count = pool.entries.length
+    for e in 0..count {
+        let entry = pool.entries[e]
+        if entry.line.op == s.Number || entry.cost + STEP > most { continue }
+        let base = e * TRIES
+        if ty == 1 && entry.line.ty > 1 {
+            bounds(edit pool, p, e, goal, wrapped, most, edit out)
+            continue
+        }
+        if entry.line.ty != ty {
+            var op = s.Trunc
+            if entry.line.ty < ty { op = s.Zext }
+            propose(edit pool, p, node(op, ty, e, 0, 0, 0), wrapped, goal, most, edit out)
+            if op == s.Zext { propose(edit pool, p, node(s.Sext, ty, e, 0, 0, 0), wrapped, goal, most, edit out) }
+            continue
+        }
+        let x = pool.gives[base]
+        // Which number would do, by the first input; `propose` asks the others.
+        let sum = less(goal[0], x) & mask
+        if sum != 0 && less(goal[1], pool.gives[base + 1]) & mask == sum {
+            let k = a_number(edit pool, ty, sum)
+            propose(edit pool, p, node(s.Add, ty, e, k, 0, 0), wrapped, goal, most, edit out)
+        }
+        let part = goal[0] ^ x
+        if part != 0 && goal[1] ^ pool.gives[base + 1] == part {
+            let k = a_number(edit pool, ty, part)
+            propose(edit pool, p, node(s.Xor, ty, e, k, 0, 0), wrapped, goal, most, edit out)
+        }
+        let whole = sum_of(goal[0], x) & mask
+        if sum_of(goal[1], pool.gives[base + 1]) & mask == whole {
+            let k = a_number(edit pool, ty, whole)
+            propose(edit pool, p, node(s.Sub, ty, k, e, 0, 0), wrapped, goal, most, edit out)
+        }
+        // Bits that are always kept, always gone, always set.
+        var ones: u64 = 0
+        var gone: u64 = 0
+        var set: u64 = mask
+        var free: u64 = 0
+        var may_and = true
+        var may_or = true
+        for i in 0..TRIES {
+            let v = pool.gives[base + i]
+            if goal[i] & (mask ^ v) != 0 { may_and = false }
+            if v & (mask ^ goal[i]) != 0 { may_or = false }
+            ones = ones | goal[i]
+            gone = gone | v & (mask ^ goal[i])
+            set = set & goal[i]
+            free = free | goal[i] & (mask ^ v)
+        }
+        if ty > 1 && may_and && ones & gone == 0 {
+            let k = a_number(edit pool, ty, ones)
+            propose(edit pool, p, node(s.And, ty, e, k, 0, 0), wrapped, goal, most, edit out)
+            let least = mask ^ gone
+            if least != ones {
+                let q = a_number(edit pool, ty, least)
+                propose(edit pool, p, node(s.And, ty, e, q, 0, 0), wrapped, goal, most, edit out)
+            }
+        }
+        if ty > 1 && may_or && free & (mask ^ set) == 0 && free != 0 {
+            let k = a_number(edit pool, ty, free)
+            propose(edit pool, p, node(s.Or, ty, e, k, 0, 0), wrapped, goal, most, edit out)
+        }
+        if ty > 1 {
+            for by in 1..bits_of(ty) {
+                for op in s.Shl..s.Ashr + 1 {
+                    let n = node(op, ty, e, e, 0, 0)
+                    var fits = true
+                    for i in 0..(3 as u64) { if fits && gives(n, ty, pool.gives[base + i + 1], by, 0) != goal[i + 1] { fits = false } }
+                    if !fits { continue }
+                    let k = a_number(edit pool, ty, by)
+                    propose(edit pool, p, node(op, ty, e, k, 0, 0), wrapped, goal, most, edit out)
+                }
+            }
+            for i in 0..TRIES {
+                let v = pool.gives[base + i]
+                if v & 1 == 0 { continue }
+                let k = a_number(edit pool, ty, odd_quotient(goal[i], v))
+                propose(edit pool, p, node(s.Mul, ty, e, k, 0, 0), wrapped, goal, most, edit out)
+                break
+            }
+        }
+        // The other value it would take, if there is one.
+        for how in 0..(4 as u64) {
+            var row: List<u64> = list[]
+            for i in 0..TRIES {
+                let v = pool.gives[base + i]
+                if how == 0 { row.add(less(goal[i], v) & mask) } else if how == 1 { row.add(goal[i] ^ v) } else if how == 2 { row.add(less(v, goal[i]) & mask) } else { row.add(goal[i]) }
+            }
+            if how == 3 {
+                // e itself is it.
+                if same_row(view pool, e, goal) { offer_plain(edit pool, p, e, wrapped, most, edit out) }
+                continue
+            }
+            let other = look_up(view pool, view row, ty)
+            if other >= count || pool.entries[other].line.op == s.Number { continue }
+            var op = s.Add
+            if how == 1 { op = s.Xor }
+            if how == 2 { op = s.Sub }
+            propose(edit pool, p, node(op, ty, e, other, 0, 0), wrapped, goal, most, edit out)
+        }
+    }
+    // Two values that keep or set each other's bits; and choices between two.
+    var few = count
+    if few > PAIRS { few = PAIRS }
+    for x in 0..few {
+        let first = pool.entries[x]
+        if first.line.ty == ty && first.line.op != s.Number && first.cost + STEP <= most {
+            var above = true
+            var under = true
+            for i in 0..TRIES {
+                let v = pool.gives[x * TRIES + i]
+                if goal[i] & (mask ^ v) != 0 { above = false }
+                if v & (mask ^ goal[i]) != 0 { under = false }
+            }
+            if above || under {
+                for y in x + 1..few {
+                    let second = pool.entries[y]
+                    if second.line.ty != ty || second.line.op == s.Number || first.cost + second.cost + STEP > most { continue }
+                    if above { propose(edit pool, p, node(s.And, ty, x, y, 0, 0), wrapped, goal, most, edit out) }
+                    if under { propose(edit pool, p, node(s.Or, ty, x, y, 0, 0), wrapped, goal, most, edit out) }
+                }
+            }
+        }
+        if first.line.ty != 1 || first.line.op == s.Number || first.cost + STEP + 2 > most { continue }
+        choices(edit pool, p, x, goal, ty, wrapped, most, edit out)
+    }
+}
+func offer_plain(pool: edit Pool, p: view Piece, e: u64, wrapped: u64, most: u64, out: edit List<Candidate>) {
+    if wrapped == 0 {
+        offer(view pool, p, e, most, edit out)
+        return
+    }
+    pool.entries.add(Entry { line: node(s.Zext, wrapped, e, 0, 0, 0), lines: 0, cost: 0 })
+    offer(view pool, p, pool.entries.length - 1, most, edit out)
+    let gone = pool.entries.pop()
+}
+// cond ? x : y, each side a value or a number.
+func choices(pool: edit Pool, p: view Piece, cond: u64, goal: view List<u64>, ty: u64, wrapped: u64, most: u64, out: edit List<Candidate>) {
+    var yes: List<u64> = list[]
+    var no: List<u64> = list[]
+    var any_yes = false
+    var any_no = false
+    var number_yes: u64 = 0
+    var number_no: u64 = 0
+    var steady_yes = true
+    var steady_no = true
+    for i in 0..TRIES {
+        if pool.gives[cond * TRIES + i] == 1 {
+            if any_yes && number_yes != goal[i] { steady_yes = false }
+            any_yes = true
+            number_yes = goal[i]
+        } else {
+            if any_no && number_no != goal[i] { steady_no = false }
+            any_no = true
+            number_no = goal[i]
+        }
+    }
+    if !any_yes || !any_no { return }
+    var count = pool.entries.length
+    if count > PAIRS { count = PAIRS }
+    if steady_yes { yes.add(a_number(edit pool, ty, number_yes)) }
+    if steady_no { no.add(a_number(edit pool, ty, number_no)) }
+    for e in 0..count {
+        let entry = pool.entries[e]
+        if entry.line.ty != ty || entry.line.op == s.Number || entry.cost + STEP > most { continue }
+        var on_yes = true
+        var on_no = true
+        for i in 0..TRIES {
+            if pool.gives[e * TRIES + i] == goal[i] { continue }
+            if pool.gives[cond * TRIES + i] == 1 { on_yes = false } else { on_no = false }
+        }
+        if on_yes && yes.length < 6 { yes.add(e) }
+        if on_no && no.length < 6 { no.add(e) }
+    }
+    for i in 0..yes.length { for j in 0..no.length { if yes[i] != no[j] { propose(edit pool, p, node(s.Select, ty, cond, yes[i], no[j], 0), wrapped, goal, most, edit out) } } }
+}
+// Comparisons of `e` with the number that parts the yes from the no, and with other values.
+func bounds(pool: edit Pool, p: view Piece, e: u64, goal: view List<u64>, wrapped: u64, most: u64, out: edit List<Candidate>) {
+    let ty = pool.entries[e].line.ty
+    let mask = s.mask_of(ty)
+    let top = (mask >> 1) + 1
+    for signed in 0..(2 as u64) {
+        var turned: u64 = 0
+        if signed == 1 { turned = top }
+        var most_yes: u64 = 0
+        var least_yes = mask
+        var most_no: u64 = 0
+        var least_no = mask
+        for i in 0..TRIES {
+            let v = pool.gives[e * TRIES + i] ^ turned
+            if goal[i] == 1 {
+                if v > most_yes { most_yes = v }
+                if v < least_yes { least_yes = v }
+            } else {
+                if v > most_no { most_no = v }
+                if v < least_no { least_no = v }
+            }
+        }
+        // 2 below, 3 above or equal; signed 12 and 13.
+        if most_yes < least_no {
+            // The number is somewhere from most_yes + 1 to least_no: both ends, and the round ones between.
+            propose_bound(edit pool, p, e, ty, 2 + signed * 10, least_no ^ turned, wrapped, goal, most, edit out)
+            propose_bound(edit pool, p, e, ty, 2 + signed * 10, most_yes + 1 ^ turned, wrapped, goal, most, edit out)
+        }
+        if most_no < least_yes {
+            propose_bound(edit pool, p, e, ty, 3 + signed * 10, least_yes ^ turned, wrapped, goal, most, edit out)
+            propose_bound(edit pool, p, e, ty, 3 + signed * 10, most_no + 1 ^ turned, wrapped, goal, most, edit out)
+        }
+        if signed == 0 && most_yes == least_yes { propose_bound(edit pool, p, e, ty, 4, most_yes, wrapped, goal, most, edit out) }
+        if signed == 0 && most_no == least_no { propose_bound(edit pool, p, e, ty, 5, most_no, wrapped, goal, most, edit out) }
+    }
+    let entry = pool.entries[e]
+    var count = pool.entries.length
+    if count > PAIRS { count = PAIRS }
+    if e >= count { return }
+    for x in 0..count {
+        let other = pool.entries[x]
+        if x == e || other.line.ty != ty || other.line.op == s.Number || entry.cost + other.cost + STEP > most { continue }
+        // From both sides: below and above are the same question turned round.
+        let first = pool.gives[e * TRIES]
+        let second = pool.gives[x * TRIES]
+        for how in 0..(6 as u64) {
+            let codes: [u64; 6] = [2, 3, 4, 5, 12, 13]
+            if (how == 2 || how == 3) && x < e { continue }
+            propose(edit pool, p, node(s.Compare, 1, e, x, 0, codes[how]), wrapped, goal, most, edit out)
+        }
+    }
+}
+func propose_bound(pool: edit Pool, p: view Piece, e: u64, ty: u64, code: u64, value: u64, wrapped: u64, goal: view List<u64>, most: u64, out: edit List<Candidate>) {
+    let k = a_number(edit pool, ty, value)
+    propose(edit pool, p, node(s.Compare, 1, e, k, 0, code), wrapped, goal, most, edit out)
+}
+// Forms that give what the piece gives for all inputs tried, the cheapest first.
+func search(p: view Piece, was: u64): List<Candidate> {
+    var none_: List<Node> = list[]
+    let numbers = numbers_of(p)
+    var seed: u64 = 88172645463325252
+    var rows: List<List<u64>> = list[]
+    for i in 0..TRIES {
+        let given = inputs_for(p, view numbers, edit seed, i)
+        var row: List<u64> = list[]
+        run(view p.nodes, view none_, view given, edit row)
+        rows.add(take row)
+    }
+    var pool = Pool { entries: list[], gives: list[], table: List<u64>.filled(TABLE, 0), full: false, numbers: List<u64>.filled(TABLE, 0), count: 0 }
+    let base = p.nodes.length
+    let last = base - 1
+    var goal: List<u64> = list[]
+    for i in 0..TRIES { goal.add(rows[i][last]) }
+    let ty = p.nodes[last].ty
+    // The piece's own lines keep their places. What goes away costs what it cost, so it is not offered.
+    for k in 0..base {
+        var n = p.nodes[k]
+        var row: List<u64> = list[]
+        for i in 0..TRIES { row.add(rows[i][k]) }
+        let there = n.op == s.Param || n.stays
+        var much: u64 = 0
+        if !there && n.op != s.Number { much = 1000000 }
+        pool.entries.add(Entry { line: n, lines: 0, cost: much })
+        for i in 0..TRIES { pool.gives.add(row[i]) }
+        if !there { continue }
+        let mask = pool.table.length - 1
+        var at = hash_gives(view row, n.ty) & mask
+        while pool.table[at] != 0 { at = (at + 1) & mask }
+        pool.table[at] = k + 1
+    }
+    let limit = was - 1
+    var kinds: List<u64> = list[]
+    for k in 0..base { if p.nodes[k].ty != 1 && !has(view kinds, p.nodes[k].ty) { kinds.add(p.nodes[k].ty) } }
+    var picks = false
+    for k in 0..base { if p.nodes[k].op == s.Select || p.nodes[k].ty == 1 { picks = true } }
+    // Numbers worth trying in the middle.
+    var amounts: List<u64> = list[]
+    for k in 0..base {
+        let n = p.nodes[k]
+        if !shifts(n.op) || n.op == s.Param { continue }
+        let by = p.nodes[n.b].imm
+        if !has(view amounts, by) { amounts.add(by) }
+        let rest_ = bits_of(n.ty) - by
+        if rest_ < bits_of(n.ty) && !has(view amounts, rest_) { amounts.add(rest_) }
+    }
+    for i in 0..amounts.length { for j in 0..i {
+        var d: u64 = 0
+        if amounts[i] < amounts[j] { d = amounts[j] - amounts[i] } else { d = amounts[i] - amounts[j] }
+        if d != 0 && !has(view amounts, d) && amounts.length < 8 { amounts.add(d) }
+    } }
+    // Rounds: from what is there, then from what that gave.
+    var from_: u64 = 0
+    for round in 0..(2 as u64) {
+        if limit < STEP { break }
+        let to = pool.entries.length
+        let inner = limit - STEP
+        for x in from_..to {
+            let first = pool.entries[x]
+            if first.line.op == s.Number || first.cost > inner || pool.full { continue }
+            let t = first.line.ty
+            for q in 0..kinds.length {
+                let k = kinds[q]
+                if k == t { continue }
+                if k > t {
+                    grow(edit pool, node(s.Zext, k, x, 0, 0, 0), inner)
+                    grow(edit pool, node(s.Sext, k, x, 0, 0, 0), inner)
+                } else { grow(edit pool, node(s.Trunc, k, x, 0, 0, 0), inner) }
+            }
+            if t > 1 {
+                for q in 0..amounts.length {
+                    if amounts[q] == 0 || amounts[q] >= bits_of(t) { continue }
+                    let by = a_number(edit pool, t, amounts[q])
+                    for op in s.Shl..s.Ashr + 1 { grow(edit pool, node(op, t, x, by, 0, 0), inner) }
+                }
+                for q in 0..numbers.length {
+                    let k = a_number(edit pool, t, numbers[q])
+                    for op in s.Add..s.Xor + 1 { grow(edit pool, node(op, t, x, k, 0, 0), inner) }
+                    if picks {
+                        grow(edit pool, node(s.Compare, 1, x, k, 0, 4), inner)
+                        grow(edit pool, node(s.Compare, 1, x, k, 0, 2), inner)
+                        grow(edit pool, node(s.Compare, 1, x, k, 0, 12), inner)
+                    }
+                }
+                let nil = a_number(edit pool, t, 0)
+                grow(edit pool, node(s.Sub, t, nil, x, 0, 0), inner)
+                let ones = a_number(edit pool, t, ALL)
+                grow(edit pool, node(s.Xor, t, x, ones, 0, 0), inner)
+            }
+            // With everything made before it, both ways round where that matters.
+            for y in 0..x {
+                let second = pool.entries[y]
+                if second.line.ty != t || second.line.op == s.Number || first.cost + second.cost + 1 > inner || pool.full { continue }
+                for op in s.Add..s.Xor + 1 {
+                    if t == 1 && op < s.And { continue }
+                    grow(edit pool, node(op, t, x, y, 0, 0), inner)
+                    if op == s.Sub { grow(edit pool, node(op, t, y, x, 0, 0), inner) }
+                }
+                if picks && t > 1 {
+                    let codes: [u64; 3] = [2, 4, 12]
+                    for q in 0..(3 as u64) {
+                        grow(edit pool, node(s.Compare, 1, x, y, 0, codes[q]), inner)
+                        if codes[q] != 4 { grow(edit pool, node(s.Compare, 1, y, x, 0, codes[q]), inner) }
+                    }
+                }
+            }
+        }
+        from_ = to
+    }
+    var found: List<Candidate> = list[]
+    // It is always one number.
+    var steady = true
+    for i in 0..TRIES { if goal[i] != goal[0] { steady = false } }
+    if steady {
+        let k = a_number(edit pool, ty, goal[0])
+        offer(view pool, p, k, was + 1, edit found)
+    }
+    finish(edit pool, p, view goal, ty, 0, was, edit found)
+    // Or it is a narrower value widened.
+    for q in 0..kinds.length + 1 {
+        var t: u64 = 1
+        if q < kinds.length { t = kinds[q] }
+        if t >= ty { continue }
+        var narrow = true
+        for i in 0..TRIES { if goal[i] > s.mask_of(t) { narrow = false } }
+        if narrow { finish(edit pool, p, view goal, t, ty, was, edit found) }
+    }
+    // Many inputs, then by cost.
+    var out: List<Candidate> = list[]
+    for i in 0..found.length { if agrees(p, view found[i], view numbers) { out.add(Candidate { form: found[i].form.clone(), root: found[i].root, cost: found[i].cost * 16 + found[i].form.length }) } }
+    for i in 0..out.length {
+        for j in i + 1..out.length {
+            if out[j].cost >= out[i].cost { continue }
+            let t = Candidate { form: out[i].form.clone(), root: out[i].root, cost: out[i].cost }
+            out[i] = Candidate { form: out[j].form.clone(), root: out[j].root, cost: out[j].cost }
+            out[j] = take t
+        }
+    }
+    return take out
+}
+// The same for MORE inputs.
+func agrees(p: view Piece, c: view Candidate, numbers: view List<u64>): bool {
+    var seed: u64 = 11400714819323198485
+    var row: List<u64> = list[]
+    let last = p.nodes.length - 1
+    for i in 0..MORE {
+        let given = inputs_for(p, numbers, edit seed, i)
+        run(view p.nodes, view c.form, view given, edit row)
+        if row[last] != row[c.root] { return false }
+    }
+    return true
+}
+
+// ---------- proving ----------
+
+func small(nodes: view List<Node>, form: view List<Node>, root: u64): s.Graph {
+    var g = s.graph()
+    let b = s.new_block(edit g)
+    var at: List<u64> = list[]
+    for i in 0..nodes.length + form.length {
+        let n = line_of(nodes, form, i)
+        if n.op == s.Param {
+            var item = s.ins(s.Param, n.ty)
+            item.imm = n.imm
+            g.ins.add(item)
+            g.params.add(g.ins.length - 1)
+            at.add(g.ins.length - 1)
+        } else if n.op == s.Number { at.add(s.constant(edit g, n.ty, n.imm)) }
+        else { at.add(s.append(edit g, b, made(n, view at))) }
+    }
+    g.result.add(line_of(nodes, form, root).ty)
+    var back = s.ins(s.Return, 0)
+    back.first = g.args.length
+    back.count = 1
+    g.args.add(at[root])
+    let end = s.append(edit g, b, back)
+    s.arrange(edit g)
+    return take g
+}
+func made(n: Node, at: view List<u64>): s.Ins {
+    var item = s.ins(n.op, n.ty)
+    item.a = at[n.a]
+    if !one_side(n.op) { item.b = at[n.b] }
+    if n.op == s.Select { item.c = at[n.c] }
+    item.imm = n.imm
+    return item
+}
+func proved(all: edit Store, p: view Piece, form: view List<Node>, root: u64): bool {
+    let none_: List<Node> = list[]
+    var before = small(view p.nodes, view none_, p.nodes.length - 1)
+    var after = small(view p.nodes, form, root)
+    let no_graphs: List<s.Graph> = list[]
+    let no_numbers: List<u64> = list[]
+    let no_flags: List<bool> = list[]
+    all.asked += 1
+    // Planted: z3 has no time.
+    if all.fault == String("late") {
+        all.refused += 1
+        return false
+    }
+    all.ctx.name = "piece-{all.asked}"
+    let said = tv.validate(edit before, edit after, view all.ctx, view no_graphs, view no_numbers, view no_flags)
+    if said.status != tv.Proved {
+        all.refused += 1
+        if said.status == tv.Refuted { all.wrong += 1 }
+        if all.log.byteLength > 0 {
+            let key = key_of(p)
+            let told = form_text(form, root)
+            var why = "unknown"
+            if said.status == tv.Refuted { why = "wrong" }
+            let line = "-\t{why}\t0\t0\t{key}\t{told}\n"
+            all.told.append(line.sliceBytes(0, line.byteLength))
+        }
+    }
+    return said.status == tv.Proved
+}
+// A form one off, for the tests: a number in it one more, or another line as the root.
+func spoil(p: view Piece, form: edit List<Node>, root: edit u64) {
+    for i in 0..form.length {
+        if form[i].op != s.Number { continue }
+        var n = form[i]
+        n.imm = n.imm ^ 1
+        form[i] = n
+        return
+    }
+    for i in 0..p.nodes.length { if p.nodes[i].ty == p.nodes[p.nodes.length - 1].ty && i != root && i + 1 < p.nodes.length { root = i } }
+}
+
+// ---------- the pass ----------
+
+/// Reads what an earlier build found, when the build has `--superopt` (KON_SUPEROPT, set by cli_v2.kon, names the sidecar).
+pub func open(): Store {
+    let path = setting("KON_SUPEROPT")
+    let on = path.byteLength > 0
+    var all = Store { on: on, path: path.clone(), compiler: String(""), z3: String("none"), ctx: context(on), known: list[], table: list[], nothing: list[], skip: list[], looked: 0, asked: 0, refused: 0, changed: false, fault: setting("KON_SUPEROPT_FAULT"), log: setting("KON_SUPEROPT_LOG"), told: String(""), wrong: 0 }
+    if !on { return take all }
+    all.z3 = prove.z3_version(view all.ctx.z3)
+    if all.z3 == String("none") {
+        // Nobody could prove a form here, so none is used, whatever a sidecar says: it is not even read.
+        say("K2-SUPEROPT: --superopt needs z3 to prove what it uses, and there is none: the code stays as --kon-opt makes it\n")
+        all.on = false
+        return take all
+    }
+    all.compiler = prove.compiler_hash()
+    // Planted: a compiler that cannot read itself.
+    if all.fault == String("unknown") { all.compiler = String("unknown") }
+    let why = load(edit all)
+    if why.byteLength > 0 {
+        let line = "K2-SUPEROPT-001: {path} is not used: {why}\n"
+        say(view line)
+        all.known.clear()
+        all.table.clear()
+        all.nothing.clear()
+        all.skip.clear()
+        all.changed = true
+    }
+    return take all
+}
+func context(on: bool): tv.Context {
+    var z3 = String("")
+    if on { z3 = tv.z3_path() }
+    return tv.Context { facts: list[], z3: take z3, file: smt.fresh_file("kon-superopt"), seconds: 5, quiet: list[], name: String(""), keep: setting("KON_SUPEROPT_KEEP"), budget: 400, heap: s.Heap { get: s.none_(), grow: s.none_(), free: s.none_() }, edges: list[], kept: list[], returned: list[], stored: list[], written: list[], apart: false, sure: list[], tagged: list[], lemmas: list[] }
+}
+// What is known of the piece, found out now when nothing is: an index into `known`, or its length for nothing shorter.
+func ask(all: edit Store, p: view Piece): u64 {
+    let key = key_of(p)
+    let at = find(view all, view key)
+    let none_: List<Node> = list[]
+    let was = cost(view p.nodes, view none_, 0, p.nodes.length - 1, p.asked)
+    if at < all.known.length {
+        // From the sidecar: what it costs, if its lines are any.
+        if all.known[at].state == 2 {
+            if sound(view p.nodes, view all.known[at].form, all.known[at].root) {
+                all.known[at].was = was
+                all.known[at].now = cost(view p.nodes, view all.known[at].form, p.nodes.length, all.known[at].root, p.asked)
+            } else { unequal(edit all, at) }
+        }
+        return at
+    }
+    if was <= 3 || skipped(view all, hash_of(view key)) { return all.known.length }
+    var found = Found { key: key.clone(), state: 0, form: list[], root: 0, used: 0, weight: 0, was: was, now: was }
+    all.looked += 1
+    let candidates = search(p, was)
+    for i in 0..candidates.length {
+        if i >= 6 { break }
+        var form = candidates[i].form.clone()
+        var root = candidates[i].root
+        if all.fault == String("form") { spoil(p, edit form, edit root) }
+        if !proved(edit all, p, view form, root) { continue }
+        found.now = candidates[i].cost / 16
+        found.form = take form
+        found.root = root
+        found.state = 1
+        break
+    }
+    all.changed = true
+    return keep(edit all, take found)
+}
+func unequal(all: edit Store, at: u64) {
+    all.known[at].state = 0
+    all.changed = true
+    let key = all.known[at].key.clone()
+    let line = "K2-SUPEROPT-002: a form in {all.path} is not equal to its piece and is not used: {key}\n"
+    say(view line)
+}
+// Before a form from the sidecar is used, once in each build: it is tried, and proved.
+func settled(all: edit Store, p: view Piece, at: u64): bool {
+    if all.known[at].state != 2 { return true }
+    let form = all.known[at].form.clone()
+    let root = all.known[at].root
+    let c = Candidate { form: form.clone(), root: root, cost: 0 }
+    let numbers = numbers_of(p)
+    var good = agrees(p, view c, view numbers)
+    if good {
+        // It was proved once, by this z3: it gets more time than a new one.
+        let wrong = all.wrong
+        all.ctx.budget = 5000
+        good = proved(edit all, p, view form, root)
+        all.ctx.budget = 400
+        if !good && all.wrong == wrong {
+            // Out of time says nothing against it: this build does without, and the file keeps it.
+            all.known[at].state = 3
+            return false
+        }
+    }
+    if good { all.known[at].state = 1 } else { unequal(edit all, at) }
+    return good
+}
+struct Plan {
+    piece: Piece
+    known: u64
+    gain: u64
+}
+// Puts shorter forms into a finished graph. True when something changed. `spoiled` (KON_OPT_FAULT=53) puts in forms one off,
+// which the validator must refuse.
+pub func improve(all: edit Store, g: edit s.Graph, spoiled: bool): bool {
+    if !all.on { return false }
+    var any = false
+    for round in 0..(4 as u64) {
+        let uses = uses_of(view g)
+        let asks = asks_of(view g)
+        var touched = List<bool>.filled(g.ins.length, false)
+        var changed = false
+        var o = g.order.length
+        while o > 0 {
+            o -= 1
+            let b = g.order[o]
+            let items = g.blocks[b].items.clone()
+            var k = items.length
+            while k > 0 {
+                k -= 1
+                let id = items[k]
+                if touched[id] || uses[id] == 0 || !can_open(view g, id) { continue }
+                let best = best_for(edit all, view g, view uses, id, asks[id] == uses[id], view touched)
+                if best.gain == 0 { continue }
+                for i in 0..best.piece.ids.length { touched[best.piece.ids[i]] = best.piece.nodes[i].op != s.Param && best.piece.nodes[i].op != s.Number }
+                let depth = g.blocks[b].depth
+                put_in(edit all, edit g, view best, spoiled, depth)
+                while touched.length < g.ins.length { touched.add(true) }
+                changed = true
+            }
+        }
+        if !changed { break }
+        any = true
+        s.resolve(edit g)
+        drop_unused(edit g)
+    }
+    return any
+}
+func best_for(all: edit Store, g: view s.Graph, uses: view List<u64>, id: u64, asked: bool, touched: view List<bool>): Plan {
+    let sets = cuts(g, id)
+    var again = true
+    var best = Plan { piece: Piece { nodes: list[], ids: list[], asked: false }, known: 0, gain: 0 }
+    while again {
+        best = Plan { piece: Piece { nodes: list[], ids: list[], asked: false }, known: 0, gain: 0 }
+        for i in 0..sets.length {
+            var clean = true
+            for k in 0..sets[i].length { if sets[i][k] < touched.length && touched[sets[i][k]] { clean = false } }
+            if !clean { continue }
+            var p = Piece { nodes: list[], ids: list[], asked: asked && g.ins[id].ty == 1 }
+            var inputs: u64 = 0
+            let last = write_piece(g, view sets[i], id, edit p, edit inputs)
+            if inputs > INPUTS || inputs == 0 { continue }
+            mark_stays(g, uses, edit p)
+            let at = ask(edit all, view p)
+            if at >= all.known.length || all.known[at].state == 0 || all.known[at].state == 3 || all.known[at].was <= all.known[at].now { continue }
+            let gain = all.known[at].was - all.known[at].now
+            if gain > best.gain { best = Plan { piece: take p, known: at, gain: gain } }
+        }
+        again = best.gain != 0 && !settled(edit all, view best.piece, best.known)
+    }
+    return take best
+}
+func put_in(all: edit Store, g: edit s.Graph, plan: view Plan, spoiled: bool, depth: u64) {
+    var form = all.known[plan.known].form.clone()
+    var root = all.known[plan.known].root
+    if spoiled { spoil(view plan.piece, edit form, edit root) }
+    all.known[plan.known].used += 1
+    var times: u64 = 1
+    for i in 0..depth { if i < 6 { times *= 8 } }
+    all.known[plan.known].weight += times
+    let old = plan.piece.ids[plan.piece.ids.length - 1]
+    let b = g.ins[old].block
+    var at = plan.piece.ids.clone()
+    var fresh: List<u64> = list[]
+    for i in 0..form.length {
+        let n = form[i]
+        if n.op == s.Number {
+            at.add(s.constant(edit g, n.ty, n.imm))
+            continue
+        }
+        var item = made(n, view at)
+        item.block = b
+        g.ins.add(item)
+        at.add(g.ins.length - 1)
+        fresh.add(g.ins.length - 1)
+    }
+    var items: List<u64> = list[]
+    for k in 0..g.blocks[b].items.length {
+        let id = g.blocks[b].items[k]
+        if id == old { for i in 0..fresh.length { items.add(fresh[i]) } }
+        items.add(id)
+    }
+    g.blocks[b].items = take items
+    var same = s.ins(s.Same, g.ins[old].ty)
+    same.a = at[root]
+    same.block = b
+    g.ins[old] = same
+}
+// Calculations nobody uses any more.
+func drop_unused(g: edit s.Graph) {
+    while true {
+        let uses = uses_of(view g)
+        var gone = false
+        for i in 0..g.order.length {
+            let b = g.order[i]
+            var kept: List<u64> = list[]
+            for k in 0..g.blocks[b].items.length {
+                let id = g.blocks[b].items[k]
+                if uses[id] == 0 && taken(g.ins[id].op) {
+                    g.ins[id] = s.ins(s.Nothing, 0)
+                    gone = true
+                } else { kept.add(id) }
+            }
+            g.blocks[b].items = take kept
+        }
+        if !gone { return }
+    }
+}
+/// Writes the sidecar when something is new, and says what was done.
+pub func close(all: view Store) {
+    if !all.on { return }
+    var forms: u64 = 0
+    var places: u64 = 0
+    for i in 0..all.known.length {
+        if all.known[i].used == 0 { continue }
+        forms += 1
+        places += all.known[i].used
+    }
+    if all.log.byteLength > 0 {
+        var out = all.told.clone()
+        for i in 0..all.known.length {
+            let found = view all.known[i]
+            if found.state == 0 { continue }
+            let form = form_text(view found.form, found.root)
+            let line = "{found.used}\t{found.weight}\t{found.was}\t{found.now}\t{found.key}\t{form}\n"
+            out.append(line.sliceBytes(0, line.byteLength))
+        }
+        host.keep_text(all.log.sliceBytes(0, all.log.byteLength), out.sliceBytes(0, out.byteLength))
+    }
+    if all.changed && !save(all) {
+        let line = "K2-SUPEROPT: {all.path} could not be written\n"
+        say(view line)
+    }
+    let line = "K2-SUPEROPT: {forms} shorter forms in {places} places; {all.looked} pieces searched, {all.asked} questions to z3, {all.refused} not proved\n"
+    say(view line)
+}

@@ -1,0 +1,1125 @@
+// The compiler's host on Windows, in Kon (roadmap item 15): what the compiler and the tools built from its sources
+// link instead of v2/compiler/cli_host.c (with llvm_object_host.h), v2/runtime/path_bridge.c and
+// v2/runtime/host_files.c. std/sys's bridge is std_sys.kon.
+// Made into an object: kon build host.kon --kon-opt --shared -o kon-host.o
+import "win32.kon" as w
+
+const STDOUT: u32 = 4294967285
+const STDERR: u32 = 4294967284
+
+// ---------- state ----------
+// Per thread, as the C kept it: the environment value of kon_cli_env (pointer 0, length 8) and the path bridge's
+// input (16 pointer, 24 length, 32 capacity), output (40 pointer, 48 length) and invalid flag (56); 64 on is room for
+// what Windows writes back.
+@thread_bytes(192)
+extern "C" func thread_block(): *u8
+// For the process: the environment lock (SRW) at 0.
+@static_bytes(16)
+extern "C" func process_block(): *u8
+
+func mine(): *u8 {
+    unsafe { return thread_block() }
+}
+func room(): *u8 { return w.at8(mine(), 64) }
+func get(at: u64): u64 { return w.get64(mine(), at) }
+func put(at: u64, value: u64) { w.put64(mine(), at, value) }
+
+// ---------- stdio, through the UCRT as before ----------
+
+export func kon_cli_stdio_binary(): i32 {
+    var a: i32 = 0
+    var b: i32 = 0
+    unsafe {
+        a = w._setmode(w._fileno(w.stdin()), 32768)
+        b = w._setmode(w._fileno(w.stdout()), 32768)
+    }
+    if a == -1 || b == -1 { return -1 }
+    return 0
+}
+export func kon_cli_stdin_byte(): i32 {
+    var byte: i32 = 0
+    unsafe { byte = w.fgetc(w.stdin()) }
+    if byte >= 0 { return byte }
+    var failed: i32 = 0
+    unsafe { failed = w.ferror(w.stdin()) }
+    if failed != 0 { return -2 }
+    return -1
+}
+// The same formatter serves the standalone distribution and native CLI.
+export func kon_dist_out_reset() {
+    unsafe { let set_ = w._setmode(w._fileno(w.stdout()), 32768) }
+}
+export func kon_dist_out_byte(value: u8) {
+    unsafe { let put_ = w.fputc(value as i32, w.stdout()) }
+}
+export func kon_dist_out_flush() {
+    unsafe { let flushed = w.fflush(w.stdout()) }
+}
+// A console shows bytes in its own code page, not as UTF-8, so text with more than ASCII goes to it as UTF-16 (print does
+// the same, io.kon). A file or a pipe gets the bytes. True when a console took all of it.
+func to_console(which: u32, file: *u8, bytes: *u8, length: u64): bool {
+    var plain = true
+    for i in 0..length { if w.get8(bytes, i) >= 128 { plain = false } }
+    if plain || length > 2147483647 { return false }
+    var out: u64 = 0
+    var console: i32 = 0
+    unsafe {
+        out = w.GetStdHandle(which)
+        if out != w.INVALID_HANDLE { console = w.GetConsoleMode(out, room() as *u32) }
+    }
+    if console == 0 { return false }
+    var size: i32 = 0
+    unsafe { size = w.MultiByteToWideChar(w.UTF8, 0, bytes, length as i32, w.null16(), 0) }
+    if size <= 0 { return false }
+    let wide = w.heap16(size as u64)
+    if w.is_null16(wide) { return false }
+    unsafe {
+        let made = w.MultiByteToWideChar(w.UTF8, 0, bytes, length as i32, wide, size)
+        let flushed = w.fflush(file)
+    }
+    // Older consoles take 64 KB at a time. The two halves of a character stay together.
+    var good: i32 = 1
+    var at: u64 = 0
+    while at < size as u64 && good != 0 {
+        var part = size as u64 - at
+        if part > 16000 {
+            part = 16000
+            let last = w.get16(wide, at + part - 1)
+            if last >= 55296 && last < 56320 { part -= 1 }
+        }
+        unsafe { good = w.WriteConsoleW(out, w.at16(wide, at), part as u32, room() as *u32, w.null8()) }
+        at += part
+    }
+    w.unheap16(wide)
+    return good != 0 || at > 16000
+}
+func write_to(which: u32, file: *u8, bytes: *u8, length: u64): i32 {
+    if w.is_null8(bytes) && length > 0 { return -1 }
+    if to_console(which, file, bytes, length) { return 0 }
+    var written: u64 = 0
+    var flushed: i32 = 0
+    unsafe {
+        written = w.fwrite(bytes, 1, length, file)
+        flushed = w.fflush(file)
+    }
+    if written == length && flushed == 0 { return 0 }
+    return -1
+}
+export func kon_cli_print(bytes: *u8, length: u64): i32 { return write_to(STDOUT, w.stdout(), bytes, length) }
+export func kon_cli_error(bytes: *u8, length: u64): i32 { return write_to(STDERR, w.stderr(), bytes, length) }
+export func kon_bootstrap_stderr(bytes: *u8, length: u64): i32 { return write_to(STDERR, w.stderr(), bytes, length) }
+
+// ---------- the environment ----------
+
+func valid_utf8(bytes: *u8, length: u64): bool {
+    if w.is_null8(bytes) && length > 0 { return false }
+    var at: u64 = 0
+    while at < length {
+        let first = w.get8(bytes, at)
+        at += 1
+        if first == 0 { return false }
+        if first < 128 { continue }
+        var width: u64 = 0
+        if first >= 194 && first <= 223 { width = 1 }
+        else if first >= 224 && first <= 239 { width = 2 }
+        else if first >= 240 && first <= 244 { width = 3 }
+        else { return false }
+        if length - at < width { return false }
+        let second = w.get8(bytes, at)
+        if second < 128 || second > 191 || first == 224 && second < 160 || first == 237 && second > 159 ||
+            first == 240 && second < 144 || first == 244 && second > 143 { return false }
+        for k in 0..width {
+            let next = w.get8(bytes, at)
+            if next < 128 || next > 191 { return false }
+            at += 1
+        }
+    }
+    return true
+}
+// The name or value as UTF-16 for the environment calls; the status of host_files.c (0, -1 invalid, -3 memory, -4 encoding).
+func environment_text(bytes: *u8, length: u64, name: bool, status: *i32): *u16 {
+    if !valid_utf8(bytes, length) {
+        unsafe { *status = -4 }
+        return w.null16()
+    }
+    if name {
+        if length == 0 {
+            unsafe { *status = -1 }
+            return w.null16()
+        }
+        for i in 0..length {
+            if w.get8(bytes, i) == 61 {
+                unsafe { *status = -1 }
+                return w.null16()
+            }
+        }
+    }
+    let wide = w.wide(bytes, length, true)
+    if w.is_null16(wide) {
+        unsafe { *status = -3 }
+        return wide
+    }
+    unsafe { *status = 0 }
+    return wide
+}
+func lock_environment() {
+    unsafe { w.AcquireSRWLockExclusive(process_block()) }
+}
+func unlock_environment() {
+    unsafe { w.ReleaseSRWLockExclusive(process_block()) }
+}
+
+// The variable's value as UTF-8 on the heap, its length in `length`; status 0, 1 when unset, or a failure as there.
+export func kon_os_env_get(name: *u8, name_length: u64, length: *u64, status: *i32): *u8 {
+    unsafe { if status as u64 == 0 { return w.null8() } }
+    unsafe { *status = -1 }
+    unsafe { if length as u64 == 0 { return w.null8() } }
+    let key = environment_text(name, name_length, true, status)
+    if w.is_null16(key) { return w.null8() }
+    var result = w.null8()
+    lock_environment()
+    for attempt in 0..(4 as u64) {
+        var count: u32 = 0
+        var error: u32 = 0
+        unsafe {
+            w.SetLastError(0)
+            count = w.GetEnvironmentVariableW(key, w.null16(), 0)
+            error = w.GetLastError()
+        }
+        if count == 0 && error == 203 {
+            unsafe { *status = 1 }
+            break
+        }
+        if count == 0 && error != 0 {
+            unsafe { *status = -2 }
+            break
+        }
+        if count == 0 { count = 1 }
+        let wide = w.heap16(count as u64)
+        if w.is_null16(wide) {
+            unsafe { *status = -3 }
+            break
+        }
+        var used: u32 = 0
+        unsafe {
+            w.SetLastError(0)
+            used = w.GetEnvironmentVariableW(key, wide, count)
+            error = w.GetLastError()
+        }
+        if used >= count {
+            w.unheap16(wide)
+            unsafe { *status = -2 }
+            continue
+        }
+        if used == 0 && error != 0 {
+            w.unheap16(wide)
+            unsafe {
+                if error == 203 { *status = 1 } else { *status = -2 }
+            }
+            break
+        }
+        result = w.narrow(wide, w.STRICT_UTF16, length)
+        unsafe { if w.is_null8(result) { *status = -4 } else { *status = 0 } }
+        w.unheap16(wide)
+        break
+    }
+    unlock_environment()
+    w.unheap16(key)
+    return result
+}
+
+export func kon_os_env_change(name: *u8, name_length: u64, value: *u8, value_length: u64, remove: i32): i32 {
+    if remove != 0 && remove != 1 { return -1 }
+    let status = w.as_i32(w.at8(room(), 0))
+    let key = environment_text(name, name_length, true, status)
+    if w.is_null16(key) { unsafe { return *status } }
+    var text = w.null16()
+    if remove == 0 {
+        text = environment_text(value, value_length, false, status)
+        if w.is_null16(text) {
+            w.unheap16(key)
+            unsafe { return *status }
+        }
+    }
+    lock_environment()
+    var done: i32 = 0
+    var error: u32 = 0
+    unsafe {
+        done = w.SetEnvironmentVariableW(key, text)
+        error = w.GetLastError()
+    }
+    unlock_environment()
+    w.unheap16(text)
+    w.unheap16(key)
+    // Removing an already absent variable is idempotent.
+    if done != 0 || remove == 1 && error == 203 { return 0 }
+    return -2
+}
+
+export func kon_cli_env(key: *u8, length: u64): i64 {
+    w.unheap(w.pointer8(get(0)))
+    put(0, 0)
+    put(8, 0)
+    let status = w.as_i32(w.at8(room(), 0))
+    unsafe { *status = -1 }
+    let value = kon_os_env_get(key, length, w.as_u64(w.at8(mine(), 8)), status)
+    put(0, w.address8(value))
+    var said: i32 = 0
+    unsafe { said = *status }
+    if said == 1 { return -1 }
+    if said != 0 || get(8) > 9223372036854775807 { return -2 }
+    return get(8) as i64
+}
+export func kon_cli_env_byte(at: u64): u8 {
+    if at < get(8) { return w.get8(w.pointer8(get(0)), at) }
+    return 0
+}
+export func kon_cli_env_clear() {
+    w.unheap(w.pointer8(get(0)))
+    put(0, 0)
+    put(8, 0)
+}
+
+export func kon_os_process_id(): u64 {
+    unsafe { return w.GetCurrentProcessId() as u64 }
+}
+// 1 Windows, 2 Linux.
+export func kon_bootstrap_host(): i32 {
+    if w.on_linux() { return 2 }
+    return 1
+}
+
+// ---------- files ----------
+
+// BY_HANDLE_FILE_INFORMATION into the room at 64: attributes 0, last write 20, volume 28, size high 32, low 36,
+// index high 44, low 48. The handle is opened with FILE_FLAG_BACKUP_SEMANTICS so folders open too.
+func open_any(path: *u16, access: u32): u64 {
+    unsafe { return w.CreateFileW(path, access, 7, w.null8(), 3, 33554432, 0) }
+}
+
+// kind (1 file, 2 folder, 3 other), size and modification time in seconds since 1970 of a NUL-terminated path.
+func metadata(path: *u8, kind: *u32, bytes: *u64, modified: *i64): i32 {
+    let wide = w.wide_text(path)
+    if w.is_null16(wide) { return -1 }
+    // No OPEN_REPARSE_POINT: obtain the target of a symbolic link.
+    let handle = open_any(wide, 128)
+    w.unheap16(wide)
+    if handle == w.INVALID_HANDLE { return -1 }
+    let info = w.at8(room(), 32)
+    var obtained: i32 = 0
+    var file_type: u32 = 0
+    var closed: i32 = 0
+    unsafe {
+        obtained = w.GetFileInformationByHandle(handle, info)
+        if obtained != 0 { file_type = w.GetFileType(handle) }
+        closed = w.CloseHandle(handle)
+    }
+    if obtained == 0 { return -1 }
+    if closed == 0 { return -2 }
+    let ticks = (w.get32(info, 24) as u64) << 32 | w.get32(info, 20) as u64
+    let epoch: u64 = 116444736000000000
+    let second: u64 = 10000000
+    // Floor sub-second timestamps before 1970, matching POSIX tv_sec.
+    var seconds: i64 = 0
+    if ticks >= epoch { seconds = ((ticks - epoch) / second) as i64 }
+    else { seconds = 0 - ((epoch - ticks + second - 1) / second) as i64 }
+    var found: u32 = 1
+    if file_type != 1 { found = 3 } else if w.get32(info, 0) & 16 != 0 { found = 2 }
+    unsafe {
+        *kind = found
+        *bytes = (w.get32(info, 32) as u64) << 32 | w.get32(info, 36) as u64
+        *modified = seconds
+    }
+    return 0
+}
+export func kon_fs_metadata(path: *u8, kind: *u32, bytes: *u64, modified: *i64): i32 {
+    unsafe { if path as u64 == 0 || kind as u64 == 0 || bytes as u64 == 0 || modified as u64 == 0 { return -1 } }
+    return metadata(path, kind, bytes, modified)
+}
+export func kon_cli_metadata(path: *u8): i32 {
+    let out = room()
+    unsafe { if metadata(path, out as *u32, w.as_u64(w.at8(out, 8)), w.at8(out, 16) as *i64) != 0 { return -1 } }
+    return w.get32(out, 0) as i32
+}
+// Size or modification time of a file, or -1.
+export func kon_cli_stamp(path: *u8, modified: i32): i64 {
+    let out = room()
+    var got: i32 = 0
+    unsafe { got = metadata(path, out as *u32, w.as_u64(w.at8(out, 8)), w.at8(out, 16) as *i64) }
+    if got != 0 || w.get32(out, 0) != 1 || w.get64(out, 8) > 9223372036854775807 { return -1 }
+    if modified != 0 { return w.get64(out, 16) as i64 }
+    return w.get64(out, 8) as i64
+}
+
+// Whole bytes into a file at the path, made new or emptied.
+export func kon_cli_write(path: *u8, bytes: *u8, length: u64): i32 {
+    if w.is_null8(bytes) && length > 0 { return -1 }
+    let wide = w.wide_text(path)
+    if w.is_null16(wide) { return -1 }
+    // On Linux a program (it starts with 0x7F and ELF) is a file that says it may be run: linux/files.kon.
+    var kind: u32 = 128
+    if w.on_linux() && length > 64 && w.get32(bytes, 0) == 1179403647 { kind = 65664 }
+    var file: u64 = 0
+    unsafe { file = w.CreateFileW(wide, 1073741824, 3, w.null8(), 2, kind, 0) }
+    w.unheap16(wide)
+    if file == w.INVALID_HANDLE { return -1 }
+    var good = true
+    var at: u64 = 0
+    while good && at < length {
+        var part = length - at
+        if part > 1073741824 { part = 1073741824 }
+        unsafe { good = w.WriteFile(file, w.at8(bytes, at), part as u32, room() as *u32, w.null8()) != 0 }
+        at += w.get32(room(), 0) as u64
+    }
+    unsafe { if w.CloseHandle(file) == 0 { good = false } }
+    if good { return 0 }
+    return -1
+}
+
+func with_wide(path: *u8): *u16 {
+    unsafe { if path as u64 == 0 { return w.null16() } }
+    return w.wide_text(path)
+}
+export func kon_fs_create_dir(path: *u8): i32 {
+    let wide = with_wide(path)
+    if w.is_null16(wide) { return -1 }
+    var done: i32 = 0
+    unsafe { done = w.CreateDirectoryW(wide, w.null8()) }
+    w.unheap16(wide)
+    if done != 0 { return 0 }
+    return -1
+}
+export func kon_fs_remove_dir(path: *u8): i32 {
+    let wide = with_wide(path)
+    if w.is_null16(wide) { return -1 }
+    var done: i32 = 0
+    unsafe { done = w.RemoveDirectoryW(wide) }
+    w.unheap16(wide)
+    if done != 0 { return 0 }
+    return -1
+}
+export func kon_fs_remove(path: *u8): i32 {
+    let wide = with_wide(path)
+    if w.is_null16(wide) { return -1 }
+    var done: i32 = 0
+    unsafe { done = w.DeleteFileW(wide) }
+    w.unheap16(wide)
+    if done != 0 { return 0 }
+    return -1
+}
+
+// File identity includes hard links, symlinks and Windows path aliases.
+export func kon_bootstrap_same_file(left: *u8, right: *u8): i32 {
+    if w.is_null8(left) || w.is_null8(right) { return -1 }
+    let a = w.wide(left, w.length8(left), false)
+    let b = w.wide(right, w.length8(right), false)
+    if w.is_null16(a) || w.is_null16(b) {
+        w.unheap16(a)
+        w.unheap16(b)
+        return -1
+    }
+    let x = open_any(a, 0)
+    var error_x: u32 = 0
+    unsafe { if x == w.INVALID_HANDLE { error_x = w.GetLastError() } }
+    let y = open_any(b, 0)
+    var error_y: u32 = 0
+    unsafe { if y == w.INVALID_HANDLE { error_y = w.GetLastError() } }
+    w.unheap16(a)
+    w.unheap16(b)
+    var result: i32 = -1
+    if x != w.INVALID_HANDLE && y != w.INVALID_HANDLE {
+        let i = room()
+        let j = w.at8(room(), 64)
+        var both = false
+        unsafe { both = w.GetFileInformationByHandle(x, i) != 0 && w.GetFileInformationByHandle(y, j) != 0 }
+        if both {
+            if w.get32(i, 28) == w.get32(j, 28) && w.get32(i, 44) == w.get32(j, 44) && w.get32(i, 48) == w.get32(j, 48) { result = 1 }
+            else { result = 0 }
+        }
+    } else if (error_x == 0 || error_x == 2 || error_x == 3) && (error_y == 0 || error_y == 2 || error_y == 3) { result = 0 }
+    unsafe {
+        if x != w.INVALID_HANDLE && w.CloseHandle(x) == 0 { result = -1 }
+        if y != w.INVALID_HANDLE && w.CloseHandle(y) == 0 { result = -1 }
+    }
+    return result
+}
+
+// Move an already-complete sibling product; a failed replacement keeps output.
+export func kon_bootstrap_replace(source: *u8, destination: *u8): i32 {
+    if w.is_null8(source) || w.is_null8(destination) { return -1 }
+    let a = w.wide(source, w.length8(source), false)
+    let b = w.wide(destination, w.length8(destination), false)
+    let done = !w.is_null16(a) && !w.is_null16(b) && w.replace_file(a, b, 9)
+    w.unheap16(a)
+    w.unheap16(b)
+    if done { return 0 }
+    return -1
+}
+
+// ---------- canonical paths and the executable ----------
+
+// The path made absolute and given the long-path prefix, after DOS dot components are normalized.
+func absolute_path(input: *u16): *u16 {
+    var ordinary = w.null16()
+    var path = input
+    let unc_prefix = w.get16(input, 0) == 92 && w.get16(input, 1) == 92 && w.get16(input, 2) == 63 && w.get16(input, 3) == 92
+    if unc_prefix && w.get16(input, 4) == 85 && w.get16(input, 5) == 78 && w.get16(input, 6) == 67 && w.get16(input, 7) == 92 {
+        let count = w.length16(w.at16(input, 8))
+        ordinary = w.heap16(count + 3)
+        if w.is_null16(ordinary) { return ordinary }
+        w.put16(ordinary, 0, 92)
+        w.put16(ordinary, 1, 92)
+        unsafe { w.copy(w.at16(ordinary, 2) as *u8, w.at16(input, 8) as *u8, (count + 1) * 2) }
+        path = ordinary
+    } else if unc_prefix { path = w.at16(input, 4) }
+    var needed: u32 = 0
+    unsafe { needed = w.GetFullPathNameW(path, 0, w.null16(), w.null8()) }
+    if needed == 0 || needed == 4294967295 {
+        w.unheap16(ordinary)
+        return w.null16()
+    }
+    let full = w.heap16(needed as u64)
+    if w.is_null16(full) {
+        w.unheap16(ordinary)
+        return full
+    }
+    var written: u32 = 0
+    unsafe { written = w.GetFullPathNameW(path, needed, full, w.null8()) }
+    w.unheap16(ordinary)
+    if written == 0 || written >= needed {
+        w.unheap16(full)
+        return w.null16()
+    }
+    // Linux has no limit to go round.
+    if w.on_linux() { return full }
+    let unc = w.get16(full, 0) == 92 && w.get16(full, 1) == 92
+    var prefix: u64 = 4
+    var skip: u64 = 0
+    if unc {
+        prefix = 8
+        skip = 2
+    }
+    let extended = w.heap16(written as u64 - skip + prefix + 1)
+    if w.is_null16(extended) {
+        w.unheap16(full)
+        return extended
+    }
+    w.put16(extended, 0, 92)
+    w.put16(extended, 1, 92)
+    w.put16(extended, 2, 63)
+    w.put16(extended, 3, 92)
+    if unc {
+        w.put16(extended, 4, 85)
+        w.put16(extended, 5, 78)
+        w.put16(extended, 6, 67)
+        w.put16(extended, 7, 92)
+    }
+    unsafe { w.copy(w.at16(extended, prefix) as *u8, w.at16(full, skip) as *u8, (written as u64 - skip + 1) * 2) }
+    w.unheap16(full)
+    return extended
+}
+
+export func kon_bootstrap_canonical(path: *u8, length: u64, out_length: *u64, status: *i32): *u8 {
+    unsafe {
+        *out_length = 0
+        *status = -1
+    }
+    if w.is_null8(path) || length == 0 { return w.null8() }
+    let wide = w.wide(path, length, false)
+    if w.is_null16(wide) { return w.null8() }
+    let absolute = absolute_path(wide)
+    w.unheap16(wide)
+    if w.is_null16(absolute) { return w.null8() }
+    let file = open_any(absolute, 0)
+    w.unheap16(absolute)
+    if file == w.INVALID_HANDLE { return w.null8() }
+    var needed: u32 = 0
+    unsafe { needed = w.GetFinalPathNameByHandleW(file, w.null16(), 0, 0) }
+    if needed == 0 || needed == 4294967295 {
+        unsafe { let closed = w.CloseHandle(file) }
+        return w.null8()
+    }
+    let canonical = w.heap16(needed as u64 + 1)
+    if w.is_null16(canonical) {
+        unsafe { let closed = w.CloseHandle(file) }
+        return w.null8()
+    }
+    var written: u32 = 0
+    var closed: i32 = 0
+    unsafe {
+        written = w.GetFinalPathNameByHandleW(file, canonical, needed + 1, 0)
+        closed = w.CloseHandle(file)
+    }
+    if closed == 0 || written == 0 || written > needed {
+        w.unheap16(canonical)
+        return w.null8()
+    }
+    let result = w.narrow(canonical, w.STRICT_UTF16, out_length)
+    w.unheap16(canonical)
+    if !w.is_null8(result) { unsafe { *status = 0 } }
+    return result
+}
+
+export func kon_bootstrap_executable(out_length: *u64, status: *i32): *u8 {
+    unsafe {
+        *out_length = 0
+        *status = -1
+    }
+    var capacity: u32 = 256
+    while capacity <= 32768 {
+        let wide = w.heap16(capacity as u64)
+        if w.is_null16(wide) { return w.null8() }
+        var written: u32 = 0
+        unsafe { written = w.GetModuleFileNameW(0, wide, capacity) }
+        if written == 0 {
+            w.unheap16(wide)
+            return w.null8()
+        }
+        if written < capacity {
+            let result = w.narrow(wide, w.STRICT_UTF16, out_length)
+            w.unheap16(wide)
+            if !w.is_null8(result) { unsafe { *status = 0 } }
+            return result
+        }
+        w.unheap16(wide)
+        capacity = capacity * 2
+    }
+    return w.null8()
+}
+
+// ---------- the path bridge (path_bridge.c) ----------
+// Bytes come in one at a time; the canonical path, the executable or a file's contents go out by index.
+
+func input(): *u8 { return w.pointer8(get(16)) }
+func output(): *u8 { return w.pointer8(get(40)) }
+func drop_output() {
+    w.unheap(output())
+    put(40, 0)
+    put(48, 0)
+}
+
+export func kon_v2_path_reset() {
+    w.unheap(input())
+    drop_output()
+    put(16, 0)
+    put(24, 0)
+    put(32, 0)
+    put(56, 0)
+}
+export func kon_v2_path_byte(byte: u8): i32 {
+    if get(56) != 0 || byte == 0 {
+        put(56, 1)
+        return -1
+    }
+    let length = get(24)
+    if length == get(32) {
+        var next = length * 2
+        if next == 0 { next = 256 }
+        let grown = w.reheap(input(), next)
+        if w.is_null8(grown) {
+            put(56, 1)
+            return -1
+        }
+        put(16, w.address8(grown))
+        put(32, next)
+    }
+    w.put8(input(), length, byte)
+    put(24, length + 1)
+    return 0
+}
+export func kon_v2_path_canonical(): i64 {
+    drop_output()
+    if get(56) != 0 { return -1 }
+    let status = w.as_i32(w.at8(room(), 0))
+    let made = kon_bootstrap_canonical(input(), get(24), w.as_u64(w.at8(mine(), 48)), status)
+    put(40, w.address8(made))
+    var said: i32 = 0
+    unsafe { said = *status }
+    if said == 0 && !w.is_null8(made) && get(48) <= 9223372036854775807 { return get(48) as i64 }
+    return -1
+}
+export func kon_v2_path_executable(): i64 {
+    drop_output()
+    let status = w.as_i32(w.at8(room(), 0))
+    let made = kon_bootstrap_executable(w.as_u64(w.at8(mine(), 48)), status)
+    put(40, w.address8(made))
+    var said: i32 = 0
+    unsafe { said = *status }
+    if said == 0 && !w.is_null8(made) && get(48) <= 9223372036854775807 { return get(48) as i64 }
+    return -1
+}
+
+// Reads the open file into the output, at most `limit` bytes; its length, -2 when more remains, -1 on failure.
+func collect_file(file: u64, limit: u64): i64 {
+    drop_output()
+    if file == w.INVALID_HANDLE { return -1 }
+    var capacity: u64 = 0
+    var failed: u64 = 0
+    while true {
+        let length = get(48)
+        if length == limit {
+            // One byte more says whether the file was longer.
+            var good: i32 = 0
+            unsafe { good = w.ReadFile(file, room(), 1, w.at8(room(), 8) as *u32, w.null8()) }
+            if good == 0 { failed = 1 } else if w.get32(room(), 8) != 0 { failed = 2 }
+            break
+        }
+        var wanted = limit - length
+        if wanted > 65536 { wanted = 65536 }
+        if capacity - length < wanted {
+            var next = capacity * 2
+            if next == 0 { next = 65536 }
+            if next > limit { next = limit }
+            let grown = w.reheap(output(), next)
+            if w.is_null8(grown) {
+                failed = 1
+                break
+            }
+            put(40, w.address8(grown))
+            capacity = next
+        }
+        var good: i32 = 0
+        unsafe { good = w.ReadFile(file, w.at8(output(), length), wanted as u32, room() as *u32, w.null8()) }
+        let got = w.get32(room(), 0) as u64
+        put(48, length + got)
+        if good == 0 {
+            failed = 1
+            break
+        }
+        if got < wanted { break }
+    }
+    unsafe { if w.CloseHandle(file) == 0 { failed = 1 } }
+    if failed == 2 { return -2 }
+    if failed != 0 { return -1 }
+    return get(48) as i64
+}
+
+func read_file_with_limit(limit: u64): i64 {
+    if get(56) != 0 || get(24) == 0 { return -1 }
+    var wide = w.wide(input(), get(24), false)
+    if w.is_null16(wide) { return -1 }
+    // Past Windows' usual limit (260 with the NUL) only the \\?\ form opens: a toolchain in a deep folder has such files.
+    if w.length16(wide) >= 260 {
+        let extended = absolute_path(wide)
+        w.unheap16(wide)
+        if w.is_null16(extended) { return -1 }
+        wide = extended
+    }
+    var file: u64 = 0
+    unsafe { file = w.CreateFileW(wide, 2147483648, 3, w.null8(), 3, 128, 0) }
+    w.unheap16(wide)
+    return collect_file(file, limit)
+}
+export func kon_v2_path_read_file(): i64 { return read_file_with_limit(9223372036854775807) }
+export func kon_v2_path_read_file_limit(limit: u64): i64 {
+    if limit > 9223372036854775807 { return read_file_with_limit(9223372036854775807) }
+    return read_file_with_limit(limit)
+}
+
+// Checks the unnormalized spelling, including drive names, alternate data streams, Windows dot aliases and directory
+// traversal, and turns backslashes into slashes.
+func asset_relative(path: *u8): bool {
+    var start: u64 = 0
+    var at: u64 = 0
+    while true {
+        let c = w.get8(path, at)
+        if c == 0 || c == 47 || c == 92 {
+            if at == start || w.get8(path, at - 1) == 46 || w.get8(path, at - 1) == 32 { return false }
+            if c == 0 { return true }
+            w.put8(path, at, 47)
+            start = at + 1
+        } else if c < 32 || c == 58 || c == 63 || c == 42 || c == 34 || c == 60 || c == 62 || c == 124 { return false }
+        at += 1
+    }
+    return false
+}
+
+// The asset `relative` under the folder `root`, opened only if it really lies there; or INVALID_HANDLE.
+func open_asset(root: *u8, relative: *u8): u64 {
+    let root_path = w.heap16(4096)
+    let file_path = w.heap16(4096)
+    let final_root = w.heap16(4096)
+    let final_file = w.heap16(4096)
+    var result = w.INVALID_HANDLE
+    if w.is_null16(root_path) || w.is_null16(file_path) || w.is_null16(final_root) || w.is_null16(final_file) {
+        w.unheap16(root_path)
+        w.unheap16(file_path)
+        w.unheap16(final_root)
+        w.unheap16(final_file)
+        return result
+    }
+    var converted: i32 = 0
+    unsafe { converted = w.MultiByteToWideChar(w.UTF8, w.STRICT_UTF8, root, -1, root_path, 4096) }
+    var dir = w.INVALID_HANDLE
+    if converted != 0 { unsafe { dir = w.CreateFileW(root_path, 128, 3, w.null8(), 3, 33554432, 0) } }
+    if dir != w.INVALID_HANDLE {
+        var size: u32 = 0
+        var info_ok = false
+        unsafe {
+            size = w.GetFinalPathNameByHandleW(dir, final_root, 4096, 0)
+            info_ok = w.GetFileInformationByHandle(dir, room()) != 0
+        }
+        if size != 0 && size < 4095 && info_ok && w.get32(room(), 0) & 16 != 0 {
+            var supplied = w.length16(root_path)
+            if supplied > 0 && w.get16(root_path, supplied - 1) == w.slash() && w.get16(final_root, size as u64 - 1) != w.slash() {
+                supplied -= 1
+                w.put16(root_path, supplied, 0)
+            }
+            var same = w.length16(root_path) == w.length16(final_root)
+            if same { unsafe { same = w.same_bytes(root_path as *u8, final_root as *u8, supplied * 2) } }
+            if same {
+                var at = size as u64
+                unsafe { w.copy(file_path as *u8, final_root as *u8, (at + 1) * 2) }
+                if w.get16(final_root, at - 1) != w.slash() {
+                    w.put16(file_path, at, w.slash())
+                    at += 1
+                }
+                var tail: i32 = 0
+                unsafe { tail = w.MultiByteToWideChar(w.UTF8, w.STRICT_UTF8, relative, -1, w.at16(file_path, at), (4096 - at) as i32) }
+                if tail != 0 {
+                    var k = at
+                    while w.get16(file_path, k) != 0 {
+                        if w.get16(file_path, k) == 47 { w.put16(file_path, k, w.slash()) }
+                        k += 1
+                    }
+                    var file = w.INVALID_HANDLE
+                    unsafe { file = w.CreateFileW(file_path, 2147483648, 1, w.null8(), 3, 128, 0) }
+                    if file != w.INVALID_HANDLE {
+                        var length: u32 = 0
+                        var kind: u32 = 0
+                        unsafe {
+                            length = w.GetFinalPathNameByHandleW(file, final_file, 4096, 0)
+                            kind = w.GetFileType(file)
+                        }
+                        var inside = kind == 1 && length as u64 > at && length < 4096
+                        if inside { unsafe { inside = w.same_bytes(file_path as *u8, final_file as *u8, at * 2) } }
+                        // Read from the checked handle so a path swap cannot replace it.
+                        if inside { result = file } else { unsafe { let closed = w.CloseHandle(file) } }
+                    }
+                }
+            }
+        }
+        unsafe { let closed = w.CloseHandle(dir) }
+    }
+    w.unheap16(root_path)
+    w.unheap16(file_path)
+    w.unheap16(final_root)
+    w.unheap16(final_file)
+    return result
+}
+
+// The input holds the root, a separator byte supplied by Kon, and the relative path.
+export func kon_v2_path_read_asset(root_length: u64, limit: u64): i64 {
+    let length = get(24)
+    if get(56) != 0 || length < 3 || root_length == 0 || root_length >= length - 1 || length >= 8192 || limit > 1048576 {
+        return -1
+    }
+    let paths = w.heap(length + 1)
+    if w.is_null8(paths) { return -1 }
+    w.copy(paths, input(), length)
+    w.put8(paths, root_length, 0)
+    w.put8(paths, length, 0)
+    let relative = w.at8(paths, root_length + 1)
+    var result: i64 = -1
+    if asset_relative(relative) { result = collect_file(open_asset(paths, relative), limit) }
+    w.unheap(paths)
+    return result
+}
+
+export func kon_v2_path_output(at: u64): u8 {
+    if at < get(48) { return w.get8(output(), at) }
+    return 0
+}
+
+// ---------- LLVM-C in this process (llvm_object_host.h) ----------
+// An optional adapter to the LLVM C interface shipped with LLVM-MinGW, through its functions' addresses. The record:
+// library 0, machine 8, output buffer 16, then the functions from 24 in the order of NAMES.
+
+const F_GET_FIRST_FUNCTION: u64 = 24
+const F_GET_NEXT_FUNCTION: u64 = 32
+const F_GET_FIRST_GLOBAL: u64 = 40
+const F_GET_NEXT_GLOBAL: u64 = 48
+const F_GET_VISIBILITY: u64 = 56
+const F_GET_VALUE_NAME2: u64 = 64
+const F_SET_VALUE_NAME2: u64 = 72
+const F_GET_VERSION: u64 = 80
+const F_INIT_TARGET_INFO: u64 = 88
+const F_INIT_TARGET: u64 = 96
+const F_INIT_TARGET_MC: u64 = 104
+const F_INIT_ASM_PRINTER: u64 = 112
+const F_INIT_ASM_PARSER: u64 = 120
+const F_GET_TARGET_FROM_TRIPLE: u64 = 128
+const F_CREATE_TARGET_MACHINE: u64 = 136
+const F_DISPOSE_TARGET_MACHINE: u64 = 144
+const F_CONTEXT_CREATE: u64 = 152
+const F_CONTEXT_DISPOSE: u64 = 160
+const F_CREATE_BUFFER_COPY: u64 = 168
+const F_PARSE_IR: u64 = 176
+const F_VERIFY_MODULE: u64 = 184
+const F_EMIT_TO_BUFFER: u64 = 192
+const F_GET_BUFFER_START: u64 = 200
+const F_GET_BUFFER_SIZE: u64 = 208
+const F_DISPOSE_BUFFER: u64 = 216
+const F_DISPOSE_MESSAGE: u64 = 224
+const F_DISPOSE_MODULE: u64 = 232
+const LLVM_RECORD: u64 = 240
+
+@call_pointer
+extern "C" func call_0(f: u64): u64
+@call_pointer
+extern "C" func call_1(f: u64, a: u64): u64
+@call_pointer
+extern "C" func call_2(f: u64, a: u64, b: u64): u64
+@call_pointer
+extern "C" func call_3(f: u64, a: u64, b: u64, c: u64): u64
+@call_pointer
+extern "C" func call_4(f: u64, a: u64, b: u64, c: u64, d: u64): u64
+@call_pointer
+extern "C" func call_5(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64): u64
+@call_pointer
+extern "C" func call_7(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64): u64
+
+func entry_of(a: *u8, at: u64): u64 { return w.get64(a, at) }
+func bind(a: *u8, at: u64, address: u64): bool {
+    w.put64(a, at, address)
+    return address != 0
+}
+
+export func kon_cli_llvm_close(adapter: *u8) {
+    if w.is_null8(adapter) { return }
+    unsafe {
+        if w.get64(adapter, 16) != 0 { let x = call_1(entry_of(adapter, F_DISPOSE_BUFFER), w.get64(adapter, 16)) }
+        if w.get64(adapter, 8) != 0 { let x = call_1(entry_of(adapter, F_DISPOSE_TARGET_MACHINE), w.get64(adapter, 8)) }
+        if w.get64(adapter, 0) != 0 { let freed = w.FreeLibrary(w.get64(adapter, 0)) }
+    }
+    w.unheap(adapter)
+}
+
+export func kon_cli_llvm_open(dll: *u8): *u8 {
+    if w.is_null8(dll) { return w.null8() }
+    let path = w.heap16(4096)
+    if w.is_null16(path) { return w.null8() }
+    var converted: i32 = 0
+    unsafe { converted = w.MultiByteToWideChar(w.UTF8, w.STRICT_UTF8, dll, -1, path, 4096) }
+    if converted == 0 {
+        w.unheap16(path)
+        return w.null8()
+    }
+    // DLL_LOAD_DIR requires a fully qualified native Windows path.
+    var k: u64 = 0
+    while w.get16(path, k) != 0 {
+        if w.get16(path, k) == 47 { w.put16(path, k, 92) }
+        k += 1
+    }
+    let a = w.heap(LLVM_RECORD)
+    if w.is_null8(a) {
+        w.unheap16(path)
+        return a
+    }
+    var library: u64 = 0
+    unsafe { library = w.LoadLibraryExW(path, 0, 2304) }
+    w.unheap16(path)
+    w.put64(a, 0, library)
+    if library == 0 || !bind_all(a, library) {
+        kon_cli_llvm_close(a)
+        return w.null8()
+    }
+    let triple = w.heap(32)
+    let error = w.at8(triple, 24)
+    let ended = w.put_text(triple, 0, "x86_64-w64-windows-gnu")
+    w.put64(room(), 0, 0)
+    w.put64(error, 0, 0)
+    var failed: u64 = 0
+    unsafe {
+        let x0 = call_0(entry_of(a, F_INIT_TARGET_INFO))
+        let x1 = call_0(entry_of(a, F_INIT_TARGET))
+        let x2 = call_0(entry_of(a, F_INIT_TARGET_MC))
+        let x3 = call_0(entry_of(a, F_INIT_ASM_PRINTER))
+        let x4 = call_0(entry_of(a, F_INIT_ASM_PARSER))
+        failed = call_3(entry_of(a, F_GET_TARGET_FROM_TRIPLE), triple as u64, room() as u64, error as u64) & 4294967295
+    }
+    if failed != 0 {
+        unsafe { if w.get64(error, 0) != 0 { let x = call_1(entry_of(a, F_DISPOSE_MESSAGE), w.get64(error, 0)) } }
+        w.unheap(triple)
+        kon_cli_llvm_close(a)
+        return w.null8()
+    }
+    // LLVMCodeGenLevelNone, LLVMRelocPIC, LLVMCodeModelDefault; CPU "x86-64", no features.
+    let cpu = w.heap(16)
+    let cpu_end = w.put_text(cpu, 0, "x86-64")
+    w.put8(cpu, 8, 0)
+    var machine: u64 = 0
+    unsafe { machine = call_7(entry_of(a, F_CREATE_TARGET_MACHINE), w.get64(room(), 0), triple as u64, cpu as u64, w.address8(cpu) + 8, 0, 2, 0) }
+    w.unheap(cpu)
+    w.unheap(triple)
+    w.put64(a, 8, machine)
+    if machine == 0 {
+        kon_cli_llvm_close(a)
+        return w.null8()
+    }
+    return a
+}
+func bind_all(a: *u8, library: u64): bool {
+    var good = true
+    unsafe {
+        good = good && bind(a, F_GET_VERSION, w.GetProcAddress(library, "LLVMGetVersion"))
+        good = good && bind(a, F_GET_FIRST_FUNCTION, w.GetProcAddress(library, "LLVMGetFirstFunction"))
+        good = good && bind(a, F_GET_NEXT_FUNCTION, w.GetProcAddress(library, "LLVMGetNextFunction"))
+        good = good && bind(a, F_GET_FIRST_GLOBAL, w.GetProcAddress(library, "LLVMGetFirstGlobal"))
+        good = good && bind(a, F_GET_NEXT_GLOBAL, w.GetProcAddress(library, "LLVMGetNextGlobal"))
+        good = good && bind(a, F_GET_VISIBILITY, w.GetProcAddress(library, "LLVMGetVisibility"))
+        good = good && bind(a, F_GET_VALUE_NAME2, w.GetProcAddress(library, "LLVMGetValueName2"))
+        good = good && bind(a, F_SET_VALUE_NAME2, w.GetProcAddress(library, "LLVMSetValueName2"))
+    }
+    if !good { return false }
+    let version = room()
+    w.put64(version, 0, 0)
+    w.put64(version, 8, 0)
+    unsafe { let x = call_3(entry_of(a, F_GET_VERSION), version as u64, w.address8(version) + 4, w.address8(version) + 8) }
+    if w.get32(version, 0) != 23 { return false }
+    unsafe {
+        good = good && bind(a, F_INIT_TARGET_INFO, w.GetProcAddress(library, "LLVMInitializeX86TargetInfo"))
+        good = good && bind(a, F_INIT_TARGET, w.GetProcAddress(library, "LLVMInitializeX86Target"))
+        good = good && bind(a, F_INIT_TARGET_MC, w.GetProcAddress(library, "LLVMInitializeX86TargetMC"))
+        good = good && bind(a, F_INIT_ASM_PRINTER, w.GetProcAddress(library, "LLVMInitializeX86AsmPrinter"))
+        good = good && bind(a, F_INIT_ASM_PARSER, w.GetProcAddress(library, "LLVMInitializeX86AsmParser"))
+        good = good && bind(a, F_GET_TARGET_FROM_TRIPLE, w.GetProcAddress(library, "LLVMGetTargetFromTriple"))
+        good = good && bind(a, F_CREATE_TARGET_MACHINE, w.GetProcAddress(library, "LLVMCreateTargetMachine"))
+        good = good && bind(a, F_DISPOSE_TARGET_MACHINE, w.GetProcAddress(library, "LLVMDisposeTargetMachine"))
+        good = good && bind(a, F_CONTEXT_CREATE, w.GetProcAddress(library, "LLVMContextCreate"))
+        good = good && bind(a, F_CONTEXT_DISPOSE, w.GetProcAddress(library, "LLVMContextDispose"))
+        good = good && bind(a, F_CREATE_BUFFER_COPY, w.GetProcAddress(library, "LLVMCreateMemoryBufferWithMemoryRangeCopy"))
+        good = good && bind(a, F_PARSE_IR, w.GetProcAddress(library, "LLVMParseIRInContext"))
+        good = good && bind(a, F_VERIFY_MODULE, w.GetProcAddress(library, "LLVMVerifyModule"))
+        good = good && bind(a, F_EMIT_TO_BUFFER, w.GetProcAddress(library, "LLVMTargetMachineEmitToMemoryBuffer"))
+        good = good && bind(a, F_GET_BUFFER_START, w.GetProcAddress(library, "LLVMGetBufferStart"))
+        good = good && bind(a, F_GET_BUFFER_SIZE, w.GetProcAddress(library, "LLVMGetBufferSize"))
+        good = good && bind(a, F_DISPOSE_BUFFER, w.GetProcAddress(library, "LLVMDisposeMemoryBuffer"))
+        good = good && bind(a, F_DISPOSE_MESSAGE, w.GetProcAddress(library, "LLVMDisposeMessage"))
+        good = good && bind(a, F_DISPOSE_MODULE, w.GetProcAddress(library, "LLVMDisposeModule"))
+    }
+    return good
+}
+
+// Gives the formerly internal symbols a private namespace at the COFF boundary. Refuses any input already occupying it
+// rather than accepting LLVM auto-renames. The struct-passing bridges (abi_v2.kon) keep their names: their other half
+// is in the C file clang compiles separately.
+func starts_with(name: *u8, size: u64, word: str): bool {
+    if size < word.byteLength { return false }
+    for i in 0..word.byteLength { if w.get8(name, i) != word.byte(i) { return false } }
+    return true
+}
+func symbols(a: *u8, module: u64): bool {
+    // Past what kon_cli_llvm_object keeps in room() (the module 0, the error 8, the buffer's name 16).
+    let size_room = w.at8(room(), 32)
+    let buffer = w.heap(1024)
+    if w.is_null8(buffer) { return false }
+    var good = true
+    for rename_pass in 0..(2 as u64) {
+        for globals in 0..(2 as u64) {
+            var v: u64 = 0
+            unsafe {
+                if globals == 1 { v = call_1(entry_of(a, F_GET_FIRST_GLOBAL), module) } else { v = call_1(entry_of(a, F_GET_FIRST_FUNCTION), module) }
+            }
+            while good && v != 0 {
+                w.put64(size_room, 0, 0)
+                var name: u64 = 0
+                unsafe { name = call_2(entry_of(a, F_GET_VALUE_NAME2), v, size_room as u64) }
+                let size = w.get64(size_room, 0)
+                if rename_pass == 0 {
+                    if starts_with(w.pointer8(name), size, "__kon.hot.") { good = false }
+                } else {
+                    var visibility: u64 = 0
+                    unsafe { visibility = call_1(entry_of(a, F_GET_VISIBILITY), v) & 4294967295 }
+                    if visibility == 1 && !starts_with(w.pointer8(name), size, "kon_v2_abi_") {
+                        if size == 0 || size > 1024 - 11 { good = false }
+                        else {
+                            let prefix_end = w.put_text(buffer, 0, "__kon.hot.")
+                            w.copy(w.at8(buffer, 10), w.pointer8(name), size)
+                            unsafe { let x = call_3(entry_of(a, F_SET_VALUE_NAME2), v, buffer as u64, size + 10) }
+                        }
+                    }
+                }
+                unsafe {
+                    if globals == 1 { v = call_1(entry_of(a, F_GET_NEXT_GLOBAL), v) } else { v = call_1(entry_of(a, F_GET_NEXT_FUNCTION), v) }
+                }
+            }
+        }
+    }
+    w.unheap(buffer)
+    return good
+}
+
+export func kon_cli_llvm_object(adapter: *u8, ir: *u8, length: u64): u64 {
+    if w.is_null8(adapter) || w.is_null8(ir) { return 0 }
+    let a = adapter
+    unsafe {
+        if w.get64(a, 16) != 0 {
+            let x = call_1(entry_of(a, F_DISPOSE_BUFFER), w.get64(a, 16))
+            w.put64(a, 16, 0)
+        }
+    }
+    var context: u64 = 0
+    unsafe { context = call_0(entry_of(a, F_CONTEXT_CREATE)) }
+    if context == 0 { return 0 }
+    // room: module 0, error 8; "module.ll" at 16.
+    let r = room()
+    w.put64(r, 0, 0)
+    w.put64(r, 8, 0)
+    let name_end = w.put_text(r, 16, "module.ll")
+    var size: u64 = 0
+    var input_buffer: u64 = 0
+    unsafe { input_buffer = call_3(entry_of(a, F_CREATE_BUFFER_COPY), ir as u64, length, w.address8(r) + 16) }
+    // ParseIRInContext consumes the input, including on parse failure.
+    var parsed = false
+    if input_buffer != 0 {
+        unsafe { parsed = call_4(entry_of(a, F_PARSE_IR), context, input_buffer, r as u64, w.address8(r) + 8) & 4294967295 == 0 }
+    }
+    if parsed {
+        // An assembler error can be fatal inside LLVM. Keep inline assembly on the isolated Clang path, including
+        // invalid constraints.
+        var assembly = false
+        var i: u64 = 0
+        while i + 5 <= length {
+            if w.get8(ir, i) == 32 && w.get8(ir, i + 1) == 97 && w.get8(ir, i + 2) == 115 && w.get8(ir, i + 3) == 109 &&
+                w.get8(ir, i + 4) == 32 {
+                assembly = true
+                break
+            }
+            i += 1
+        }
+        var verified = false
+        if !assembly && symbols(a, w.get64(r, 0)) {
+            unsafe { verified = call_3(entry_of(a, F_VERIFY_MODULE), w.get64(r, 0), 2, w.address8(r) + 8) & 4294967295 == 0 }
+        }
+        if verified {
+            unsafe {
+                if w.get64(r, 8) != 0 {
+                    let x = call_1(entry_of(a, F_DISPOSE_MESSAGE), w.get64(r, 8))
+                    w.put64(r, 8, 0)
+                }
+                let emitted = call_5(entry_of(a, F_EMIT_TO_BUFFER), w.get64(a, 8), w.get64(r, 0), 1, w.address8(r) + 8, w.address8(a) + 16) & 4294967295
+                if emitted == 0 { size = call_1(entry_of(a, F_GET_BUFFER_SIZE), w.get64(a, 16)) }
+            }
+        }
+    }
+    unsafe {
+        if w.get64(r, 8) != 0 { let x = call_1(entry_of(a, F_DISPOSE_MESSAGE), w.get64(r, 8)) }
+        if w.get64(r, 0) != 0 { let x = call_1(entry_of(a, F_DISPOSE_MODULE), w.get64(r, 0)) }
+        let x = call_1(entry_of(a, F_CONTEXT_DISPOSE), context)
+    }
+    return size
+}
+
+export func kon_cli_llvm_copy(adapter: *u8, bytes: *u8, size: u64): i32 {
+    if w.is_null8(adapter) || w.get64(adapter, 16) == 0 || w.is_null8(bytes) { return -1 }
+    var have: u64 = 0
+    var start: u64 = 0
+    unsafe {
+        have = call_1(entry_of(adapter, F_GET_BUFFER_SIZE), w.get64(adapter, 16))
+        start = call_1(entry_of(adapter, F_GET_BUFFER_START), w.get64(adapter, 16))
+    }
+    if have != size { return -1 }
+    w.copy(bytes, w.pointer8(start), size)
+    return 0
+}

@@ -1,0 +1,2897 @@
+// X5.2 `@diff` (spec 26.57, docs/v3/language/DIFF.md): the gradient of a numeric function, by reverse-mode automatic
+// differentiation while compiling. The frontend writes the signature (diff_stub_v2.kon) and, once every body is typed IR,
+// this file writes the body of `<name>Grad`:
+//
+//     @diff
+//     func energy(p: Vec3, k: f64): f64     ->   func energyGrad(p: Vec3, k: f64): EnergyGrad { value, p, k }
+//
+// 1. Trace. The function, with every function it calls inlined, becomes a small program of scalar steps: values that
+//    never change, variables (scalars, or fixed arrays of one scalar), `if`, and loops of a known count. A `return`,
+//    `break` or `continue` that is not the last step becomes a flag and an `if`. Structs fall apart into their numbers.
+// 2. Activity. Only numbers that depend on a parameter and reach the result get an adjoint.
+// 3. Forward sweep: the steps as Kon does them, so the value has the function's own bits. What the backward sweep reads
+//    again and cannot see is kept in a local, one element per round of the loops around it. There is no heap and no tape.
+// 4. Backward sweep: the steps in reverse order, each adding its derivative to the adjoints of what it read.
+//
+// The result is ordinary IR: the ownership checker, the validator and the backends treat it as any other function.
+// What it cannot differentiate it refuses (K2-ATTR-004) and never approximates.
+import "../ir/model_v2.kon" as ir
+import "attributes_v2.kon" as decl_attrs
+
+// Bytes a gradient may keep between its sweeps, and steps it may be traced to.
+const KEPT_LIMIT: u64 = 262144
+const STEP_LIMIT: u64 = 65536
+
+pub struct Refusal {
+    // A span of the module, 0 when nothing was refused.
+    span: u64
+    words: List<u8>
+}
+
+// ---------- the traced program ----------
+const STEP_BINARY: u32 = 1
+const STEP_UNARY: u32 = 2
+const STEP_CAST: u32 = 3
+const STEP_LOAD: u32 = 4
+const STEP_STORE: u32 = 5
+const STEP_IF: u32 = 6
+const STEP_LOOP: u32 = 7
+const STEP_MATH: u32 = 8
+const STEP_CALL: u32 = 9
+
+const MATH_FLAT: u32 = 1
+const MATH_SQRT: u32 = 2
+const MATH_SIN: u32 = 3
+const MATH_COS: u32 = 4
+const MATH_TAN: u32 = 5
+const MATH_ATAN: u32 = 6
+const MATH_ATAN2: u32 = 7
+const MATH_EXP: u32 = 8
+const MATH_EXP2: u32 = 9
+const MATH_LOG: u32 = 10
+const MATH_LOG2: u32 = 11
+const MATH_POW: u32 = 12
+
+struct Step implements Copy {
+    kind: u32
+    op: ir.Operator
+    // The value it makes, and the values it reads.
+    out: u64
+    a: u64
+    b: u64
+    // Load and store: the variable and its indices (a range of `indices`).
+    variable: u64
+    first: u64
+    count: u64
+    // If: the blocks of true and false. Loop: its body and its rounds.
+    yes: u64
+    no: u64
+    rounds: u64
+    // The function a math step calls and its rule; the constant of a table step.
+    target: u64
+    rule: u32
+    span: u64
+    before: u64
+    after: u64
+    block: u64
+}
+
+struct Value implements Copy {
+    ty: u64
+    // A constant of the module, or a number of a parameter (`path`), or what step `step` made.
+    constant: u64
+    path: u64
+    step: u64
+    block: u64
+    varied: bool
+    useful: bool
+    // Read by the backward sweep.
+    needed: bool
+    // Its adjoint is added to inside a block below its own, so it is declared before.
+    spread: bool
+    local: u64
+    slot: u64
+    adjoint: u64
+}
+
+// A scalar, or a fixed array of one: `dims` counts from the outside in. A parameter's arrays stay where they are.
+struct Variable implements Copy {
+    ty: u64
+    first: u64
+    count: u64
+    path: u64
+    // The constant it holds and nothing changes, or 0.
+    table: u64
+    varied: bool
+    useful: bool
+    local: u64
+    adjoint: u64
+}
+
+struct Block implements Copy {
+    head: u64
+    last: u64
+    parent: u64
+    // The loop step it is the body of, else 0.
+    loop_step: u64
+}
+
+// How to reach a number of a parameter: its local, then steps of `path_steps`; index steps take their index when read.
+struct Path implements Copy {
+    root: u64
+    first: u64
+    count: u64
+}
+
+// What a local of the traced code names: 1 values (a range of `pool`), 2 a place (`Ref` number `first`).
+struct Named implements Copy {
+    kind: u32
+    first: u64
+    count: u64
+}
+
+// A place: its first variable, its type, and the indices taken so far.
+struct Ref implements Copy {
+    variable: u64
+    ty: u64
+    first: u64
+    count: u64
+}
+
+struct LoopFlags implements Copy {
+    // The loop's scope, which a `break` and a `continue` name.
+    of: u64
+    stop: u64
+    skip: u64
+}
+
+struct Frame implements Copy {
+    // Whether its only `return` is its last statement, so that the result needs no variable.
+    simple: bool
+    done: u64
+    // The place the result goes to (0 for a simple result without arrays), and the values of a simple one.
+    result: u64
+    first: u64
+    count: u64
+    loops: u64
+}
+
+struct Trace {
+    steps: List<Step>
+    values: List<Value>
+    variables: List<Variable>
+    blocks: List<Block>
+    indices: List<u64>
+    dims: List<u64>
+    paths: List<Path>
+    path_steps: List<ir.Projection>
+    pool: List<u64>
+    refs: List<Ref>
+    names: List<Named>
+    frames: List<Frame>
+    loops: List<LoopFlags>
+    // The functions being inlined.
+    active: List<u64>
+    block: u64
+    // The call in the marked function that is being inlined.
+    outer: u64
+    // The declarations whose bodies are written here.
+    stubs: List<u64>
+    refusal: Refusal
+    sequence: u64
+    // The path of std/math3d.kon, whose functions have a rule by their names.
+    library: List<u8>
+    // Emission.
+    function: u64
+    scope: u64
+    name: u64
+    span: u64
+    kept: u64
+}
+
+func refuse(w: edit Trace, span: u64, words: str) {
+    if w.refusal.span != 0 { return }
+    var at = span
+    if w.outer != 0 { at = w.outer }
+    if at == 0 { at = w.span }
+    w.refusal.span = at
+    w.refusal.words.addAll(words)
+}
+
+func refused(w: view Trace): bool { return w.refusal.span != 0 }
+
+// ---------- types ----------
+func bare(m: view ir.Module, given: u64): u64 {
+    var ty = given
+    while ty != 0 && ty <= m.types.length && (m.types[ty - 1].kind == ir.TypeKind.View || m.types[ty - 1].kind == ir.TypeKind.Edit) { ty = m.types[ty - 1].element }
+    return ty
+}
+
+func kind_of(m: view ir.Module, ty: u64): ir.TypeKind {
+    if ty == 0 || ty > m.types.length { return ir.TypeKind.Invalid }
+    return m.types[ty - 1].kind
+}
+
+func is_float(m: view ir.Module, ty: u64): bool { return kind_of(m, ty) == ir.TypeKind.Float }
+
+func constant_bits(m: view ir.Module, constant: u64): u64 {
+    let c = m.constants[constant - 1]
+    var bits: u64 = 0
+    var i = c.bytes.count
+    if i > 8 { return 0 }
+    while i > 0 {
+        i -= 1
+        bits = (bits << 8) | (m.bytes[c.bytes.start + i] as u64)
+    }
+    return bits
+}
+
+func array_count(m: view ir.Module, ty: u64): u64 {
+    if kind_of(m, ty) != ir.TypeKind.Array || m.types[ty - 1].length == 0 { return 0 }
+    return constant_bits(m, m.types[ty - 1].length)
+}
+
+// Whether a value of the type is made of numbers and bools only, in fixed arrays and Copy structs.
+func numeric(m: view ir.Module, given: u64, depth: u64): bool {
+    let ty = bare(m, given)
+    if ty == 0 || ty > m.types.length || depth > 16 { return false }
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Float || t.kind == ir.TypeKind.Integer || t.kind == ir.TypeKind.Bool { return true }
+    if t.kind == ir.TypeKind.Array { return array_count(m, ty) != 0 && numeric(m, t.element, depth + 1) }
+    if t.kind != ir.TypeKind.Struct || t.copy != ir.CopyState.Copy { return false }
+    for i in 0..t.fields.count { if !numeric(m, m.fields[t.fields.start + i].ty, depth + 1) { return false } }
+    return true
+}
+
+// The scalars a value of the type falls apart into; an array counts as its element.
+func leaves(m: view ir.Module, given: u64): u64 {
+    let ty = bare(m, given)
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Array { return leaves(m, t.element) }
+    if t.kind != ir.TypeKind.Struct { return 1 }
+    var count: u64 = 0
+    for i in 0..t.fields.count { count += leaves(m, m.fields[t.fields.start + i].ty) }
+    return count
+}
+
+func has_array(m: view ir.Module, given: u64): bool {
+    let ty = bare(m, given)
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Array { return true }
+    if t.kind != ir.TypeKind.Struct { return false }
+    for i in 0..t.fields.count { if has_array(m, m.fields[t.fields.start + i].ty) { return true } }
+    return false
+}
+
+func field_offset(m: view ir.Module, owner: u64, field: u64): u64 {
+    let t = m.types[owner - 1]
+    var count: u64 = 0
+    for i in 0..t.fields.count {
+        if t.fields.start + i + 1 == field { return count }
+        count += leaves(m, m.fields[t.fields.start + i].ty)
+    }
+    return count
+}
+
+func name_equals(m: view ir.Module, name: u64, word: str): bool {
+    if name == 0 || name > m.names.length { return false }
+    let r = m.names[name - 1]
+    if r.count != word.byteLength { return false }
+    for i in 0..r.count { if m.bytes[r.start + i] != word.byte(i) { return false } }
+    return true
+}
+
+func same_name(m: view ir.Module, a: u64, b: u64): bool {
+    if a == b { return true }
+    if a == 0 || b == 0 { return false }
+    let x = m.names[a - 1]
+    let y = m.names[b - 1]
+    if x.count != y.count { return false }
+    for i in 0..x.count { if m.bytes[x.start + i] != m.bytes[y.start + i] { return false } }
+    return true
+}
+
+func declared_name(m: view ir.Module, declaration: u64): u64 {
+    let symbol = m.declarations[declaration - 1].symbol
+    if symbol == 0 || symbol > m.symbols.length { return 0 }
+    return m.symbols[symbol - 1].name
+}
+
+// ---------- making steps ----------
+func constant_of(m: edit ir.Module, ty: u64, bits: u64): u64 {
+    var width: u64 = 1
+    if m.types[ty - 1].kind != ir.TypeKind.Bool { width = (m.types[ty - 1].bits as u64) / 8 }
+    let start = m.bytes.length
+    var rest = bits
+    for i in 0..width {
+        m.bytes.add((rest & 255) as u8)
+        rest = rest >> 8
+    }
+    m.constants.add(ir.Constant { kind: ir.ConstantKind.Value, ty: ty, bytes: ir.Range { start: start, count: width }, parameter: 0, expression: 0 })
+    return m.constants.length
+}
+
+func float_constant(m: edit ir.Module, ty: u64, number: f64): u64 {
+    if m.types[ty - 1].bits == 32 { return constant_of(edit m, ty, (number as f32).bits() as u64) }
+    return constant_of(edit m, ty, number.bits())
+}
+
+func new_value(w: edit Trace, ty: u64): Value {
+    return Value { ty: ty, constant: 0, path: 0, step: 0, block: w.block, varied: false, useful: false, needed: false, spread: false,
+        local: 0, slot: 0, adjoint: 0 }
+}
+
+func literal_value(w: edit Trace, ty: u64, constant: u64): u64 {
+    var v = new_value(edit w, ty)
+    v.constant = constant
+    w.values.add(v)
+    return w.values.length
+}
+
+func number_value(m: edit ir.Module, w: edit Trace, ty: u64, bits: u64): u64 {
+    let constant = constant_of(edit m, ty, bits)
+    return literal_value(edit w, ty, constant)
+}
+
+func blank_step(kind: u32, span: u64): Step {
+    return Step { kind: kind, op: ir.Operator.Invalid, out: 0, a: 0, b: 0, variable: 0, first: 0, count: 0, yes: 0, no: 0, rounds: 0,
+        target: 0, rule: 0, span: span, before: 0, after: 0, block: 0 }
+}
+
+func push(w: edit Trace, given: Step): u64 {
+    if w.steps.length >= STEP_LIMIT {
+        refuse(edit w, given.span, "@diff: the function and what it calls come to more than 65,536 steps")
+        return 0
+    }
+    var step = given
+    step.block = w.block
+    step.before = w.blocks[w.block - 1].last
+    w.steps.add(step)
+    let id = w.steps.length
+    if step.before == 0 { w.blocks[w.block - 1].head = id } else { w.steps[step.before - 1].after = id }
+    w.blocks[w.block - 1].last = id
+    return id
+}
+
+// Adds a step that makes a value of type `ty`.
+func make(w: edit Trace, given: Step, ty: u64): u64 {
+    var v = new_value(edit w, ty)
+    v.step = w.steps.length + 1
+    w.values.add(v)
+    var step = given
+    step.out = w.values.length
+    let made = push(edit w, step)
+    if made == 0 { return 0 }
+    return step.out
+}
+
+func open_block(w: edit Trace, loop_step: u64): u64 {
+    w.blocks.add(Block { head: 0, last: 0, parent: w.block, loop_step: loop_step })
+    return w.blocks.length
+}
+
+// The variables of a value of the type: one for each leaf, in order. Returns the first.
+func make_variables(m: view ir.Module, w: edit Trace, given: u64, dims: view List<u64>): u64 {
+    let ty = bare(m, given)
+    let t = m.types[ty - 1]
+    let first = w.variables.length + 1
+    if t.kind == ir.TypeKind.Array {
+        var inner: List<u64> = list[]
+        for i in 0..dims.length { inner.add(dims[i]) }
+        inner.add(array_count(m, ty))
+        return make_variables(m, edit w, t.element, view inner)
+    }
+    if t.kind == ir.TypeKind.Struct {
+        for i in 0..t.fields.count { let made = make_variables(m, edit w, m.fields[t.fields.start + i].ty, dims) }
+        return first
+    }
+    let start = w.dims.length
+    for i in 0..dims.length { w.dims.add(dims[i]) }
+    w.variables.add(Variable { ty: ty, first: start, count: dims.length, path: 0, table: 0, varied: false, useful: false, local: 0, adjoint: 0 })
+    return first
+}
+
+func make_ref(w: edit Trace, variable: u64, ty: u64, indices: view List<u64>): u64 {
+    let first = w.indices.length
+    w.indices.addAll(indices.slice(0, indices.length))
+    w.refs.add(Ref { variable: variable, ty: ty, first: first, count: indices.length })
+    return w.refs.length
+}
+
+func fresh_ref(m: view ir.Module, w: edit Trace, given: u64): u64 {
+    let empty: List<u64> = list[]
+    let ty = bare(m, given)
+    let first = make_variables(m, edit w, ty, view empty)
+    return make_ref(edit w, first, ty, view empty)
+}
+
+func taken(w: view Trace, r: Ref): List<u64> {
+    var out: List<u64> = list[]
+    for i in 0..r.count { out.add(w.indices[r.first + i]) }
+    return take out
+}
+
+func field_ref(m: view ir.Module, w: edit Trace, ref: u64, field: u64): u64 {
+    let r = w.refs[ref - 1]
+    let indices = taken(view w, r)
+    return make_ref(edit w, r.variable + field_offset(m, r.ty, field), bare(m, m.fields[field - 1].ty), view indices)
+}
+
+func element_ref(m: view ir.Module, w: edit Trace, ref: u64, index: u64): u64 {
+    let r = w.refs[ref - 1]
+    var indices = taken(view w, r)
+    indices.add(index)
+    return make_ref(edit w, r.variable, bare(m, m.types[r.ty - 1].element), view indices)
+}
+
+// The numbers at a place without arrays.
+// The value of an earlier load of the same number of the same variable in the open block, if nothing wrote to it since.
+func loaded(w: view Trace, wanted: Step): u64 {
+    var at = w.blocks[w.block - 1].last
+    for tries in 0..64 {
+        if at == 0 { return 0 }
+        let s = w.steps[at - 1]
+        if s.kind == STEP_STORE && s.variable == wanted.variable { return 0 }
+        if (s.kind == STEP_IF || s.kind == STEP_LOOP) && (writes(w, s.yes, wanted.variable) || writes(w, s.no, wanted.variable)) { return 0 }
+        if s.kind == STEP_LOAD && s.variable == wanted.variable {
+            var same = true
+            for i in 0..s.count { if w.indices[s.first + i] != w.indices[wanted.first + i] { same = false } }
+            if same { return s.out }
+        }
+        at = s.before
+    }
+    return 0
+}
+
+func load(m: view ir.Module, w: edit Trace, ref: u64, span: u64): List<u64> {
+    var out: List<u64> = list[]
+    let r = w.refs[ref - 1]
+    for i in 0..leaves(m, r.ty) {
+        var step = blank_step(STEP_LOAD, span)
+        step.variable = r.variable + i
+        step.first = r.first
+        step.count = r.count
+        let known = loaded(view w, step)
+        if known != 0 { out.add(known) } else { out.add(make(edit w, step, w.variables[r.variable + i - 1].ty)) }
+    }
+    return take out
+}
+
+func store(w: edit Trace, ref: u64, given: view List<u64>, span: u64) {
+    let r = w.refs[ref - 1]
+    for i in 0..given.length {
+        var step = blank_step(STEP_STORE, span)
+        step.variable = r.variable + i
+        step.first = r.first
+        step.count = r.count
+        step.a = given[i]
+        let done = push(edit w, step)
+    }
+}
+
+func flag(m: view ir.Module, w: edit Trace): u64 { return fresh_ref(m, edit w, 2) }
+
+func set_flag(m: edit ir.Module, w: edit Trace, ref: u64, on: bool, span: u64) {
+    if ref == 0 { return }
+    var bits: u64 = 0
+    if on { bits = 1 }
+    let held: List<u64> = list[number_value(edit m, edit w, 2, bits)]
+    store(edit w, ref, view held, span)
+}
+
+// Copies the value at one place to another, element by element.
+func copy_ref(m: edit ir.Module, w: edit Trace, from: u64, to: u64, span: u64) {
+    if refused(view w) { return }
+    let ty = w.refs[to - 1].ty
+    if !has_array(m, ty) {
+        let held = load(m, edit w, from, span)
+        store(edit w, to, view held, span)
+        return
+    }
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Struct {
+        for i in 0..t.fields.count {
+            let field = t.fields.start + i + 1
+            let left = field_ref(m, edit w, from, field)
+            let right = field_ref(m, edit w, to, field)
+            copy_ref(edit m, edit w, left, right, span)
+        }
+        return
+    }
+    let count = array_count(m, ty)
+    if count <= 4 {
+        for i in 0..count {
+            let index = number_value(edit m, edit w, 10, i)
+            let left = element_ref(m, edit w, from, index)
+            let right = element_ref(m, edit w, to, index)
+            copy_ref(edit m, edit w, left, right, span)
+        }
+        return
+    }
+    let parent = w.block
+    let index = open_loop(edit w, count, span)
+    let left = element_ref(m, edit w, from, index)
+    let right = element_ref(m, edit w, to, index)
+    copy_ref(edit m, edit w, left, right, span)
+    w.block = parent
+}
+
+// Starts a loop of `count` rounds; steps go into its body until the caller restores the block. Returns the counter.
+func open_loop(w: edit Trace, count: u64, span: u64): u64 {
+    var step = blank_step(STEP_LOOP, span)
+    step.rounds = count
+    let id = push(edit w, step)
+    if id == 0 { return 0 }
+    let body = open_block(edit w, id)
+    w.block = body
+    var v = new_value(edit w, 10)
+    v.step = id
+    w.values.add(v)
+    w.steps[id - 1].yes = body
+    w.steps[id - 1].out = w.values.length
+    return w.values.length
+}
+
+// ---------- expressions ----------
+func one(m: view ir.Module, w: edit Trace, given: view List<u64>, span: u64): u64 {
+    if given.length == 1 { return given[0] }
+    refuse(edit w, span, "@diff: this expression is not a number")
+    return 0
+}
+
+// The place an IR place names: its Ref, or values as Named.
+func place_of(m: edit ir.Module, w: edit Trace, place: u64, span: u64): Named {
+    let nothing = Named { kind: 0, first: 0, count: 0 }
+    let p = m.places[place - 1]
+    var at = w.names[p.root - 1]
+    if at.kind == 0 {
+        refuse(edit w, span, "@diff: this name is not a number, or was made in a way a gradient cannot follow")
+        return nothing
+    }
+    var ty = bare(m, m.locals[p.root - 1].ty)
+    for i in 0..p.projections.count {
+        let step = m.projections[p.projections.start + i]
+        if step.kind == ir.ProjectionKind.Dereference { continue }
+        if step.kind == ir.ProjectionKind.Field {
+            if at.kind == 1 {
+                at.first += field_offset(m, ty, step.field)
+                at.count = leaves(m, m.fields[step.field - 1].ty)
+            } else { at.first = field_ref(m, edit w, at.first, step.field) }
+            ty = bare(m, m.fields[step.field - 1].ty)
+            continue
+        }
+        if at.kind != 2 || kind_of(m, ty) != ir.TypeKind.Array || step.index_node == 0 {
+            refuse(edit w, span, "@diff: only fixed arrays are indexed in a function with a gradient")
+            return nothing
+        }
+        let given = eval(edit m, edit w, step.index_node)
+        let index = one(m, edit w, view given, span)
+        if index == 0 { return nothing }
+        at.first = element_ref(m, edit w, at.first, index)
+        ty = bare(m, m.types[ty - 1].element)
+    }
+    return at
+}
+
+func values_of(m: view ir.Module, w: edit Trace, at: Named, span: u64): List<u64> {
+    var out: List<u64> = list[]
+    if at.kind == 1 { for i in 0..at.count { out.add(w.pool[at.first + i]) } }
+    if at.kind == 2 {
+        if has_array(m, w.refs[at.first - 1].ty) {
+            refuse(edit w, span, "@diff: a whole array is not used as a number")
+            return take out
+        }
+        out = load(m, edit w, at.first, span)
+    }
+    return take out
+}
+
+func bit(on: bool): u64 {
+    if on { return 1 }
+    return 0
+}
+
+func small(bits: u64): bool { return bits < 4611686018427387904 }
+
+// Whole-number steps on constants are done here, so that a loop's rounds are known.
+func folded(m: edit ir.Module, w: edit Trace, op: ir.Operator, ty: u64, a: u64, b: u64): u64 {
+    let x = w.values[a - 1]
+    let y = w.values[b - 1]
+    if x.constant == 0 || y.constant == 0 || kind_of(m, x.ty) != ir.TypeKind.Integer || x.ty != y.ty { return 0 }
+    let left = constant_bits(m, x.constant)
+    let right = constant_bits(m, y.constant)
+    // A negative number has its top bit set in its width; those are left to the program.
+    let half: u64 = 1 << ((m.types[x.ty - 1].bits as u64) - 1)
+    if !small(left) || !small(right) || left >= half || right >= half { return 0 }
+    var truth: u64 = 2
+    if op == ir.Operator.Less { truth = bit(left < right) }
+    if op == ir.Operator.LessEqual { truth = bit(left <= right) }
+    if op == ir.Operator.Greater { truth = bit(left > right) }
+    if op == ir.Operator.GreaterEqual { truth = bit(left >= right) }
+    if op == ir.Operator.Equal { truth = bit(left == right) }
+    if op == ir.Operator.NotEqual { truth = bit(left != right) }
+    if truth != 2 { return number_value(edit m, edit w, 2, truth) }
+    var result: u64 = 0
+    if op == ir.Operator.Add { result = left + right }
+    else if op == ir.Operator.Subtract && left >= right { result = left - right }
+    else if op == ir.Operator.Multiply && (left == 0 || right <= 4294967295 && left <= 1073741823) { result = left * right }
+    else if op == ir.Operator.Divide && right != 0 { result = left / right }
+    else { return 0 }
+    if result >= half { return 0 }
+    return number_value(edit m, edit w, ty, result)
+}
+
+func binary(m: edit ir.Module, w: edit Trace, op: ir.Operator, ty: u64, a: u64, b: u64, span: u64): u64 {
+    if a == 0 || b == 0 { return 0 }
+    if is_float(m, ty) && op != ir.Operator.Add && op != ir.Operator.Subtract && op != ir.Operator.Multiply && op != ir.Operator.Divide {
+        refuse(edit w, span, "@diff: `%` of floating-point numbers has no derivative rule")
+        return 0
+    }
+    let known = folded(edit m, edit w, op, ty, a, b)
+    if known != 0 { return known }
+    var step = blank_step(STEP_BINARY, span)
+    step.op = op
+    step.a = a
+    step.b = b
+    return make(edit w, step, ty)
+}
+
+func short_circuit(m: edit ir.Module, w: edit Trace, n: ir.Node): u64 {
+    let left = eval(edit m, edit w, n.a)
+    let a = one(m, edit w, view left, n.span)
+    if a == 0 { return 0 }
+    let both = n.op == ir.Operator.LogicalAnd
+    if w.values[a - 1].constant != 0 {
+        if (constant_bits(m, w.values[a - 1].constant) != 0) != both { return a }
+        let right = eval(edit m, edit w, n.b)
+        return one(m, edit w, view right, n.span)
+    }
+    let result = flag(m, edit w)
+    let first: List<u64> = list[a]
+    store(edit w, result, view first, n.span)
+    let choice = open_if(edit w, a, n.span)
+    if choice == 0 { return 0 }
+    let parent = w.block
+    if both { w.block = w.steps[choice - 1].yes } else { w.block = w.steps[choice - 1].no }
+    let right = eval(edit m, edit w, n.b)
+    let b = one(m, edit w, view right, n.span)
+    let second: List<u64> = list[b]
+    if b != 0 { store(edit w, result, view second, n.span) }
+    w.block = parent
+    let held = load(m, edit w, result, n.span)
+    return held[0]
+}
+
+func open_if(w: edit Trace, condition: u64, span: u64): u64 {
+    var step = blank_step(STEP_IF, span)
+    step.a = condition
+    let id = push(edit w, step)
+    if id == 0 { return 0 }
+    let yes = open_block(edit w, 0)
+    let no = open_block(edit w, 0)
+    w.steps[id - 1].yes = yes
+    w.steps[id - 1].no = no
+    return id
+}
+
+func single(value: u64): List<u64> {
+    var out: List<u64> = list[]
+    if value != 0 { out.add(value) }
+    return take out
+}
+
+// The numbers of an expression whose type holds no array.
+func eval(m: edit ir.Module, w: edit Trace, id: u64): List<u64> {
+    let empty: List<u64> = list[]
+    if refused(view w) || id == 0 { return take empty }
+    let n = m.nodes[id - 1]
+    let k = n.kind
+    let ty = bare(m, n.ty)
+    if ty != 1 && !numeric(m, ty, 0) {
+        refuse(edit w, n.span, "@diff: a gradient is taken through f32, f64, integers, bools, and fixed arrays and Copy structs of them")
+        return take empty
+    }
+    if k == ir.NodeKind.Literal { return single(literal_value(edit w, ty, n.a)) }
+    if k == ir.NodeKind.Read || k == ir.NodeKind.LoanIntent || k == ir.NodeKind.TransferIntent {
+        let at = place_of(edit m, edit w, n.a, n.span)
+        return values_of(m, edit w, at, n.span)
+    }
+    if k == ir.NodeKind.Dereference { return eval(edit m, edit w, n.a) }
+    if k == ir.NodeKind.Binary {
+        if n.op == ir.Operator.LogicalAnd || n.op == ir.Operator.LogicalOr { return single(short_circuit(edit m, edit w, n)) }
+        let left = eval(edit m, edit w, n.a)
+        let right = eval(edit m, edit w, n.b)
+        let a = one(m, edit w, view left, n.span)
+        let b = one(m, edit w, view right, n.span)
+        return single(binary(edit m, edit w, n.op, ty, a, b, n.span))
+    }
+    if k == ir.NodeKind.Unary || k == ir.NodeKind.Cast {
+        let given = eval(edit m, edit w, n.a)
+        let a = one(m, edit w, view given, n.span)
+        if a == 0 { return take empty }
+        let from = w.values[a - 1]
+        if k == ir.NodeKind.Cast && from.ty == ty { return single(a) }
+        if k == ir.NodeKind.Cast && from.constant != 0 && kind_of(m, from.ty) == ir.TypeKind.Integer && kind_of(m, ty) == ir.TypeKind.Integer {
+            let bits = constant_bits(m, from.constant)
+            let near: u64 = 1 << ((m.types[from.ty - 1].bits as u64) - 1)
+            let half: u64 = 1 << ((m.types[ty - 1].bits as u64) - 1)
+            if small(bits) && bits < near && bits < half { return single(number_value(edit m, edit w, ty, bits)) }
+        }
+        var step = blank_step(STEP_UNARY, n.span)
+        if k == ir.NodeKind.Cast { step.kind = STEP_CAST }
+        step.op = n.op
+        step.a = a
+        return single(make(edit w, step, ty))
+    }
+    if k == ir.NodeKind.Construct {
+        if kind_of(m, ty) != ir.TypeKind.Struct {
+            refuse(edit w, n.span, "@diff: this value cannot be taken apart into numbers")
+            return take empty
+        }
+        var out: List<u64> = list[]
+        for i in 0..n.operands.count {
+            let part = eval(edit m, edit w, m.node_inputs[n.operands.start + i])
+            for j in 0..part.length { out.add(part[j]) }
+        }
+        return take out
+    }
+    if k == ir.NodeKind.Extract {
+        let owner = bare(m, m.nodes[n.a - 1].ty)
+        if has_array(m, owner) {
+            let whole = ref_of(edit m, edit w, n.a)
+            if whole == 0 { return take empty }
+            let part = field_ref(m, edit w, whole, n.b)
+            return load(m, edit w, part, n.span)
+        }
+        let whole = eval(edit m, edit w, n.a)
+        if refused(view w) { return take empty }
+        var out: List<u64> = list[]
+        let offset = field_offset(m, owner, n.b)
+        for i in 0..leaves(m, ty) { out.add(whole[offset + i]) }
+        return take out
+    }
+    if k == ir.NodeKind.IndexValue {
+        let given = eval(edit m, edit w, n.b)
+        let index = one(m, edit w, view given, n.span)
+        if index == 0 { return take empty }
+        let whole = ref_of(edit m, edit w, n.a)
+        if whole == 0 || kind_of(m, w.refs[whole - 1].ty) != ir.TypeKind.Array { return take empty }
+        let part = element_ref(m, edit w, whole, index)
+        return load(m, edit w, part, n.span)
+    }
+    if k == ir.NodeKind.Call { return call(edit m, edit w, n, 0) }
+    if k == ir.NodeKind.Block {
+        for i in 0..n.operands.count {
+            let child = m.node_inputs[n.operands.start + i]
+            if i + 1 == n.operands.count && n.ty != 1 { return eval(edit m, edit w, child) }
+            run(edit m, edit w, child)
+        }
+        return take empty
+    }
+    if k == ir.NodeKind.Match && two_branches(m, n) {
+        let kept = fresh_ref(m, edit w, n.ty)
+        put_branch(edit m, edit w, n, kept)
+        if refused(view w) { return take empty }
+        return load(m, edit w, kept, n.span)
+    }
+    if k == ir.NodeKind.Match {
+        let body = held_arm(edit m, edit w, n)
+        return eval(edit m, edit w, body)
+    }
+    refuse(edit w, n.span, "@diff: this expression has no derivative rule")
+    return take empty
+}
+
+// `if c { a } else { b }` as a value, which the frontend writes as `match c { true => { a } _ => { b } }`. Both give a value here.
+func two_branches(m: view ir.Module, n: ir.Node): bool {
+    if n.arms.count != 2 || n.ty == 1 { return false }
+    let yes = m.arms[n.arms.start]
+    let no = m.arms[n.arms.start + 1]
+    if yes.guard != 0 || no.guard != 0 { return false }
+    let asked = m.patterns[yes.pattern - 1]
+    if asked.kind != ir.PatternKind.Literal || asked.ty != 2 || constant_bits(m, asked.a) == 0 { return false }
+    if m.patterns[no.pattern - 1].kind != ir.PatternKind.Wildcard { return false }
+    if m.nodes[yes.body - 1].ty == 1 || m.nodes[no.body - 1].ty == 1 { return false }
+    return leaving(m, yes.body, 0) == 0 && leaving(m, no.body, 0) == 0
+}
+
+// Writes the value of the branch that is taken to `ref`.
+func put_branch(m: edit ir.Module, w: edit Trace, n: ir.Node, ref: u64) {
+    let given = eval(edit m, edit w, n.a)
+    let condition = one(m, edit w, view given, n.span)
+    if condition == 0 || refused(view w) { return }
+    let yes = m.arms[n.arms.start].body
+    let no = m.arms[n.arms.start + 1].body
+    if w.values[condition - 1].constant != 0 {
+        let taken_ = if constant_bits(m, w.values[condition - 1].constant) != 0 { yes } else { no }
+        put(edit m, edit w, taken_, ref)
+        return
+    }
+    let choice = open_if(edit w, condition, n.span)
+    if choice == 0 { return }
+    let parent = w.block
+    w.block = w.steps[choice - 1].yes
+    put(edit m, edit w, yes, ref)
+    w.block = w.steps[choice - 1].no
+    put(edit m, edit w, no, ref)
+    w.block = parent
+}
+
+// `match value { name => body }`, which the frontend writes to hold a value for a while: binds it and gives the body.
+func held_arm(m: edit ir.Module, w: edit Trace, n: ir.Node): u64 {
+    if n.arms.count == 1 {
+        let arm = m.arms[n.arms.start]
+        let p = m.patterns[arm.pattern - 1]
+        // A match with an `any [...]` arm holds its array under this name (any_pattern_v2.kon).
+        if arm.guard == 0 && p.kind == ir.PatternKind.Binding && p.a != 0 && !name_equals(m, m.locals[p.a - 1].name, "$any") {
+            bind(edit m, edit w, p.a, n.a, n.span)
+            return arm.body
+        }
+    }
+    refuse(edit w, n.span, "@diff: `match` has no derivative rule; use `if`")
+    return 0
+}
+
+// A place that holds the value of an expression: the place it names, or a new one it is written to.
+func ref_of(m: edit ir.Module, w: edit Trace, id: u64): u64 {
+    if refused(view w) || id == 0 { return 0 }
+    let n = m.nodes[id - 1]
+    if n.kind == ir.NodeKind.Read || n.kind == ir.NodeKind.LoanIntent || n.kind == ir.NodeKind.TransferIntent {
+        let at = place_of(edit m, edit w, n.a, n.span)
+        if at.kind == 2 { return at.first }
+        if at.kind == 0 { return 0 }
+        // A copy would lose what is written to it (the counter of a counted `while`).
+        if kind_of(m, n.ty) == ir.TypeKind.Edit {
+            refuse(edit w, n.span, "@diff: this name is changed where a gradient cannot follow")
+            return 0
+        }
+    }
+    if n.kind == ir.NodeKind.Dereference { return ref_of(edit m, edit w, n.a) }
+    if n.kind == ir.NodeKind.Literal && kind_of(m, bare(m, n.ty)) == ir.TypeKind.Array { return table_ref(m, edit w, n.a, bare(m, n.ty)) }
+    if n.kind == ir.NodeKind.Extract && has_array(m, n.ty) {
+        let whole = ref_of(edit m, edit w, n.a)
+        if whole == 0 { return 0 }
+        return field_ref(m, edit w, whole, n.b)
+    }
+    if n.kind == ir.NodeKind.IndexValue && has_array(m, n.ty) {
+        let given = eval(edit m, edit w, n.b)
+        let index = one(m, edit w, view given, n.span)
+        let whole = ref_of(edit m, edit w, n.a)
+        if whole == 0 || index == 0 { return 0 }
+        return element_ref(m, edit w, whole, index)
+    }
+    if !numeric(m, n.ty, 0) {
+        refuse(edit w, n.span, "@diff: a gradient is taken through f32, f64, integers, bools, and fixed arrays and Copy structs of them")
+        return 0
+    }
+    let made = fresh_ref(m, edit w, n.ty)
+    put(edit m, edit w, id, made)
+    return made
+}
+
+// The place of a constant array: one variable for each constant, filled once.
+func table_ref(m: view ir.Module, w: edit Trace, constant: u64, ty: u64): u64 {
+    let empty: List<u64> = list[]
+    for i in 0..w.variables.length { if w.variables[i].table == constant { return make_ref(edit w, i + 1, ty, view empty) } }
+    let first = make_variables(m, edit w, ty, view empty)
+    w.variables[first - 1].table = constant
+    return make_ref(edit w, first, ty, view empty)
+}
+
+// Writes the value of an expression to a place nothing in the expression reads.
+func put(m: edit ir.Module, w: edit Trace, id: u64, ref: u64) {
+    if refused(view w) || id == 0 || ref == 0 { return }
+    let n = m.nodes[id - 1]
+    if !numeric(m, n.ty, 0) {
+        refuse(edit w, n.span, "@diff: a gradient is taken through f32, f64, integers, bools, and fixed arrays and Copy structs of them")
+        return
+    }
+    let ty = bare(m, n.ty)
+    if !has_array(m, ty) {
+        let given = eval(edit m, edit w, id)
+        if refused(view w) { return }
+        store(edit w, ref, view given, n.span)
+        return
+    }
+    if n.kind == ir.NodeKind.Literal {
+        let table = table_ref(m, edit w, n.a, ty)
+        copy_ref(edit m, edit w, table, ref, n.span)
+        return
+    }
+    if n.kind == ir.NodeKind.Construct {
+        let t = m.types[ty - 1]
+        if t.kind == ir.TypeKind.Struct {
+            for i in 0..n.operands.count {
+                let part = field_ref(m, edit w, ref, t.fields.start + i + 1)
+                put(edit m, edit w, m.node_inputs[n.operands.start + i], part)
+            }
+            return
+        }
+        // `[value; n]` reads one local n times.
+        var held: u64 = 0
+        if n.operands.count > 4 {
+            for i in 0..n.operands.count {
+                let item = m.nodes[m.node_inputs[n.operands.start + i] - 1]
+                var root: u64 = 0
+                if item.kind == ir.NodeKind.Read && m.places[item.a - 1].projections.count == 0 { root = m.places[item.a - 1].root }
+                if i == 0 { held = root }
+                if root != held { held = 0 }
+                if held == 0 { break }
+            }
+        }
+        if held != 0 {
+            let parent = w.block
+            let index = open_loop(edit w, n.operands.count, n.span)
+            if index == 0 { return }
+            let part = element_ref(m, edit w, ref, index)
+            put(edit m, edit w, m.node_inputs[n.operands.start], part)
+            w.block = parent
+            return
+        }
+        for i in 0..n.operands.count {
+            let index = number_value(edit m, edit w, 10, i)
+            let part = element_ref(m, edit w, ref, index)
+            put(edit m, edit w, m.node_inputs[n.operands.start + i], part)
+        }
+        return
+    }
+    if n.kind == ir.NodeKind.Call {
+        let ignored = call(edit m, edit w, n, ref)
+        return
+    }
+    if n.kind == ir.NodeKind.Match && two_branches(m, n) {
+        put_branch(edit m, edit w, n, ref)
+        return
+    }
+    if n.kind == ir.NodeKind.Match {
+        let body = held_arm(edit m, edit w, n)
+        put(edit m, edit w, body, ref)
+        return
+    }
+    if n.kind == ir.NodeKind.Block {
+        for i in 0..n.operands.count {
+            let child = m.node_inputs[n.operands.start + i]
+            if i + 1 == n.operands.count { put(edit m, edit w, child, ref) } else { run(edit m, edit w, child) }
+        }
+        return
+    }
+    if n.kind == ir.NodeKind.Read || n.kind == ir.NodeKind.LoanIntent || n.kind == ir.NodeKind.TransferIntent || n.kind == ir.NodeKind.Dereference ||
+        n.kind == ir.NodeKind.Extract || n.kind == ir.NodeKind.IndexValue {
+        let from = ref_of(edit m, edit w, id)
+        if from != 0 { copy_ref(edit m, edit w, from, ref, n.span) }
+        return
+    }
+    refuse(edit w, n.span, "@diff: this expression has no derivative rule")
+}
+
+func name_values(w: edit Trace, given: view List<u64>): Named {
+    let first = w.pool.length
+    w.pool.addAll(given.slice(0, given.length))
+    return Named { kind: 1, first: first, count: given.length }
+}
+
+// `let` or `var` local = expression.
+func bind(m: edit ir.Module, w: edit Trace, local: u64, node: u64, span: u64) {
+    let l = m.locals[local - 1]
+    if kind_of(m, l.ty) == ir.TypeKind.Edit {
+        let r = ref_of(edit m, edit w, node)
+        if r != 0 { w.names[local - 1] = Named { kind: 2, first: r, count: 0 } }
+        return
+    }
+    if !numeric(m, l.ty, 0) {
+        refuse(edit w, span, "@diff: a gradient is taken through f32, f64, integers, bools, and fixed arrays and Copy structs of them")
+        return
+    }
+    if !l.mutable && !has_array(m, l.ty) {
+        let given = eval(edit m, edit w, node)
+        if !refused(view w) { w.names[local - 1] = name_values(edit w, view given) }
+        return
+    }
+    if kind_of(m, l.ty) == ir.TypeKind.View || !l.mutable && m.nodes[node - 1].kind == ir.NodeKind.Literal {
+        let r = ref_of(edit m, edit w, node)
+        if r != 0 { w.names[local - 1] = Named { kind: 2, first: r, count: 0 } }
+        return
+    }
+    let r = fresh_ref(m, edit w, l.ty)
+    put(edit m, edit w, node, r)
+    w.names[local - 1] = Named { kind: 2, first: r, count: 0 }
+}
+
+// ---------- calls ----------
+func in_library(m: view ir.Module, library: view List<u8>, declaration: u64): bool {
+    let symbol = m.declarations[declaration - 1].symbol
+    if symbol == 0 || library.length == 0 { return false }
+    let source = m.symbols[symbol - 1].source
+    if source == 0 || source > m.sources.length || m.sources[source - 1].uri == 0 { return false }
+    let r = m.names[m.sources[source - 1].uri - 1]
+    // The canonical path of Windows begins with \\?\ and has other slashes.
+    if r.count != library.length && r.count != library.length + 4 { return false }
+    let start = r.start + r.count - library.length
+    for i in 0..library.length {
+        var byte = m.bytes[start + i]
+        if byte == 92 { byte = 47 }
+        if byte != library[i] { return false }
+    }
+    return true
+}
+
+// `x.floor()`, `x.ceil()` and `x.round()` of std/numbers.kon, which stands beside std/math3d.kon: a whole `x` comes back as it is,
+// so their bodies would say a slope of 1 there.
+func rounds(m: view ir.Module, library: view List<u8>, declaration: u64): bool {
+    if m.declarations[declaration - 1].kind != ir.DeclKind.Function { return false }
+    let own: str = "math3d.kon"
+    let other: str = "numbers.kon"
+    if library.length < own.byteLength { return false }
+    var path: List<u8> = list[]
+    for i in 0..library.length - own.byteLength { path.add(library[i]) }
+    for i in 0..other.byteLength { path.add(other.byte(i)) }
+    if !in_library(m, path, declaration) { return false }
+    let r = m.names[declared_name(m, declaration) - 1]
+    var word: List<u8> = list[]
+    for i in 0..r.count { word.add(m.bytes[r.start + i]) }
+    return same_text(view word, "floor") || same_text(view word, "ceil") || same_text(view word, "round")
+}
+
+// The derivative rule of a function that is not differentiated through its body: the C math functions, and those of
+// std/math3d, whose bodies are series and bit patterns. 0 for any other.
+func math_rule(m: view ir.Module, library_path: view List<u8>, declaration: u64): u32 {
+    let d = m.declarations[declaration - 1]
+    if d.signature == 0 { return 0 }
+    if rounds(m, library_path, declaration) { return MATH_FLAT }
+    let s = m.signatures[d.signature - 1]
+    if !is_float(m, s.result) || s.parameters.count == 0 || s.parameters.count > 2 { return 0 }
+    for i in 0..s.parameters.count { if m.parameters[s.parameters.start + i].ty != s.result { return 0 } }
+    let library = d.kind == ir.DeclKind.Function && in_library(m, library_path, declaration)
+    if d.kind != ir.DeclKind.Foreign && !library { return 0 }
+    let r = m.names[declared_name(m, declaration) - 1]
+    var word: List<u8> = list[]
+    for i in 0..r.count { word.add(m.bytes[r.start + i]) }
+    // sqrtf is the f32 sqrt; sinF is std/math3d's sine.
+    let last = word[word.length - 1]
+    if library && last != 70 { return 0 }
+    if library || m.types[s.result - 1].bits == 32 && last == 102 { word.pop() }
+    if s.parameters.count == 2 {
+        if same_text(view word, "atan2") { return MATH_ATAN2 }
+        if same_text(view word, "pow") { return MATH_POW }
+        return 0
+    }
+    if same_text(view word, "floor") || same_text(view word, "ceil") { return MATH_FLAT }
+    // std/math3d's sqrtF is 0 below 0 by an `if`, so its body is followed.
+    if same_text(view word, "sqrt") && !library { return MATH_SQRT }
+    if same_text(view word, "sin") { return MATH_SIN }
+    if same_text(view word, "cos") { return MATH_COS }
+    if same_text(view word, "tan") { return MATH_TAN }
+    if same_text(view word, "atan") { return MATH_ATAN }
+    if same_text(view word, "exp") { return MATH_EXP }
+    if same_text(view word, "exp2") { return MATH_EXP2 }
+    if same_text(view word, "log") { return MATH_LOG }
+    if same_text(view word, "log2") { return MATH_LOG2 }
+    return 0
+}
+
+// Whether this is a function of a copy of std/math3d that would have a rule in the library itself.
+func other_math(m: view ir.Module, declaration: u64): bool {
+    let symbol = m.declarations[declaration - 1].symbol
+    if symbol == 0 { return false }
+    let source = m.symbols[symbol - 1].source
+    if source == 0 || source > m.sources.length || m.sources[source - 1].uri == 0 { return false }
+    let r = m.names[m.sources[source - 1].uri - 1]
+    var path: List<u8> = list[]
+    for i in 0..r.count {
+        let byte = m.bytes[r.start + i]
+        path.add(if byte == 92 { 47 } else { byte })
+    }
+    let tail: str = "/math3d.kon"
+    if path.length < tail.byteLength { return false }
+    for i in 0..tail.byteLength { if path[path.length - tail.byteLength + i] != tail.byte(i) { return false } }
+    return math_rule(m, path, declaration) != 0
+}
+
+func same_text(a: view List<u8>, b: str): bool {
+    if a.length != b.byteLength { return false }
+    for i in 0..a.length { if a[i] != b.byte(i) { return false } }
+    return true
+}
+
+// The function of the same library as `like` with rule `rule`, or 0.
+func sibling(m: view ir.Module, library: view List<u8>, like: u64, rule: u32): u64 {
+    let result = m.signatures[m.declarations[like - 1].signature - 1].result
+    for i in 0..m.declarations.length {
+        let d = m.declarations[i]
+        if d.kind != m.declarations[like - 1].kind || d.signature == 0 || d.symbol == 0 { continue }
+        if m.symbols[d.symbol - 1].source != m.symbols[m.declarations[like - 1].symbol - 1].source { continue }
+        if m.signatures[d.signature - 1].result == result && math_rule(m, library, i + 1) == rule { return i + 1 }
+    }
+    return 0
+}
+
+func function_of(m: view ir.Module, declaration: u64): u64 {
+    for i in 0..m.functions.length { if m.functions[i].declaration == declaration && m.functions[i].body != 0 { return i + 1 } }
+    return 0
+}
+
+// The builtins the compiler writes for contracts; their names start with `$` and they take one bool.
+func is_check(m: view ir.Module, declaration: u64): bool {
+    let name = declared_name(m, declaration)
+    return name_equals(m, name, "$contract") || name_equals(m, name, "$postcondition") || name_equals(m, name, "$decreases") || name_equals(m, name, "$range")
+}
+
+// A call: a math function by its rule, a check that stops the program as it is, any other function inlined. The result
+// goes to place `into` when that is not 0, else its numbers are returned.
+func call(m: edit ir.Module, w: edit Trace, n: ir.Node, into: u64): List<u64> {
+    let empty: List<u64> = list[]
+    if n.call_target != ir.CallTargetKind.Declaration {
+        refuse(edit w, n.span, "@diff: a call of a function value cannot be followed; call the function by its name")
+        return take empty
+    }
+    let d = m.declarations[n.a - 1]
+    var inputs: List<u64> = list[]
+    if n.c != 0 { inputs.add(n.c) }
+    for i in 0..n.operands.count { inputs.add(m.node_inputs[n.operands.start + i]) }
+    let rule = math_rule(m, view w.library, n.a)
+    if rule != 0 {
+        var step = blank_step(STEP_MATH, n.span)
+        step.rule = rule
+        step.target = n.a
+        let left = eval(edit m, edit w, inputs[0])
+        step.a = one(m, edit w, view left, n.span)
+        if inputs.length == 2 {
+            let right = eval(edit m, edit w, inputs[1])
+            step.b = one(m, edit w, view right, n.span)
+        }
+        if refused(view w) { return take empty }
+        return single(make(edit w, step, bare(m, n.ty)))
+    }
+    // `@requires`, `@ensures`, `@invariant` and range checks stop the program as they do in the function itself.
+    if d.kind == ir.DeclKind.Builtin && n.ty == 1 && inputs.length == 1 && is_check(m, n.a) {
+        let tested = eval(edit m, edit w, inputs[0])
+        var step = blank_step(STEP_CALL, n.span)
+        step.target = n.a
+        step.a = one(m, edit w, view tested, n.span)
+        if refused(view w) { return take empty }
+        let done = push(edit w, step)
+        return take empty
+    }
+    if d.kind == ir.DeclKind.Builtin && name_equals(m, declared_name(m, n.a), "$todo") {
+        if n.operands.count == 3 {
+            refuse(edit w, n.span, "@diff: a `panic` has no gradient: write the question before the call of this function, `if x < 0 {{ ... }}`, and leave the `panic` out")
+            return take empty
+        }
+        refuse(edit w, n.span, "@diff: a `todo` has no gradient: write what is missing, or put `@diff` before the function when it is written")
+        return take empty
+    }
+    if d.kind == ir.DeclKind.Foreign || d.kind == ir.DeclKind.Builtin {
+        refuse(edit w, n.span, "@diff: this call has no derivative rule: a function with a gradient does arithmetic, calls Kon functions that do, and the usual math functions; no heap, no input or output, no random numbers")
+        return take empty
+    }
+    for i in 0..w.stubs.length {
+        if w.stubs[i] == n.a {
+            refuse(edit w, n.span, "@diff: the gradient of a gradient is not taken")
+            return take empty
+        }
+    }
+    let callee = function_of(m, n.a)
+    if callee == 0 {
+        refuse(edit w, n.span, "@diff: the body of this function is not known here")
+        return take empty
+    }
+    for i in 0..w.active.length {
+        if w.active[i] == callee {
+            refuse(edit w, n.span, "@diff: a function that calls itself has no gradient of a known size")
+            return take empty
+        }
+    }
+    let f = m.functions[callee - 1]
+    // Every argument first: one of them may call the same function.
+    var given: List<Named> = list[]
+    for i in 0..inputs.length {
+        let l = m.locals[f.locals.start + i]
+        let input = m.nodes[inputs[i] - 1]
+        if !numeric(m, l.ty, 0) {
+            refuse(edit w, input.span, "@diff: a gradient is taken through f32, f64, integers, bools, and fixed arrays and Copy structs of them")
+            return take empty
+        }
+        let kind = kind_of(m, l.ty)
+        if kind == ir.TypeKind.Edit || has_array(m, l.ty) {
+            var r = ref_of(edit m, edit w, inputs[i])
+            if refused(view w) { return take empty }
+            var fixed = kind == ir.TypeKind.View || kind == ir.TypeKind.Edit
+            if !fixed && !l.mutable && (input.kind == ir.NodeKind.Read || input.kind == ir.NodeKind.TransferIntent) {
+                fixed = !m.locals[m.places[input.a - 1].root - 1].mutable && kind_of(m, m.locals[m.places[input.a - 1].root - 1].ty) != ir.TypeKind.Edit
+            }
+            if !fixed {
+                let own = fresh_ref(m, edit w, l.ty)
+                copy_ref(edit m, edit w, r, own, n.span)
+                r = own
+            }
+            given.add(Named { kind: 2, first: r, count: 0 })
+            continue
+        }
+        let numbers = eval(edit m, edit w, inputs[i])
+        if refused(view w) { return take empty }
+        if l.mutable {
+            let own = fresh_ref(m, edit w, l.ty)
+            store(edit w, own, view numbers, n.span)
+            given.add(Named { kind: 2, first: own, count: 0 })
+        } else { given.add(name_values(edit w, view numbers)) }
+    }
+    for i in 0..given.length { w.names[f.locals.start + i] = given[i] }
+    let outer = w.outer
+    if outer == 0 { w.outer = n.span }
+    let out = inline(edit m, edit w, callee, into)
+    w.outer = outer
+    if refused(view w) && other_math(m, n.a) {
+        w.refusal.words = list[]
+        w.refusal.words.addAll("@diff: this function has a rule only where its file is imported as `std/math3d.kon`; here it came by another path, so its body was followed, and that has none")
+    }
+    return take out
+}
+
+// Runs the body of function `f`, whose parameters are bound. Its result goes to `into`, or is returned as numbers.
+func inline(m: edit ir.Module, w: edit Trace, f: u64, into: u64): List<u64> {
+    let empty: List<u64> = list[]
+    let body = m.functions[f - 1].body
+    let result = bare(m, m.signatures[m.declarations[m.functions[f - 1].declaration - 1].signature - 1].result)
+    var frame = Frame { simple: true, done: 0, result: into, first: 0, count: 0, loops: w.loops.length }
+    var statements: List<u64> = list[]
+    flatten(m, body, edit statements)
+    for i in 0..statements.length {
+        if (leaving(m, statements[i], 0) & 1) != 0 && (i + 1 != statements.length || m.nodes[statements[i] - 1].kind != ir.NodeKind.Return) { frame.simple = false }
+    }
+    if !frame.simple {
+        frame.done = flag(m, edit w)
+        set_flag(edit m, edit w, frame.done, false, w.span)
+        if result != 1 && into == 0 { frame.result = fresh_ref(m, edit w, result) }
+    } else if result != 1 && into == 0 && has_array(m, result) { frame.result = fresh_ref(m, edit w, result) }
+    w.frames.add(frame)
+    w.active.add(f)
+    run_list(edit m, edit w, view statements, 0)
+    w.active.pop()
+    let ended = w.frames[w.frames.length - 1]
+    w.frames.pop()
+    if refused(view w) || result == 1 || into != 0 { return take empty }
+    if ended.result != 0 {
+        if has_array(m, result) {
+            refuse(edit w, m.nodes[body - 1].span, "@diff: a whole array is not used as a number")
+            return take empty
+        }
+        return load(m, edit w, ended.result, m.nodes[body - 1].span)
+    }
+    var out: List<u64> = list[]
+    for i in 0..ended.count { out.add(w.pool[ended.first + i]) }
+    return take out
+}
+
+// ---------- statements ----------
+// Statements of nested blocks, in order. Every local has its own number, so blocks need no scope here.
+func flatten(m: view ir.Module, id: u64, out: edit List<u64>) {
+    if id == 0 { return }
+    let n = m.nodes[id - 1]
+    if n.kind == ir.NodeKind.Unsafe { flatten(m, n.a, edit out) }
+    else if n.kind == ir.NodeKind.Block { for i in 0..n.operands.count { flatten(m, m.node_inputs[n.operands.start + i], edit out) } }
+    else { out.add(id) }
+}
+
+// How a statement may leave: 1 return, 2 break, 4 continue of the loop `own`. What goes to a loop farther out leaves `own`
+// for good, as `break` does.
+func leaving(m: view ir.Module, id: u64, own: u64): u64 {
+    var inside: List<u64> = list[]
+    return ways_out(m, id, own, edit inside)
+}
+func ways_out(m: view ir.Module, id: u64, own: u64, inside: edit List<u64>): u64 {
+    if id == 0 { return 0 }
+    let n = m.nodes[id - 1]
+    if n.kind == ir.NodeKind.Return { return 1 }
+    if n.kind == ir.NodeKind.Break || n.kind == ir.NodeKind.Continue {
+        for i in 0..inside.length { if inside[i] == n.a { return 0 } }
+        if n.kind == ir.NodeKind.Continue && n.a == own { return 4 }
+        return 2
+    }
+    if n.kind == ir.NodeKind.If { return ways_out(m, n.b, own, edit inside) | ways_out(m, n.c, own, edit inside) }
+    if n.kind == ir.NodeKind.Unsafe { return ways_out(m, n.a, own, edit inside) }
+    if n.kind == ir.NodeKind.For || n.kind == ir.NodeKind.While {
+        var body = n.b
+        if n.kind == ir.NodeKind.For { body = n.c }
+        inside.add(n.scope)
+        let out = ways_out(m, body, own, edit inside)
+        inside.pop()
+        return out
+    }
+    if n.kind != ir.NodeKind.Block { return 0 }
+    var out: u64 = 0
+    for i in 0..n.operands.count { out = out | ways_out(m, m.node_inputs[n.operands.start + i], own, edit inside) }
+    return out
+}
+
+func leaves_always(m: view ir.Module, id: u64): bool {
+    if id == 0 { return false }
+    let n = m.nodes[id - 1]
+    if n.kind == ir.NodeKind.Return || n.kind == ir.NodeKind.Break || n.kind == ir.NodeKind.Continue { return true }
+    if n.kind == ir.NodeKind.If { return leaves_always(m, n.b) && leaves_always(m, n.c) }
+    if n.kind == ir.NodeKind.Unsafe { return leaves_always(m, n.a) }
+    if n.kind != ir.NodeKind.Block { return false }
+    for i in 0..n.operands.count { if leaves_always(m, m.node_inputs[n.operands.start + i]) { return true } }
+    return false
+}
+
+// The `$assert_fail(false)` that ends the report of an `assert` (asserts_v2.kon), or 0.
+func asserted(m: view ir.Module, id: u64): u64 {
+    if id == 0 || m.nodes[id - 1].kind != ir.NodeKind.Block || m.nodes[id - 1].operands.count == 0 { return 0 }
+    let n = m.nodes[id - 1]
+    let last = m.node_inputs[n.operands.start + n.operands.count - 1]
+    let end = m.nodes[last - 1]
+    if end.kind != ir.NodeKind.Call || end.call_target != ir.CallTargetKind.Declaration || end.a == 0 { return 0 }
+    return if m.declarations[end.a - 1].kind == ir.DeclKind.Builtin && name_equals(m, declared_name(m, end.a), "$assert_fail") { last } else { 0 }
+}
+
+func with_rest(m: view ir.Module, branch: u64, statements: view List<u64>, from: u64): List<u64> {
+    var out: List<u64> = list[]
+    flatten(m, branch, edit out)
+    if !leaves_always(m, branch) { for i in from..statements.length { out.add(statements[i]) } }
+    return take out
+}
+
+func run_list(m: edit ir.Module, w: edit Trace, statements: view List<u64>, from: u64) {
+    var i = from
+    while i < statements.length && !refused(view w) {
+        let id = statements[i]
+        let n = m.nodes[id - 1]
+        i += 1
+        if n.kind == ir.NodeKind.If && n.c == 0 && m.nodes[n.a - 1].kind == ir.NodeKind.Unary && asserted(m, n.b) != 0 {
+            // `assert`: the program stops as it does in the function itself; what it says then has no gradient.
+            let tested = eval(edit m, edit w, m.nodes[n.a - 1].a)
+            var step = blank_step(STEP_CALL, n.span)
+            step.target = m.nodes[asserted(m, n.b) - 1].a
+            step.a = one(m, edit w, view tested, n.span)
+            if refused(view w) { return }
+            let done = push(edit w, step)
+            continue
+        }
+        if n.kind == ir.NodeKind.If {
+            let given = eval(edit m, edit w, n.a)
+            let condition = one(m, edit w, view given, n.span)
+            if condition == 0 { return }
+            if w.values[condition - 1].constant != 0 {
+                var branch = n.c
+                if constant_bits(m, w.values[condition - 1].constant) != 0 { branch = n.b }
+                let rest = with_rest(m, branch, statements, i)
+                run_list(edit m, edit w, view rest, 0)
+                return
+            }
+            let choice = open_if(edit w, condition, n.span)
+            if choice == 0 { return }
+            let parent = w.block
+            // A branch that always leaves: what follows belongs to the other one.
+            if leaves_always(m, n.b) || leaves_always(m, n.c) {
+                let first = with_rest(m, n.b, statements, i)
+                let second = with_rest(m, n.c, statements, i)
+                w.block = w.steps[choice - 1].yes
+                run_list(edit m, edit w, view first, 0)
+                w.block = w.steps[choice - 1].no
+                run_list(edit m, edit w, view second, 0)
+                w.block = parent
+                return
+            }
+            var first: List<u64> = list[]
+            flatten(m, n.b, edit first)
+            var second: List<u64> = list[]
+            flatten(m, n.c, edit second)
+            w.block = w.steps[choice - 1].yes
+            run_list(edit m, edit w, view first, 0)
+            w.block = w.steps[choice - 1].no
+            run_list(edit m, edit w, view second, 0)
+            w.block = parent
+        } else { run(edit m, edit w, id) }
+        if leaves_always(m, id) || refused(view w) { return }
+        if leaving(m, id, 0) != 0 && i < statements.length {
+            // It may have left: the rest runs only if it did not.
+            let frame = w.frames[w.frames.length - 1]
+            var gone = frame.done
+            if w.loops.length > frame.loops { gone = w.loops[w.loops.length - 1].skip }
+            let held = load(m, edit w, gone, n.span)
+            let choice = open_if(edit w, held[0], n.span)
+            if choice == 0 { return }
+            let parent = w.block
+            w.block = w.steps[choice - 1].no
+            run_list(edit m, edit w, statements, i)
+            w.block = parent
+            return
+        }
+    }
+}
+
+func compound(op: ir.Operator): ir.Operator {
+    if op == ir.Operator.AddAssign { return ir.Operator.Add }
+    if op == ir.Operator.SubtractAssign { return ir.Operator.Subtract }
+    if op == ir.Operator.MultiplyAssign { return ir.Operator.Multiply }
+    if op == ir.Operator.DivideAssign { return ir.Operator.Divide }
+    if op == ir.Operator.RemainderAssign { return ir.Operator.Remainder }
+    if op == ir.Operator.AndAssign { return ir.Operator.BitAnd }
+    if op == ir.Operator.OrAssign { return ir.Operator.BitOr }
+    if op == ir.Operator.XorAssign { return ir.Operator.BitXor }
+    if op == ir.Operator.ShiftLeftAssign { return ir.Operator.ShiftLeft }
+    if op == ir.Operator.ShiftRightAssign { return ir.Operator.ShiftRight }
+    return ir.Operator.Invalid
+}
+
+func run(m: edit ir.Module, w: edit Trace, id: u64) {
+    if refused(view w) || id == 0 { return }
+    let n = m.nodes[id - 1]
+    let k = n.kind
+    if k == ir.NodeKind.Block || k == ir.NodeKind.Unsafe || k == ir.NodeKind.If {
+        var statements: List<u64> = list[]
+        flatten(m, id, edit statements)
+        run_list(edit m, edit w, view statements, 0)
+        return
+    }
+    if k == ir.NodeKind.Bind {
+        bind(edit m, edit w, n.a, n.b, n.span)
+        return
+    }
+    if k == ir.NodeKind.Assign {
+        let at = place_of(edit m, edit w, n.a, n.span)
+        if refused(view w) { return }
+        if at.kind != 2 {
+            refuse(edit w, n.span, "@diff: this assignment cannot be followed")
+            return
+        }
+        let ty = w.refs[at.first - 1].ty
+        if has_array(m, ty) {
+            // The value may read the place it is written to.
+            let held = fresh_ref(m, edit w, ty)
+            put(edit m, edit w, n.b, held)
+            if !refused(view w) { copy_ref(edit m, edit w, held, at.first, n.span) }
+            return
+        }
+        var given = eval(edit m, edit w, n.b)
+        if refused(view w) { return }
+        if n.op != ir.Operator.Assign {
+            let op = compound(n.op)
+            let current = load(m, edit w, at.first, n.span)
+            if op == ir.Operator.Invalid || current.length != 1 || given.length != 1 {
+                refuse(edit w, n.span, "@diff: this assignment has no derivative rule")
+                return
+            }
+            given = single(binary(edit m, edit w, op, ty, current[0], given[0], n.span))
+            if refused(view w) { return }
+        }
+        store(edit w, at.first, view given, n.span)
+        return
+    }
+    if k == ir.NodeKind.Return {
+        leave(edit m, edit w, n)
+        return
+    }
+    if k == ir.NodeKind.Break || k == ir.NodeKind.Continue {
+        // The loops inside the one it means are over, and that one is, or goes on with its next round.
+        var at = w.loops.length - 1
+        while w.loops[at].of != n.a {
+            set_flag(edit m, edit w, w.loops[at].skip, true, n.span)
+            set_flag(edit m, edit w, w.loops[at].stop, true, n.span)
+            at -= 1
+        }
+        let meant = w.loops[at]
+        set_flag(edit m, edit w, meant.skip, true, n.span)
+        if k == ir.NodeKind.Break { set_flag(edit m, edit w, meant.stop, true, n.span) }
+        return
+    }
+    if k == ir.NodeKind.For {
+        counted_loop(edit m, edit w, n)
+        return
+    }
+    if k == ir.NodeKind.While {
+        counted_while(edit m, edit w, n)
+        return
+    }
+    if k == ir.NodeKind.Call || n.ty != 1 && k != ir.NodeKind.Match {
+        if n.ty != 1 && has_array(m, n.ty) { let ignored = ref_of(edit m, edit w, id) }
+        else { let ignored = eval(edit m, edit w, id) }
+        return
+    }
+    if k == ir.NodeKind.Match && n.arms.count == 1 {
+        let body = held_arm(edit m, edit w, n)
+        run(edit m, edit w, body)
+        return
+    }
+    if k == ir.NodeKind.Match {
+        refuse(edit w, n.span, "@diff: `match` has no derivative rule; use `if`")
+        return
+    }
+    refuse(edit w, n.span, "@diff: this statement has no derivative rule")
+}
+
+func leave(m: edit ir.Module, w: edit Trace, n: ir.Node) {
+    let at = w.frames.length - 1
+    let frame = w.frames[at]
+    if n.a != 0 && m.nodes[n.a - 1].ty != 1 {
+        if frame.result != 0 { put(edit m, edit w, n.a, frame.result) }
+        else {
+            let given = eval(edit m, edit w, n.a)
+            let held = name_values(edit w, view given)
+            w.frames[at].first = held.first
+            w.frames[at].count = held.count
+        }
+    } else if n.a != 0 { let ignored = eval(edit m, edit w, n.a) }
+    if refused(view w) || frame.simple { return }
+    set_flag(edit m, edit w, frame.done, true, n.span)
+    for i in frame.loops..w.loops.length {
+        set_flag(edit m, edit w, w.loops[i].skip, true, n.span)
+        set_flag(edit m, edit w, w.loops[i].stop, true, n.span)
+    }
+}
+
+// Whether a block, or a block inside it, writes to a variable.
+func writes(w: view Trace, block: u64, variable: u64): bool {
+    if block == 0 { return false }
+    var at = w.blocks[block - 1].head
+    while at != 0 {
+        let s = w.steps[at - 1]
+        if s.kind == STEP_STORE && s.variable == variable { return true }
+        if (s.kind == STEP_IF || s.kind == STEP_LOOP) && (writes(w, s.yes, variable) || writes(w, s.no, variable)) { return true }
+        at = s.after
+    }
+    return false
+}
+
+// The constant a scalar variable holds at the end of the open block, or 0 when that is not known.
+func held_constant(w: view Trace, variable: u64): u64 {
+    var at = w.blocks[w.block - 1].last
+    while at != 0 {
+        let s = w.steps[at - 1]
+        if s.kind == STEP_STORE && s.variable == variable { return w.values[s.a - 1].constant }
+        if (s.kind == STEP_IF || s.kind == STEP_LOOP) && (writes(w, s.yes, variable) || writes(w, s.no, variable)) { return 0 }
+        at = s.before
+    }
+    return 0
+}
+
+// `var i = 0  while i < 4 { ...  i += 1 }` with constants: the rounds are known, as in `for`.
+func counted_while(m: edit ir.Module, w: edit Trace, n: ir.Node) {
+    let words = "@diff: a `while` may run any number of rounds; write `for i in 0..n` with a constant n, and `break` to stop early"
+    let test = m.nodes[n.a - 1]
+    var statements: List<u64> = list[]
+    flatten(m, n.b, edit statements)
+    if test.kind != ir.NodeKind.Binary || test.op != ir.Operator.Less && test.op != ir.Operator.LessEqual || statements.length == 0 {
+        refuse(edit w, n.span, words)
+        return
+    }
+    let left = m.nodes[test.a - 1]
+    let last = m.nodes[statements[statements.length - 1] - 1]
+    if left.kind != ir.NodeKind.Read || last.kind != ir.NodeKind.Assign || last.op != ir.Operator.AddAssign || (leaving(m, n.b, n.scope) & 4) != 0 {
+        refuse(edit w, n.span, words)
+        return
+    }
+    let counted = m.places[left.a - 1]
+    let raised = m.places[last.a - 1]
+    let kind = kind_of(m, bare(m, left.ty))
+    if counted.projections.count != 0 || raised.projections.count != 0 || counted.root != raised.root || kind != ir.TypeKind.Integer ||
+        w.names[counted.root - 1].kind != 2 {
+        refuse(edit w, n.span, words)
+        return
+    }
+    let named = w.names[counted.root - 1]
+    let place = w.refs[named.first - 1]
+    let start = held_constant(view w, place.variable)
+    let high = eval(edit m, edit w, test.b)
+    let by = eval(edit m, edit w, last.b)
+    if refused(view w) { return }
+    let ty = place.ty
+    let half: u64 = 1 << ((m.types[ty - 1].bits as u64) - 1)
+    if place.count != 0 || start == 0 || high.length != 1 || by.length != 1 || w.values[high[0] - 1].constant == 0 || w.values[by[0] - 1].constant == 0 {
+        refuse(edit w, n.span, words)
+        return
+    }
+    let first = constant_bits(m, start)
+    var end = constant_bits(m, w.values[high[0] - 1].constant)
+    let step = constant_bits(m, w.values[by[0] - 1].constant)
+    if first >= half || end >= half - 1 || step == 0 || step >= half {
+        refuse(edit w, n.span, words)
+        return
+    }
+    if test.op == ir.Operator.LessEqual { end += 1 }
+    if first >= end { return }
+    let rounds = (end - first - 1) / step + 1
+    // The counter's last value must fit its type, as the function's own check asks.
+    if rounds > 65536 || step > (half - 1 - first) / rounds {
+        refuse(edit w, n.span, "@diff: a loop of more than 65,536 rounds")
+        return
+    }
+    let exits = leaving(m, n.b, n.scope)
+    var flags = LoopFlags { of: n.scope, stop: 0, skip: 0 }
+    if exits != 0 {
+        flags.skip = flag(m, edit w)
+        flags.stop = flag(m, edit w)
+        set_flag(edit m, edit w, flags.stop, false, n.span)
+    }
+    let parent = w.block
+    let counter = open_loop(edit w, rounds, n.span)
+    if counter == 0 { return }
+    set_flag(edit m, edit w, flags.skip, false, n.span)
+    if flags.stop != 0 {
+        let held = load(m, edit w, flags.stop, n.span)
+        let choice = open_if(edit w, held[0], n.span)
+        if choice == 0 { return }
+        w.block = w.steps[choice - 1].no
+    }
+    var index = counter
+    if ty != 10 {
+        var cast = blank_step(STEP_CAST, n.span)
+        cast.a = counter
+        index = make(edit w, cast, ty)
+    }
+    let factor = number_value(edit m, edit w, ty, step)
+    let from = number_value(edit m, edit w, ty, first)
+    if step != 1 { index = binary(edit m, edit w, ir.Operator.Multiply, ty, index, factor, n.span) }
+    if first != 0 { index = binary(edit m, edit w, ir.Operator.Add, ty, index, from, n.span) }
+    let held = single(index)
+    // The variable is right for a loop left early; inside, the counter is this round's number.
+    store(edit w, named.first, view held, n.span)
+    w.names[counted.root - 1] = name_values(edit w, view held)
+    statements.pop()
+    w.loops.add(flags)
+    run_list(edit m, edit w, view statements, 0)
+    w.loops.pop()
+    w.block = parent
+    if refused(view w) { return }
+    w.names[counted.root - 1] = named
+    let final_value = number_value(edit m, edit w, ty, first + rounds * step)
+    let ending = single(final_value)
+    if flags.stop != 0 {
+        let gone = load(m, edit w, flags.stop, n.span)
+        let choice = open_if(edit w, gone[0], n.span)
+        if choice == 0 { return }
+        w.block = w.steps[choice - 1].no
+        store(edit w, named.first, view ending, n.span)
+        w.block = parent
+        return
+    }
+    store(edit w, named.first, view ending, n.span)
+}
+
+func counted_loop(m: edit ir.Module, w: edit Trace, n: ir.Node) {
+    let source = m.nodes[n.b - 1]
+    let ranged = source.kind == ir.NodeKind.Construct && source.operands.count == 2 && name_equals(m, declared_name(m, source.a), "range")
+    var rounds: u64 = 0
+    var low: u64 = 0
+    var ty: u64 = 10
+    var array: u64 = 0
+    if ranged {
+        let first = eval(edit m, edit w, m.node_inputs[source.operands.start])
+        let second = eval(edit m, edit w, m.node_inputs[source.operands.start + 1])
+        low = one(m, edit w, view first, n.span)
+        let high = one(m, edit w, view second, n.span)
+        if low == 0 || high == 0 { return }
+        ty = w.values[low - 1].ty
+        let x = w.values[low - 1].constant
+        let y = w.values[high - 1].constant
+        let half: u64 = 1 << ((m.types[ty - 1].bits as u64) - 1)
+        if x == 0 || y == 0 || constant_bits(m, x) >= half || constant_bits(m, y) >= half {
+            refuse(edit w, source.span, "@diff: the rounds of a loop must be known while compiling, because the values of each round are kept; count to a constant and leave with `if i >= n {{ break }}`")
+            return
+        }
+        if constant_bits(m, y) > constant_bits(m, x) { rounds = constant_bits(m, y) - constant_bits(m, x) }
+    } else {
+        if kind_of(m, bare(m, source.ty)) != ir.TypeKind.Array {
+            refuse(edit w, source.span, "@diff: a loop counts a range of constants or goes over a fixed array")
+            return
+        }
+        array = ref_of(edit m, edit w, n.b)
+        if array == 0 { return }
+        rounds = array_count(m, bare(m, source.ty))
+    }
+    if rounds == 0 { return }
+    if rounds > 65536 {
+        refuse(edit w, source.span, "@diff: a loop of more than 65,536 rounds")
+        return
+    }
+    let exits = leaving(m, n.c, n.scope)
+    var flags = LoopFlags { of: n.scope, stop: 0, skip: 0 }
+    if exits != 0 { flags.skip = flag(m, edit w) }
+    if (exits & 3) != 0 {
+        flags.stop = flag(m, edit w)
+        set_flag(edit m, edit w, flags.stop, false, n.span)
+    }
+    let parent = w.block
+    let counter = open_loop(edit w, rounds, n.span)
+    if counter == 0 { return }
+    set_flag(edit m, edit w, flags.skip, false, n.span)
+    if flags.stop != 0 {
+        let held = load(m, edit w, flags.stop, n.span)
+        let choice = open_if(edit w, held[0], n.span)
+        if choice == 0 { return }
+        w.block = w.steps[choice - 1].no
+    }
+    if ranged {
+        var index = counter
+        if ty != 10 {
+            var step = blank_step(STEP_CAST, n.span)
+            step.a = counter
+            index = make(edit w, step, ty)
+        }
+        if constant_bits(m, w.values[low - 1].constant) != 0 { index = binary(edit m, edit w, ir.Operator.Add, ty, index, low, n.span) }
+        let held = single(index)
+        if m.locals[n.a - 1].mutable {
+            let own = fresh_ref(m, edit w, ty)
+            store(edit w, own, view held, n.span)
+            w.names[n.a - 1] = Named { kind: 2, first: own, count: 0 }
+        } else { w.names[n.a - 1] = name_values(edit w, view held) }
+    } else {
+        let part = element_ref(m, edit w, array, counter)
+        let l = m.locals[n.a - 1]
+        if kind_of(m, l.ty) != ir.TypeKind.Edit && !has_array(m, l.ty) && !l.mutable {
+            let held = load(m, edit w, part, n.span)
+            w.names[n.a - 1] = name_values(edit w, view held)
+        } else if l.mutable && kind_of(m, l.ty) != ir.TypeKind.Edit {
+            let own = fresh_ref(m, edit w, l.ty)
+            copy_ref(edit m, edit w, part, own, n.span)
+            w.names[n.a - 1] = Named { kind: 2, first: own, count: 0 }
+        } else { w.names[n.a - 1] = Named { kind: 2, first: part, count: 0 } }
+        if n.flags == 1 {
+            let index = single(counter)
+            w.names[n.a] = name_values(edit w, view index)
+        }
+    }
+    if refused(view w) { return }
+    w.loops.add(flags)
+    var statements: List<u64> = list[]
+    flatten(m, n.c, edit statements)
+    run_list(edit m, edit w, view statements, 0)
+    w.loops.pop()
+    w.block = parent
+}
+
+// ---------- activity ----------
+func grows(rule: u32): bool { return rule != MATH_FLAT }
+
+func analyse(m: view ir.Module, w: edit Trace) {
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..w.steps.length {
+            let s = w.steps[i]
+            var varied = false
+            if s.a != 0 && w.values[s.a - 1].varied { varied = true }
+            if s.b != 0 && w.values[s.b - 1].varied { varied = true }
+            if s.kind == STEP_STORE {
+                if varied && !w.variables[s.variable - 1].varied {
+                    w.variables[s.variable - 1].varied = true
+                    changed = true
+                }
+                continue
+            }
+            if s.kind == STEP_LOAD { varied = w.variables[s.variable - 1].varied }
+            if s.kind == STEP_MATH && !grows(s.rule) { varied = false }
+            if s.out == 0 || !is_float(m, w.values[s.out - 1].ty) { continue }
+            if varied && !w.values[s.out - 1].varied {
+                w.values[s.out - 1].varied = true
+                changed = true
+            }
+        }
+    }
+    changed = true
+    while changed {
+        changed = false
+        var i = w.steps.length
+        while i > 0 {
+            i -= 1
+            let s = w.steps[i]
+            if s.kind == STEP_STORE {
+                if w.variables[s.variable - 1].useful && !w.values[s.a - 1].useful {
+                    w.values[s.a - 1].useful = true
+                    changed = true
+                }
+                continue
+            }
+            if s.out == 0 || !active(view w, s.out) { continue }
+            if s.kind == STEP_LOAD {
+                if !w.variables[s.variable - 1].useful {
+                    w.variables[s.variable - 1].useful = true
+                    changed = true
+                }
+                continue
+            }
+            if s.kind == STEP_LOOP { continue }
+            if s.a != 0 && !w.values[s.a - 1].useful {
+                w.values[s.a - 1].useful = true
+                changed = true
+            }
+            if s.b != 0 && !w.values[s.b - 1].useful {
+                w.values[s.b - 1].useful = true
+                changed = true
+            }
+        }
+    }
+}
+
+func active(w: view Trace, value: u64): bool {
+    if value == 0 { return false }
+    let v = w.values[value - 1]
+    return v.varied && v.useful && v.constant == 0
+}
+
+func variable_active(w: view Trace, variable: u64): bool { return w.variables[variable - 1].varied && w.variables[variable - 1].useful }
+
+// Whether the backward sweep has anything to do for a step.
+func step_active(w: view Trace, id: u64): bool {
+    let s = w.steps[id - 1]
+    if s.kind == STEP_IF { return block_active(view w, s.yes) || block_active(view w, s.no) }
+    if s.kind == STEP_LOOP { return block_active(view w, s.yes) }
+    if s.kind == STEP_STORE { return variable_active(view w, s.variable) }
+    return s.out != 0 && active(view w, s.out)
+}
+
+func block_active(w: view Trace, block: u64): bool {
+    var at = w.blocks[block - 1].head
+    while at != 0 {
+        if step_active(view w, at) { return true }
+        at = w.steps[at - 1].after
+    }
+    return false
+}
+
+// Whole numbers and bools made from values the backward sweep has are made again there and not kept.
+func made_again(m: view ir.Module, w: view Trace, value: u64, depth: u64): bool {
+    let v = w.values[value - 1]
+    if v.constant != 0 || v.path != 0 { return true }
+    let s = w.steps[v.step - 1]
+    if s.kind == STEP_LOOP { return true }
+    if s.kind == STEP_LOAD {
+        // Parameters and constant tables never change.
+        let from = w.variables[s.variable - 1]
+        if depth > 6 || from.path == 0 && from.table == 0 { return false }
+        for i in 0..s.count { if !made_again(m, view w, w.indices[s.first + i], depth + 1) { return false } }
+        return true
+    }
+    if depth > 6 || s.kind != STEP_CAST && s.kind != STEP_BINARY && s.kind != STEP_UNARY { return false }
+    if kind_of(m, w.values[s.a - 1].ty) != ir.TypeKind.Integer && w.values[s.a - 1].constant == 0 { return false }
+    if s.op == ir.Operator.Divide || s.op == ir.Operator.Remainder { return false }
+    return made_again(m, view w, s.a, depth + 1) && (s.b == 0 || made_again(m, view w, s.b, depth + 1))
+}
+
+func need(m: view ir.Module, w: edit Trace, value: u64) {
+    if value == 0 || made_again(m, view w, value, 0) { return }
+    w.values[value - 1].needed = true
+}
+
+func spread(w: edit Trace, value: u64, block: u64) {
+    if value != 0 && w.values[value - 1].block != block { w.values[value - 1].spread = true }
+}
+
+// The cosine of a number whose sine is taken in the same block, or the other way round: the slope is there already.
+func partner(w: view Trace, s: Step): u64 {
+    var other = MATH_COS
+    if s.rule == MATH_COS { other = MATH_SIN }
+    var at = w.blocks[s.block - 1].head
+    while at != 0 {
+        let step = w.steps[at - 1]
+        if step.kind == STEP_MATH && step.rule == other && step.a == s.a { return step.out }
+        at = step.after
+    }
+    return 0
+}
+
+func plan(m: view ir.Module, w: edit Trace) {
+    for i in 0..w.steps.length {
+        if !step_active(view w, i + 1) { continue }
+        let s = w.steps[i]
+        if s.kind == STEP_IF { need(m, edit w, s.a) }
+        if s.kind == STEP_LOAD || s.kind == STEP_STORE {
+            for k in 0..s.count { need(m, edit w, w.indices[s.first + k]) }
+        }
+        if s.kind == STEP_STORE || s.kind == STEP_BINARY || s.kind == STEP_UNARY || s.kind == STEP_CAST || s.kind == STEP_MATH {
+            spread(edit w, s.a, s.block)
+            spread(edit w, s.b, s.block)
+        }
+        if s.kind == STEP_BINARY {
+            if s.op == ir.Operator.Multiply {
+                if active(view w, s.a) { need(m, edit w, s.b) }
+                if active(view w, s.b) { need(m, edit w, s.a) }
+            }
+            if s.op == ir.Operator.Divide {
+                need(m, edit w, s.b)
+                if active(view w, s.b) { need(m, edit w, s.out) }
+            }
+        }
+        if s.kind == STEP_MATH {
+            let r = s.rule
+            if r == MATH_SQRT || r == MATH_TAN || r == MATH_EXP || r == MATH_EXP2 { need(m, edit w, s.out) } else {
+                var known: u64 = 0
+                if r == MATH_SIN || r == MATH_COS { known = partner(view w, s) }
+                if known != 0 { need(m, edit w, known) } else { need(m, edit w, s.a) }
+            }
+            if r == MATH_ATAN2 || r == MATH_POW { need(m, edit w, s.b) }
+            if r == MATH_POW && active(view w, s.b) { need(m, edit w, s.out) }
+            // These are inside an `if`.
+            if r == MATH_SQRT || r == MATH_ATAN2 { w.values[s.a - 1].spread = true }
+            if r == MATH_ATAN2 || r == MATH_POW { w.values[s.b - 1].spread = true }
+        }
+    }
+}
+
+// ---------- writing IR ----------
+func add_node(m: edit ir.Module, w: view Trace, kind: ir.NodeKind, ty: u64, a: u64, b: u64, op: ir.Operator): u64 {
+    m.nodes.add(ir.Node { kind: kind, ty: ty, span: w.span, scope: w.scope, a: a, b: b, c: 0, operands: ir.empty_range(), captures: ir.empty_range(),
+        arms: ir.empty_range(), op: op, flags: 0, call_target: ir.CallTargetKind.None })
+    return m.nodes.length
+}
+
+func inputs(m: edit ir.Module, given: view List<u64>): ir.Range {
+    if given.length == 0 { return ir.empty_range() }
+    let start = m.node_inputs.length
+    for i in 0..given.length { m.node_inputs.add(given[i]) }
+    return ir.Range { start: start, count: given.length }
+}
+
+func literal(m: edit ir.Module, w: view Trace, ty: u64, constant: u64): u64 {
+    return add_node(edit m, view w, ir.NodeKind.Literal, ty, constant, 0, ir.Operator.Invalid)
+}
+
+func number(m: edit ir.Module, w: view Trace, ty: u64, value: f64): u64 {
+    let constant = float_constant(edit m, ty, value)
+    return literal(edit m, view w, ty, constant)
+}
+
+func count_literal(m: edit ir.Module, w: view Trace, value: u64): u64 {
+    let constant = constant_of(edit m, 10, value)
+    return literal(edit m, view w, 10, constant)
+}
+
+func add_local(m: edit ir.Module, w: view Trace, ty: u64, mutable: bool): u64 {
+    m.locals.add(ir.Local { function: w.function, name: w.name, ty: ty, scope: w.scope, role: ir.LocalRole.Local, mutable: mutable, span: w.span })
+    return m.locals.length
+}
+
+func local_place(m: edit ir.Module, w: view Trace, local: u64, ty: u64): u64 {
+    m.places.add(ir.Place { root: local, projections: ir.empty_range(), ty: ty, span: w.span })
+    return m.places.length
+}
+
+// `local[i][j]` with the indices already IR nodes.
+func indexed_place(m: edit ir.Module, w: view Trace, local: u64, given: u64, indices: view List<u64>): u64 {
+    if indices.length == 0 { return local_place(edit m, view w, local, given) }
+    var ty = given
+    let start = m.projections.length
+    for i in 0..indices.length {
+        ty = m.types[ty - 1].element
+        m.projections.add(ir.Projection { kind: ir.ProjectionKind.Index, field: 0, index_node: indices[i], constant: 0, ty: ty, span: w.span })
+    }
+    m.places.add(ir.Place { root: local, projections: ir.Range { start: start, count: indices.length }, ty: ty, span: w.span })
+    return m.places.length
+}
+
+func read(m: edit ir.Module, w: view Trace, place: u64): u64 {
+    let ty = m.places[place - 1].ty
+    return add_node(edit m, view w, ir.NodeKind.Read, ty, place, 0, ir.Operator.Invalid)
+}
+
+func read_local(m: edit ir.Module, w: view Trace, local: u64): u64 {
+    let ty = m.locals[local - 1].ty
+    let place = local_place(edit m, view w, local, ty)
+    return read(edit m, view w, place)
+}
+
+func two(m: edit ir.Module, w: view Trace, op: ir.Operator, ty: u64, a: u64, b: u64): u64 {
+    return add_node(edit m, view w, ir.NodeKind.Binary, ty, a, b, op)
+}
+
+func bind_new(m: edit ir.Module, w: view Trace, ty: u64, mutable: bool, value: u64, out: edit List<u64>): u64 {
+    let local = add_local(edit m, view w, ty, mutable)
+    out.add(add_node(edit m, view w, ir.NodeKind.Bind, 1, local, value, ir.Operator.Invalid))
+    return local
+}
+
+func assign(m: edit ir.Module, w: view Trace, place: u64, op: ir.Operator, value: u64, out: edit List<u64>) {
+    out.add(add_node(edit m, view w, ir.NodeKind.Assign, 1, place, value, op))
+}
+
+func block_node(m: edit ir.Module, w: view Trace, statements: view List<u64>): u64 {
+    let range = inputs(edit m, statements)
+    let id = add_node(edit m, view w, ir.NodeKind.Block, 1, 0, 0, ir.Operator.Invalid)
+    m.nodes[id - 1].operands = range
+    return id
+}
+
+func open_scope(m: edit ir.Module, w: edit Trace): u64 {
+    let parent = w.scope
+    m.scopes.add(ir.Scope { function: w.function, parent: parent, span: w.span })
+    w.scope = m.scopes.length
+    return parent
+}
+
+func array_type(m: edit ir.Module, element: u64, count: u64): u64 {
+    for i in 0..m.types.length {
+        let t = m.types[i]
+        if t.kind == ir.TypeKind.Array && t.element == element && t.length != 0 && m.constants[t.length - 1].kind == ir.ConstantKind.Value &&
+            array_count(m, i + 1) == count { return i + 1 }
+    }
+    let length = constant_of(edit m, 10, count)
+    var t = m.types[element - 1]
+    t.kind = ir.TypeKind.Array
+    t.bits = 0
+    t.signed = false
+    t.element = element
+    t.length = length
+    t.symbol = 0
+    t.fields = ir.empty_range()
+    m.types.add(t)
+    return m.types.length
+}
+
+func call_node(m: edit ir.Module, w: view Trace, target: u64, ty: u64, arguments: view List<u64>): u64 {
+    let range = inputs(edit m, arguments)
+    let id = add_node(edit m, view w, ir.NodeKind.Call, ty, target, 0, ir.Operator.Invalid)
+    m.nodes[id - 1].operands = range
+    m.nodes[id - 1].call_target = ir.CallTargetKind.Declaration
+    return id
+}
+
+func construct(m: edit ir.Module, w: view Trace, declaration: u64, ty: u64, parts: view List<u64>): u64 {
+    let range = inputs(edit m, parts)
+    let id = add_node(edit m, view w, ir.NodeKind.Construct, ty, declaration, 0, ir.Operator.Invalid)
+    m.nodes[id - 1].operands = range
+    return id
+}
+
+// All bits zero, for a scalar or a fixed array of one. A long array is a constant that is copied.
+func zero(m: edit ir.Module, w: view Trace, ty: u64): u64 {
+    let t = m.types[ty - 1]
+    if t.kind != ir.TypeKind.Array {
+        let constant = constant_of(edit m, ty, 0)
+        return literal(edit m, view w, ty, constant)
+    }
+    let count = array_count(m, ty)
+    let element = m.types[t.element - 1]
+    if count > 8 && element.kind != ir.TypeKind.Array {
+        var width: u64 = 1
+        if element.kind != ir.TypeKind.Bool { width = (element.bits as u64) / 8 }
+        let start = m.bytes.length
+        for i in 0..count * width { m.bytes.add(0) }
+        m.constants.add(ir.Constant { kind: ir.ConstantKind.Value, ty: ty, bytes: ir.Range { start: start, count: count * width }, parameter: 0, expression: 0 })
+        return literal(edit m, view w, ty, m.constants.length)
+    }
+    var parts: List<u64> = list[]
+    for i in 0..count { parts.add(zero(edit m, view w, t.element)) }
+    return construct(edit m, view w, w.sequence, ty, view parts)
+}
+
+func variable_type(m: edit ir.Module, w: view Trace, v: Variable): u64 {
+    var ty = v.ty
+    var i = v.count
+    while i > 0 {
+        i -= 1
+        ty = array_type(edit m, ty, w.dims[v.first + i])
+    }
+    return ty
+}
+
+// The loops around a block, outermost first, as their steps.
+func loops_around(w: view Trace, block: u64): List<u64> {
+    var inner: List<u64> = list[]
+    var at = block
+    while at != 0 {
+        if w.blocks[at - 1].loop_step != 0 { inner.add(w.blocks[at - 1].loop_step) }
+        at = w.blocks[at - 1].parent
+    }
+    var out: List<u64> = list[]
+    while inner.length > 0 { out.add(inner.pop().unwrap()) }
+    return take out
+}
+
+// Where a kept value is in this round: the counters of the loops around it, as one index.
+func slot_place(m: edit ir.Module, w: view Trace, value: u64): u64 {
+    let v = w.values[value - 1]
+    let around = loops_around(view w, v.block)
+    let ty = m.locals[v.slot - 1].ty
+    if around.length == 0 { return local_place(edit m, view w, v.slot, ty) }
+    var index: u64 = 0
+    for i in 0..around.length {
+        let s = w.steps[around[i] - 1]
+        let counter = read_local(edit m, view w, w.values[s.out - 1].local)
+        if i == 0 { index = counter } else {
+            let rounds = count_literal(edit m, view w, s.rounds)
+            let scaled = two(edit m, view w, ir.Operator.Multiply, 10, index, rounds)
+            index = two(edit m, view w, ir.Operator.Add, 10, scaled, counter)
+        }
+    }
+    let indices: List<u64> = list[index]
+    return indexed_place(edit m, view w, v.slot, ty, view indices)
+}
+
+func path_place(m: edit ir.Module, w: view Trace, path: u64, indices: view List<u64>): u64 {
+    let p = w.paths[path - 1]
+    let start = m.projections.length
+    var next: u64 = 0
+    var ty = m.locals[p.root - 1].ty
+    for i in 0..p.count {
+        var step = w.path_steps[p.first + i]
+        step.span = w.span
+        if step.kind == ir.ProjectionKind.Index {
+            step.index_node = indices[next]
+            next += 1
+        }
+        ty = step.ty
+        m.projections.add(step)
+    }
+    var range = ir.empty_range()
+    if p.count > 0 { range = ir.Range { start: start, count: p.count } }
+    m.places.add(ir.Place { root: p.root, projections: range, ty: ty, span: w.span })
+    return m.places.length
+}
+
+// The expression of a step that makes a value, from the expressions of what it reads.
+func expression(m: edit ir.Module, w: view Trace, s: Step, back: bool): u64 {
+    let ty = w.values[s.out - 1].ty
+    if s.kind == STEP_LOAD {
+        let place = variable_place(edit m, view w, s, back)
+        return read(edit m, view w, place)
+    }
+    let a = value_node(edit m, view w, s.a, back)
+    if s.kind == STEP_BINARY {
+        let b = value_node(edit m, view w, s.b, back)
+        return two(edit m, view w, s.op, ty, a, b)
+    }
+    if s.kind == STEP_UNARY { return add_node(edit m, view w, ir.NodeKind.Unary, ty, a, 0, s.op) }
+    if s.kind == STEP_CAST { return add_node(edit m, view w, ir.NodeKind.Cast, ty, a, 0, ir.Operator.Invalid) }
+    var arguments: List<u64> = list[a]
+    if s.b != 0 { arguments.add(value_node(edit m, view w, s.b, back)) }
+    return call_node(edit m, view w, s.target, ty, view arguments)
+}
+
+// The place a load or store names; `back` when the backward sweep asks.
+func variable_place(m: edit ir.Module, w: view Trace, s: Step, back: bool): u64 {
+    let v = w.variables[s.variable - 1]
+    var indices: List<u64> = list[]
+    for i in 0..s.count { indices.add(value_node(edit m, view w, w.indices[s.first + i], back)) }
+    if v.path != 0 { return path_place(edit m, view w, v.path, view indices) }
+    let ty = m.locals[v.local - 1].ty
+    return indexed_place(edit m, view w, v.local, ty, view indices)
+}
+
+func adjoint_place(m: edit ir.Module, w: view Trace, s: Step): u64 {
+    let v = w.variables[s.variable - 1]
+    var indices: List<u64> = list[]
+    for i in 0..s.count { indices.add(value_node(edit m, view w, w.indices[s.first + i], true)) }
+    let ty = m.locals[v.adjoint - 1].ty
+    return indexed_place(edit m, view w, v.adjoint, ty, view indices)
+}
+
+func value_node(m: edit ir.Module, w: view Trace, value: u64, back: bool): u64 {
+    let v = w.values[value - 1]
+    if v.constant != 0 { return literal(edit m, view w, v.ty, v.constant) }
+    if v.path != 0 {
+        let empty: List<u64> = list[]
+        let place = path_place(edit m, view w, v.path, view empty)
+        return read(edit m, view w, place)
+    }
+    if !back || v.block == 1 || w.steps[v.step - 1].kind == STEP_LOOP { return read_local(edit m, view w, v.local) }
+    if made_again(m, view w, value, 0) { return expression(edit m, view w, w.steps[v.step - 1], true) }
+    let place = slot_place(edit m, view w, value)
+    return read(edit m, view w, place)
+}
+
+// ---------- forward sweep ----------
+func forward(m: edit ir.Module, w: edit Trace, block: u64, out: edit List<u64>) {
+    var at = w.blocks[block - 1].head
+    while at != 0 {
+        let s = w.steps[at - 1]
+        at = s.after
+        w.span = s.span
+        if s.kind == STEP_STORE {
+            let value = value_node(edit m, view w, s.a, false)
+            let place = variable_place(edit m, view w, s, false)
+            assign(edit m, view w, place, ir.Operator.Assign, value, edit out)
+            continue
+        }
+        if s.kind == STEP_CALL {
+            let arguments: List<u64> = list[value_node(edit m, view w, s.a, false)]
+            out.add(call_node(edit m, view w, s.target, 1, view arguments))
+            continue
+        }
+        if s.kind == STEP_IF {
+            let condition = value_node(edit m, view w, s.a, false)
+            let yes = sweep_block(edit m, edit w, s.yes, true)
+            var no: u64 = 0
+            if w.blocks[s.no - 1].head != 0 { no = sweep_block(edit m, edit w, s.no, true) }
+            w.span = s.span
+            let id = add_node(edit m, view w, ir.NodeKind.If, 1, condition, yes, ir.Operator.Invalid)
+            m.nodes[id - 1].c = no
+            out.add(id)
+            continue
+        }
+        if s.kind == STEP_LOOP {
+            loop_node(edit m, edit w, s, true, edit out)
+            continue
+        }
+        let made = expression(edit m, view w, s, false)
+        w.values[s.out - 1].local = bind_new(edit m, view w, w.values[s.out - 1].ty, false, made, edit out)
+        if w.values[s.out - 1].slot != 0 {
+            let place = slot_place(edit m, view w, s.out)
+            let held = read_local(edit m, view w, w.values[s.out - 1].local)
+            assign(edit m, view w, place, ir.Operator.Assign, held, edit out)
+        }
+    }
+}
+
+func sweep_block(m: edit ir.Module, w: edit Trace, block: u64, ahead: bool): u64 {
+    let parent = open_scope(edit m, edit w)
+    var inside: List<u64> = list[]
+    if ahead { forward(edit m, edit w, block, edit inside) } else { backward(edit m, edit w, block, edit inside) }
+    let made = block_node(edit m, view w, view inside)
+    w.scope = parent
+    return made
+}
+
+// A loop of the forward sweep counts up from 0, one of the backward sweep down to 0.
+func loop_node(m: edit ir.Module, w: edit Trace, s: Step, ahead: bool, out: edit List<u64>) {
+    var start: u64 = s.rounds
+    if ahead { start = 0 }
+    let first = count_literal(edit m, view w, start)
+    let counter = bind_new(edit m, view w, 10, true, first, edit out)
+    w.values[s.out - 1].local = counter
+    let outside = open_scope(edit m, edit w)
+    let now = read_local(edit m, view w, counter)
+    var limit: u64 = 0
+    var op = ir.Operator.Greater
+    if ahead {
+        limit = s.rounds
+        op = ir.Operator.Less
+    }
+    let bound = count_literal(edit m, view w, limit)
+    let condition = two(edit m, view w, op, 2, now, bound)
+    let parent = open_scope(edit m, edit w)
+    var inside: List<u64> = list[]
+    if ahead { forward(edit m, edit w, s.yes, edit inside) }
+    w.span = s.span
+    let place = local_place(edit m, view w, counter, 10)
+    let one_more = count_literal(edit m, view w, 1)
+    var change = ir.Operator.SubtractAssign
+    if ahead { change = ir.Operator.AddAssign }
+    assign(edit m, view w, place, change, one_more, edit inside)
+    if !ahead { backward(edit m, edit w, s.yes, edit inside) }
+    let body = block_node(edit m, view w, view inside)
+    w.scope = parent
+    out.add(add_node(edit m, view w, ir.NodeKind.While, 1, condition, body, ir.Operator.Invalid))
+    w.scope = outside
+}
+
+// ---------- backward sweep ----------
+// Adds `amount` to the adjoint of a value: its first amount makes the local.
+func give(m: edit ir.Module, w: edit Trace, value: u64, amount: u64, out: edit List<u64>) {
+    let v = w.values[value - 1]
+    if v.adjoint == 0 {
+        w.values[value - 1].adjoint = bind_new(edit m, view w, v.ty, true, amount, edit out)
+        return
+    }
+    let place = local_place(edit m, view w, v.adjoint, v.ty)
+    assign(edit m, view w, place, ir.Operator.AddAssign, amount, edit out)
+}
+
+func negated(m: edit ir.Module, w: view Trace, ty: u64, a: u64): u64 { return add_node(edit m, view w, ir.NodeKind.Unary, ty, a, 0, ir.Operator.Negate) }
+
+func seed(m: edit ir.Module, w: view Trace, s: Step): u64 { return read_local(edit m, view w, w.values[s.out - 1].adjoint) }
+
+func times(m: edit ir.Module, w: view Trace, ty: u64, a: u64, b: u64): u64 { return two(edit m, view w, ir.Operator.Multiply, ty, a, b) }
+
+func over(m: edit ir.Module, w: view Trace, ty: u64, a: u64, b: u64): u64 { return two(edit m, view w, ir.Operator.Divide, ty, a, b) }
+
+// Runs `inside` only when the value `test` is above 0.
+func when_positive(m: edit ir.Module, w: edit Trace, test: u64, ty: u64, inside: view List<u64>, parent: u64, out: edit List<u64>) {
+    let body = block_node(edit m, view w, inside)
+    w.scope = parent
+    let empty = number(edit m, view w, ty, 0.0)
+    let condition = two(edit m, view w, ir.Operator.Greater, 2, test, empty)
+    out.add(add_node(edit m, view w, ir.NodeKind.If, 1, condition, body, ir.Operator.Invalid))
+}
+
+func math_back(m: edit ir.Module, w: edit Trace, s: Step, out: edit List<u64>) {
+    let ty = w.values[s.out - 1].ty
+    let r = s.rule
+    if r == MATH_SQRT {
+        // The slope at 0 is infinite; 0 is taken there, so that the length of a zero vector has a gradient.
+        let parent = open_scope(edit m, edit w)
+        var inside: List<u64> = list[]
+        let half = number(edit m, view w, ty, 0.5)
+        let part1 = seed(edit m, view w, s)
+        let scaled = times(edit m, view w, ty, part1, half)
+        let part2 = value_node(edit m, view w, s.out, true)
+        let amount = over(edit m, view w, ty, scaled, part2)
+        give(edit m, edit w, s.a, amount, edit inside)
+        w.scope = parent
+        let test = value_node(edit m, view w, s.out, true)
+        when_positive(edit m, edit w, test, ty, view inside, parent, edit out)
+        return
+    }
+    if r == MATH_ATAN2 {
+        let part3 = value_node(edit m, view w, s.a, true)
+        let part4 = value_node(edit m, view w, s.a, true)
+        let y2 = times(edit m, view w, ty, part3, part4)
+        let part5 = value_node(edit m, view w, s.b, true)
+        let part6 = value_node(edit m, view w, s.b, true)
+        let x2 = times(edit m, view w, ty, part5, part6)
+        let sum = two(edit m, view w, ir.Operator.Add, ty, y2, x2)
+        let square = bind_new(edit m, view w, ty, false, sum, edit out)
+        let parent = open_scope(edit m, edit w)
+        var inside: List<u64> = list[]
+        if active(view w, s.a) {
+            let part7 = seed(edit m, view w, s)
+            let part8 = value_node(edit m, view w, s.b, true)
+            let top = times(edit m, view w, ty, part7, part8)
+            let part9 = read_local(edit m, view w, square)
+            let amount = over(edit m, view w, ty, top, part9)
+            give(edit m, edit w, s.a, amount, edit inside)
+        }
+        if active(view w, s.b) {
+            let part10 = seed(edit m, view w, s)
+            let part11 = value_node(edit m, view w, s.a, true)
+            let top = times(edit m, view w, ty, part10, part11)
+            let part12 = read_local(edit m, view w, square)
+            let part = over(edit m, view w, ty, top, part12)
+            let part13 = negated(edit m, view w, ty, part)
+            give(edit m, edit w, s.b, part13, edit inside)
+        }
+        w.scope = parent
+        let test = read_local(edit m, view w, square)
+        when_positive(edit m, edit w, test, ty, view inside, parent, edit out)
+        return
+    }
+    if r == MATH_POW {
+        if active(view w, s.a) {
+            let part14 = value_node(edit m, view w, s.b, true)
+            let part15 = number(edit m, view w, ty, 1.0)
+            let less = two(edit m, view w, ir.Operator.Subtract, ty, part14, part15)
+            let arguments: List<u64> = list[value_node(edit m, view w, s.a, true), less]
+            let power = call_node(edit m, view w, s.target, ty, view arguments)
+            let part16 = seed(edit m, view w, s)
+            let part17 = value_node(edit m, view w, s.b, true)
+            let scaled = times(edit m, view w, ty, part16, part17)
+            let part18 = times(edit m, view w, ty, scaled, power)
+            give(edit m, edit w, s.a, part18, edit out)
+        }
+        if active(view w, s.b) {
+            var log = sibling(m, view w.library, s.target, MATH_LOG)
+            let binary_log = log == 0
+            if binary_log { log = sibling(m, view w.library, s.target, MATH_LOG2) }
+            if log == 0 {
+                refuse(edit w, s.span, "@diff: the exponent of a power depends on a parameter, which needs a logarithm: declare `log` or `log2` beside `pow`")
+                return
+            }
+            let parent = open_scope(edit m, edit w)
+            var inside: List<u64> = list[]
+            let arguments: List<u64> = list[value_node(edit m, view w, s.a, true)]
+            var slope = call_node(edit m, view w, log, ty, view arguments)
+            if binary_log {
+                let part19 = number(edit m, view w, ty, 0.6931471805599453)
+                slope = times(edit m, view w, ty, slope, part19)
+            }
+            let part20 = seed(edit m, view w, s)
+            let part21 = value_node(edit m, view w, s.out, true)
+            let scaled = times(edit m, view w, ty, part20, part21)
+            let part22 = times(edit m, view w, ty, scaled, slope)
+            give(edit m, edit w, s.b, part22, edit inside)
+            w.scope = parent
+            let test = value_node(edit m, view w, s.a, true)
+            when_positive(edit m, edit w, test, ty, view inside, parent, edit out)
+        }
+        return
+    }
+    var amount: u64 = 0
+    if r == MATH_SIN || r == MATH_COS {
+        let known = partner(view w, s)
+        var slope: u64 = 0
+        if known != 0 { slope = value_node(edit m, view w, known, true) } else {
+            var other = MATH_COS
+            if r == MATH_COS { other = MATH_SIN }
+            let target = sibling(m, view w.library, s.target, other)
+            if target == 0 {
+                refuse(edit w, s.span, "@diff: the derivative of a sine needs a cosine and the other way round: declare both")
+                return
+            }
+            let arguments: List<u64> = list[value_node(edit m, view w, s.a, true)]
+            slope = call_node(edit m, view w, target, ty, view arguments)
+        }
+        let given = seed(edit m, view w, s)
+        amount = times(edit m, view w, ty, given, slope)
+        if r == MATH_COS { amount = negated(edit m, view w, ty, amount) }
+    } else if r == MATH_TAN || r == MATH_ATAN {
+        var of = s.a
+        if r == MATH_TAN { of = s.out }
+        let part24 = value_node(edit m, view w, of, true)
+        let part25 = value_node(edit m, view w, of, true)
+        let square = times(edit m, view w, ty, part24, part25)
+        let part26 = number(edit m, view w, ty, 1.0)
+        let slope = two(edit m, view w, ir.Operator.Add, ty, part26, square)
+        let given = seed(edit m, view w, s)
+        if r == MATH_TAN { amount = times(edit m, view w, ty, given, slope) } else { amount = over(edit m, view w, ty, given, slope) }
+    } else if r == MATH_EXP || r == MATH_EXP2 {
+        let part27 = seed(edit m, view w, s)
+        let part28 = value_node(edit m, view w, s.out, true)
+        amount = times(edit m, view w, ty, part27, part28)
+        if r == MATH_EXP2 {
+            let part29 = number(edit m, view w, ty, 0.6931471805599453)
+            amount = times(edit m, view w, ty, amount, part29)
+        }
+    } else {
+        var below = value_node(edit m, view w, s.a, true)
+        if r == MATH_LOG2 {
+            let part30 = number(edit m, view w, ty, 0.6931471805599453)
+            below = times(edit m, view w, ty, below, part30)
+        }
+        let part31 = seed(edit m, view w, s)
+        amount = over(edit m, view w, ty, part31, below)
+    }
+    give(edit m, edit w, s.a, amount, edit out)
+}
+
+func backward(m: edit ir.Module, w: edit Trace, block: u64, out: edit List<u64>) {
+    // Adjoints that inner blocks add to are there before them.
+    var at = w.blocks[block - 1].head
+    while at != 0 {
+        let s = w.steps[at - 1]
+        at = s.after
+        if s.out != 0 && s.kind != STEP_LOOP && active(view w, s.out) && w.values[s.out - 1].spread && w.values[s.out - 1].adjoint == 0 {
+            w.span = s.span
+            let empty = zero(edit m, view w, w.values[s.out - 1].ty)
+            give(edit m, edit w, s.out, empty, edit out)
+        }
+    }
+    at = w.blocks[block - 1].last
+    while at != 0 && !refused(view w) {
+        let id = at
+        let s = w.steps[at - 1]
+        at = s.before
+        if !step_active(view w, id) { continue }
+        w.span = s.span
+        if s.kind == STEP_IF {
+            let condition = value_node(edit m, view w, s.a, true)
+            let yes = sweep_block(edit m, edit w, s.yes, false)
+            var no: u64 = 0
+            if block_active(view w, s.no) { no = sweep_block(edit m, edit w, s.no, false) }
+            w.span = s.span
+            let made = add_node(edit m, view w, ir.NodeKind.If, 1, condition, yes, ir.Operator.Invalid)
+            m.nodes[made - 1].c = no
+            out.add(made)
+            continue
+        }
+        if s.kind == STEP_LOOP {
+            loop_node(edit m, edit w, s, false, edit out)
+            continue
+        }
+        if s.kind == STEP_STORE {
+            let ty = w.variables[s.variable - 1].ty
+            if active(view w, s.a) {
+                let from = adjoint_place(edit m, view w, s)
+                let part32 = read(edit m, view w, from)
+                let held = bind_new(edit m, view w, ty, false, part32, edit out)
+                let to = adjoint_place(edit m, view w, s)
+                let part33 = zero(edit m, view w, ty)
+                assign(edit m, view w, to, ir.Operator.Assign, part33, edit out)
+                let part34 = read_local(edit m, view w, held)
+                give(edit m, edit w, s.a, part34, edit out)
+            } else {
+                let to = adjoint_place(edit m, view w, s)
+                let part35 = zero(edit m, view w, ty)
+                assign(edit m, view w, to, ir.Operator.Assign, part35, edit out)
+            }
+            continue
+        }
+        // Nothing after it used the value on this path.
+        if w.values[s.out - 1].adjoint == 0 { continue }
+        let ty = w.values[s.out - 1].ty
+        if s.kind == STEP_LOAD {
+            let to = adjoint_place(edit m, view w, s)
+            let part36 = seed(edit m, view w, s)
+            assign(edit m, view w, to, ir.Operator.AddAssign, part36, edit out)
+        } else if s.kind == STEP_UNARY {
+            let part37 = seed(edit m, view w, s)
+            let part38 = negated(edit m, view w, ty, part37)
+            give(edit m, edit w, s.a, part38, edit out)
+        } else if s.kind == STEP_CAST {
+            let part39 = seed(edit m, view w, s)
+            let back = add_node(edit m, view w, ir.NodeKind.Cast, w.values[s.a - 1].ty, part39, 0, ir.Operator.Invalid)
+            give(edit m, edit w, s.a, back, edit out)
+        } else if s.kind == STEP_MATH {
+            math_back(edit m, edit w, s, edit out)
+        } else if s.op == ir.Operator.Add || s.op == ir.Operator.Subtract {
+            if active(view w, s.a) {
+                let part40 = seed(edit m, view w, s)
+                give(edit m, edit w, s.a, part40, edit out)
+            }
+            if active(view w, s.b) {
+                var amount = seed(edit m, view w, s)
+                if s.op == ir.Operator.Subtract { amount = negated(edit m, view w, ty, amount) }
+                give(edit m, edit w, s.b, amount, edit out)
+            }
+        } else if s.op == ir.Operator.Multiply {
+            if active(view w, s.a) {
+                let part41 = seed(edit m, view w, s)
+                let part42 = value_node(edit m, view w, s.b, true)
+                let amount = times(edit m, view w, ty, part41, part42)
+                give(edit m, edit w, s.a, amount, edit out)
+            }
+            if active(view w, s.b) {
+                let part43 = seed(edit m, view w, s)
+                let part44 = value_node(edit m, view w, s.a, true)
+                let amount = times(edit m, view w, ty, part43, part44)
+                give(edit m, edit w, s.b, amount, edit out)
+            }
+        } else {
+            // q = a / b: a gets seed / b, b gets -seed / b * q.
+            let part45 = seed(edit m, view w, s)
+            let part46 = value_node(edit m, view w, s.b, true)
+            let share = over(edit m, view w, ty, part45, part46)
+            let part = bind_new(edit m, view w, ty, false, share, edit out)
+            if active(view w, s.a) {
+                let part47 = read_local(edit m, view w, part)
+                give(edit m, edit w, s.a, part47, edit out)
+            }
+            if active(view w, s.b) {
+                let part48 = read_local(edit m, view w, part)
+                let part49 = value_node(edit m, view w, s.out, true)
+                let amount = times(edit m, view w, ty, part48, part49)
+                let part50 = negated(edit m, view w, ty, amount)
+                give(edit m, edit w, s.b, part50, edit out)
+            }
+        }
+    }
+}
+
+// ---------- parameters and the result ----------
+// Names the numbers of a parameter: a value for each scalar, a variable for each array of one.
+func name_parameter(m: view ir.Module, w: edit Trace, root: u64, given: u64, steps: view List<ir.Projection>, dims: view List<u64>, out: edit List<u64>) {
+    let ty = bare(m, given)
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Struct {
+        for i in 0..t.fields.count {
+            let field = t.fields.start + i + 1
+            var deeper: List<ir.Projection> = list[]
+            for k in 0..steps.length { deeper.add(steps[k]) }
+            deeper.add(ir.Projection { kind: ir.ProjectionKind.Field, field: field, index_node: 0, constant: 0, ty: m.fields[field - 1].ty, span: w.span })
+            name_parameter(m, edit w, root, m.fields[field - 1].ty, view deeper, dims, edit out)
+        }
+        return
+    }
+    if t.kind == ir.TypeKind.Array {
+        var deeper: List<ir.Projection> = list[]
+        for k in 0..steps.length { deeper.add(steps[k]) }
+        deeper.add(ir.Projection { kind: ir.ProjectionKind.Index, field: 0, index_node: 0, constant: 0, ty: t.element, span: w.span })
+        var more: List<u64> = list[]
+        for k in 0..dims.length { more.add(dims[k]) }
+        more.add(array_count(m, ty))
+        name_parameter(m, edit w, root, t.element, view deeper, view more, edit out)
+        return
+    }
+    let first = w.path_steps.length
+    for k in 0..steps.length { w.path_steps.add(steps[k]) }
+    w.paths.add(Path { root: root, first: first, count: steps.length })
+    let path = w.paths.length
+    if dims.length == 0 {
+        var v = new_value(edit w, ty)
+        v.path = path
+        v.varied = t.kind == ir.TypeKind.Float
+        w.values.add(v)
+        out.add(w.values.length)
+        return
+    }
+    let start = w.dims.length
+    for k in 0..dims.length { w.dims.add(dims[k]) }
+    w.variables.add(Variable { ty: ty, first: start, count: dims.length, path: path, table: 0, varied: t.kind == ir.TypeKind.Float, useful: false, local: 0, adjoint: 0 })
+    out.add(w.variables.length)
+}
+
+func struct_declaration(m: view ir.Module, ty: u64): u64 {
+    for i in 0..m.declarations.length { if m.declarations[i].ty == ty && m.declarations[i].kind == ir.DeclKind.Struct { return i + 1 } }
+    // `Net<3>` is made with the declaration of `Net`, whose symbol its type has.
+    let symbol = m.types[ty - 1].symbol
+    if symbol == 0 { return 0 }
+    for i in 0..m.declarations.length { if m.declarations[i].symbol == symbol && m.declarations[i].kind == ir.DeclKind.Struct { return i + 1 } }
+    return 0
+}
+
+// Whether what stands in an array, however deep, are structs.
+func of_structs(m: view ir.Module, element: u64): bool {
+    let ty = bare(m, element)
+    if kind_of(m, ty) == ir.TypeKind.Array { return of_structs(m, m.types[ty - 1].element) }
+    return kind_of(m, ty) == ir.TypeKind.Struct
+}
+
+// The gradient of a parameter as a value of its type. `places` are its scalars and arrays in order, `next` the one
+// this part starts at, `indices` the elements taken so far.
+func gradient(m: edit ir.Module, w: edit Trace, given: u64, places: view List<u64>, next: u64, indices: view List<u64>): u64 {
+    let ty = bare(m, given)
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Struct {
+        let declaration = struct_declaration(m, ty)
+        if declaration == 0 {
+            refuse(edit w, w.span, "@diff: a parameter of this type cannot have a gradient")
+            return 0
+        }
+        var parts: List<u64> = list[]
+        for i in 0..t.fields.count {
+            let field = m.fields[t.fields.start + i]
+            let at = next + field_offset(m, ty, t.fields.start + i + 1)
+            parts.add(gradient(edit m, edit w, field.ty, places, at, indices))
+        }
+        return construct(edit m, view w, declaration, ty, view parts)
+    }
+    if t.kind == ir.TypeKind.Array && indices.length == 0 {
+        // An array of numbers is its adjoint, copied whole.
+        let own = w.variables[places[next] - 1].adjoint
+        if own != 0 && m.locals[own - 1].ty == ty { return read_local(edit m, view w, own) }
+        if own == 0 && !of_structs(m, t.element) { return zero(edit m, view w, ty) }
+    }
+    if t.kind == ir.TypeKind.Array {
+        var parts: List<u64> = list[]
+        for i in 0..array_count(m, ty) {
+            var deeper: List<u64> = list[]
+            for k in 0..indices.length { deeper.add(indices[k]) }
+            deeper.add(i)
+            parts.add(gradient(edit m, edit w, t.element, places, next, view deeper))
+        }
+        return construct(edit m, view w, w.sequence, ty, view parts)
+    }
+    var adjoint: u64 = 0
+    if indices.length == 0 { adjoint = w.values[places[next] - 1].adjoint } else { adjoint = w.variables[places[next] - 1].adjoint }
+    if adjoint == 0 { return zero(edit m, view w, ty) }
+    var nodes: List<u64> = list[]
+    for k in 0..indices.length { nodes.add(count_literal(edit m, view w, indices[k])) }
+    let whole = m.locals[adjoint - 1].ty
+    let place = indexed_place(edit m, view w, adjoint, whole, view nodes)
+    return read(edit m, view w, place)
+}
+
+// ---------- the pass ----------
+// The function `<name>Grad` of the same file, or 0 when this compile does not read it.
+pub func stub_of(m: view ir.Module, declaration: u64): u64 {
+    let source = m.symbols[m.declarations[declaration - 1].symbol - 1].source
+    let wanted = m.names[declared_name(m, declaration) - 1]
+    let tail = "Grad"
+    for i in 0..m.declarations.length {
+        let d = m.declarations[i]
+        if d.kind != ir.DeclKind.Function || d.symbol == 0 || m.symbols[d.symbol - 1].source != source { continue }
+        let r = m.names[declared_name(m, i + 1) - 1]
+        if r.count != wanted.count + tail.byteLength { continue }
+        var same = true
+        for k in 0..wanted.count { if m.bytes[r.start + k] != m.bytes[wanted.start + k] { same = false } }
+        for k in 0..tail.byteLength { if m.bytes[r.start + wanted.count + k] != tail.byte(k) { same = false } }
+        if same { return i + 1 }
+    }
+    return 0
+}
+
+func write_gradient(m: edit ir.Module, w: edit Trace, original: u64, stub: u64) {
+    let f = m.functions[original - 1]
+    let signature = m.signatures[m.declarations[f.declaration - 1].signature - 1]
+    let count = signature.parameters.count
+    w.span = m.declarations[f.declaration - 1].span
+    if !is_float(m, signature.result) {
+        refuse(edit w, w.span, "@diff: the function returns one f32 or f64, whose gradient this is")
+        return
+    }
+    let count_before = m.locals.length
+    for i in 0..count_before { w.names.add(Named { kind: 0, first: 0, count: 0 }) }
+    m.functions.add(ir.Function { declaration: stub, body: 0, scope: 0, locals: ir.empty_range(), specialization: 0 })
+    let function = m.functions.length
+    w.function = function
+    let outside = open_scope(edit m, edit w)
+    m.functions[function - 1].scope = w.scope
+    let first_local = m.locals.length
+    for i in 0..count {
+        let parameter = m.parameters[m.signatures[m.declarations[stub - 1].signature - 1].parameters.start + i]
+        m.locals.add(ir.Local { function: function, name: parameter.name, ty: parameter.ty, scope: w.scope, role: ir.LocalRole.Parameter,
+            mutable: false, span: w.span })
+    }
+    w.blocks.add(Block { head: 0, last: 0, parent: 0, loop_step: 0 })
+    w.block = 1
+    // `places` holds each parameter's scalars and arrays, `starts` where they begin.
+    var places: List<u64> = list[]
+    var starts: List<u64> = list[]
+    for i in 0..count {
+        let original_local = f.locals.start + i
+        let l = m.locals[original_local]
+        starts.add(places.length)
+        if !numeric(m, l.ty, 0) || kind_of(m, l.ty) == ir.TypeKind.Edit {
+            refuse(edit w, l.span, "@diff: a parameter is f32, f64, an integer, a bool, or a fixed array or Copy struct of them")
+            return
+        }
+        let no_steps: List<ir.Projection> = list[]
+        let no_dims: List<u64> = list[]
+        let from = places.length
+        name_parameter(m, edit w, first_local + i + 1, l.ty, view no_steps, view no_dims, edit places)
+        var named = Named { kind: 1, first: 0, count: 0 }
+        if has_array(m, l.ty) {
+            // Scalars beside arrays are read through variables too, so the parameter is one place.
+            var own = parameter_ref(m, edit w, l.ty, edit places, from)
+            if l.mutable {
+                let changed = fresh_ref(m, edit w, l.ty)
+                copy_ref(edit m, edit w, own, changed, l.span)
+                own = changed
+            }
+            named = Named { kind: 2, first: own, count: 0 }
+        } else {
+            var numbers: List<u64> = list[]
+            for k in from..places.length { numbers.add(places[k]) }
+            if l.mutable {
+                let own = fresh_ref(m, edit w, l.ty)
+                store(edit w, own, view numbers, l.span)
+                named = Named { kind: 2, first: own, count: 0 }
+            } else { named = name_values(edit w, view numbers) }
+        }
+        w.names[original_local] = named
+    }
+    let result = inline(edit m, edit w, original, 0)
+    if refused(view w) { return }
+    let value = result[0]
+    w.values[value - 1].useful = true
+    analyse(m, edit w)
+    plan(m, edit w)
+    w.span = m.declarations[f.declaration - 1].span
+
+    // The locals both sweeps share.
+    var out: List<u64> = list[]
+    for i in 0..w.variables.length {
+        let v = w.variables[i]
+        if v.path == 0 {
+            let ty = variable_type(edit m, view w, v)
+            var first = 0 as u64
+            if v.table != 0 { first = literal(edit m, view w, ty, v.table) } else { first = zero(edit m, view w, ty) }
+            w.variables[i].local = bind_new(edit m, view w, ty, v.table == 0, first, edit out)
+        }
+    }
+    var kept: u64 = 0
+    for i in 0..w.values.length {
+        let v = w.values[i]
+        if !v.needed || v.block == 1 { continue }
+        let around = loops_around(view w, v.block)
+        var rounds: u64 = 1
+        for k in 0..around.length {
+            rounds = rounds * w.steps[around[k] - 1].rounds
+            if rounds > KEPT_LIMIT { break }
+        }
+        var width: u64 = 1
+        if m.types[v.ty - 1].kind != ir.TypeKind.Bool { width = (m.types[v.ty - 1].bits as u64) / 8 }
+        kept += rounds * width
+        if kept > KEPT_LIMIT || rounds > 65536 {
+            w.span = w.steps[v.step - 1].span
+            refuse(edit w, w.span, "@diff: the rounds of its loops need more than 256 KB of kept values; use fewer rounds, or take the gradient of one stretch at a time")
+            return
+        }
+        var ty = v.ty
+        if around.length > 0 { ty = array_type(edit m, v.ty, rounds) }
+        let empty = zero(edit m, view w, ty)
+        w.values[i].slot = bind_new(edit m, view w, ty, true, empty, edit out)
+    }
+    w.kept = kept
+    forward(edit m, edit w, 1, edit out)
+    w.span = m.declarations[f.declaration - 1].span
+    for i in 0..w.variables.length {
+        if !variable_active(view w, i + 1) { continue }
+        let ty = variable_type(edit m, view w, w.variables[i])
+        let empty = zero(edit m, view w, ty)
+        w.variables[i].adjoint = bind_new(edit m, view w, ty, true, empty, edit out)
+    }
+    for i in 0..w.values.length {
+        if w.values[i].path != 0 && w.values[i].spread && active(view w, i + 1) {
+            let empty = zero(edit m, view w, w.values[i].ty)
+            give(edit m, edit w, i + 1, empty, edit out)
+        }
+    }
+    if active(view w, value) {
+        let whole = number(edit m, view w, w.values[value - 1].ty, 1.0)
+        give(edit m, edit w, value, whole, edit out)
+        backward(edit m, edit w, 1, edit out)
+        if refused(view w) { return }
+    }
+    w.span = m.declarations[f.declaration - 1].span
+    let ty = m.signatures[m.declarations[stub - 1].signature - 1].result
+    let t = m.types[ty - 1]
+    var parts: List<u64> = list[value_node(edit m, view w, value, false)]
+    for i in 1..t.fields.count {
+        let field = m.fields[t.fields.start + i]
+        for p in 0..count {
+            if !same_name(m, m.locals[first_local + p].name, field.name) { continue }
+            let empty: List<u64> = list[]
+            parts.add(gradient(edit m, edit w, field.ty, view places, starts[p], view empty))
+        }
+    }
+    if refused(view w) { return }
+    let declaration = struct_declaration(m, ty)
+    let made = construct(edit m, view w, declaration, ty, view parts)
+    out.add(add_node(edit m, view w, ir.NodeKind.Return, 1, made, 0, ir.Operator.Invalid))
+    let body = block_node(edit m, view w, view out)
+    m.functions[function - 1].body = body
+    m.functions[function - 1].locals = ir.Range { start: first_local, count: m.locals.length - first_local }
+}
+
+// A parameter with an array in it is one place: its scalars get variables of their own, written once at the start.
+// `places` keeps a scalar's value, whose adjoint is the gradient, and an array's variable.
+func parameter_ref(m: view ir.Module, w: edit Trace, given: u64, places: edit List<u64>, from: u64): u64 {
+    let empty: List<u64> = list[]
+    let first = w.variables.length + 1
+    var stores: List<u64> = list[]
+    for i in from..places.length {
+        // An array leaf is a variable already; it is numbered again so that the leaves are side by side.
+        if leaf_is_array(m, given, i - from) {
+            let known = w.variables[places[i] - 1]
+            w.variables.add(known)
+            places.set(i, w.variables.length)
+        } else {
+            w.variables.add(Variable { ty: w.values[places[i] - 1].ty, first: 0, count: 0, path: 0, table: 0, varied: false, useful: false, local: 0, adjoint: 0 })
+            stores.add(w.variables.length)
+            stores.add(places[i])
+        }
+    }
+    var i: u64 = 0
+    while i < stores.length {
+        var step = blank_step(STEP_STORE, w.span)
+        step.variable = stores[i]
+        step.a = stores[i + 1]
+        let done = push(edit w, step)
+        i += 2
+    }
+    return make_ref(edit w, first, bare(m, given), view empty)
+}
+
+func leaf_is_array(m: view ir.Module, given: u64, leaf: u64): bool {
+    let ty = bare(m, given)
+    let t = m.types[ty - 1]
+    if t.kind == ir.TypeKind.Array { return true }
+    if t.kind != ir.TypeKind.Struct { return false }
+    var before: u64 = 0
+    for i in 0..t.fields.count {
+        let inside = leaves(m, m.fields[t.fields.start + i].ty)
+        if leaf < before + inside { return leaf_is_array(m, m.fields[t.fields.start + i].ty, leaf - before) }
+        before += inside
+    }
+    return false
+}
+
+// Whether `declaration` is a gradient whose body `lower` writes; the frontend lowers no body for it.
+pub func declared(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, declaration: u64): bool {
+    for i in 0..attributes.length {
+        // That of a function with sizes (`const N`) has no declaration yet: diff_sizes_v2.kon has its instances.
+        if attributes[i].declaration == 0 { continue }
+        if decl_attrs.named(view attributes[i].name, "diff") && stub_of(m, attributes[i].declaration) == declaration { return true }
+    }
+    return false
+}
+
+// Whether any function asks for a gradient.
+pub func wanted(attributes: view List<decl_attrs.Attribute>): bool { return decl_attrs.any(attributes, "diff") }
+
+// Writes the body of every `<name>Grad`. `sequence` is the declaration array literals are made with; `sized` holds, one
+// after the other, a function and its gradient for every size of them that is used (diff_sizes_v2.kon).
+pub func lower(m: edit ir.Module, attributes: view List<decl_attrs.Attribute>, sized: view List<u64>, sequence: u64, library: view List<u8>): Refusal {
+    var originals: List<u64> = list[]
+    var stubs: List<u64> = list[]
+    for i in 0..attributes.length {
+        if attributes[i].declaration == 0 || !decl_attrs.named(view attributes[i].name, "diff") { continue }
+        let original = function_of(m, attributes[i].declaration)
+        let stub = stub_of(m, attributes[i].declaration)
+        if original == 0 || stub == 0 { continue }
+        originals.add(original)
+        stubs.add(stub)
+    }
+    for i in 0..sized.length / 2 {
+        let original = function_of(m, sized[i * 2])
+        if original == 0 { continue }
+        originals.add(original)
+        stubs.add(sized[i * 2 + 1])
+    }
+    let start = m.bytes.length
+    let word = "d__"
+    for i in 0..word.byteLength { m.bytes.add(word.byte(i)) }
+    m.names.add(ir.Range { start: start, count: word.byteLength })
+    let name = m.names.length
+    for i in 0..originals.length {
+        var w = Trace { steps: list[], values: list[], variables: list[], blocks: list[], indices: list[], dims: list[], paths: list[], path_steps: list[],
+            pool: list[], refs: list[], names: list[], frames: list[], loops: list[], active: list[], block: 0, outer: 0, stubs: list[],
+            refusal: Refusal { span: 0, words: list[] }, sequence: sequence, library: library.clone(), function: 0, scope: 0, name: name, span: 0, kept: 0 }
+        for k in 0..stubs.length { w.stubs.add(stubs[k]) }
+        write_gradient(edit m, edit w, originals[i], stubs[i])
+        if w.refusal.span != 0 {
+            let done = take w
+            return take done.refusal
+        }
+    }
+    return Refusal { span: 0, words: list[] }
+}

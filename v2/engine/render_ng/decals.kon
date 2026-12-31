@@ -1,0 +1,169 @@
+// KonRender: decals, paint that lies on whatever is there: signs, stains, scorch marks, cracks, glowing runes. Each is a box in the world
+// and colours the surfaces inside it that look its way. Any renderer made with Setup.decals (renderer_pro, game_setup) has room for MOST.
+//
+//     let mark = dc.decal(point, normal, 0.0, 0.6, 0.6, s.vec4(0.02, 0.02, 0.02, 0.9))     // where, way out, turn, half sizes, colour
+//     r.decals.all.add(mark)                    // any time; also change, remove or clear them, and the next frame shows it
+//     rn.set_decal_map(edit r, view gpu, image) // one picture for all, colours linear, `part` says which piece a decal shows
+//
+// The first lies lowest. Past MOST the oldest are left out, so a game may go on adding bullet holes. A decal belongs to the place, not
+// to the thing: what walks through its box is painted too, so keep `deep` thin. Rays that meet a surface off the screen do not see decals.
+import "../../gpu/shader.kon" as s
+import "../../gpu/vk_compute.kon" as vk
+import "decal_shared.kon" as ds
+import "math.kon" as mt
+import "pbr.kon" as p
+import "rhi.kon" as rhi
+
+pub struct Decal implements Copy {
+    pub at: s.Vec3
+    /// Along its picture to the right and up, and out of the surface; each one long.
+    pub right: s.Vec3
+    pub up: s.Vec3
+    pub out: s.Vec3
+    /// Half as wide, high and deep as its box.
+    pub wide: f32
+    pub high: f32
+    pub deep: f32
+    pub color: s.Vec4
+    /// Left, top, right and bottom of its picture in the map, 0 to 1.
+    pub part: s.Vec4
+    /// Below 0: as the surface has them.
+    pub rough: f32
+    pub metal: f32
+    /// How much of the way to its middle the edge takes to fade in, 0 to 1.
+    pub edge: f32
+    pub round: bool
+    /// Above 0 the paint stands out, below 0 it is a dent.
+    pub bump: f32
+    pub glow: f32
+    /// The least cosine between its way out and a surface it lies on.
+    pub facing: f32
+}
+
+pub func decal(at: s.Vec3, normal: s.Vec3, turn: f32, wide: f32, high: f32, color: s.Vec4): Decal {
+    let out = s.normalize3(normal)
+    // On a floor the top of a picture is away from who looks along -z; on a wall it is up.
+    let toward = if s.abs(out.y) > 0.9 { s.vec3(0.0, 0.0, -1.0) } else { s.vec3(0.0, 1.0, 0.0) }
+    let right = s.normalize3(mt.cross(toward, out))
+    let up = mt.cross(out, right)
+    let (c, d) = (mt.cos(turn), mt.sin(turn))
+    return Decal { at: at, right: s.add3(s.scale3(right, c), s.scale3(up, d)), up: s.sub3(s.scale3(up, c), s.scale3(right, d)), out: out,
+        wide: wide, high: high, deep: s.min(wide, high) * 0.5, color: color, part: s.vec4(0.0, 0.0, 1.0, 1.0), rough: -1.0, metal: -1.0,
+        edge: 0.05, round: false, bump: 0.0, glow: 0.0, facing: 0.3 }
+}
+
+pub struct Field {
+    pub all: List<Decal>
+    /// How many the last frame drew, after those out of sight.
+    pub seen: u32
+    /// The map of the pictures; without one every decal is of one colour.
+    pub map: rhi.Img
+    pub records: rhi.Buf
+    pub masks: rhi.Buf
+    pub cell: List<ds.Push>
+    floats: List<f32>
+    bits: List<u32>
+}
+
+pub func none_(): Field {
+    return Field { all: list[], seen: 0, map: rhi.empty_img(), records: rhi.empty_buf(), masks: rhi.empty_buf(), cell: list[], floats: list[], bits: list[] }
+}
+
+pub func tiles(size: u32): u32 { return (size + ds.TILE - 1) / ds.TILE }
+
+func put(f: edit Field, v: s.Vec3, half: f32, at: s.Vec3) {
+    let r = s.scale3(v, 1.0 / s.max(half, 0.0001))
+    f.floats.add(r.x)
+    f.floats.add(r.y)
+    f.floats.add(r.z)
+    f.floats.add(0.0 - s.dot3(r, at))
+}
+func put4(f: edit Field, x: f32, y: f32, z: f32, w: f32) {
+    f.floats.add(x)
+    f.floats.add(y)
+    f.floats.add(z)
+    f.floats.add(w)
+}
+
+/// The squares of the picture a decal may touch: low x, low y, high x, high y, or none out of sight.
+pub func reach(d: Decal, cam: view p.Camera): Option<(u32, u32, u32, u32)> {
+    var low = s.vec2(1.0e9, 1.0e9)
+    var high = s.vec2(-1.0e9, -1.0e9)
+    var behind: u32 = 0
+    for k in 0..(8 as u32) {
+        let x = if k & 1 == 0 { 0.0 - d.wide } else { d.wide }
+        let y = if k & 2 == 0 { 0.0 - d.high } else { d.high }
+        let z = if k & 4 == 0 { 0.0 - d.deep } else { d.deep }
+        let at = s.add3(d.at, s.add3(s.scale3(d.right, x), s.add3(s.scale3(d.up, y), s.scale3(d.out, z))))
+        let c = s.transform(cam.view_proj, s.extend(at, 1.0))
+        if c.w < 0.05 {
+            behind += 1
+            continue
+        }
+        let u = (c.x / c.w * 0.5 + 0.5) * cam.screen.x
+        let v = (c.y / c.w * 0.5 + 0.5) * cam.screen.y
+        low = s.vec2(s.min(low.x, u), s.min(low.y, v))
+        high = s.vec2(s.max(high.x, u), s.max(high.y, v))
+    }
+    if behind == 8 { return none }
+    // Partly behind the eye its outline has no end: everywhere.
+    if behind > 0 { return some((0, 0, tiles(cam.screen.x as u32) - 1, tiles(cam.screen.y as u32) - 1)) }
+    if high.x < -1.0 || high.y < -1.0 || low.x > cam.screen.x + 1.0 || low.y > cam.screen.y + 1.0 { return none }
+    let right = s.clamp(high.x + 1.0, 0.0, cam.screen.x - 1.0) as u32
+    let bottom = s.clamp(high.y + 1.0, 0.0, cam.screen.y - 1.0) as u32
+    return some((s.clamp(low.x - 1.0, 0.0, cam.screen.x - 1.0) as u32 / ds.TILE, s.clamp(low.y - 1.0, 0.0, cam.screen.y - 1.0) as u32 / ds.TILE, right / ds.TILE, bottom / ds.TILE))
+}
+
+/// Writes what the shader reads this frame. Allocates nothing once the lists have grown.
+pub func update(f: edit Field, cam: view p.Camera, tan_half: f32) {
+    f.seen = 0
+    if f.cell.length == 0 || f.all.length == 0 { return }
+    f.floats.clear()
+    let across = tiles(cam.screen.x as u32)
+    for i in 0..f.bits.length { f.bits[i] = 0 }
+    let most = ds.MOST as u64
+    let first = if f.all.length > most { f.all.length - most } else { 0 }
+    for i in first..f.all.length {
+        let d = f.all[i]
+        if !(d.color.w > 0.0) && d.bump == 0.0 { continue }
+        let (x0, y0, x1, y1) = reach(d, cam) ?: continue
+        let k = f.seen
+        f.seen += 1
+        for y in y0..y1 + 1 { for x in x0..x1 + 1 {
+            let at = ((y * across + x) * ds.WORDS + k / 32) as u64
+            f.bits[at] = f.bits[at] | (1 as u32) << (k % 32)
+        } }
+        put(edit f, d.right, d.wide, d.at)
+        put(edit f, d.up, d.high, d.at)
+        put(edit f, d.out, d.deep, d.at)
+        put4(edit f, d.color.x, d.color.y, d.color.z, d.color.w)
+        put4(edit f, d.part.x, d.part.y, d.part.z, d.part.w)
+        put4(edit f, d.rough, d.metal, d.edge, d.bump)
+        let texels = f.cell[0].map_w * (d.part.z - d.part.x) / s.max(d.wide * 2.0, 0.0001)
+        put4(edit f, d.facing, if d.round { 1.0 } else { 0.0 }, texels, d.glow)
+    }
+    f.cell[0].count = f.seen
+    f.cell[0].pixel = 2.0 * tan_half / cam.screen.y
+    if f.seen == 0 { return }
+    rhi.write_f32s(view f.records, 0, view f.floats)
+    rhi.write_u32s(view f.masks, 0, view f.bits)
+}
+
+pub func make(f: edit Field, gpu: view vk.Gpu, width: u32, height: u32): bool {
+    let squares = (tiles(width) * tiles(height) * ds.WORDS) as u64
+    f.records = rhi.buf(gpu, (ds.MOST * ds.FLOATS * 4) as u64, 32)
+    f.masks = rhi.buf(gpu, squares * 4, 32)
+    f.bits = List<u32>.filled(squares, 0 as u32)
+    f.floats.reserve((ds.MOST * ds.FLOATS) as u64)
+    f.cell.add(ds.Push { width: width, height: height, tiles_x: tiles(width), count: 0, pixel: 0.0, map_w: 1.0, map_h: 1.0, levels: 1.0 })
+    // White, for decals of one colour.
+    f.map = rhi.image(gpu, 1, 1, rhi.FORMAT_RGBA8, 4 | 2 | 1, 1)
+    let white: List<u8> = list[255, 255, 255, 255]
+    return f.records.mapped != 0 && f.masks.mapped != 0 && f.map.image != 0 && rhi.upload(gpu, edit f.map, view white) == 0
+}
+
+pub func free(gpu: view vk.Gpu, f: view Field) {
+    rhi.free_buf(gpu, view f.records)
+    rhi.free_buf(gpu, view f.masks)
+    rhi.free_img(gpu, view f.map)
+}

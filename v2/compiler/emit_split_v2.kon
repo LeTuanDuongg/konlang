@@ -1,0 +1,407 @@
+// Kon functions' LLVM text made on worker threads (docs/v3/roadmap/BUILD_SPEED.md).
+//
+// Each function's text depends only on the module, its ownership facts and the setup, so the range of checked
+// functions is halved with scopedJoin until a piece is small or the tree is deep enough; each piece writes its own
+// text and the texts are joined in order. The result is the text emit_functions makes over the whole range in one
+// go. This module stays out of llvm_native_v2.kon because the gate's V1 bridge compiles that file.
+import "../ir/model_v2.kon" as ir
+import "../ownership/own_v2.kon" as own
+import "const_eval_v2.kon" as const_eval
+import "attributes_v2.kon" as decl_attrs
+import "llvm_native_v2.kon" as native
+import "fn_keys_v2.kon" as keys
+import "stable_names_v2.kon" as stable
+
+pub struct Inputs implements Copy {
+    emit_attrs: bool
+    placement: bool
+    tbaa: bool
+}
+
+pub func setup(m: view ir.Module, checked: view own.Outcome, emit_attrs: bool, attributes: view List<decl_attrs.Attribute>): native.FunctionSetup {
+    return native.function_setup(view m, view checked, emit_attrs, view attributes)
+}
+
+// The declaration of the first function whose text cannot be made, or 0.
+pub func first_refused(m: view ir.Module, checked: view own.Outcome, folds: view List<const_eval.Fold>, inputs: Inputs, attributes: view List<decl_attrs.Attribute>): u64 {
+    let known = setup(m, checked, inputs.emit_attrs, attributes)
+    for i in 0..checked.functions.length {
+        var text = String("")
+        if !emit_range(m, checked, folds, inputs, attributes, known, i, i + 1, edit text) { return m.functions[checked.functions[i].function - 1].declaration }
+    }
+    return 0
+}
+
+// Below this many functions the threads cost more than they save.
+pub func worth_splitting(checked: view own.Outcome): bool { return checked.functions.length >= 256 }
+
+func emit_range(m: view ir.Module, checked: view own.Outcome, folds: view List<const_eval.Fold>, inputs: Inputs,
+    attributes: view List<decl_attrs.Attribute>, setup: view native.FunctionSetup, low: u64, high: u64, out: edit String): bool {
+    return native.emit_functions(view m, view checked, view folds, inputs.emit_attrs, inputs.placement, inputs.tbaa,
+        view attributes, view setup, low, high, edit out)
+}
+
+// Each piece is the text of a range of functions; joining every piece once, in order, at the end costs one copy,
+// where joining at each level of the tree would copy the whole text once per level.
+func split(m: view ir.Module, checked: view own.Outcome, folds: view List<const_eval.Fold>, inputs: Inputs,
+    attributes: view List<decl_attrs.Attribute>, setup: view native.FunctionSetup, low: u64, high: u64, depth: u64,
+    out: edit List<String>): bool {
+    if depth == 0 || high - low < 64 {
+        var piece = String("")
+        let fine = emit_range(view m, view checked, view folds, inputs, view attributes, view setup, low, high, edit piece)
+        out.add(take piece)
+        return fine
+    }
+    let middle = low + (high - low) / 2
+    let below = depth - 1
+    var left: List<String> = list[]
+    var right: List<String> = list[]
+    var left_ok = false
+    var right_ok = false
+    var joined = false
+    if true {
+        var first = capture(view m, view checked, view folds, inputs, view attributes, view setup, low, middle, below, edit left, edit left_ok) func() {
+            left_ok = split(view m, view checked, view folds, inputs, view attributes, view setup, low, middle, below, edit left)
+        }
+        var second = capture(view m, view checked, view folds, inputs, view attributes, view setup, middle, high, below, edit right, edit right_ok) func() {
+            right_ok = split(view m, view checked, view folds, inputs, view attributes, view setup, middle, high, below, edit right)
+        }
+        joined = scopedJoin(edit first, edit second)
+    }
+    if !joined {
+        // No thread could start: the same text, made here.
+        var piece = String("")
+        let fine = emit_range(view m, view checked, view folds, inputs, view attributes, view setup, low, high, edit piece)
+        out.add(take piece)
+        return fine
+    }
+    if !left_ok || !right_ok { return false }
+    while left.length > 0 { out.add(left.remove(0)) }
+    while right.length > 0 { out.add(right.remove(0)) }
+    return true
+}
+
+// The texts of every checked function, in order, made on up to 2^depth threads; false when a function cannot be emitted.
+pub func functions_text(m: view ir.Module, checked: view own.Outcome, folds: view List<const_eval.Fold>, inputs: Inputs,
+    attributes: view List<decl_attrs.Attribute>, setup: view native.FunctionSetup, depth: u64, out: edit List<String>): bool {
+    return split(view m, view checked, view folds, inputs, view attributes, view setup, 0, checked.functions.length, depth, edit out)
+}
+
+// ---------- cached function texts (docs/v3/roadmap/INCREMENTAL_CACHE.md, step 4) ----------
+//
+// A pack holds the stable-named text of every keyed function of the last build of one output: "KEC1", then
+// per function its key (two u64), the text's length and the text. A damaged pack is an empty one.
+
+pub struct Pack {
+    bytes: List<u8>
+    keys_a: List<u64>
+    keys_b: List<u64>
+    at: List<u64>
+    length: List<u64>
+}
+
+func read_u64(bytes: view List<u8>, at: u64): u64 {
+    var value: u64 = 0
+    var i: u64 = 8
+    while i > 0 {
+        i -= 1
+        value = (value << 8) | (bytes[at + i] as u64)
+    }
+    return value
+}
+
+func write_u64(out: edit List<u8>, value: u64) {
+    var rest = value
+    for i in 0..(8 as u64) {
+        out.add((rest & 255) as u8)
+        rest = rest >> 8
+    }
+}
+
+@wraps
+func slot_of(pack: view Pack, a: u64, b: u64): u64 {
+    let mask = pack.keys_a.length - 1
+    var at = (a * 11400714819323198485) & mask
+    while pack.length[at] != 0 {
+        if pack.keys_a[at] == a && pack.keys_b[at] == b { return at }
+        at = (at + 1) & mask
+    }
+    return at
+}
+
+pub func pack_from(bytes: List<u8>): Pack {
+    var entries: u64 = 0
+    var sound = bytes.length >= 4 && bytes[0] == 75 && bytes[1] == 69 && bytes[2] == 67 && bytes[3] == 49
+    var at: u64 = 4
+    while sound && at < bytes.length {
+        if bytes.length - at < 24 { sound = false } else {
+            let size = read_u64(view bytes, at + 16)
+            if size == 0 || bytes.length - at - 24 < size { sound = false } else {
+                entries += 1
+                at = at + 24 + size
+            }
+        }
+    }
+    var size: u64 = 1024
+    while size < entries * 2 + 2 { size = size * 2 }
+    var pack = Pack { bytes: list[], keys_a: list[], keys_b: list[], at: list[], length: list[] }
+    for i in 0..size {
+        pack.keys_a.add(0)
+        pack.keys_b.add(0)
+        pack.at.add(0)
+        pack.length.add(0)
+    }
+    if !sound { return take pack }
+    at = 4
+    while at < bytes.length {
+        let a = read_u64(view bytes, at)
+        let b = read_u64(view bytes, at + 8)
+        let length = read_u64(view bytes, at + 16)
+        let slot = slot_of(view pack, a, b)
+        pack.keys_a.set(slot, a)
+        pack.keys_b.set(slot, b)
+        pack.at.set(slot, at + 24)
+        pack.length.set(slot, length)
+        at = at + 24 + length
+    }
+    pack.bytes = take bytes
+    return take pack
+}
+
+pub func pack_bytes(found: view List<keys.Key>, texts: view List<String>): List<u8> {
+    var out: List<u8> = list[75, 69, 67, 49]
+    for i in 0..found.length {
+        if !found[i].keyed || i >= texts.length || texts[i].byteLength == 0 { continue }
+        write_u64(edit out, found[i].a)
+        write_u64(edit out, found[i].b)
+        write_u64(edit out, texts[i].byteLength)
+        let text = texts[i].sliceBytes(0, texts[i].byteLength)
+        for j in 0..text.byteLength { out.add(text.byte(j)) }
+    }
+    return take out
+}
+
+func keys_range(m: view ir.Module, n: view stable.Names, sh: view keys.Shared, checked: view own.Outcome, low: u64, high: u64, out: edit List<keys.Key>) {
+    for i in low..high { out.add(keys.key(m, view n, view sh, view checked.functions[i])) }
+}
+
+func keys_split(m: view ir.Module, n: view stable.Names, sh: view keys.Shared, checked: view own.Outcome, low: u64, high: u64, depth: u64, out: edit List<List<keys.Key>>) {
+    if depth == 0 || high - low < 64 {
+        var leaf: List<keys.Key> = list[]
+        keys_range(m, view n, view sh, view checked, low, high, edit leaf)
+        out.add(take leaf)
+        return
+    }
+    let middle = low + (high - low) / 2
+    let below = depth - 1
+    var left: List<List<keys.Key>> = list[]
+    var right: List<List<keys.Key>> = list[]
+    var joined = false
+    if true {
+        var first = capture(view m, view n, view sh, view checked, low, middle, below, edit left) func() { keys_split(view m, view n, view sh, view checked, low, middle, below, edit left) }
+        var second = capture(view m, view n, view sh, view checked, middle, high, below, edit right) func() { keys_split(view m, view n, view sh, view checked, middle, high, below, edit right) }
+        joined = scopedJoin(edit first, edit second)
+    }
+    if !joined {
+        var leaf: List<keys.Key> = list[]
+        keys_range(m, view n, view sh, view checked, low, high, edit leaf)
+        out.add(take leaf)
+        return
+    }
+    while left.length > 0 { out.add(left.remove(0)) }
+    while right.length > 0 { out.add(right.remove(0)) }
+}
+
+// Every checked function's key, in order, made on up to 2^depth threads.
+pub func keys_of(m: view ir.Module, n: view stable.Names, sh: view keys.Shared, checked: view own.Outcome, depth: u64): List<keys.Key> {
+    var leaves: List<List<keys.Key>> = list[]
+    keys_split(view m, view n, view sh, view checked, 0, checked.functions.length, depth, edit leaves)
+    var out: List<keys.Key> = list[]
+    for i in 0..leaves.length {
+        for j in 0..leaves[i].length { out.add(leaves[i][j]) }
+    }
+    return take out
+}
+
+// A cached text with its trap-frame base line set to `base`: the line is the one thing in a function's text
+// that moves with the source above it, so it is not part of the key. Only the line that defines the constant,
+// `@kon.j2.base.kd.<name> = internal constant i64 <line>`, changes; the function's loads of it stay.
+func with_base(text: view List<u8>, base: u64): List<u8> {
+    let marker = "@kon.j2.base.kd."
+    let tail = " = internal constant i64 "
+    var out: List<u8> = list[]
+    var line: u64 = 0
+    while line < text.length {
+        var end = line
+        while end < text.length && text[end] != 10 { end += 1 }
+        var defines = end - line > marker.byteLength
+        var k: u64 = 0
+        while defines && k < marker.byteLength {
+            if text[line + k] != marker.byte(k) { defines = false }
+            k += 1
+        }
+        // The number starts after the tail; find the tail within the line.
+        var number_at: u64 = 0
+        if defines {
+            var at = line + marker.byteLength
+            while number_at == 0 && at + tail.byteLength <= end {
+                var same = true
+                var t: u64 = 0
+                while same && t < tail.byteLength {
+                    if text[at + t] != tail.byte(t) { same = false }
+                    t += 1
+                }
+                if same { number_at = at + tail.byteLength }
+                at += 1
+            }
+        }
+        if number_at != 0 {
+            for c in line..number_at { out.add(text[c]) }
+            var digits: List<u8> = list[]
+            var rest = base
+            if rest == 0 { digits.add(48) }
+            while rest > 0 {
+                let digit: u64 = rest % 10 + 48
+                digits.add(digit as u8)
+                rest = rest / 10
+            }
+            while digits.length > 0 {
+                let last = digits.pop()
+                if last.isSome() { out.add((take last).unwrap()) }
+            }
+            var after = number_at
+            while after < end && text[after] >= 48 && text[after] <= 57 { after += 1 }
+            for c in after..end { out.add(text[c]) }
+        } else {
+            for c in line..end { out.add(text[c]) }
+        }
+        if end < text.length { out.add(10) }
+        line = end + 1
+    }
+    return take out
+}
+
+pub struct Made {
+    texts: List<String>
+    fine: bool
+    hits: u64
+    mismatches: u64
+}
+
+func fresh(m: view ir.Module, checked: view own.Outcome, folds: view List<const_eval.Fold>, inputs: Inputs,
+    attributes: view List<decl_attrs.Attribute>, setup: view native.FunctionSetup, n: view stable.Names, i: u64, out: edit String): bool {
+    var raw = String("")
+    if !native.emit_functions(view m, view checked, view folds, inputs.emit_attrs, inputs.placement, inputs.tbaa, view attributes, view setup, i, i + 1, edit raw) { return false }
+    let text = raw.sliceBytes(0, raw.byteLength)
+    stable.rename_range(text, 0, text.byteLength, view n, edit out)
+    return true
+}
+
+func same_text(x: view String, y: view String): bool {
+    if x.byteLength != y.byteLength { return false }
+    let a = x.sliceBytes(0, x.byteLength)
+    let b = y.sliceBytes(0, y.byteLength)
+    for i in 0..a.byteLength { if a.byte(i) != b.byte(i) { return false } }
+    return true
+}
+
+func cached_range(m: view ir.Module, checked: view own.Outcome, folds: view List<const_eval.Fold>, inputs: Inputs,
+    attributes: view List<decl_attrs.Attribute>, setup: view native.FunctionSetup, n: view stable.Names, found: view List<keys.Key>,
+    pack: view Pack, verify: bool, low: u64, high: u64, out: edit Made) {
+    for i in low..high {
+        var text = String("")
+        var reused = false
+        let k = found[i]
+        if k.keyed {
+            let slot = slot_of(view pack, k.a, k.b)
+            if pack.length[slot] != 0 {
+                var bytes: List<u8> = list[]
+                let start = pack.at[slot]
+                for j in 0..pack.length[slot] { bytes.add(pack.bytes[start + j]) }
+                let declaration = m.functions[checked.functions[i].function - 1].declaration
+                let based = with_base(view bytes, native.j2_base_of(view m, view attributes, declaration))
+                let made = String.fromBytes(take based)
+                if made.isSome() {
+                    text = (take made).unwrap()
+                    reused = true
+                }
+            }
+        }
+        if reused && verify {
+            var check = String("")
+            if !fresh(view m, view checked, view folds, inputs, view attributes, view setup, view n, i, edit check) {
+                out.fine = false
+                return
+            }
+            if !same_text(view check, view text) {
+                out.mismatches += 1
+                text = take check
+            }
+        }
+        if reused { out.hits += 1 } else {
+            if !fresh(view m, view checked, view folds, inputs, view attributes, view setup, view n, i, edit text) {
+                out.fine = false
+                return
+            }
+        }
+        out.texts.add(take text)
+    }
+}
+
+func cached_split(m: view ir.Module, checked: view own.Outcome, folds: view List<const_eval.Fold>, inputs: Inputs,
+    attributes: view List<decl_attrs.Attribute>, setup: view native.FunctionSetup, n: view stable.Names, found: view List<keys.Key>,
+    pack: view Pack, verify: bool, low: u64, high: u64, depth: u64, out: edit List<Made>) {
+    if depth == 0 || high - low < 64 {
+        var leaf = Made { texts: list[], fine: true, hits: 0, mismatches: 0 }
+        cached_range(view m, view checked, view folds, inputs, view attributes, view setup, view n, view found, view pack, verify, low, high, edit leaf)
+        out.add(take leaf)
+        return
+    }
+    let middle = low + (high - low) / 2
+    let below = depth - 1
+    var left: List<Made> = list[]
+    var right: List<Made> = list[]
+    var joined = false
+    if true {
+        var first = capture(view m, view checked, view folds, inputs, view attributes, view setup, view n, view found, view pack, verify, low, middle, below, edit left) func() {
+            cached_split(view m, view checked, view folds, inputs, view attributes, view setup, view n, view found, view pack, verify, low, middle, below, edit left)
+        }
+        var second = capture(view m, view checked, view folds, inputs, view attributes, view setup, view n, view found, view pack, verify, middle, high, below, edit right) func() {
+            cached_split(view m, view checked, view folds, inputs, view attributes, view setup, view n, view found, view pack, verify, middle, high, below, edit right)
+        }
+        joined = scopedJoin(edit first, edit second)
+    }
+    if !joined {
+        var leaf = Made { texts: list[], fine: true, hits: 0, mismatches: 0 }
+        cached_range(view m, view checked, view folds, inputs, view attributes, view setup, view n, view found, view pack, verify, low, high, edit leaf)
+        out.add(take leaf)
+        return
+    }
+    while left.length > 0 { out.add(left.remove(0)) }
+    while right.length > 0 { out.add(right.remove(0)) }
+}
+
+// Every checked function's stable-named text, from the pack where its key is there, made afresh otherwise.
+pub func cached_texts(m: view ir.Module, checked: view own.Outcome, folds: view List<const_eval.Fold>, inputs: Inputs,
+    attributes: view List<decl_attrs.Attribute>, setup: view native.FunctionSetup, n: view stable.Names, found: view List<keys.Key>,
+    pack: view Pack, verify: bool, depth: u64): Made {
+    var leaves: List<Made> = list[]
+    cached_split(view m, view checked, view folds, inputs, view attributes, view setup, view n, view found, view pack, verify, 0, checked.functions.length, depth, edit leaves)
+    var all = Made { texts: list[], fine: true, hits: 0, mismatches: 0 }
+    while leaves.length > 0 {
+        var leaf = leaves.remove(0)
+        if !leaf.fine { all.fine = false }
+        all.hits += leaf.hits
+        all.mismatches += leaf.mismatches
+        var reversed: List<String> = list[]
+        while leaf.texts.length > 0 {
+            let last = leaf.texts.pop()
+            if last.isSome() { reversed.add((take last).unwrap()) }
+        }
+        while reversed.length > 0 {
+            let last = reversed.pop()
+            if last.isSome() { all.texts.add((take last).unwrap()) }
+        }
+    }
+    return take all
+}

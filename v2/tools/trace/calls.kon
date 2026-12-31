@@ -1,0 +1,305 @@
+// What a program asks of Windows, in the order it asks: files opened, read, written, renamed and removed, threads and programs
+// begun, sleep, network, the end. The program is watched from outside as a debugger does and built in no other way; every
+// call goes through a few functions of ntdll, which begin with the same instruction, and a stop stands on that one.
+//
+// Each thread has a list of its own, since the order between two threads is nobody's promise. Pieces written one behind the
+// other to the same file count as one: how much goes at a time is the business of the runtime. Memory asked of Windows and
+// the clock are not in the list: the first may differ between builds, the second is read without a call.
+// Only Windows on x64. Used by v2/compiler/tests/same_calls.kon.
+import "../../lib/hash.kon" as hash
+import "../../lib/sort.kon" as sort
+import "../../lib/text.kon" as text
+import "../common/process.kon" as process
+import "../common/watched.kon" as far
+
+extern "C" func CreateProcessW(program: *u8, line: *u8, process: *u8, thread: *u8, inherit: i32, flags: u32, environment: *u8, folder: *u8, startup: *u8, information: *u8): i32
+extern "C" func WaitForDebugEvent(event: *u8, millis: u32): i32
+extern "C" func ContinueDebugEvent(process: u32, thread: u32, how: u32): i32
+extern "C" func TerminateProcess(process: u64, code: u32): i32
+extern "C" func CloseHandle(handle: u64): i32
+extern "C" func LoadLibraryA(name: *u8): u64
+extern "C" func GetProcAddress(module: u64, name: *u8): u64
+extern "C" func GetCurrentProcess(): u64
+extern "C" func GetTickCount64(): u64
+extern "C" func GetFileType(file: u64): u32
+extern "C" func CreateFileA(name: *u8, access: u32, share: u32, security: *u8, how: u32, flags: u32, template: u64): u64
+extern "C" func DuplicateHandle(
+    from: u64,
+    handle: u64,
+    to: u64,
+    made: *u64,
+    access: u32,
+    inherit: i32,
+    options: u32
+): i32
+extern "C" func GetFinalPathNameByHandleW(file: u64, to: *u8, size: u32, flags: u32): u32
+
+const Continue: u32 = 0x00010002
+const NotHandled: u32 = 0x80010001
+const Breakpoint: u32 = 0x80000003
+
+/// How a program ends that a check of Kon stopped.
+pub const Trap: u32 = 0xc000001d
+/// The end of a run that took too long, or that could not be watched.
+pub const NoEnd: u32 = 0xffffffff
+
+pub struct Trace {
+    pub code: u32
+    /// One text for each thread that asked for anything, in the order of their letters; the first thread is marked.
+    pub threads: List<String>
+    /// How many calls were seen.
+    pub calls: u64
+}
+
+struct Line {
+    thread: u32
+    what: String
+    place: String
+    // What was written, for a write.
+    data: List<u8>
+}
+struct Thread derive(Copy) {
+    id: u32
+    handle: u64
+}
+struct Watch {
+    it: far.Watched
+    threads: List<Thread>
+    places: List<u64>
+    lines: List<Line>
+    folder: String
+    calls: u64
+}
+
+func calls(): List<str> {
+    return list["NtCreateFile", "NtOpenFile", "NtReadFile", "NtWriteFile", "NtSetInformationFile", "NtDeleteFile", "NtFlushBuffersFile", "NtDeviceIoControlFile", "NtCreateThreadEx", "NtCreateUserProcess", "NtDelayExecution", "NtTerminateProcess"]
+}
+func name(words: str): List<u8> {
+    var out = text.toBytes(String(words))
+    out.add(0)
+    return take out
+}
+func close(handle: u64) { if handle != 0 { unsafe { let done = CloseHandle(handle) } } }
+// UTF-16 as text; what is no ASCII stands as its number, which is enough to compare.
+func plain(units: view List<u8>): String {
+    var out: List<u8> = list[]
+    var more = String("")
+    var i: u64 = 0
+    while i + 1 < units.length {
+        let unit = far.small(units, i)
+        if unit < 128 { out.add(unit as u8) } else {
+            more = "<{unit}>"
+            out.addAll(text.toBytes(more))
+        }
+        i += 2
+    }
+    return text.fromBytes(out) ?: String("")
+}
+// Without the folder of the run, since every run has the same one and the reader does not want it.
+func short(w: view Watch, path: view String): String {
+    let at = text.find(path, w.folder) ?: return path.clone()
+    return text.substring(path, at + w.folder.byteLength, path.byteLength) ?: path.clone()
+}
+
+// The file behind a handle of the watched program.
+func fileOf(w: view Watch, handle: u64): String {
+    var own: List<u64> = list[0]
+    var units = far.zeros(4096)
+    var length: u64 = 0
+    unsafe {
+        if DuplicateHandle(w.it.process, handle, GetCurrentProcess(), own.data(), 0, 0, 2) == 0 { return String("no file") }
+        let mine = own[0]
+        if GetFileType(mine) == 1 { length = GetFinalPathNameByHandleW(mine, units.data(), 2000, 0) as u64 }
+        let done = CloseHandle(mine)
+    }
+    if length == 0 || length >= 2000 { return String("a device") }
+    var said: List<u8> = list[]
+    for i in 0..length * 2 { said.add(units[i]) }
+    return short(w, plain(said))
+}
+// The name in OBJECT_ATTRIBUTES, with the folder it is relative to.
+func named(w: view Watch, at: u64): String {
+    let words = far.value(w.it, at + 16)
+    if words == 0 { return fileOf(w, far.value(w.it, at + 8)) }
+    let length = far.value(w.it, words) & 65535
+    let said = short(w, plain(far.memory(w.it, far.value(w.it, words + 8), length)))
+    let root = far.value(w.it, at + 8)
+    return if root == 0 { take said } else { "{fileOf(w, root)}/{said}" }
+}
+
+// One call: `which` of `calls`, with the registers as they stand at its first instruction.
+func call(w: edit Watch, thread: u32, which: u64, c: view List<u8>) {
+    let first = far.register(c, 1)
+    let second = far.register(c, 2)
+    let third = far.register(c, 8)
+    let stack = far.register(c, 4)
+    var what = String("")
+    var place = String("")
+    var data: List<u8> = list[]
+    if which == 0 {
+        // Access, and how it is opened: whether it has to be there, or is made anew.
+        what = "open {second & 0xffff0003} {far.value(view w.it, stack + 64) & 7}"
+        place = named(view w, third)
+    } else if which == 1 {
+        what = "open {second & 0xffff0003} 1"
+        place = named(view w, third)
+    } else if which == 2 {
+        what = String("read")
+        place = fileOf(view w, first)
+    } else if which == 3 {
+        what = String("write")
+        place = fileOf(view w, first)
+        data = far.memory(view w.it, far.value(view w.it, stack + 48), far.value(view w.it, stack + 56) & 0xffffffff)
+    } else if which == 4 {
+        let kind = far.value(view w.it, stack + 40) & 0xffffffff
+        // Where the next write goes is told by the write.
+        if kind == 14 { return }
+        what = "set {kind}"
+        place = fileOf(view w, first)
+    } else if which == 5 {
+        what = String("delete")
+        place = named(view w, first)
+    } else if which == 6 {
+        what = String("flush")
+        place = fileOf(view w, first)
+    } else if which == 7 {
+        let asked = far.value(view w.it, stack + 48) & 0xffffffff
+        // Whether there is a console, which each runtime asks at another time.
+        if asked >> 16 == 0x50 { return }
+        what = "device {asked}"
+    } else if which == 8 { what = String("begin a thread") } else if which == 9 { what = String("begin a program") } else if which == 10 {
+        // In tenths of a microsecond, counted downwards.
+        what = "sleep {0 - (far.value(view w.it, second) as i64)}"
+    } else { what = "end {second & 0xffffffff}" }
+    // Windows looks for a library of its own: that is its business.
+    if which < 2 && place.endsWith(".dll") { return }
+    w.calls += 1
+    // Behind the last one of this thread: more of the same is one call.
+    var i = w.lines.length
+    while i > 0 {
+        i -= 1
+        if w.lines[i].thread != thread { continue }
+        if w.lines[i].what == what && w.lines[i].place == place && (which == 2 || which == 3 || which == 6) {
+            w.lines[i].data.addAll(take data)
+            return
+        }
+        break
+    }
+    w.lines.add(Line { thread: thread, what: take what, place: take place, data: take data })
+}
+
+func thrown(w: edit Watch, thread: u32, code: u32, at: u64, begun: edit bool): u32 {
+    if code != Breakpoint { return NotHandled }
+    if !begun {
+        // Windows stops every program once, before anything of its own has run.
+        begun = true
+        for place in w.places { far.putByte(view w.it, place, 204) }
+        return Continue
+    }
+    for i in 0..w.places.length {
+        if w.places[i] != at { continue }
+        var handle: u64 = 0
+        for t in w.threads { if t.id == thread { handle = t.handle } }
+        var c: List<u8> = list[]
+        if !far.registers(edit c, handle) { return NotHandled }
+        call(edit w, thread, i, view c)
+        // `mov r10, rcx`, which the stop stands on, done by hand.
+        let first = far.register(view c, 1)
+        far.setLong(edit c, far.REGISTERS + 80, first)
+        far.setLong(edit c, far.RIP, at + 3)
+        far.setRegisters(view c, handle)
+        return Continue
+    }
+    return NotHandled
+}
+
+func told(w: view Watch, first: u32): List<String> {
+    var ids: List<u32> = list[first]
+    for line in w.lines { if !(line.thread in ids) { ids.add(line.thread) } }
+    var out: List<String> = list[]
+    for id in ids {
+        var said = if id == first { String("the first thread\n") } else { String("a thread\n") }
+        for line in w.lines {
+            if line.thread != id { continue }
+            if line.what == "write" {
+                let sum = hash.sha256(view line.data)
+                said.append("  write {line.place}: {line.data.length} bytes, {sum}\n")
+            } else { said.append("  {line.what} {line.place}\n") }
+        }
+        out.add(take said)
+    }
+    sort.sortBy(edit out, (a, b) => a < b)
+    return out
+}
+
+/// Runs `program` in `folder` with nothing to read, and what it prints in `out.txt` and `err.txt` there.
+pub func watched(program: view String, folder: view String, millis: u64): Trace {
+    var line = process.wide(text.toBytes("\"{program}\""))
+    var place = process.wide(text.toBytes(folder))
+    var security = far.zeros(24)
+    security[0] = 24
+    security[16] = 1
+    var begin = far.zeros(104)
+    begin[0] = 104
+    far.setWord(edit begin, 60, 256)
+    var nul = name("NUL")
+    var printed = text.toBytes("{folder}/out.txt")
+    printed.add(0)
+    var wrong = text.toBytes("{folder}/err.txt")
+    wrong.add(0)
+    var information = far.zeros(24)
+    var w = Watch { it: far.Watched { process: 0, modules: list[] }, threads: list[], places: list[], lines: list[], folder: text.replace(folder, "/", "\\"), calls: 0 }
+    var library = name("ntdll.dll")
+    var good = false
+    var until: u64 = 0
+    unsafe {
+        let ntdll = LoadLibraryA(library.data())
+        for one in calls() {
+            var word = name(one)
+            w.places.add(GetProcAddress(ntdll, word.data()))
+        }
+        let empty = CreateFileA(nul.data(), 0x80000000, 3, security.data(), 3, 0, 0)
+        let out = CreateFileA(printed.data(), 0x40000000, 7, security.data(), 2, 0, 0)
+        let errors = CreateFileA(wrong.data(), 0x40000000, 7, security.data(), 2, 0, 0)
+        far.setLong(edit begin, 80, empty)
+        far.setLong(edit begin, 88, out)
+        far.setLong(edit begin, 96, errors)
+        good = CreateProcessW(0 as *u8, line.data(), 0 as *u8, 0 as *u8, 1, 0x08000002, 0 as *u8, place.data(), begin.data(), information.data()) != 0
+        let a = CloseHandle(empty)
+        let b = CloseHandle(out)
+        let c = CloseHandle(errors)
+        until = GetTickCount64() + millis
+    }
+    if !good { return Trace { code: NoEnd, threads: list[], calls: 0 } }
+    let own = far.long(view information, 0)
+    w.it.process = own
+    var e = far.zeros(176)
+    var begun = false
+    var late = false
+    var first: u32 = 0
+    var code: u32 = 0
+    while true {
+        var came = false
+        unsafe {
+            came = WaitForDebugEvent(e.data(), 100) != 0
+            if !late && GetTickCount64() > until {
+                late = true
+                let stopped = TerminateProcess(own, 1)
+            }
+        }
+        if !came { continue }
+        let kind = far.word(view e, 0)
+        let thread = far.word(view e, 8) as u32
+        var answer = Continue
+        if kind == 3 {
+            first = thread
+            w.threads.add(Thread { id: thread, handle: far.long(view e, 32) })
+            close(far.long(view e, 16))
+        } else if kind == 2 { w.threads.add(Thread { id: thread, handle: far.long(view e, 16) }) } else if kind == 6 { close(far.long(view e, 16)) } else if kind == 5 { code = far.word(view e, 16) as u32 } else if kind == 1 { answer = thrown(edit w, thread, far.word(view e, 16) as u32, far.long(view e, 32), edit begun) }
+        unsafe { let on = ContinueDebugEvent(far.word(view e, 4) as u32, thread, answer) }
+        if kind == 5 { break }
+    }
+    close(own)
+    close(far.long(view information, 8))
+    return Trace { code: if late { NoEnd } else { code }, threads: told(view w, first), calls: w.calls }
+}

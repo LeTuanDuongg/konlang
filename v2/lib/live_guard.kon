@@ -1,0 +1,301 @@
+// Keeps a running game or server going when its library traps (spec 26.62), for a host that runs the library with
+// hot_reload.kon and gives it its input through play.kon's channel.
+//
+// The guard holds an image of the state (hot_image.kon) and every input since. A trap inside the library ends that one
+// call: the guard writes what is needed to see it again, gives the library back the state of the image, runs the inputs
+// since, and leaves out the one that trapped. The program never starts the library on a state a trap left half changed.
+//
+// What it cannot do: a fault that is no trap (a bad memory access in `unsafe` or foreign code, a stack overflow) and a
+// trap on another thread end the process as before. Files and sockets the library itself opened are not in an image; a
+// server keeps its connections in the host.
+import "hot_reload.kon" as hot
+import "hot_image.kon" as image
+import "replay.kon" as replay
+import "sys.kon" as sys
+
+extern "C" func kon_hot_guard(): i32
+extern "C" func kon_hot_guarded_call(what: i32, dt: f64): i32
+extern "C" func kon_hot_recover(): i32
+extern "C" func kon_hot_changed(): i32
+extern "C" func kon_hot_notes(): u32
+extern "C" func kon_hot_note_why(which: u32): i32
+extern "C" func kon_hot_note_byte(which: u32, at: u32): i32
+extern "C" func kon_gp_now_ms(): f64
+
+pub enum Ran derive(Copy, Show, Order) {
+    Done
+    // It trapped; the state is that of before this call, and the program goes on.
+    Trapped
+    // It trapped, and the state could not be brought back: nothing runs until a patch is loaded.
+    Stopped
+}
+
+/// Of traps in a row, without one good step between them, only so many are written down.
+pub const TOLD_IN_A_ROW: u64 = 3
+/// So many failures are kept as files; an older one goes when a new one comes, so bad requests cannot fill the disk.
+pub const KEPT: u64 = 16
+
+pub struct Guard {
+    /// Images can be taken of this state, so a trap can be survived.
+    pub on: bool
+    /// Waits for a patch.
+    pub stopped: bool
+    /// Traps since the start.
+    pub failures: u64
+    /// The number of the last failure that was written down; 0: none.
+    pub written: u64
+    /// Where failure-N.image and failure-N.inputs go; empty: nowhere.
+    folder: List<u8>
+    dt: f64
+    kept: List<u8>
+    tick: u64
+    since: List<replay.InputFrame>
+    /// When the image was taken, and how long that took: images take at most a hundredth of the time.
+    at: f64
+    cost: f64
+    /// Images that take longer (milliseconds) would be seen: after three of them in a row the guard lets go, and a trap
+    /// ends the program as it does without one. One alone may be the machine's doing. 0: never.
+    limit: f64
+    slow: u64
+    row: u64
+}
+
+/// No guard: a trap ends the process.
+pub func off(dt: f64): Guard {
+    return Guard { on: false, stopped: false, failures: 0, written: 0, folder: list[], dt: dt, kept: list[], tick: 0, since: list[], at: 0.0, cost: 0.0, limit: 0.0, slow: 0, row: 0 }
+}
+
+/// Call before the library is started: its blocks are counted in another way from then on.
+pub func prepare(): bool {
+    unsafe { return kon_hot_guard() != 0 }
+}
+
+/// Call after the library was started.
+pub func begin(folder: view List<u8>, dt: f64, tick: u64, limit: f64): Guard {
+    var g = off(dt)
+    g.limit = limit
+    g.folder.addAll(folder.slice(0, folder.length))
+    if prepare() { g.on = keep(edit g, tick) }
+    return g
+}
+
+/// Takes the image now: after a reload, a patch or a changed tweak, which running the inputs again would not repeat.
+pub func keep(g: edit Guard, tick: u64): bool {
+    let none_: List<u8> = list[]
+    var begun = 0.0
+    unsafe { begun = kon_gp_now_ms() }
+    match image.hold(tick, view none_) {
+        ok(made) => { g.kept = take made }
+        err(reason) => {
+            g.on = false
+            return false
+        }
+    }
+    g.since.clear()
+    g.tick = tick
+    unsafe { g.at = kon_gp_now_ms() }
+    g.cost = g.at - begun
+    if g.limit > 0.0 && g.cost > g.limit { g.slow += 1 } else { g.slow = 0 }
+    if g.slow >= 3 {
+        g.on = false
+        return false
+    }
+    return true
+}
+
+func numbered(g: view Guard, number: u64, tail: view str): List<u8> {
+    var out: List<u8> = list[]
+    out.addAll(g.folder.slice(0, g.folder.length))
+    let name = "/failure-{number}"
+    for i in 0..name.byteLength { out.add(name.byte(i)) }
+    for i in 0..tail.byteLength { out.add(tail.byte(i)) }
+    return out
+}
+
+func write(g: edit Guard, last: Option<replay.InputFrame>) {
+    if g.folder.length == 0 || g.row > TOLD_IN_A_ROW { return }
+    g.written += 1
+    var log = replay.inputLog(g.dt)
+    for frame in g.since { replay.recordInput(edit log, view frame) }
+    if some(frame) = last { replay.recordInput(edit log, view frame) }
+    let inputs = replay.encodeInputs(view log)
+    var held: List<u8> = list[]
+    held.reserve(g.kept.length + 64)
+    held.addAll(g.kept.slice(0, g.kept.length))
+    let sealed = image.seal(take held)
+    let imageFile = numbered(view g, g.written, ".image")
+    let inputFile = numbered(view g, g.written, ".inputs")
+    let wrote = sys.writeFileAt(view imageFile, view sealed) && sys.writeFileAt(view inputFile, view inputs)
+    if g.written > KEPT {
+        let oldImage = numbered(view g, g.written - KEPT, ".image")
+        let oldInputs = numbered(view g, g.written - KEPT, ".inputs")
+        if sys.removeFileAt(view oldImage) { sys.removeFileAt(view oldInputs) }
+    }
+}
+
+// The library's state is broken: the image, then the inputs since.
+func restore(g: edit Guard, set: Func<u64, view replay.InputFrame, unit>): bool {
+    unsafe { if kon_hot_recover() != 0 { return false } }
+    if image.restore(view g.kept).isErr() { return false }
+    for i in 0..g.since.length {
+        set(g.tick + i, view g.since[i])
+        unsafe { if kon_hot_guarded_call(0, g.dt) < 0 { return false } }
+    }
+    return true
+}
+
+func trapped(g: edit Guard, set: Func<u64, view replay.InputFrame, unit>, last: Option<replay.InputFrame>): Ran {
+    g.failures += 1
+    g.row += 1
+    write(edit g, take last)
+    if !restore(edit g, set) {
+        // Something the inputs do not say made these steps go another way; the image alone is still a whole state.
+        g.since.clear()
+        let whole = restore(edit g, set)
+        g.stopped = true
+        return Ran.Stopped
+    }
+    return Ran.Trapped
+}
+
+/// One step after `tick` steps. `set` hands an input to the library (it is called again for the inputs that are run
+/// again). After `Trapped` the tick did not happen.
+pub func step(g: edit Guard, tick: u64, input: view replay.InputFrame, set: Func<u64, view replay.InputFrame, unit>): Ran {
+    if g.stopped { return Ran.Stopped }
+    if !g.on {
+        set(tick, input)
+        hot.step(g.dt)
+        return Ran.Done
+    }
+    var clock = 0.0
+    unsafe { clock = kon_gp_now_ms() }
+    if g.since.length > 0 && clock - g.at >= g.cost * 100.0 {
+        if !keep(edit g, tick) {
+            set(tick, input)
+            hot.step(g.dt)
+            return Ran.Done
+        }
+    }
+    set(tick, input)
+    var said: i32 = 0
+    unsafe { said = kon_hot_guarded_call(0, g.dt) }
+    if said == 0 {
+        g.since.add(replay.copyFrame(input))
+        g.row = 0
+        return Ran.Done
+    }
+    return trapped(edit g, set, some(replay.copyFrame(input)))
+}
+
+/// Draws. A trap here takes nothing from the state, and the game is not drawn again before it ran on.
+pub func render(g: edit Guard, set: Func<u64, view replay.InputFrame, unit>): Ran {
+    if g.stopped { return Ran.Stopped }
+    if !g.on {
+        hot.render()
+        return Ran.Done
+    }
+    var said: i32 = 0
+    unsafe { said = kon_hot_guarded_call(1, g.dt) }
+    if said == 0 { return Ran.Done }
+    return trapped(edit g, set, none)
+}
+
+/// What became of a newer library. All but the first two leave the old one with the state it had.
+pub enum Loaded derive(Copy, Show, Order) {
+    InPlace
+    // The state has another layout and was brought over.
+    Migrated
+    // As hot_reload.kon's HotError. LayoutChanged for a patch: another layout, and no `save` and `load` to bring it over.
+    Unreadable
+    NotLoadable
+    NotAGame
+    LayoutChanged
+    OutOfMemory
+    // It trapped in `init`, `load` or `onReload`.
+    Trapped
+    // No image can be taken of the state, so nothing could be undone.
+    NoImage
+}
+pub func refusal(why: hot.HotError): Loaded {
+    match why {
+        hot.HotError.Unreadable => { return Loaded.Unreadable }
+        hot.HotError.NotLoadable => { return Loaded.NotLoadable }
+        hot.HotError.NotAGame => { return Loaded.NotAGame }
+        hot.HotError.LayoutChanged => { return Loaded.LayoutChanged }
+        hot.HotError.OutOfMemory => { return Loaded.OutOfMemory }
+    }
+}
+
+/// Loads the library at the host's path between two ticks, as a patch: another layout of the state needs the libraries'
+/// own `save` and `load`. Steps that a trap had stopped run again after it.
+pub func patch(g: edit Guard, tick: u64, set: Func<u64, view replay.InputFrame, unit>): Loaded {
+    return swap(edit g, tick, set, 2)
+}
+/// As hot_reload.kon's reloadLive, for a guarded game: any layout, and none when the file is the one that was tried.
+pub func reload(g: edit Guard, tick: u64, set: Func<u64, view replay.InputFrame, unit>): Option<Loaded> {
+    unsafe { if kon_hot_changed() == 0 { return none } }
+    return some(swap(edit g, tick, set, 3))
+}
+/// Starts the state again with `init` of the code that runs now. When that traps, the old state goes on.
+pub func restart(g: edit Guard, tick: u64, set: Func<u64, view replay.InputFrame, unit>): Loaded {
+    if g.on { return swap(edit g, tick, set, 4) }
+    var said: i32 = 0
+    unsafe { said = kon_hot_guarded_call(4, 0.0) }
+    if said >= 0 { return Loaded.InPlace }
+    return Loaded.OutOfMemory
+}
+/// After a load that gave Migrated: what of the state could not be kept, one sentence each, such as
+/// `slots[].at: not kept, the value is outside its new type`.
+pub func changes(): List<String> {
+    var out: List<String> = list[]
+    var count: u32 = 0
+    unsafe { count = kon_hot_notes() }
+    for i in 0..count {
+        var data: List<u8> = list[]
+        var why: i32 = 0
+        unsafe {
+            why = kon_hot_note_why(i)
+            var at: u32 = 0
+            while kon_hot_note_byte(i, at) >= 0 {
+                data.add(kon_hot_note_byte(i, at) as u8)
+                at += 1
+            }
+        }
+        var line = String.fromBytes(take data) ?: String("")
+        if line.byteLength == 0 { line = String("(the state)") }
+        line.append(match why {
+            1 => { ": not kept, its type is of another kind" }
+            2 => { ": not kept, the value is outside its new type" }
+            3 => { ": not kept, its struct has an @invariant and changed" }
+            4 => { ": not kept, its new elements cannot be made from the old ones" }
+            5 => { ": not kept, its variant is gone" }
+            6 => { ": gone" }
+            _ => { ": new" }
+        })
+        out.add(take line)
+    }
+    return out
+}
+func swap(g: edit Guard, tick: u64, set: Func<u64, view replay.InputFrame, unit>, what: i32): Loaded {
+    if !g.on { return Loaded.NoImage }
+    if !g.stopped && !keep(edit g, tick) { return Loaded.NoImage }
+    var said: i32 = 0
+    unsafe { said = kon_hot_guarded_call(what, 0.0) }
+    if said >= 0 {
+        g.stopped = false
+        g.row = 0
+        if g.on { keep(edit g, tick) }
+        return if said == 1 { Loaded.Migrated } else { Loaded.InPlace }
+    }
+    if said == -6 {
+        if !restore(edit g, set) { g.stopped = true }
+        return Loaded.Trapped
+    }
+    return match said {
+        -1 => { Loaded.Unreadable }
+        -2 => { Loaded.NotLoadable }
+        -3 => { Loaded.NotAGame }
+        -4 => { Loaded.LayoutChanged }
+        _ => { Loaded.OutOfMemory }
+    }
+}

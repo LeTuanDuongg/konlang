@@ -1,0 +1,407 @@
+// KonRender-AAA M3 check: SVGF denoising and temporal upscaling of the hybrid ray-query frame, 1280 x 720 output from
+// a 67 % internal resolution (858 x 482).
+//   - timing: GPU frame mean/p99 with the ray-query passes, SVGF (temporal + 5 a-trous), the reflection filter and the upscaler,
+//     per pass;
+//   - variance reduction, measured: the scene held still and TAA off (no jitter), 64 frames of the raw diffuse light
+//     (direct + indirect) and of SVGF's output read back: the mean per-pixel temporal variance of each, the squared
+//     error of one frame against the 64-frame mean of the raw light, and the ratio of the means (energy kept);
+//   - F2: the final frame with SVGF off and on (frame-to-frame noise of the sRGB output, TAA on);
+//   - CPU reference: svgf_temporal_comp and the last svgf_atrous_comp pass on the CPU over the GPU's inputs (and the
+//     histories read back before the frame) for sampled pixels;
+//   - the upscaler: a converged raster frame at 67 % + upscaler and at 67 % without history (one frame's
+//     reconstruction only) against the native 100 % frame (PSNR);
+//   - images: target/render_ng/aaa_m3_raw.png, aaa_m3_denoised.png, aaa_m3_final.png, aaa_m3_native.png.
+// Frames: 120 timed, or the number in target/render_ng/aaa_m3_frames.txt. Prints RT_SKIPPED without hardware ray
+// queries.
+// link: v2/gpu/vulkan-1.def
+// link: v2/lib/sys.c
+import "../../gpu/vk_raytrace.kon" as rt
+import "../../gpu/shader.kon" as s
+import "../../lib/sys.kon" as sys
+import "rhi.kon" as rhi
+import "graph.kon" as g
+import "renderer.kon" as rn
+import "check.kon" as ck
+import "rt_hybrid.kon" as hy
+import "rt_shared.kon" as rs
+import "rt_denoise.kon" as dn
+import "rt/svgf_temporal_comp.kon" as temporal
+import "rt/svgf_atrous_comp.kon" as atrous
+
+func frames_from_file(): u64 {
+    var bytes: List<u8> = list[]
+    if !sys.readFile("target/render_ng/aaa_m3_frames.txt", edit bytes) { return 120 }
+    var n: u64 = 0
+    for i in 0..bytes.length {
+        let b = bytes[i]
+        if b >= 48 && b <= 57 {
+            let digit: u64 = (b as u64) - 48
+            n = n * 10 + digit
+        }
+    }
+    if n == 0 { return 120 }
+    return n
+}
+
+// The accounting and ASan runs name a frame count in the file; they also get the short check (16 variance frames,
+// 256 CPU reference pixels), so their tools' time limits hold.
+func quick(): bool {
+    var bytes: List<u8> = list[]
+    return sys.readFile("target/render_ng/aaa_m3_frames.txt", edit bytes)
+}
+
+// Frames to let history settle: a quarter in the short check.
+func settle(n: u64): u64 {
+    if quick() { return n / 4 }
+    return n
+}
+
+func hold(dev: view rt.RtDevice, r: edit rn.Renderer, h: edit hy.Hybrid, t: f32, count: u64, readback: view rhi.Buf): i32 {
+    var failed: i32 = 0
+    for i in 0..count { if failed == 0 { failed = hy.frame(view dev, edit r, edit h, t, view readback, i + 1 == count) } }
+    return failed
+}
+
+func image_of(dev: view rt.RtDevice, r: edit rn.Renderer, resource: u32): List<u8> {
+    let k = g.physical(view r.graph, resource) - 1
+    // Back in the layout the frame left it in.
+    let back = r.graph.images[k].layout
+    return rhi.download(view dev.gpu, edit r.graph.images[k], 0, back)
+}
+
+// RG16F texels as RGBA floats (z = w = 0).
+func f32s_of_rg16(bytes: view List<u8>): List<f32> {
+    let halves = ck.f32s_of_halves(view bytes)
+    var out: List<f32> = list[]
+    var i: u64 = 0
+    while i + 1 < halves.length {
+        out.add(halves[i])
+        out.add(halves[i + 1])
+        out.add(0.0 as f32)
+        out.add(0.0 as f32)
+        i += 2
+    }
+    return take out
+}
+
+// Sampled pixels within (relative 1 %, floor 0.02) on all four channels of RGBA16F bytes against CPU halves.
+func agree16(gpu_b: view List<u8>, cpu: view List<u16>, chosen: view List<u64>, worst: edit List<f64>): u64 {
+    var close: u64 = 0
+    for k in 0..chosen.length {
+        var within = true
+        for c in 0..(4 as u64) {
+            let at = chosen[k] * 4 + c
+            let gv = s.half_value(((gpu_b[at * 2] as u32) | ((gpu_b[at * 2 + 1] as u32) << 8)) as u16) as f64
+            let cv = s.half_value(cpu[at]) as f64
+            var d = gv - cv
+            if d < 0.0 { d = 0.0 - d }
+            var scale = cv
+            if scale < 0.0 { scale = 0.0 - scale }
+            if scale < 0.02 { scale = 0.02 }
+            let rel = d / scale
+            if rel > worst[0] { worst[0] = rel }
+            if rel > 0.01 { within = false }
+        }
+        if within { close += 1 }
+    }
+    return close
+}
+
+// Frame-to-frame noise: the mean absolute byte change between consecutive read-back frames, averaged.
+func frame_noise(dev: view rt.RtDevice, r: edit rn.Renderer, h: edit hy.Hybrid, t: f32, readback: view rhi.Buf, pixel_bytes: u64): f64 {
+    var previous: List<u8> = list[]
+    var total: f64 = 0.0
+    for k in 0..(9 as u64) {
+        let failed = hy.frame(view dev, edit r, edit h, t, view readback, true)
+        let now = rhi.read(view readback, 0, pixel_bytes)
+        if k > 0 {
+            var sum: u64 = 0
+            for i in 0..now.length {
+                var d = (now[i] as i64) - (previous[i] as i64)
+                if d < 0 { d = 0 - d }
+                sum += d as u64
+            }
+            total += (sum as f64) / (now.length as f64)
+        }
+        previous = take now
+    }
+    return total / 8.0
+}
+
+func psnr(a: view List<u8>, b: view List<u8>): f64 {
+    var sum: f64 = 0.0
+    var n: u64 = 0
+    var i: u64 = 0
+    while i + 3 < a.length {
+        for c in 0..(3 as u64) {
+            let d = (a[i + c] as f64) - (b[i + c] as f64)
+            sum += d * d
+            n += 1
+        }
+        i += 4
+    }
+    let m = sum / (n as f64)
+    if m <= 0.0 { return 99.0 }
+    return 10.0 * log10_of(255.0 * 255.0 / m)
+}
+
+extern "C" func log10(x: f64): f64
+
+func log10_of(x: f64): f64 {
+    var r: f64 = 0.0
+    unsafe { r = log10(x) }
+    return r
+}
+
+func main(): i32 {
+    let opened = rt.open_rt()
+    if opened.isErr() {
+        print("RT_SKIPPED no device")
+        return 0
+    }
+    let dev = (take opened).unwrap()
+    print("VK_DEVICE {dev.gpu.name}")
+    if !dev.has_rt {
+        print("RT_SKIPPED no hardware ray query on this device")
+        rt.close_rt(take dev)
+        return 0
+    }
+    let width: u32 = 1280
+    let height: u32 = 720
+    var r = rn.renderer_rt_scaled(view dev.gpu, width, height, 43, false, 67)
+    if r.failure != 0 {
+        let f = r.failure
+        print("FAIL renderer setup {f}")
+        return 3
+    }
+    var h = hy.hybrid(view dev, edit r)
+    if h.failure != 0 {
+        let f = h.failure
+        print("FAIL hybrid setup {f}")
+        return 3
+    }
+    let iw = r.width
+    let ih = r.height
+    print("internal {iw}x{ih} -> output {width}x{height} (67 %); graph {r.graph.passes.length} passes")
+    let pixel_bytes: u64 = (width as u64) * (height as u64) * 4
+    let readback = rhi.buf(view dev.gpu, pixel_bytes, 2)
+    var failed: i32 = 0
+    // Timing with everything on.
+    r.flags = rn.FLAG_ALL | rn.FLAG_RT | rn.FLAG_DENOISE
+    for i in 0..(30 as u64) { if failed == 0 { failed = hy.frame(view dev, edit r, edit h, (i as f32) / (60.0 as f32), view readback, false) } }
+    let count = frames_from_file()
+    var gpu_ms: List<f64> = list[]
+    var cpu_ms: List<f64> = list[]
+    gpu_ms.reserve(count)
+    cpu_ms.reserve(count)
+    var pass_ms: List<f64> = list[]
+    for k in 0..r.graph.passes.length { pass_ms.add(0.0) }
+    var clock: List<i64> = list[0, 0]
+    let passes = r.graph.passes.length as u32
+    for i in 0..count {
+        if failed != 0 { break }
+        let started = rhi.now_ns_in(edit clock)
+        failed = hy.frame(view dev, edit r, edit h, (0.5 as f32) + (i as f32) / (60.0 as f32), view readback, false)
+        let ended = rhi.now_ns_in(edit clock)
+        cpu_ms.add(((ended - started) as f64) / 1000000.0)
+        gpu_ms.add(rhi.elapsed_ms(view r.graph.timer, 0, passes))
+        for k in 0..(passes as u64) { pass_ms[k] = pass_ms[k] + g.pass_ms(view r.graph, (k + 1) as u32) }
+    }
+    if failed != 0 {
+        print("FAIL frame {failed}")
+        return 4
+    }
+    let n = count as f64
+    let ms_direct = pass_ms[(r.p_rt_direct - 1) as u64] / n
+    let ms_gi = pass_ms[(r.p_rt_gi - 1) as u64] / n
+    let ms_reflect = pass_ms[(r.p_rt_reflect - 1) as u64] / n
+    let ms_temporal = pass_ms[(r.sv.p_temporal - 1) as u64] / n
+    var ms_atrous: f64 = 0.0
+    for k in 0..r.sv.p_atrous.length { ms_atrous += pass_ms[(r.sv.p_atrous[k] - 1) as u64] / n }
+    var ms_gloss = pass_ms[(r.sv.p_gloss_temporal - 1) as u64] / n
+    for k in 0..r.sv.p_gloss_spatial.length { ms_gloss += pass_ms[(r.sv.p_gloss_spatial[k] - 1) as u64] / n }
+    let ms_composite = pass_ms[(r.p_rt_composite - 1) as u64] / n
+    let ms_taau = pass_ms[(r.p_taa - 1) as u64] / n
+    let ms_gbuffer = pass_ms[(r.p_gbuffer - 1) as u64] / n
+    var ms_bloom: f64 = 0.0
+    for k in 0..r.p_down.length { ms_bloom += pass_ms[(r.p_down[k] - 1) as u64] / n }
+    for k in 0..r.p_up.length { ms_bloom += pass_ms[(r.p_up[k] - 1) as u64] / n }
+    let ms_tone = pass_ms[(r.p_tone - 1) as u64] / n
+    ck.sort(edit gpu_ms)
+    ck.sort(edit cpu_ms)
+    let gm = ck.mean(view gpu_ms)
+    let gp = ck.p99(view gpu_ms)
+    let cm = ck.mean(view cpu_ms)
+    let cp = ck.p99(view cpu_ms)
+    let fps = 1000.0 / cm
+    print("frames {count}: GPU mean {gm} ms p99 {gp} ms; CPU frame mean {cm} ms p99 {cp} ms ({fps} FPS serialised)")
+    print("  gbuffer {ms_gbuffer}, rt direct {ms_direct}, rt gi {ms_gi}, rt reflect {ms_reflect}, svgf temporal {ms_temporal}, svgf a-trous x5 {ms_atrous}, reflection filter {ms_gloss}, composite {ms_composite}, upscaler {ms_taau}, bloom {ms_bloom}, tone {ms_tone} ms")
+
+    // Variance reduction: still scene, no jitter.
+    let t = 3.0 as f32
+    r.sun_time = 2.0 as f32
+    r.flags = (rn.FLAG_ALL - rn.FLAG_TAA) | rn.FLAG_RT | rn.FLAG_DENOISE
+    failed = hold(view dev, edit r, edit h, t, settle(40), view readback)
+    let pixels = (iw as u64) * (ih as u64)
+    let depth_f = ck.f32s_of(image_of(view dev, edit r, r.r_depth))
+    let ids_f = ck.f32s_of(image_of(view dev, edit r, r.r_ids))
+    let albedo_b = image_of(view dev, edit r, r.r_albedo)
+    var valid: List<bool> = list[]
+    var valid_count: u64 = 0
+    for i in 0..pixels {
+        let item = rs.item_of(ids_f[i])
+        let kind = h.records[(item * rs.INSTANCE_FLOATS + 17) as u64]
+        let metal = (albedo_b[i * 4 + 3] as f32) / (255.0 as f32)
+        let fine = depth_f[i] < (1.0 as f32) && ids_f[i] > (0.5 as f32) && kind < (0.5 as f32) && metal < (0.95 as f32)
+        valid.add(fine)
+        if fine { valid_count += 1 }
+    }
+    var raw = dn.stats(pixels)
+    var den = dn.stats(pixels)
+    var raw_lum: List<f32> = list[]
+    var den_lum: List<f32> = list[]
+    let empty: List<u8> = list[]
+    var still: u64 = 64
+    if quick() { still = 8 }
+    for k in 0..still {
+        failed = failed + hy.frame(view dev, edit r, edit h, t, view readback, k + 1 == still)
+        let direct_b = image_of(view dev, edit r, r.r_rt_diffuse)
+        let indirect_b = image_of(view dev, edit r, r.r_rt_indirect)
+        let ping_b = image_of(view dev, edit r, r.sv.r_ping)
+        dn.luminance_of(view direct_b, view indirect_b, edit raw_lum)
+        dn.luminance_of(view ping_b, view empty, edit den_lum)
+        dn.add_frame(edit raw, view raw_lum)
+        dn.add_frame(edit den, view den_lum)
+    }
+    let denoised_img = rhi.read(view readback, 0, pixel_bytes)
+    let saved1 = ck.save_png("target/render_ng/aaa_m3_denoised.png", view denoised_img, width, height)
+    let var_raw = dn.mean_variance(view raw, view valid)
+    let var_den = dn.mean_variance(view den, view valid)
+    let mse_raw = dn.mse(view raw_lum, view raw, view valid)
+    let mse_den = dn.mse(view den_lum, view raw, view valid)
+    var sum_raw: f64 = 0.0
+    var sum_den: f64 = 0.0
+    for i in 0..pixels {
+        if valid[i] {
+            sum_raw += raw.sum[i]
+            sum_den += den.sum[i]
+        }
+    }
+    let energy = sum_den / sum_raw
+    let var_ratio = var_raw / var_den
+    let mse_ratio = mse_raw / mse_den
+    print("variance ({valid_count} diffuse pixels, {still} still frames): per-pixel temporal variance raw {var_raw}, SVGF {var_den} ({var_ratio}x lower); squared error vs the {still}-frame raw mean: raw {mse_raw}, SVGF {mse_den} ({mse_ratio}x lower); SVGF/raw mean light {energy}")
+    r.flags = (rn.FLAG_ALL - rn.FLAG_TAA) | rn.FLAG_RT
+    failed = failed + hold(view dev, edit r, edit h, t, 2, view readback)
+    let raw_img = rhi.read(view readback, 0, pixel_bytes)
+    let saved2 = ck.save_png("target/render_ng/aaa_m3_raw.png", view raw_img, width, height)
+
+    // F2 on the final frame (TAA and the upscaler on).
+    r.flags = rn.FLAG_ALL | rn.FLAG_RT
+    failed = failed + hold(view dev, edit r, edit h, t, settle(40), view readback)
+    let noise_off = frame_noise(view dev, edit r, edit h, t, view readback, pixel_bytes)
+    r.flags = rn.FLAG_ALL | rn.FLAG_RT | rn.FLAG_DENOISE
+    failed = failed + hold(view dev, edit r, edit h, t, settle(40), view readback)
+    let noise_on = frame_noise(view dev, edit r, edit h, t, view readback, pixel_bytes)
+    let final_img = rhi.read(view readback, 0, pixel_bytes)
+    let saved3 = ck.save_png("target/render_ng/aaa_m3_final.png", view final_img, width, height)
+    print("F2 final frame (TAA + upscaler on): frame-to-frame change {noise_off} without SVGF, {noise_on} with (mean |byte|)")
+
+    // CPU reference: the histories before a frame, then the frame's inputs and outputs.
+    let odd = r.frame % 2
+    let pairs: List<u32> = list[r.sv.r_hist[1 - odd], r.sv.r_moments[1 - odd], r.sv.r_gbuf[1 - odd], r.sv.r_moments[odd], r.sv.r_gbuf[odd]]
+    let hist_color_b = image_of(view dev, edit r, pairs[0])
+    let hist_moments_b = image_of(view dev, edit r, pairs[1])
+    let hist_color_h = ck.halves_of(view hist_color_b)
+    let hist_moments_h = ck.halves_of(view hist_moments_b)
+    let prev_gbuf_b = image_of(view dev, edit r, pairs[2])
+    let prev_gbuf_h = ck.halves_of(view prev_gbuf_b)
+    failed = failed + hold(view dev, edit r, edit h, t, 1, view readback)
+    let depth2 = ck.f32s_of(image_of(view dev, edit r, r.r_depth))
+    let normal2 = ck.f32s_of_halves(image_of(view dev, edit r, r.r_normal))
+    let ids2 = ck.f32s_of(image_of(view dev, edit r, r.r_ids))
+    let motion2 = f32s_of_rg16(image_of(view dev, edit r, r.r_motion))
+    let direct2 = ck.f32s_of_halves(image_of(view dev, edit r, r.r_rt_diffuse))
+    let indirect2 = ck.f32s_of_halves(image_of(view dev, edit r, r.r_rt_indirect))
+    let color_b = image_of(view dev, edit r, r.sv.r_color)
+    let moments_b = image_of(view dev, edit r, pairs[3])
+    let gbuf_b = image_of(view dev, edit r, pairs[4])
+    let pong_f = ck.f32s_of_halves(image_of(view dev, edit r, r.sv.r_pong))
+    let ping_b = image_of(view dev, edit r, r.sv.r_ping)
+    let gbuf_f = ck.f32s_of_halves(view gbuf_b)
+    var cpu_color: List<u16> = list[]
+    var cpu_moments: List<u16> = list[]
+    var cpu_ping: List<u16> = list[]
+    var cpu_gbuf: List<u16> = list[]
+    for i in 0..(pixels * 4) {
+        cpu_color.add(0)
+        cpu_moments.add(0)
+        cpu_ping.add(0)
+        cpu_gbuf.add(0)
+    }
+    let cam = r.camera[0]
+    let t_cell = r.sv.cells[0]
+    let a_cell = r.sv.cells[5]
+    var chosen: List<u64> = list[]
+    var i: u64 = 0
+    var wanted: u64 = 2048
+    if quick() { wanted = 256 }
+    while chosen.length < wanted {
+        let pixel = (i * 7919 + 13) % pixels
+        i += 1
+        chosen.add(pixel)
+    }
+    for k in 0..chosen.length {
+        let id = s.UVec3 { x: (chosen[k] % (iw as u64)) as u32, y: (chosen[k] / (iw as u64)) as u32, z: 0 }
+        temporal.main(id, cam, s.depth_texture(view depth2, iw, ih), s.texturef(view normal2, iw, ih, 1), s.depth_texture(view ids2, iw, ih),
+            s.texturef(view motion2, iw, ih, 1), s.texturef(view direct2, iw, ih, 1), s.texturef(view indirect2, iw, ih, 1),
+            s.image_rgba16f(view hist_color_h, iw, ih), s.image_rgba16f(view hist_moments_h, iw, ih), s.image_rgba16f(view prev_gbuf_h, iw, ih),
+            s.image_rgba16f(view cpu_color, iw, ih), s.image_rgba16f(view cpu_moments, iw, ih), s.image_rgba16f(view cpu_gbuf, iw, ih), t_cell)
+        atrous.main(id, s.texturef(view gbuf_f, iw, ih, 1), s.texturef(view pong_f, iw, ih, 1), s.image_rgba16f(view cpu_ping, iw, ih), a_cell)
+    }
+    var worst: List<f64> = list[0.0]
+    let ok_color = agree16(view color_b, view cpu_color, view chosen, edit worst)
+    let ok_moments = agree16(view moments_b, view cpu_moments, view chosen, edit worst)
+    let w1 = worst[0]
+    worst[0] = 0.0
+    let ok_gbuf = agree16(view gbuf_b, view cpu_gbuf, view chosen, edit worst)
+    worst[0] = 0.0
+    let ok_ping = agree16(view ping_b, view cpu_ping, view chosen, edit worst)
+    let w2 = worst[0]
+    let n_chosen = chosen.length
+    print("CPU reference ({n_chosen} pixels): svgf temporal colour+variance {ok_color}, moments+length {ok_moments} (worst {w1}), depth/normal/item {ok_gbuf}; a-trous step 16 {ok_ping} (worst {w2}) within 1%")
+
+    // The upscaler against native resolution, on the raster path (no ray-query noise), converged.
+    r.flags = rn.FLAG_ALL
+    failed = failed + hold(view dev, edit r, edit h, t, settle(64), view readback)
+    let up_img = rhi.read(view readback, 0, pixel_bytes)
+    r.history_frames = 0
+    failed = failed + hold(view dev, edit r, edit h, t, 1, view readback)
+    let single_img = rhi.read(view readback, 0, pixel_bytes)
+    rhi.free_buf(view dev.gpu, view readback)
+    hy.free_hybrid(view dev, view h)
+    rn.free_renderer(view dev.gpu, view r)
+    var native = rn.renderer_rt(view dev.gpu, width, height, 43, true)
+    var nh = hy.hybrid(view dev, edit native)
+    let readback2 = rhi.buf(view dev.gpu, pixel_bytes, 2)
+    native.sun_time = 2.0 as f32
+    native.flags = rn.FLAG_ALL
+    failed = failed + hold(view dev, edit native, edit nh, t, settle(64), view readback2)
+    let native_img = rhi.read(view readback2, 0, pixel_bytes)
+    let saved4 = ck.save_png("target/render_ng/aaa_m3_native.png", view native_img, width, height)
+    let psnr_up = psnr(view up_img, view native_img)
+    let psnr_single = psnr(view single_img, view native_img)
+    print("upscaler (raster path, converged): 67 % + temporal upscaler {psnr_up} dB PSNR vs native 1280x720; 67 % one frame without history {psnr_single} dB")
+    rhi.free_buf(view dev.gpu, view readback2)
+    hy.free_hybrid(view dev, view nh)
+    rn.free_renderer(view dev.gpu, view native)
+    rt.close_rt(take dev)
+    let need = (n_chosen * 97) / 100
+    if failed != 0 || var_ratio < 4.0 || mse_ratio < 4.0 || energy < 0.9 || energy > 1.1 || noise_on >= noise_off || ok_color < need || ok_moments < need ||
+        ok_gbuf < need || ok_ping < need || psnr_up <= psnr_single {
+        print("AAA M3 CHECK: FAIL")
+        return 1
+    }
+    print("AAA M3 CHECK: PASS")
+    return 0
+}

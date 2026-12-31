@@ -1,0 +1,274 @@
+import "ast.kon" as ast;
+import "tir.kon" as ir;
+import "tokens.kon" as tok;
+import "type_model.kon" as types;
+import "declarations.kon" as declarations;
+import "syntax.kon" as syn;
+
+// This proof tracks input-derived shared payloads; lowering still checks storage and loans.
+pub struct Summary { valid:bool }
+pub struct Effect { target:u64,valid:bool }
+pub struct Proofs { returns:Vec<Summary>,effects:Vec<Effect> }
+struct Fact { safe:bool,ground:bool,external:bool,ty:u64,target:bool }
+struct Binding { name:u64,fact:Fact }
+struct Work { bindings:Vec<Binding>,calls:Vec<u64>,bad:bool,ground:bool,result:u64,writable:u64 }
+struct Candidate { safe:bool,ground:bool,start:u64,end:u64 }
+
+pub fn readonly_type(module:RefMut<ir::Module>,ty:u64)->bool {
+    let mut pending:Vec<u64>=vec();let mut seen:Vec<u64>=vec();push(pending,ty);
+    while len(pending)>0 {
+        let current:u64=unwrap(pop(pending));if current==0 || current>len(module.types.values) || len(seen)>=4096 { return false; }
+        let mut at:u64=0;let mut visited:bool=false;while at<len(seen) { if get(seen,at)==current { visited=true; }at=at+1; }
+        if !visited {
+            push(seen,current);let info:types::Type=get(module.types.values,current-1);
+            if (info.kind==types::Kind::Ref || info.kind==types::Kind::Slice) && info.mutable { return false; }
+            if info.kind==types::Kind::Struct || info.kind==types::Kind::Enum {
+                at=info.a;while at<info.b { let field:types::Field=get(module.types.fields,at);push(pending,field.ty);at=at+1; }
+            } else if info.kind==types::Kind::Ref || info.kind==types::Kind::Slice || info.kind==types::Kind::Owned || info.kind==types::Kind::Shared || info.kind==types::Kind::Foreign || info.kind==types::Kind::Vector || info.kind==types::Kind::Array || info.kind==types::Kind::Option || info.kind==types::Kind::RawParts {
+                push(pending,info.a);
+            } else if info.kind==types::Kind::Result { push(pending,info.a);push(pending,info.b); }
+        }
+    }return true;
+}
+
+fn fact(safe:bool,ground:bool,external:bool,ty:u64)->Fact { return Fact{safe:safe,ground:ground,external:external,ty:ty,target:false}; }
+fn borrowed(module:RefMut<ir::Module>,ty:u64)->bool { if ty==0 || ty>len(module.types.values) { return false; }let pool:RefMut<types::Pool>=borrow_mut(module.types);return types::has_borrow(pool,ty); }
+fn external_type(module:RefMut<ir::Module>,ty:u64)->bool { if ty==0 || ty>len(module.types.values) { return false; }let value:types::Type=get(module.types.values,ty-1);return value.kind==types::Kind::Ref || value.kind==types::Kind::Slice || value.kind==types::Kind::StrRef; }
+fn mutable_view(module:RefMut<ir::Module>,ty:u64)->bool {
+    if ty==0 || ty>len(module.types.values) { return false; }let info:types::Type=get(module.types.values,ty-1);
+    return (info.kind==types::Kind::Ref || info.kind==types::Kind::Slice) && info.mutable;
+}
+fn alias_type(module:RefMut<ir::Module>,ty:u64,sliced:bool)->u64 {
+    if ty==0 || ty>len(module.types.values) { return 0; }let mut info:types::Type=get(module.types.values,ty-1);let mut payload:u64=ty;
+    if info.kind==types::Kind::Ref || info.kind==types::Kind::Owned || info.kind==types::Kind::Shared {
+        payload=info.a;if payload==0 || payload>len(module.types.values) { return 0; }info=get(module.types.values,payload-1);
+    }
+    let mut kind:types::Kind=types::Kind::Ref;
+    if sliced {
+        if info.kind!=types::Kind::Slice && info.kind!=types::Kind::Array && info.kind!=types::Kind::Vector { return 0; }payload=info.a;kind=types::Kind::Slice;
+    }
+    let pool:RefMut<types::Pool>=borrow_mut(module.types);
+    return types::intern(pool,types::Type{kind:kind,bits:0,signed:false,mutable:true,a:payload,b:0,count:0,name:0});
+}
+fn effect_target(module:RefMut<ir::Module>,function:u64)->u64 {
+    if function>=len(module.functions) { return 0; }let called:ir::Function=get(module.functions,function);
+    if called.ty!=1 || (called.flags&6)!=0 { return 0; }let mut selected:u64=0;let mut at:u64=called.param_start;
+    while at<called.param_end {
+        let parameter:ir::Parameter=get(module.parameters,at);if parameter.ty==0 || parameter.ty>len(module.types.values) { return 0; }
+        let info:types::Type=get(module.types.values,parameter.ty-1);
+        if (info.kind==types::Kind::Ref || info.kind==types::Kind::Slice) && info.mutable {
+            if selected!=0 || !readonly_type(module,info.a) || !borrowed(module,info.a) { return 0; }selected=at-called.param_start+1;
+        } else if !readonly_type(module,parameter.ty) { return 0; }at=at+1;
+    }return selected;
+}
+fn spelling(ast:RefMut<ast::State>,node:ast::Node,text:str)->bool { return node.kind==ast::Kind::Name && node.a==node.b && syn::spelling(ast,node.a,text); }
+fn lookup(work:RefMut<Work>,name:u64)->Fact { let mut at:u64=len(work.bindings);while at>0 { at=at-1;let binding:Binding=get(work.bindings,at);if binding.name==name { return binding.fact; } }return fact(false,false,false,0); }
+fn dependency(work:RefMut<Work>,function:u64) { let mut at:u64=0;while at<len(work.calls) { if get(work.calls,at)==function { return; }at=at+1; }push(work.calls,function); }
+fn root_name(ast:RefMut<ast::State>,module:RefMut<ir::Module>,id:u64,depth:u64)->u64 {
+    if id==0 || depth>=128 { return 0; }let node:ast::Node=ast::get_node(ast,id);
+    if node.kind==ast::Kind::Name { return declarations::name(ast,module,node.a,node.b); }
+    if node.kind==ast::Kind::Member || node.kind==ast::Kind::Index || (node.kind==ast::Kind::Unary && node.op==tok::Kind::Star) { return root_name(ast,module,node.a,depth+1); }return 0;
+}
+fn update(ast:RefMut<ast::State>,module:RefMut<ir::Module>,work:RefMut<Work>,id:u64,incoming:Fact)->bool {
+    let name:u64=root_name(ast,module,id,0);if name==0 { return false; }let node:ast::Node=ast::get_node(ast,id);let mut at:u64=len(work.bindings);
+    while at>0 {
+        at=at-1;let binding:Binding=get(work.bindings,at);
+        if binding.name==name {
+            if incoming.target && (node.kind!=ast::Kind::Name || !binding.fact.target || !mutable_view(module,binding.fact.ty)) { return false; }
+            if binding.fact.external && node.kind!=ast::Kind::Name && (!binding.fact.target || !incoming.safe) { return false; }
+            if binding.fact.target && !incoming.safe { return false; }
+            let value:Fact=Fact{safe:binding.fact.safe && incoming.safe,ground:binding.fact.ground && incoming.ground,external:binding.fact.external,ty:binding.fact.ty,target:binding.fact.target};
+            set(work.bindings,at,Binding{name:name,fact:value});return true;
+        }
+    }return false;
+}
+fn projected_type(ast:RefMut<ast::State>,module:RefMut<ir::Module>,base:u64,node:ast::Node)->u64 {
+    if base==0 || base>len(module.types.values) { return 0; }let mut info:types::Type=get(module.types.values,base-1);
+    if info.kind==types::Kind::Ref { info=get(module.types.values,info.a-1); }
+    if node.kind==ast::Kind::Index { if info.kind==types::Kind::Vector || info.kind==types::Kind::Array || info.kind==types::Kind::Slice { return info.a; }return 0; }
+    if info.kind!=types::Kind::Struct { return 0; }let name:u64=declarations::name(ast,module,node.b,node.b);let mut at:u64=info.a;
+    while at<info.b { let field:types::Field=get(module.types.fields,at);if field.name==name { return field.ty; }at=at+1; }return 0;
+}
+
+fn expression(ast:RefMut<ast::State>,module:RefMut<ir::Module>,work:RefMut<Work>,id:u64,depth:u64)->Fact {
+    if id==0 || depth>=128 { return fact(false,false,false,0); }let node:ast::Node=ast::get_node(ast,id);
+    if node.kind==ast::Kind::Name { return lookup(work,declarations::name(ast,module,node.a,node.b)); }
+    if node.kind==ast::Kind::Integer || node.kind==ast::Kind::Float || node.kind==ast::Kind::Bool { return fact(true,true,false,0); }
+    if node.kind==ast::Kind::String { return fact(true,true,true,13); }
+    if node.kind==ast::Kind::Member || node.kind==ast::Kind::Index {
+        let base:Fact=expression(ast,module,work,node.a,depth+1);let ty:u64=projected_type(ast,module,base.ty,node);
+        if node.kind==ast::Kind::Index { expression(ast,module,work,node.b,depth+1); }
+        return fact(base.safe,base.ground,external_type(module,ty) && base.safe,ty);
+    }
+    if node.kind==ast::Kind::Unary || node.kind==ast::Kind::Cast {
+        let base:Fact=expression(ast,module,work,node.a,depth+1);if base.target && node.kind==ast::Kind::Cast { return fact(false,false,false,0); }return fact(base.safe,base.ground,false,0);
+    }
+    if node.kind==ast::Kind::Binary { expression(ast,module,work,node.a,depth+1);expression(ast,module,work,node.b,depth+1);return fact(true,true,false,0); }
+    if node.kind==ast::Kind::Record || node.kind==ast::Kind::Array {
+        let mut safe:bool=true;let mut ground:bool=true;let mut ty:u64=0;let mut edge:u64=node.b;
+        if node.kind==ast::Kind::Record {
+            let named:ast::Node=ast::get_node(ast,node.a);let name:u64=declarations::name(ast,module,named.a,named.b);let mut at:u64=0;
+            while at<len(module.types.values) { let item:types::Type=get(module.types.values,at);if item.kind==types::Kind::Struct && item.name==name { ty=at+1; }at=at+1; }
+        } else { edge=node.a; }
+        while edge!=0 { let entry:ast::Edge=ast::get_edge(ast,edge);let mut input:u64=entry.value;if node.kind==ast::Kind::Record { let field:ast::Node=ast::get_node(ast,input);input=field.b; }
+            let value:Fact=expression(ast,module,work,input,depth+1);safe=safe && value.safe && !value.target;ground=ground && value.ground;edge=entry.next;
+        }return fact(safe,ground,false,ty);
+    }
+    if node.kind!=ast::Kind::Call { return fact(false,false,false,0); }
+    let named:ast::Node=ast::get_node(ast,node.a);if named.kind!=ast::Kind::Name { return fact(false,false,false,0); }
+    let name:u64=declarations::name(ast,module,named.a,named.b);let mut args:Vec<Fact>=vec();let mut safe:bool=true;let mut ground:bool=true;let mut edge:u64=node.b;
+    while edge!=0 { let entry:ast::Edge=ast::get_edge(ast,edge);let value:Fact=expression(ast,module,work,entry.value,depth+1);push(args,value);safe=safe && value.safe;ground=ground && value.ground;edge=entry.next; }
+    let mut first:Fact=fact(true,true,false,0);if len(args)>0 { first=get(args,0); }
+    if spelling(ast,named,"borrow") || spelling(ast,named,"borrow_mut") || spelling(ast,named,"slice") || spelling(ast,named,"slice_mut") || spelling(ast,named,"text_view") {
+        let mut count:u64=1;if spelling(ast,named,"slice") || spelling(ast,named,"slice_mut") { count=3; }if len(args)!=count || node.b==0 { return fact(false,false,false,0); }
+        let argument:ast::Edge=ast::get_edge(ast,node.b);let name:u64=root_name(ast,module,argument.value,0);let owner:Fact=lookup(work,name);let external:bool=owner.external || first.ty==13;
+        // Mutable target aliases may write shared payloads, but may never become
+        // stored payloads or shared borrows into the target's own storage.
+        if work.writable!=0 && (owner.target || first.target) {
+            if !spelling(ast,named,"borrow_mut") && !spelling(ast,named,"slice_mut") { work.bad=true;return fact(false,false,false,0); }
+            let ty:u64=alias_type(module,first.ty,spelling(ast,named,"slice_mut"));
+            if ty==0 { work.bad=true;return fact(false,false,false,0); }
+            return Fact{safe:first.safe,ground:first.ground,external:true,ty:ty,target:true};
+        }
+        if !external && (spelling(ast,named,"borrow_mut") || spelling(ast,named,"slice_mut")) { work.bad=true; }
+        return fact(first.safe && external,first.ground,external,0);
+    }
+    if spelling(ast,named,"push") || spelling(ast,named,"set") {
+        let mut count:u64=2;if spelling(ast,named,"set") { count=3; }if len(args)!=count || node.b==0 { return fact(false,false,false,1); }let argument:ast::Edge=ast::get_edge(ast,node.b);let owner:Fact=lookup(work,root_name(ast,module,argument.value,0));
+        let root:u64=root_name(ast,module,argument.value,0);
+        if (owner.external && !owner.target) || !update(ast,module,work,argument.value,get(args,len(args)-1)) { work.bad=true; }return fact(true,true,false,1);
+    }
+    if spelling(ast,named,"swap_at") || spelling(ast,named,"drop") { return fact(true,true,false,1); }
+    if spelling(ast,named,"vec") || spelling(ast,named,"none") { return fact(safe,ground,false,0); }
+    if spelling(ast,named,"some") || spelling(ast,named,"ok") || spelling(ast,named,"err") || spelling(ast,named,"box") || spelling(ast,named,"share") || spelling(ast,named,"clone_shared") {
+        let mut at:u64=0;while at<len(args) { if get(args,at).target { safe=false; }at=at+1; }
+        return fact(safe,ground,false,0);
+    }
+    if spelling(ast,named,"unwrap") || spelling(ast,named,"unwrap_err") || spelling(ast,named,"unbox") || spelling(ast,named,"pop") || spelling(ast,named,"get") {
+        let mut ty:u64=first.ty;if ty!=0 && ty<=len(module.types.values) { let mut value:types::Type=get(module.types.values,ty-1);if value.kind==types::Kind::Ref && (spelling(ast,named,"get") || spelling(ast,named,"pop")) { value=get(module.types.values,value.a-1); }ty=value.a;if spelling(ast,named,"unwrap_err") { ty=value.b; } }
+        return fact(first.safe,first.ground,external_type(module,ty) && first.safe,ty);
+    }
+    if spelling(ast,named,"is_some") || spelling(ast,named,"is_ok") || spelling(ast,named,"is_err") || spelling(ast,named,"len") || spelling(ast,named,"text_eq") || spelling(ast,named,"text") { return fact(true,true,false,0); }
+    let mut selected:u64=0;let mut at:u64=0;while at<len(module.functions) { if get(module.functions,at).name==name { selected=at+1; }at=at+1; }
+    if selected!=0 {
+        let called:ir::Function=get(module.functions,selected-1);
+        if work.writable!=0 {
+            let mut parameter:u64=called.param_start;let mut argument:u64=node.b;let mut ordinal:u64=1;let mut mutable_argument:u64=0;
+            while parameter<called.param_end {
+                let formal:ir::Parameter=get(module.parameters,parameter);
+                if !readonly_type(module,formal.ty) {
+                    if argument==0 || mutable_argument!=0 { work.bad=true; }
+                    else { let actual:ast::Edge=ast::get_edge(ast,argument);let owner:Fact=lookup(work,root_name(ast,module,actual.value,0));if !owner.target { work.bad=true; }mutable_argument=ordinal; }
+                }
+                if argument!=0 { let actual:ast::Edge=ast::get_edge(ast,argument);argument=actual.next; }parameter=parameter+1;ordinal=ordinal+1;
+            }
+            if mutable_argument!=0 {
+                let target:u64=effect_target(module,selected-1);if target==0 || target!=mutable_argument || !safe { work.bad=true; }
+                else { dependency(work,len(module.functions)+selected); }
+            }
+        }
+        if !borrowed(module,called.ty) { return fact(true,true,false,called.ty); }
+        at=0;while at<len(args) { if get(args,at).target { safe=false; }at=at+1; }
+        if !readonly_type(module,called.ty) { return fact(false,false,false,called.ty); }dependency(work,selected);return fact(safe,false,external_type(module,called.ty) && safe,called.ty);
+    }
+    // Enum payload constructors are input-derived when every supplied payload is safe.
+    at=0;while at<len(args) { if get(args,at).target { safe=false; }at=at+1; }
+    at=0;while at<len(module.variants) { let variant:ir::Variant=get(module.variants,at);if variant.full_name==name { return fact(safe,ground,false,0); }at=at+1; }
+    if work.writable!=0 { work.bad=true; }return fact(false,false,false,0);
+}
+
+fn block(ast:RefMut<ast::State>,module:RefMut<ir::Module>,work:RefMut<Work>,id:u64,depth:u64) {
+    if id==0 || depth>=128 { work.bad=true;return; }let body:ast::Node=ast::get_node(ast,id);let before:u64=len(work.bindings);let mut edge:u64=body.a;
+    while edge!=0 && !work.bad {
+        let entry:ast::Edge=ast::get_edge(ast,edge);let node:ast::Node=ast::get_node(ast,entry.value);
+        if node.kind==ast::Kind::Let {
+            let value:Fact=expression(ast,module,work,node.c,0);let mut ty:u64=value.ty;if node.b!=0 { ty=declarations::type_id(ast,module,node.b); }
+            if value.target && !mutable_view(module,ty) { work.bad=true; }
+            push(work.bindings,Binding{name:declarations::name(ast,module,node.a,node.a),fact:Fact{safe:value.safe,ground:value.ground,external:value.external,ty:ty,target:value.target}});
+        } else if node.kind==ast::Kind::Assign {
+            let value:Fact=expression(ast,module,work,node.b,0);if !update(ast,module,work,node.a,value) { work.bad=true; }
+        } else if node.kind==ast::Kind::Return {
+            if work.writable!=0 && node.a==0 { work.ground=true; }
+            else { let value:Fact=expression(ast,module,work,node.a,0);if !value.safe || value.target { work.bad=true; }if value.ground { work.ground=true; } }
+        } else if node.kind==ast::Kind::Expression { expression(ast,module,work,node.a,0); }
+        else if node.kind==ast::Kind::If { expression(ast,module,work,node.a,0);block(ast,module,work,node.b,depth+1);if node.c!=0 { let alternative:ast::Node=ast::get_node(ast,node.c);if alternative.kind==ast::Kind::Block { block(ast,module,work,node.c,depth+1); }else { work.bad=true; } } }
+        else if node.kind==ast::Kind::While {
+            let limit:u64=len(work.bindings)*2+2;let mut round:u64=0;let mut done:bool=false;
+            while !done && !work.bad && round<limit {
+                let mut before:Vec<bool>=vec();let mut at:u64=0;while at<len(work.bindings) { let binding:Binding=get(work.bindings,at);push(before,binding.fact.safe);push(before,binding.fact.ground);at=at+1; }
+                expression(ast,module,work,node.a,0);block(ast,module,work,node.b,depth+1);done=true;at=0;
+                while at<len(work.bindings) { let binding:Binding=get(work.bindings,at);if binding.fact.safe!=get(before,at*2) || binding.fact.ground!=get(before,at*2+1) { done=false; }at=at+1; }round=round+1;
+            }if !done { work.bad=true; }
+        }
+        else if node.kind==ast::Kind::Block { block(ast,module,work,entry.value,depth+1); }
+        else if node.kind==ast::Kind::Match {
+            let value:Fact=expression(ast,module,work,node.a,0);let mut arm_edge:u64=node.b;
+            while arm_edge!=0 {
+                let arm_entry:ast::Edge=ast::get_edge(ast,arm_edge);let arm:ast::Node=ast::get_node(ast,arm_entry.value);let marker:u64=len(work.bindings);let mut payload:u64=arm.b;
+                while payload!=0 { let binding:ast::Edge=ast::get_edge(ast,payload);let named:ast::Node=ast::get_node(ast,binding.value);push(work.bindings,Binding{name:declarations::name(ast,module,named.a,named.a),fact:value});payload=binding.next; }
+                block(ast,module,work,arm.c,depth+1);while len(work.bindings)>marker { pop(work.bindings); }arm_edge=arm_entry.next;
+            }
+        } else if node.kind!=ast::Kind::Break && node.kind!=ast::Kind::Continue { work.bad=true; }
+        edge=entry.next;
+    }while len(work.bindings)>before { pop(work.bindings); }
+}
+
+pub fn infer_all(ast:RefMut<ast::State>,module:RefMut<ir::Module>)->Proofs {
+    let mut candidates:Vec<Candidate>=vec();let mut dependencies:Vec<u64>=vec();let mut at:u64=0;
+    while at<len(module.functions) {
+        let function:ir::Function=get(module.functions,at);let mut work:Work=Work{bindings:vec(),calls:vec(),bad:false,ground:false,result:function.ty,writable:0};let start:u64=len(dependencies);
+        if !borrowed(module,function.ty) { work.ground=true; }
+        else if (function.flags&6)!=0 || !readonly_type(module,function.ty) { work.bad=true; }
+        else {
+            let analysis:RefMut<Work>=borrow_mut(work);let mut parameter:u64=function.param_start;
+            while parameter<function.param_end {
+                let item:ir::Parameter=get(module.parameters,parameter);if !readonly_type(module,item.ty) { analysis.bad=true; }
+                push(analysis.bindings,Binding{name:item.name,fact:fact(true,true,external_type(module,item.ty),item.ty)});parameter=parameter+1;
+            }
+            let node:ast::Node=ast::get_node(ast,function.node);if node.d==0 { analysis.bad=true; }else { block(ast,module,analysis,node.d,0); }
+        }
+        let mut edge:u64=0;while edge<len(work.calls) { push(dependencies,get(work.calls,edge));edge=edge+1; }
+        push(candidates,Candidate{safe:!work.bad,ground:work.ground,start:start,end:len(dependencies)});at=at+1;
+    }
+    at=0;
+    while at<len(module.functions) {
+        let function:ir::Function=get(module.functions,at);let target:u64=effect_target(module,at);let start:u64=len(dependencies);
+        let mut work:Work=Work{bindings:vec(),calls:vec(),bad:target==0,ground:true,result:function.ty,writable:0};
+        if target!=0 {
+            let selected:ir::Parameter=get(module.parameters,function.param_start+target-1);work.writable=selected.name;
+            let analysis:RefMut<Work>=borrow_mut(work);let mut parameter:u64=function.param_start;
+            while parameter<function.param_end {
+                let item:ir::Parameter=get(module.parameters,parameter);
+                let external:bool=parameter==function.param_start+target-1 || external_type(module,item.ty);
+                let target_binding:bool=parameter==function.param_start+target-1;
+                push(analysis.bindings,Binding{name:item.name,fact:Fact{safe:true,ground:true,external:external,ty:item.ty,target:target_binding}});parameter=parameter+1;
+            }
+            let node:ast::Node=ast::get_node(ast,function.node);if node.d==0 { analysis.bad=true; }else { block(ast,module,analysis,node.d,0); }
+        }
+        let mut edge:u64=0;while edge<len(work.calls) { push(dependencies,get(work.calls,edge));edge=edge+1; }
+        push(candidates,Candidate{safe:!work.bad,ground:true,start:start,end:len(dependencies)});at=at+1;
+    }
+    let mut changed:bool=true;let mut round:u64=0;
+    while changed && round<=len(candidates) {
+        changed=false;at=0;
+        while at<len(candidates) {
+            let old:Candidate=get(candidates,at);let mut safe:bool=old.safe;let mut ground:bool=old.ground;let mut edge:u64=old.start;
+            while edge<old.end { let target:u64=get(dependencies,edge);if target==0 || target>len(candidates) { safe=false; }else { let called:Candidate=get(candidates,target-1);safe=safe && called.safe;ground=ground || called.ground; }edge=edge+1; }
+            if safe!=old.safe || ground!=old.ground { set(candidates,at,Candidate{safe:safe,ground:ground,start:old.start,end:old.end});changed=true; }at=at+1;
+        }round=round+1;
+    }
+    let mut summaries:Vec<Summary>=vec();let mut effects:Vec<Effect>=vec();at=0;
+    while at<len(module.functions) {
+        let candidate:Candidate=get(candidates,at);let function:ir::Function=get(module.functions,at);
+        // Direct helpers remain in the dependency proof, but only aggregate payloads
+        // may enable the scalar carrier path.
+        let aggregate:bool=borrowed(module,function.ty) && !external_type(module,function.ty);
+        push(summaries,Summary{valid:aggregate && candidate.safe && candidate.ground});
+        let effect:Candidate=get(candidates,len(module.functions)+at);let target:u64=effect_target(module,at);
+        push(effects,Effect{target:target,valid:target!=0 && effect.safe && effect.ground});at=at+1;
+    }return Proofs{returns:summaries,effects:effects};
+}
+
+pub fn infer(ast:RefMut<ast::State>,module:RefMut<ir::Module>)->Vec<Summary> { let proofs:Proofs=infer_all(ast,module);return proofs.returns; }
+pub fn infer_effects(ast:RefMut<ast::State>,module:RefMut<ir::Module>)->Vec<Effect> { let proofs:Proofs=infer_all(ast,module);return proofs.effects; }
+pub fn supported(ast:RefMut<ast::State>,module:RefMut<ir::Module>,function:u64)->bool { let summaries:Vec<Summary>=infer(ast,module);if function>=len(summaries) { return false; }return get(summaries,function).valid; }

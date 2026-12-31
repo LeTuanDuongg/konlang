@@ -1,0 +1,237 @@
+// X1.10, the second half: struct fields no code reads are left out of the image, with the stores to them
+// (docs/v3/language/DEAD_FIELDS.md, spec 26.43).
+//
+// It runs after dead-code removal (dce_v2.kon) on the functions that stayed, over what the backend is about to make of
+// them: the events of the checked functions, not the source. A field is read when one of those functions loads it or a
+// part of it, borrows it, tests it, or takes it out of a value. Storing to it or to a part of it is not a read. Copying the
+// whole struct is not a read of its fields: the copy lacks them too.
+//
+// A field goes only when its type is plain data (numbers, bool, `str`, and arrays, structs and enums of those). So no
+// drop frees anything in it, and no store goes through a pointer kept in it. A struct keeps all its fields when something
+// else can see how it is laid out: `seen` below. When in doubt the field stays.
+//
+// The backend checks the result by itself: it refuses to make a program that reads a field left out (llvm_native_v2.kon,
+// in_gone_field).
+import "../ir/model_v2.kon" as ir
+import "../ir/executable_v2.kon" as exec
+import "../ownership/own_v2.kon" as own
+import "../ownership/own_ir_v2.kon" as cfg
+import "attributes_v2.kon" as decl_attrs
+
+// Whether a declaration has this name.
+func called(m: view ir.Module, declaration: u64, word: str): bool {
+    let symbol = m.declarations[declaration - 1].symbol
+    if symbol == 0 { return false }
+    let id = m.symbols[symbol - 1].name
+    if id == 0 { return false }
+    let name = m.names[id - 1]
+    if name.count != word.byteLength { return false }
+    for i in 0..name.count { if m.bytes[name.start + i] != word.byte(i) { return false } }
+    return true
+}
+
+// Built-in functions the backend writes from the layout table, or that never look inside a value. Any other built-in
+// function pins the structs in its signature.
+func blind(m: view ir.Module, declaration: u64): bool {
+    let words: List<str> = list["Box", "String", "add", "addAll", "alloc_list_empty", "alloc_list_reserve", "alloc_list_try", "append", "byte",
+        "byteLength", "capacity", "clear", "clone", "filled", "insert", "isErr", "isNone", "isOk", "isSome", "length", "list_clone",
+        "list_filled", "pop", "print", "remove", "reserve", "set", "slice", "sliceBytes", "unbox", "unwrap", "unwrapError",
+        "$assert_close", "$assert_fail", "$assert_open", "$assert_piece", "$assert_value", "$contract", "$decreases", "$edit_slice_index", "$equal_equals", "$ghost", "$ghost_end", "$hash_key", "$interpolate", "$iterator_next",
+        "$order_compare", "$parallel_for", "$parallel_rows", "$postcondition", "$range", "$raw_lend", "$raw_show", "$rule", "$rule_begin", "$rule_end", "$scoped_pair", "$shown", "truncate", "$todo"]
+    for i in 0..words.length { if called(m, declaration, words[i]) { return true } }
+    return false
+}
+
+// Marks a type and everything reachable from it: what a struct with a visible layout holds or points to is visible too.
+func pin(m: view ir.Module, first: u64, pinned: edit List<bool>) {
+    var waiting: List<u64> = list[first]
+    while waiting.length > 0 {
+        let ty = waiting.pop().unwrap()
+        if ty == 0 || ty > m.types.length || pinned[ty - 1] { continue }
+        pinned.set(ty - 1, true)
+        let t = m.types[ty - 1]
+        waiting.add(t.element)
+        for i in 0..t.fields.count { waiting.add(m.fields[t.fields.start + i].ty) }
+        for i in 0..t.arguments.count { waiting.add(m.type_inputs[t.arguments.start + i]) }
+        for v in 0..t.variants.count {
+            let fields = m.variants[t.variants.start + v].fields
+            for i in 0..fields.count { waiting.add(m.fields[fields.start + i].ty) }
+        }
+        if t.call_signature != 0 {
+            let signature = m.signatures[t.call_signature - 1]
+            waiting.add(signature.result)
+            for i in 0..signature.parameters.count { waiting.add(m.parameters[signature.parameters.start + i].ty) }
+        }
+    }
+}
+
+// Attributes of a function that only say what is checked of it, and `@cached`, whose store follows the
+// image's layouts (cached_v2.kon). Any other pins the structs in its signature.
+// `@tailcall` pins them: whether its result fits in registers was asked of the layout as it is written.
+func says_only(name: view List<u8>): bool {
+    let words: List<str> = list["pure", "deterministic", "noalloc", "must_use", "cached", "requires", "ensures", "decreases", "terminates", "wraps"]
+    for i in 0..words.length { if decl_attrs.named(name, words[i]) { return true } }
+    return false
+}
+func pin_signature(m: view ir.Module, declaration: u64, pinned: edit List<bool>) {
+    let d = m.declarations[declaration - 1]
+    pin(m, d.ty, edit pinned)
+    if d.signature == 0 { return }
+    let signature = m.signatures[d.signature - 1]
+    pin(m, signature.result, edit pinned)
+    for i in 0..signature.parameters.count { pin(m, m.parameters[signature.parameters.start + i].ty, edit pinned) }
+}
+
+// The types something besides this program's own field accesses can see the layout of.
+pub func seen(m: view ir.Module, attributes: view List<decl_attrs.Attribute>): List<bool> {
+    var pinned: List<bool> = list[]
+    for i in 0..m.types.length { pinned.add(false) }
+    // sizeOf, alignOf, offsetOf, reflection's offsets and derive(Flat), as the front end met them; generic types by name.
+    let sized = decl_attrs.numbers(attributes, "$sized")
+    var symbols: List<bool> = list[]
+    for i in 0..m.symbols.length { symbols.add(false) }
+    for i in 0..sized.length {
+        pin(m, sized[i], edit pinned)
+        let symbol = m.types[sized[i] - 1].symbol
+        if symbol != 0 { symbols.set(symbol - 1, true) }
+    }
+    // A declaration with an attribute: @packed, @align, @snapshot; @link_name, @interrupt and the rest.
+    for i in 0..attributes.length {
+        let d = attributes[i].declaration
+        if d == 0 || d > m.declarations.length || attributes[i].name.length == 0 || attributes[i].name[0] == 36 { continue }
+        let kind = m.declarations[d - 1].kind
+        if kind == ir.DeclKind.Struct || kind == ir.DeclKind.Enum {
+            if m.declarations[d - 1].symbol != 0 { symbols.set(m.declarations[d - 1].symbol - 1, true) }
+        } else if says_only(view attributes[i].name) { continue }
+        pin_signature(m, d, edit pinned)
+    }
+    for d in 1..m.declarations.length + 1 {
+        let declaration = m.declarations[d - 1]
+        // Foreign code and exported functions; the compiler's own functions that may look inside.
+        if declaration.kind == ir.DeclKind.Foreign || declaration.exported { pin_signature(m, d, edit pinned) }
+        else if declaration.kind == ir.DeclKind.Builtin && !blind(m, d) { pin_signature(m, d, edit pinned) }
+    }
+    for i in 0..m.types.length {
+        let t = m.types[i]
+        // What a raw pointer points to can be read as bytes. A struct the compiler made has no source.
+        if t.kind == ir.TypeKind.RawPointer { pin(m, i + 1, edit pinned) }
+        if t.kind == ir.TypeKind.Struct && (t.symbol == 0 || m.symbols[t.symbol - 1].source == 0 || symbols[t.symbol - 1]) { pin(m, i + 1, edit pinned) }
+        if t.kind == ir.TypeKind.Enum && t.symbol != 0 && symbols[t.symbol - 1] { pin(m, i + 1, edit pinned) }
+    }
+    // A cast from anything but a number, and a constant of a struct.
+    for i in 0..m.nodes.length {
+        let n = m.nodes[i]
+        if n.kind == ir.NodeKind.RawStore || n.kind == ir.NodeKind.Dereference { pin(m, n.ty, edit pinned) }
+        if n.kind != ir.NodeKind.Cast { continue }
+        for k in 0..n.operands.count {
+            let from_ = m.nodes[m.node_inputs[n.operands.start + k] - 1].ty
+            if from_ != 0 { pin(m, from_, edit pinned) }
+        }
+    }
+    for i in 0..m.constants.length { pin(m, m.constants[i].ty, edit pinned) }
+    return take pinned
+}
+
+// 1 plain data, 2 not, 0 not asked yet. A type inside itself goes through a Box, which is not plain.
+func plain(m: view ir.Module, ty: u64, known: edit List<u8>): bool {
+    if ty == 0 || ty > m.types.length { return false }
+    if known[ty - 1] != 0 { return known[ty - 1] == 1 }
+    known.set(ty - 1, 2)
+    let t = m.types[ty - 1]
+    var fine = false
+    if t.kind == ir.TypeKind.Bool || t.kind == ir.TypeKind.Integer || t.kind == ir.TypeKind.Float || t.kind == ir.TypeKind.StaticText { fine = true }
+    else if t.copy == ir.CopyState.Copy && t.drop == ir.DropState.Trivial {
+        if t.kind == ir.TypeKind.Array { fine = plain(m, t.element, edit known) }
+        if t.kind == ir.TypeKind.Struct {
+            fine = true
+            for i in 0..t.fields.count { if !plain(m, m.fields[t.fields.start + i].ty, edit known) { fine = false } }
+        }
+        if t.kind == ir.TypeKind.Enum {
+            fine = true
+            for v in 0..t.variants.count {
+                let fields = m.variants[t.variants.start + v].fields
+                for i in 0..fields.count { if !plain(m, m.fields[fields.start + i].ty, edit known) { fine = false } }
+            }
+        }
+    }
+    if fine { known.set(ty - 1, 1) }
+    return fine
+}
+
+func field_of(body: view cfg.Body, id: u64): u64 {
+    let step = body.places[id - 1]
+    if step.parent == 0 || step.dynamic || step.field >= cfg.index_key() { return 0 }
+    return step.field
+}
+
+// Every field on the way to a place that is loaded, borrowed or tested.
+func reads(body: view cfg.Body, place: u64, read: edit List<bool>) {
+    var at = place
+    while at != 0 {
+        let field = field_of(body, at)
+        if field != 0 { read.set(field - 1, true) }
+        at = body.places[at - 1].parent
+    }
+}
+
+// The numbers of the fields to leave out. `kept` tells, by declaration, which functions the image has, and `pinned`, by
+// type, what `seen` found.
+pub func unread(m: view ir.Module, checked: view own.Outcome, pinned: view List<bool>, kept: view List<bool>): List<u64> {
+    var read: List<bool> = list[]
+    for i in 0..m.fields.length { read.add(false) }
+    for i in 0..checked.functions.length {
+        let item: view own.Checked = view checked.functions[i]
+        let declaration = m.functions[item.function - 1].declaration
+        if declaration != 0 && !kept[declaration - 1] { continue }
+        for k in 0..item.execution.events.length {
+            let e = item.execution.events[k]
+            if e.kind == exec.EventKind.Evaluate {
+                if e.node != 0 && m.nodes[e.node - 1].kind == ir.NodeKind.Extract { read.set(m.nodes[e.node - 1].b - 1, true) }
+            } else if e.place != 0 && e.kind != exec.EventKind.WritePlace { reads(view item.body, e.place, edit read) }
+        }
+    }
+    var known: List<u8> = list[]
+    for i in 0..m.types.length { known.add(0) }
+    var out: List<u64> = list[]
+    for i in 0..m.types.length {
+        let t = m.types[i]
+        if t.kind != ir.TypeKind.Struct || pinned[i] { continue }
+        var left = t.fields.count
+        for f in t.fields.start..t.fields.start + t.fields.count {
+            // A struct keeps one field at least, so that it has a size.
+            if left > 1 && !read[f] && plain(m, m.fields[f].ty, edit known) {
+                out.add(f + 1)
+                left -= 1
+            }
+        }
+    }
+    return take out
+}
+
+pub func spell(m: view ir.Module, name: u64, out: edit String) {
+    if name == 0 { return }
+    var letters: List<u8> = list[]
+    let word = m.names[name - 1]
+    for i in 0..word.count { letters.add(m.bytes[word.start + i]) }
+    var text = String.fromBytes(take letters)
+    if text.isSome() {
+        let spelled = (take text).unwrap()
+        out.append(spelled.sliceBytes(0, spelled.byteLength))
+    }
+}
+
+// What the build report says: `K2-FIELDS: 3 of 120 struct fields left out: Body.mass Body.tag Hit.when`.
+pub func report(m: view ir.Module, gone: view List<u64>): String {
+    var all: u64 = 0
+    for i in 0..m.types.length { if m.types[i].kind == ir.TypeKind.Struct { all += m.types[i].fields.count } }
+    var out = "K2-FIELDS: {gone.length} of {all} struct fields left out"
+    for i in 0..gone.length {
+        let field = m.fields[gone[i] - 1]
+        if i == 0 { out.append(": ") } else { out.append(" ") }
+        spell(m, m.symbols[m.types[field.owner - 1].symbol - 1].name, edit out)
+        out.append(".")
+        spell(m, field.name, edit out)
+    }
+    out.append("\n")
+    return take out
+}

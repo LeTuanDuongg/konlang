@@ -1,0 +1,852 @@
+// I11 compile-time field introspection (docs/v3/language/I11_FIELD_INTROSPECTION.md).
+// `for field in fieldsOf<T>() { body }` and `variantsOf<E>()` are unrolled as a source expansion, in the
+// way async_lower_v2.kon rewrites async functions: each top-level function that holds such a loop is
+// re-emitted after the sources with every loop replaced by one block per member, and the original is
+// dropped from the tree. Inside a copy of the body:
+//   field.name -> "name"      field.ordinal -> N      field.payloads -> count (variants)
+//   field.get(x) -> x.name, field.get(view x) -> view x.name, field.set(edit x, v) -> x.name = (v)
+//   field.is<U>() -> true/false, and an `if` decided only by those facts keeps just the taken branch.
+// Spec 26.40 adds the field's metadata, for `const func` as for any function:
+//   field.typeName -> "T" as declared      field.size/align/offset -> fieldSizeOf/fieldAlignOf/offsetOf<S>(N)
+//   field.has("word") -> true/false (decides an `if` too)      field.attr("word") -> the literal of `@word(literal)`
+// Spec 18 (Soa<T>) adds, for libraries that recurse into nested structs:
+//   field.Type -> the field's type as declared, where a type or `Type.f()` goes
+//   field.isStruct -> true/false: the type names a non-generic struct of the program (decides an `if` too)
+//   field.reject("why") -> stops compilation with K2-COMPTIME-004 at the field, naming it and quoting `why`
+// No run-time data is produced: the expansion is ordinary Kon source.
+import "parser.kon" as parser
+import "syntax.kon" as syn
+import "tokens.kon" as tok
+import "derive_v2.kon" as derive
+import "ghost_v2.kon" as ghosts
+
+pub struct Expansion {
+    bytes:List<u8>
+    origins:List<derive.Origin>
+    removed:List<u64>
+    rejected:u64
+    // 1: the loop variable is used outside name/ordinal/payloads/get/set/is (K2-FIELDS-001);
+    // 2: the type is not a struct or enum declared in the program, a type parameter, or a loop
+    //    sits where it cannot be unrolled (K2-FIELDS-002).
+    // 3: unknown or misplaced metadata (K2-COMPTIME-002); 4: a field attribute missing or misused (K2-COMPTIME-003);
+    // 5: `field.reject("why")` kept for a field (K2-COMPTIME-004): `rejected` is the field, `because` the call.
+    reason:u64
+    because:u64
+}
+
+pub struct Member implements Copy {
+    node:u64
+    ordinal:u64
+    // The loop's type argument as written (`Save`, `lib.Save`, `Self`), for the layout intrinsics.
+    spelled:u64
+    // `field.isStruct`: the field's type names a non-generic struct, resolved from the struct's own module.
+    nested:bool
+}
+
+// Where declarations live, so `alias.Name` resolves as an ordinary type name does: the source units (unit k is
+// `units[k-1]`), each import as four numbers (importing unit, imported unit, alias start, alias end), and the origins of
+// the expansions before this one, which map a declaration written again after the sources back to its module.
+pub struct Modules {
+    units:List<parser.SourceRange>
+    imports:List<u64>
+    origins:List<derive.Origin>
+}
+
+pub func modules_of(ranges:view List<parser.SourceRange>, imports:view List<u64>, origins:view List<derive.Origin>):Modules {
+    var modules=Modules{units:list[],imports:list[],origins:list[]}
+    var i:u64=0
+    while i<ranges.length {
+        modules.units.add(ranges[i])
+        i=i+1
+    }
+    i=0
+    while i<imports.length {
+        modules.imports.add(imports[i])
+        i=i+1
+    }
+    i=0
+    while i<origins.length {
+        modules.origins.add(origins[i])
+        i=i+1
+    }
+    return take modules
+}
+
+// The reason (as in Expansion) for a node `emit` reported as bad: 1, 3 or 4.
+pub func bad_reason(tree:view syn.Output, source:ViewSlice<u8>, id:u64):u64 {
+    let value=ast(view tree,id)
+    if value.kind==syn.Kind.Name { return 1 }
+    if value.kind==syn.Kind.Call && value.a!=0 {
+        let callee=ast(view tree,value.a)
+        if callee.kind==syn.Kind.Member && (token_is(view tree,source,callee.b,"has") || token_is(view tree,source,callee.b,"attr")) { return 4 }
+        if callee.kind==syn.Kind.Member && token_is(view tree,source,callee.b,"reject") {
+            let literal=ast(view tree,tree.edges[value.head-1].value)
+            if value.count==1 && literal.kind==syn.Kind.StringLiteral { return 5 }
+        }
+    }
+    return 3
+}
+
+// The K2-COMPTIME-004 text for `field.reject(why)` call `id` on field node `field`: the field as declared and `why`.
+pub func reject_detail(tree:view syn.Output, source:ViewSlice<u8>, field:u64, id:u64):List<u8> {
+    var out:List<u8> =list[]
+    add_text(edit out,"comptime: field `")
+    let declared=ast(view tree,field)
+    let spelled=compact(source,declared.start,declared.end)
+    var k:u64=0
+    while k<spelled.length {
+        out.add(spelled[k])
+        k=k+1
+    }
+    add_text(edit out,"` is refused: ")
+    let value=ast(view tree,id)
+    let literal=ast(view tree,tree.edges[value.head-1].value)
+    if literal.kind==syn.Kind.StringLiteral && literal.end-literal.start>=2 { add_bytes(edit out,source,literal.start+1,literal.end-1) }
+    return take out
+}
+
+// The attribute `@word` of field node `field` whose name is the text literal `key`, or 0; `bad_key` when `key` is no
+// plain text literal.
+func field_attribute(tree:view syn.Output, source:ViewSlice<u8>, field:u64, key:u64, bad_key:edit bool):u64 {
+    let literal=ast(view tree,key)
+    if literal.kind!=syn.Kind.StringLiteral || literal.a==0 {
+        bad_key=true
+        return 0
+    }
+    let text=tree.tokens[literal.a-1]
+    if text.end-text.start<2 || source[text.start]!=34 || source[text.end-1]!=34 {
+        bad_key=true
+        return 0
+    }
+    var next=ast(view tree,field).head
+    while next!=0 {
+        let entry=tree.edges[next-1]
+        next=entry.next
+        let mark=ast(view tree,entry.value)
+        if mark.kind!=syn.Kind.Attribute || mark.a==0 { continue }
+        let word=tree.tokens[mark.a-1]
+        if word.end-word.start==text.end-text.start-2 {
+            var same=true
+            var i:u64=0
+            while same && i<word.end-word.start {
+                if source[word.start+i]!=source[text.start+1+i] { same=false }
+                i=i+1
+            }
+            if same { return entry.value }
+        }
+    }
+    return 0
+}
+
+func ast(tree:view syn.Output, id:u64):syn.Node { return tree.nodes[id-1] }
+
+func text_eq(source:ViewSlice<u8>, start:u64, end:u64, word:str):bool {
+    if end-start!=word.byteLength { return false }
+    var i:u64=0
+    while i<word.byteLength {
+        if source[start+i]!=word.byte(i) { return false }
+        i=i+1
+    }
+    return true
+}
+
+func token_is(tree:view syn.Output, source:ViewSlice<u8>, token:u64, word:str):bool {
+    if token==0 { return false }
+    let t=tree.tokens[token-1]
+    return text_eq(source,t.start,t.end,word)
+}
+
+func same_token(tree:view syn.Output, source:ViewSlice<u8>, left:u64, right:u64):bool {
+    let a=tree.tokens[left-1]
+    let b=tree.tokens[right-1]
+    if a.end-a.start!=b.end-b.start { return false }
+    var i:u64=0
+    while i<a.end-a.start {
+        if source[a.start+i]!=source[b.start+i] { return false }
+        i=i+1
+    }
+    return true
+}
+
+func add_text(out:edit List<u8>, value:str) {
+    out.addAll(value)
+}
+
+func add_bytes(out:edit List<u8>, source:ViewSlice<u8>, start:u64, end:u64) {
+    var i=start
+    while i<end {
+        out.add(source[i])
+        i=i+1
+    }
+}
+
+func add_decimal(out:edit List<u8>, value:u64) {
+    if value>=10 { add_decimal(edit out,value/10) }
+    let code:u64=value%10+48
+    out.add(code as u8)
+}
+
+// Source text without spaces, for comparing type spellings.
+func compact(source:ViewSlice<u8>, start:u64, end:u64):List<u8> {
+    var out:List<u8> =list[]
+    var i=start
+    while i<end {
+        let c=source[i]
+        if c!=32 && c!=9 && c!=10 && c!=13 { out.add(c) }
+        i=i+1
+    }
+    return take out
+}
+
+func lists_equal(left:view List<u8>, right:view List<u8>):bool {
+    if left.length!=right.length { return false }
+    var i:u64=0
+    while i<left.length {
+        if left[i]!=right[i] { return false }
+        i=i+1
+    }
+    return true
+}
+
+// Whether node `id` is `Name(loop variable)`.
+func is_loop(tree:view syn.Output, source:ViewSlice<u8>, id:u64, binding:u64):bool {
+    if id==0 { return false }
+    let value=ast(view tree,id)
+    return value.kind==syn.Kind.Name && same_token(view tree,source,value.a,binding)
+}
+
+// The generic `T` of `fieldsOf<T>()`/`variantsOf<T>()` as a GenericArgument node; 0 when `id` is not such
+// a call. `variants` reports which.
+pub func introspection_call(tree:view syn.Output, source:ViewSlice<u8>, id:u64, variants:edit bool):u64 {
+    let call=ast(view tree,id)
+    if call.kind!=syn.Kind.Call || call.count!=0 || call.a==0 { return 0 }
+    let instantiate=ast(view tree,call.a)
+    if instantiate.kind!=syn.Kind.Instantiate || instantiate.count!=1 || instantiate.a==0 { return 0 }
+    let name=ast(view tree,instantiate.a)
+    if name.kind!=syn.Kind.Name { return 0 }
+    if token_is(view tree,source,name.a,"fieldsOf") { variants=false }
+    else if token_is(view tree,source,name.a,"variantsOf") { variants=true }
+    else { return 0 }
+    return tree.edges[instantiate.head-1].value
+}
+
+func unit_of(units:view List<parser.SourceRange>, offset:u64):u64 {
+    var i:u64=0
+    while i<units.length {
+        if offset>=units[i].start && offset<units[i].end { return i+1 }
+        i=i+1
+    }
+    return 0
+}
+
+// The module an offset of the expanded source was written in.
+pub func unit_at(modules:view Modules, offset:u64):u64 {
+    return unit_of(view modules.units,derive.locate(view modules.origins,offset,false))
+}
+
+// The module that unit `from` imports under this name, or 0.
+pub func imported(modules:view Modules, source:ViewSlice<u8>, from:u64, words:ViewSlice<u8>, first:u64, last:u64):u64 {
+    var k:u64=0
+    while k+3<modules.imports.length {
+        let start=modules.imports[k+2]
+        if modules.imports[k]==from && modules.imports[k+3]-start==last-first {
+            var same=true
+            for c in 0..last-first { if source[start+c]!=words[first+c] { same=false } }
+            if same { return modules.imports[k+1] }
+        }
+        k=k+4
+    }
+    return 0
+}
+
+// The declaration that the type spelled at node `argument` names from unit `from`, or 0. `Name` is declared in `from`
+// itself; `alias.Name` in the module `from` imports as `alias`. A name declared in several modules is the one of the
+// module named, as for any type name (it was the first of that name in the program before).
+func declaration_in(tree:view syn.Output, source:ViewSlice<u8>, argument:u64, variants:bool, from:u64, modules:view Modules):u64 {
+    let value=ast(view tree,argument)
+    let spelled=compact(source,value.start,value.end)
+    var begin:u64=0
+    var dots:u64=0
+    var i:u64=0
+    while i<spelled.length {
+        if spelled[i]==46 {
+            begin=i+1
+            dots=dots+1
+        }
+        i=i+1
+    }
+    if begin>=spelled.length || dots>1 || from==0 { return 0 }
+    var target=from
+    if dots==1 {
+        target=imported(view modules,source,from,spelled.slice(0,spelled.length),0,begin-1)
+        if target==0 { return 0 }
+    }
+    let root=ast(view tree,tree.root)
+    var next=root.head
+    while next!=0 {
+        let entry=tree.edges[next-1]
+        next=entry.next
+        let item=ast(view tree,entry.value)
+        let wanted=(variants && item.kind==syn.Kind.Enum) || (!variants && item.kind==syn.Kind.Struct)
+        if wanted && item.a!=0 {
+            let name=tree.tokens[item.a-1]
+            var same=name.end-name.start==spelled.length-begin
+            var k:u64=0
+            while same && k<spelled.length-begin {
+                if source[name.start+k]!=spelled[begin+k] { same=false }
+                k=k+1
+            }
+            if same && unit_at(view modules,item.start)==target {
+                // A generic declaration cannot be unrolled without its arguments.
+                if item.d!=0 && ast(view tree,item.d).count!=0 { return 0 }
+                return entry.value
+            }
+        }
+    }
+    return 0
+}
+
+// The members visible from the loop: struct fields (public ones only from another unit) or variants.
+pub func members(tree:view syn.Output, source:ViewSlice<u8>, declaration:u64, variants:bool, visible_all:bool, modules:view Modules):List<Member> {
+    var out:List<Member> =list[]
+    let owner=ast(view tree,declaration)
+    let home=unit_at(view modules,owner.start)
+    var next=owner.head
+    var ordinal:u64=0
+    while next!=0 {
+        let entry=tree.edges[next-1]
+        next=entry.next
+        let item=ast(view tree,entry.value)
+        if variants && item.kind==syn.Kind.Variant {
+            out.add(Member{node:entry.value,ordinal:ordinal,spelled:0,nested:false})
+            ordinal=ordinal+1
+        } else if !variants && item.kind==syn.Kind.Field && !ghosts.marked(view tree,source,item.head) {
+            // A `@ghost` field is not in the program that runs, so a proof does not see the loop take it either.
+            if visible_all || (item.flags&1)!=0 {
+                let nested=item.b!=0 && declaration_in(view tree,source,item.b,false,home,view modules)!=0
+                out.add(Member{node:entry.value,ordinal:ordinal,spelled:0,nested:nested})
+            }
+            ordinal=ordinal+1
+        }
+    }
+    return take out
+}
+
+// A compile-time fact about the current member: 0 unknown, 1 false, 2 true.
+func decide(tree:view syn.Output, source:ViewSlice<u8>, id:u64, binding:u64, member:Member, variants:bool):u64 {
+    let value=ast(view tree,id)
+    if value.kind==syn.Kind.Group { return decide(view tree,source,value.a,binding,member,variants) }
+    // `field.isStruct`
+    if !variants && value.kind==syn.Kind.Member && is_loop(view tree,source,value.a,binding) && token_is(view tree,source,value.b,"isStruct") {
+        if member.nested { return 2 }
+        return 1
+    }
+    if value.kind==syn.Kind.Unary && value.op==tok.Kind.Bang {
+        let inner=decide(view tree,source,value.a,binding,member,variants)
+        if inner==0 { return 0 }
+        return 3-inner
+    }
+    if value.kind==syn.Kind.Binary && (value.op==tok.Kind.AndAnd || value.op==tok.Kind.OrOr) {
+        let left=decide(view tree,source,value.a,binding,member,variants)
+        let right=decide(view tree,source,value.b,binding,member,variants)
+        if left==0 || right==0 { return 0 }
+        if value.op==tok.Kind.AndAnd {
+            if left==2 && right==2 { return 2 }
+            return 1
+        }
+        if left==2 || right==2 { return 2 }
+        return 1
+    }
+    if value.kind==syn.Kind.Binary && value.a!=0 && value.b!=0 {
+        // `field.ordinal <op> literal`
+        let left=ast(view tree,syn.left_side(view tree,value))
+        let right=ast(view tree,value.b)
+        if left.kind==syn.Kind.Member && is_loop(view tree,source,left.a,binding) && token_is(view tree,source,left.b,"ordinal") &&
+            right.kind==syn.Kind.IntegerLiteral {
+            var number:u64=0
+            var i=right.start
+            while i<right.end {
+                let c=source[i]
+                if c>=48 && c<=57 { number=number*10+((c-48) as u64) }
+                i=i+1
+            }
+            let ordinal=member.ordinal
+            var holds=false
+            if value.op==tok.Kind.EqEq { holds=ordinal==number }
+            else if value.op==tok.Kind.Ne { holds=ordinal!=number }
+            else if value.op==tok.Kind.Lt { holds=ordinal<number }
+            else if value.op==tok.Kind.Gt { holds=ordinal>number }
+            else if value.op==tok.Kind.Le { holds=ordinal<=number }
+            else if value.op==tok.Kind.Ge { holds=ordinal>=number }
+            else { return 0 }
+            if holds { return 2 }
+            return 1
+        }
+        return 0
+    }
+    // `field.has("word")`
+    if value.kind==syn.Kind.Call && value.count==1 && value.a!=0 && !variants {
+        let callee=ast(view tree,value.a)
+        if callee.kind!=syn.Kind.Member || !is_loop(view tree,source,callee.a,binding) || !token_is(view tree,source,callee.b,"has") { return 0 }
+        var bad_key=false
+        let found=field_attribute(view tree,source,member.node,tree.edges[value.head-1].value,edit bad_key)
+        if bad_key { return 0 }
+        if found!=0 { return 2 }
+        return 1
+    }
+    // `field.is<U>()`
+    if value.kind==syn.Kind.Call && value.count==0 && value.a!=0 && !variants {
+        let instantiate=ast(view tree,value.a)
+        if instantiate.kind!=syn.Kind.Instantiate || instantiate.count!=1 { return 0 }
+        let callee=ast(view tree,instantiate.a)
+        if callee.kind!=syn.Kind.Member || !is_loop(view tree,source,callee.a,binding) || !token_is(view tree,source,callee.b,"is") { return 0 }
+        let wanted=ast(view tree,tree.edges[instantiate.head-1].value)
+        let field=ast(view tree,member.node)
+        let declared=ast(view tree,field.b)
+        let left=compact(source,declared.start,declared.end)
+        let right=compact(source,wanted.start,wanted.end)
+        if lists_equal(view left,view right) { return 2 }
+        return 1
+    }
+    return 0
+}
+
+// Whether node `id` is the receiver of a method call (`id.m(...)`).
+func receiver(tree:view syn.Output, id:u64):bool {
+    var i:u64=0
+    while i<tree.nodes.length {
+        let value=tree.nodes[i]
+        if value.kind==syn.Kind.Member && value.a==id {
+            let member=i+1
+            var j:u64=0
+            while j<tree.nodes.length {
+                let call=tree.nodes[j]
+                if call.kind==syn.Kind.Call && call.a==member { return true }
+                j=j+1
+            }
+        }
+        i=i+1
+    }
+    return false
+}
+
+// The replacement for a special node, or false when `id` is not one. `bad` is set when the loop variable is
+// used in a form that has no compile-time meaning.
+func special(out:edit List<u8>, tree:view syn.Output, source:ViewSlice<u8>, id:u64, binding:u64, member:Member, variants:bool, bad:edit u64):bool {
+    let value=ast(view tree,id)
+    let item=ast(view tree,member.node)
+    let name=tree.tokens[item.a-1]
+    if field_type(view tree,source,value,binding,variants) {
+        let declared=ast(view tree,item.b)
+        add_bytes(edit out,source,declared.start,declared.end)
+        return true
+    }
+    if value.kind==syn.Kind.Member && is_loop(view tree,source,value.a,binding) {
+        if token_is(view tree,source,value.b,"name") {
+            out.add(34)
+            add_bytes(edit out,source,name.start,name.end)
+            out.add(34)
+            return true
+        }
+        if token_is(view tree,source,value.b,"ordinal") {
+            out.add(40)
+            add_decimal(edit out,member.ordinal)
+            add_text(edit out," as u64)")
+            return true
+        }
+        if variants && token_is(view tree,source,value.b,"payloads") {
+            out.add(40)
+            add_decimal(edit out,item.count)
+            add_text(edit out," as u64)")
+            return true
+        }
+        if !variants && token_is(view tree,source,value.b,"typeName") {
+            let declared=ast(view tree,item.b)
+            let spelled_type=compact(source,declared.start,declared.end)
+            out.add(34)
+            var k:u64=0
+            while k<spelled_type.length {
+                out.add(spelled_type[k])
+                k=k+1
+            }
+            out.add(34)
+            return true
+        }
+        if !variants && token_is(view tree,source,value.b,"Type") {
+            let declared=ast(view tree,item.b)
+            add_bytes(edit out,source,declared.start,declared.end)
+            return true
+        }
+        if !variants && token_is(view tree,source,value.b,"isStruct") {
+            if decide(view tree,source,id,binding,member,variants)==2 { add_text(edit out,"true") } else { add_text(edit out,"false") }
+            return true
+        }
+        var intrinsic:str=""
+        if !variants && token_is(view tree,source,value.b,"size") { intrinsic="fieldSizeOf<" }
+        if !variants && token_is(view tree,source,value.b,"align") { intrinsic="fieldAlignOf<" }
+        if !variants && token_is(view tree,source,value.b,"offset") { intrinsic="offsetOf<" }
+        if intrinsic.byteLength>0 && member.spelled!=0 {
+            let owner=ast(view tree,member.spelled)
+            add_text(edit out,intrinsic)
+            add_bytes(edit out,source,owner.start,owner.end)
+            add_text(edit out,">(")
+            add_decimal(edit out,member.ordinal)
+            out.add(41)
+            return true
+        }
+        // Anything else asked of a member has no compile-time meaning (K2-COMPTIME-002).
+        if bad==0 { bad=id }
+        return true
+    }
+    if value.kind==syn.Kind.Call && value.a!=0 && !variants {
+        let callee=ast(view tree,value.a)
+        if callee.kind==syn.Kind.Member && is_loop(view tree,source,callee.a,binding) {
+            // A call without arguments has no first one.
+            var first:u64=0
+            if value.head!=0 { first=tree.edges[value.head-1].value }
+            if token_is(view tree,source,callee.b,"get") && value.count==1 {
+                // The capability passed is the capability returned: get(view x) is `view (x).name`.
+                var argument=ast(view tree,first)
+                // A capability takes the whole place after it, so `edit x.name.m()` would be `edit (x.name.m())`; as
+                // a method's receiver the capability is parenthesized: `(edit x.name).m()`. A field or an index after
+                // it stays inside (`edit x.name.f` is the place `(edit x.name).f` names).
+                var closed=false
+                if argument.kind==syn.Kind.Capability {
+                    closed=receiver(view tree,id)
+                    if closed { out.add(40) }
+                    if argument.op==tok.Kind.View { add_text(edit out,"view ") }
+                    if argument.op==tok.Kind.Edit { add_text(edit out,"edit ") }
+                    argument=ast(view tree,argument.a)
+                }
+                // A place stays a place: `view stats.name`; anything else is parenthesized.
+                let simple=argument.kind==syn.Kind.Name || argument.kind==syn.Kind.Member || argument.kind==syn.Kind.Index
+                if !simple { out.add(40) }
+                add_bytes(edit out,source,argument.start,argument.end)
+                if !simple { out.add(41) }
+                out.add(46)
+                add_bytes(edit out,source,name.start,name.end)
+                if closed { out.add(41) }
+                return true
+            }
+            if token_is(view tree,source,callee.b,"set") && value.count==2 {
+                var target=ast(view tree,first)
+                if target.kind==syn.Kind.Capability { target=ast(view tree,target.a) }
+                let assigned=ast(view tree,tree.edges[tree.edges[value.head-1].next-1].value)
+                add_bytes(edit out,source,target.start,target.end)
+                add_text(edit out,".")
+                add_bytes(edit out,source,name.start,name.end)
+                add_text(edit out," = (")
+                add_bytes(edit out,source,assigned.start,assigned.end)
+                out.add(41)
+                return true
+            }
+            if token_is(view tree,source,callee.b,"attr") && value.count==1 {
+                // The attribute's first argument, as written: a text literal, or an integer as `u64`.
+                var bad_key=false
+                let found=field_attribute(view tree,source,member.node,first,edit bad_key)
+                if found==0 || ast(view tree,found).count==0 {
+                    if bad==0 { bad=id }
+                    return true
+                }
+                let argument=ast(view tree,tree.edges[ast(view tree,found).head-1].value)
+                if argument.kind==syn.Kind.IntegerLiteral {
+                    out.add(40)
+                    add_bytes(edit out,source,argument.start,argument.end)
+                    add_text(edit out," as u64)")
+                } else { add_bytes(edit out,source,argument.start,argument.end) }
+                return true
+            }
+            if token_is(view tree,source,callee.b,"reject") && value.count==1 {
+                // A kept `field.reject("why")` stops compilation at the field (K2-COMPTIME-004); any other argument
+                // has no compile-time meaning.
+                if bad==0 { bad=id }
+                return true
+            }
+            if token_is(view tree,source,callee.b,"has") && value.count==1 {
+                let fact=decide(view tree,source,id,binding,member,variants)
+                if fact==0 {
+                    if bad==0 { bad=id }
+                    return true
+                }
+                if fact==2 { add_text(edit out,"true") } else { add_text(edit out,"false") }
+                return true
+            }
+            if !(token_is(view tree,source,callee.b,"get") && value.count==1) && !(token_is(view tree,source,callee.b,"set") && value.count==2) {
+                if bad==0 { bad=id }
+                return true
+            }
+        }
+    }
+    let fact=decide(view tree,source,id,binding,member,variants)
+    if fact!=0 && value.kind==syn.Kind.Call {
+        if fact==2 { add_text(edit out,"true") } else { add_text(edit out,"false") }
+        return true
+    }
+    if value.kind==syn.Kind.Name && is_loop(view tree,source,id,binding) {
+        if bad==0 { bad=id }
+        return true
+    }
+    return false
+}
+
+// Copies source bytes [start, end) with every special node inside replaced, outermost first.
+pub func emit(out:edit List<u8>, tree:view syn.Output, source:ViewSlice<u8>, start:u64, end:u64, binding:u64, member:Member, variants:bool, bad:edit u64) {
+    var at=start
+    while at<end {
+        // The outermost special node starting at or after `at`: the earliest start, then the widest.
+        var best:u64=0
+        var i:u64=0
+        while i<tree.nodes.length {
+            let value=tree.nodes[i]
+            if value.start>=at && value.end<=end && value.end>value.start {
+                if best==0 || value.start<tree.nodes[best-1].start ||
+                    value.start==tree.nodes[best-1].start && value.end>tree.nodes[best-1].end {
+                    if candidate(view tree,source,i+1,binding,member,variants) { best=i+1 }
+                }
+            }
+            i=i+1
+        }
+        if best==0 {
+            add_bytes(edit out,source,at,end)
+            return
+        }
+        let chosen=tree.nodes[best-1]
+        add_bytes(edit out,source,at,chosen.start)
+        if chosen.kind==syn.Kind.If {
+            // A decided condition keeps only the taken branch, which is never checked otherwise.
+            let fact=decide(view tree,source,chosen.a,binding,member,variants)
+            // Kon has no bare block statement, so a kept block is written `if true { ... }`.
+            if fact==2 {
+                let yes=ast(view tree,chosen.b)
+                add_text(edit out,"if true ")
+                emit(edit out,view tree,source,yes.start,yes.end,binding,member,variants,edit bad)
+            } else if chosen.c!=0 {
+                let no=ast(view tree,chosen.c)
+                if no.kind==syn.Kind.Block { add_text(edit out,"if true ") }
+                emit(edit out,view tree,source,no.start,no.end,binding,member,variants,edit bad)
+            }
+        } else {
+            var piece:List<u8> =list[]
+            if !special(edit piece,view tree,source,best,binding,member,variants,edit bad) { add_bytes(edit piece,source,chosen.start,chosen.end) }
+            var k:u64=0
+            while k<piece.length {
+                out.add(piece[k])
+                k=k+1
+            }
+        }
+        at=chosen.end
+    }
+}
+
+// Whether `value` is the type `field.Type` written where a type goes: a named type, or a generic argument of a call
+// (`sizeOf<field.Type>()`).
+func field_type(tree:view syn.Output, source:ViewSlice<u8>, value:syn.Node, binding:u64, variants:bool):bool {
+    if variants || (value.kind!=syn.Kind.NamedType && value.kind!=syn.Kind.GenericArgument) || value.count!=0 || value.first==0 || value.last!=value.first+2 { return false }
+    return same_token(view tree,source,value.first,binding) && token_is(view tree,source,value.last,"Type")
+}
+
+// Nodes the expansion rewrites: decided `if`s and the loop variable's uses.
+func candidate(tree:view syn.Output, source:ViewSlice<u8>, id:u64, binding:u64, member:Member, variants:bool):bool {
+    let value=ast(view tree,id)
+    if field_type(view tree,source,value,binding,variants) { return true }
+    if value.kind==syn.Kind.If && value.op!=tok.Kind.Let { return decide(view tree,source,value.a,binding,member,variants)!=0 }
+    if value.kind==syn.Kind.Member && is_loop(view tree,source,value.a,binding) { return true }
+    if value.kind==syn.Kind.Call && value.a!=0 {
+        let callee=ast(view tree,value.a)
+        if callee.kind==syn.Kind.Member && is_loop(view tree,source,callee.a,binding) { return true }
+        if callee.kind==syn.Kind.Instantiate { return decide(view tree,source,id,binding,member,variants)!=0 }
+    }
+    if value.kind==syn.Kind.Name && is_loop(view tree,source,id,binding) { return true }
+    return false
+}
+
+// Every introspection loop inside node `id`, outermost only.
+pub func loops(tree:view syn.Output, source:ViewSlice<u8>, start:u64, end:u64, out:edit List<u64>) {
+    var i:u64=0
+    while i<tree.nodes.length {
+        // Only `for` nodes are read whole: the tree of a large program has millions of nodes.
+        if tree.nodes[i].kind!=syn.Kind.For {
+            i=i+1
+            continue
+        }
+        let value=tree.nodes[i]
+        if value.kind==syn.Kind.For && value.start>=start && value.end<=end && value.b!=0 {
+            var variants=false
+            if introspection_call(view tree,source,value.b,edit variants)!=0 { out.add(i+1) }
+        }
+        i=i+1
+    }
+}
+
+// `prior` maps the source back through the expansions before this one (generator `derive` copies), so a struct
+// written again after the sources still counts as declared in its own module.
+// `imports` lists each import as `Modules` does.
+pub func prepare(source:ViewSlice<u8>, tree:view syn.Output, ranges:edit List<parser.SourceRange>, prior:view List<derive.Origin>, imports:view List<u64>):Expansion {
+    var expansion=Expansion{bytes:list[],origins:list[],removed:list[],rejected:0,reason:0,because:0}
+    let modules=modules_of(view ranges,view imports,view prior)
+    // One pass finds every introspection loop; a program without any pays only for that pass.
+    var all:List<u64> =list[]
+    loops(view tree,source,0,18446744073709551615,edit all)
+    if all.length==0 { return take expansion }
+    let root=ast(view tree,tree.root)
+    var next=root.head
+    // The attributes directly before the current item. A top-level attribute binds to the next declaration, so the
+    // copy of an unrolled function takes them along and they are dropped with the original; left behind, they bound
+    // to whatever followed, and `@pure`, `@noalloc`, `@requires` of the function were lost (third attack 2026-12-21,
+    // finding N).
+    var leads:List<u64> =list[]
+    while next!=0 {
+        let entry=tree.edges[next-1]
+        next=entry.next
+        let function=ast(view tree,entry.value)
+        if function.kind==syn.Kind.Attribute {
+            leads.add(function.start)
+            continue
+        }
+        var held:List<u64> =list[]
+        while leads.length>0 { held.add(leads.pop().unwrap()) }
+        var found:List<u64> =list[]
+        var f:u64=0
+        while f<all.length {
+            let candidate_loop=ast(view tree,all[f])
+            if candidate_loop.start>=function.start && candidate_loop.end<=function.end { found.add(all[f]) }
+            f=f+1
+        }
+        if found.length==0 { continue }
+        // Outer loops come after their nested loops in node order; walk them by position.
+        var a:u64=1
+        while a<found.length {
+            var b=a
+            while b>0 && ast(view tree,found[b-1]).start>ast(view tree,found[b]).start {
+                let held=found[b]
+                found.set(b,found[b-1])
+                found.set(b-1,held)
+                b=b-1
+            }
+            a=a+1
+        }
+        if function.kind!=syn.Kind.Function || (function.flags&(syn.AsyncFunctionFlag|syn.SequenceFunctionFlag))!=0 {
+            expansion.rejected=found[0]
+            expansion.reason=2
+            return take expansion
+        }
+        if expansion.bytes.length==0 { add_bytes(edit expansion.bytes,source,0,source.length) }
+        let begin=expansion.bytes.length
+        if held.length>0 {
+            let first=held[held.length-1]
+            expansion.origins.add(derive.Origin{first:expansion.bytes.length,last:expansion.bytes.length+function.start-first,start:first,end:function.start,linear:true,made:0})
+            add_bytes(edit expansion.bytes,source,first,function.start)
+            var h:u64=0
+            while h<held.length {
+                expansion.removed.add(held[h])
+                h=h+1
+            }
+        }
+        var at=function.start
+        var k:u64=0
+        while k<found.length {
+            let loop=ast(view tree,found[k])
+            // Loops inside an already unrolled loop are expanded by the copies of their outer body.
+            if loop.start<at {
+                k=k+1
+                continue
+            }
+            if at<loop.start {
+                expansion.origins.add(derive.Origin{first:expansion.bytes.length,last:expansion.bytes.length+loop.start-at,start:at,end:loop.start,linear:true,made:0})
+                add_bytes(edit expansion.bytes,source,at,loop.start)
+            }
+            var variants=false
+            let argument=introspection_call(view tree,source,loop.b,edit variants)
+            let loop_unit=unit_at(view modules,loop.start)
+            let declaration=declaration_in(view tree,source,argument,variants,loop_unit,view modules)
+            if declaration==0 {
+                expansion.rejected=argument
+                expansion.reason=2
+                return take expansion
+            }
+            // Units are compared where the declaration and the loop were written: a struct that derives a generator is
+            // written again in a unit of its own, and taken for another module its private fields were hidden.
+            let same_unit=unit_at(view modules,ast(view tree,declaration).start)==loop_unit
+            var selected=members(view tree,source,declaration,variants,same_unit,view modules)
+            var s:u64=0
+            while s<selected.length {
+                var chosen_member=selected[s]
+                chosen_member.spelled=argument
+                selected.set(s,chosen_member)
+                s=s+1
+            }
+            let expanded=expansion.bytes.length
+            add_text(edit expansion.bytes,"if true {{\n")
+            let body=ast(view tree,loop.c)
+            var m:u64=0
+            while m<selected.length {
+                var bad:u64=0
+                // `for i, field in fields<T>()`: the number of the copy.
+                if loop.count!=0 {
+                    let index=tree.tokens[ast(view tree,tree.edges[loop.head-1].value).a-1]
+                    add_text(edit expansion.bytes,"if true {{\nlet ")
+                    add_bytes(edit expansion.bytes,source,index.start,index.end)
+                    add_text(edit expansion.bytes,": u64 = ")
+                    add_decimal(edit expansion.bytes,m)
+                    expansion.bytes.add(10)
+                }
+                add_text(edit expansion.bytes,"if true ")
+                emit(edit expansion.bytes,view tree,source,body.start,body.end,loop.a,selected[m],variants,edit bad)
+                if bad!=0 {
+                    expansion.rejected=bad
+                    expansion.reason=bad_reason(view tree,source,bad)
+                    if expansion.reason==5 {
+                        expansion.rejected=selected[m].node
+                        expansion.because=bad
+                    }
+                    return take expansion
+                }
+                if loop.count!=0 { add_text(edit expansion.bytes,"\n}}") }
+                expansion.bytes.add(10)
+                m=m+1
+            }
+            add_text(edit expansion.bytes,"}}")
+            expansion.origins.add(derive.Origin{first:expanded,last:expansion.bytes.length,start:loop.start,end:loop.end,linear:false,made:0})
+            at=loop.end
+            k=k+1
+        }
+        if at<function.end {
+            expansion.origins.add(derive.Origin{first:expansion.bytes.length,last:expansion.bytes.length+function.end-at,start:at,end:function.end,linear:true,made:0})
+            add_bytes(edit expansion.bytes,source,at,function.end)
+        }
+        expansion.bytes.add(10)
+        ranges.add(parser.SourceRange{start:begin,end:expansion.bytes.length})
+        expansion.removed.add(function.start)
+    }
+    return take expansion
+}
+
+// Drops the functions whose copies were unrolled from a tree parsed over the expanded source.
+pub func remove(tree:edit syn.Output, removed:view List<u64>) {
+    if removed.length==0 { return }
+    var root=tree.nodes[tree.root-1]
+    var previous:u64=0
+    var next=root.head
+    while next!=0 {
+        let entry=tree.edges[next-1]
+        let item=tree.nodes[entry.value-1]
+        var drop=false
+        if item.kind==syn.Kind.Function || item.kind==syn.Kind.Attribute {
+            var i:u64=0
+            while i<removed.length {
+                if removed[i]==item.start { drop=true }
+                i=i+1
+            }
+        }
+        if drop {
+            if previous==0 { root.head=entry.next }
+            else {
+                let before=tree.edges[previous-1]
+                tree.edges.set(previous-1,syn.Edge{value:before.value,next:entry.next})
+            }
+            root.count-=1
+        } else { previous=next }
+        next=entry.next
+    }
+    tree.nodes.set(tree.root-1,root)
+}

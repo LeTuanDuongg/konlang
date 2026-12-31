@@ -1,0 +1,809 @@
+// The world of a game (scene.kon) as KonRender draws it: the land of blocks, things, who comes from other programs, Konis with their fur, and the sky go into the
+// G-buffer and into the sun's four pictures, so KonRender's light, shadows, folds and mirrors are on all of them; clouds and small lights go over the lit picture.
+// renderer.kon calls it in its passes (set_world, record); `prepare` writes down beforehand what each of them has to draw.
+import "../../gpu/vk_compute.kon" as vk
+import "../../gpu/shader.kon" as s
+import "../../lib/sys.kon" as sys
+import "../render_ng/rhi.kon" as rhi
+import "../render_ng/math.kon" as mt
+import "../render_ng/pbr.kon" as p
+import "blocks.kon" as blocks
+import "scene.kon" as sc
+import "shaders/block.kon" as block
+import "shaders/common.kon" as c
+import "shaders/sky_frag.kon" as skyf
+import "shapes.kon" as shapes
+import "visitor.kon" as vis
+import "visitor_draw.kon" as guests
+import "wool.kon" as wool
+
+extern "C" func vkCmdDrawIndexed(buffer: u64, indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32)
+
+struct Batch implements Copy {
+    index: u32
+    count: u32
+    first: u32
+    instances: u32
+    /// As in scene.Kind.
+    visitor: u32
+}
+
+/// A run of faces of one piece of land.
+struct Strip implements Copy {
+    lay: u32
+    first: u32
+    count: u32
+}
+
+/// What one of the sun's pictures shows.
+struct Shade {
+    things: List<Batch>
+    land: List<Strip>
+}
+
+pub const CASCADES: u64 = 4
+/// Frames on the card: the eye's, the last picture's, then one for each of the sun's.
+const PAST: u64 = 1
+const SUN: u64 = 2
+
+pub struct Drawn {
+    pub quality: sc.Quality
+    /// 0, or the step of the set-up that failed: 1 no room, 2 pictures, 3 a shader.
+    pub failure: i32
+    cloth: rhi.Img
+    fur: rhi.Img
+    pub corners: rhi.Buf
+    indices: rhi.Buf
+    places: rhi.Buf
+    koniCorners: rhi.Buf
+    koniIndices: rhi.Buf
+    koniCount: u32
+    furBody: u32
+    furLimbs: u32
+    layers: rhi.Buf
+    quad: rhi.Buf
+    glowBuf: rhi.Buf
+    lampBuf: rhi.Buf
+    boneBuf: rhi.Buf
+    /// The bones as they were in the last picture.
+    wereBuf: rhi.Buf
+    were: List<f32>
+    /// The faces of blocks, their paints, and one square for all of them.
+    faceBuf: rhi.Buf
+    paintBuf: rhi.Buf
+    square: rhi.Buf
+    squareIndex: rhi.Buf
+    laid: List<block.Stood>
+    lay: List<block.Stood>
+    /// How many faces of blocks and how many things the last picture had.
+    pub faces: u64
+    pub drawn: u64
+    frameBufs: List<rhi.Buf>
+    frames: List<c.Frame>
+    /// Whether `frames[PAST]` holds a picture's.
+    past: bool
+    /// The eye's, then one for each of the sun's pictures.
+    sets: List<rhi.Set>
+    // In the order of PIPE_*.
+    pipes: List<rhi.Pipe>
+    samplers: List<u64>
+    placed: List<f32>
+    planes: List<f32>
+    rays: List<skyf.Rays>
+    /// Nobody, or the visitors' side of the card.
+    guests: List<guests.Card>
+    seen: List<Batch>
+    solid: List<Strip>
+    leaves: List<Strip>
+    airy: List<Strip>
+    shades: List<Shade>
+    clouds: List<Batch>
+    glows: u32
+    showKoni: bool
+    /// Whether the sun throws shadows in this picture.
+    pub shady: bool
+    figures: u64
+    figureEnds: List<u32>
+}
+
+const PIPE_SHADOW: u64 = 0
+const PIPE_KONI_SHADOW: u64 = 1
+const PIPE_THING: u64 = 2
+const PIPE_KONI: u64 = 3
+const PIPE_SKY: u64 = 4
+const PIPE_CLOUD: u64 = 5
+const PIPE_GLOW: u64 = 6
+/// Only where there are blocks.
+const PIPE_BLOCK: u64 = 7
+const PIPE_LEAF: u64 = 8
+const PIPE_BLOCK_SHADOW: u64 = 9
+const PIPE_DRIFT: u64 = 10
+
+func code(name: view str): List<u8> {
+    var bytes: List<u8> = list[]
+    var path = String("target/render_ng/")
+    path.append(name)
+    path.append(".spv")
+    let file = path.sliceBytes(0, path.byteLength)
+    if !sys.readFile(file, edit bytes) { print("KonRender: shader missing: {name} (v2/engine/render_ng/build_all.kon makes it)") }
+    return take bytes
+}
+
+func address(b: view List<u8>): u64 {
+    var at: u64 = 0
+    unsafe { at = b.data() as u64 }
+    return at
+}
+
+/// The renderer's three passes this draws in, the layout of the G-buffer's own set (binding 0 the camera), how many colours the G-buffer has.
+pub struct Doors implements Copy {
+    pub sun: u64
+    pub scene: u64
+    pub late: u64
+    pub camera: u64
+    pub colors: u32
+}
+
+/// Everything the card holds of the stage `t`. `cloth`: the picture of the wool, taken over from an older one, or empty.
+pub func drawn(gpu: view vk.Gpu, doors: Doors, q: sc.Quality, t: view sc.Stage, k: view sc.Skin, fur: view List<u8>, cloth: List<rhi.Img>): Drawn {
+    var old = take cloth
+    var again = false
+    var wove = rhi.empty_img()
+    if some(one) = old.pop() {
+        wove = take one
+        again = true
+    } else { wove = rhi.image(gpu, wool.SIDE as u32, wool.SIDE as u32, rhi.FORMAT_RGBA8, 4 | 2, 10) }
+    var x = Drawn { quality: q, failure: 0, cloth: take wove, fur: rhi.image(gpu, k.side, k.side, rhi.FORMAT_RGBA8, 4 | 2, rhi.full_levels(k.side, k.side)),
+        corners: rhi.buf(gpu, larger(t.corners.length*4, 64), 128), indices: rhi.buf(gpu, larger(t.indices.length*4, 64), 64), places: rhi.buf(gpu, sc.PLACES*sc.PLACE*4, 128),
+        koniCorners: rhi.buf(gpu, (k.corners as u64)*72, 128), koniIndices: rhi.buf(gpu, (k.indices as u64)*4, 64), koniCount: k.indices, furBody: k.furBody, furLimbs: k.furLimbs, layers: rhi.buf(gpu, 260, 128),
+        quad: rhi.buf(gpu, 48, 128), glowBuf: rhi.buf(gpu, sc.GLOWS*32, 128), lampBuf: rhi.buf(gpu, (c.FEET+sc.FEET*4)*4, 32), boneBuf: rhi.buf(gpu, BONE_BYTES, 32), wereBuf: rhi.buf(gpu, BONE_BYTES, 32), were: list[],
+        faceBuf: rhi.empty_buf(), paintBuf: rhi.buf(gpu, blocks.PAINTS*blocks.PAINT*4, 32), square: rhi.buf(gpu, 32, 128), squareIndex: rhi.buf(gpu, 24, 64), laid: list[], lay: list[], faces: 0, drawn: 0,
+        frameBufs: list[], frames: list[], past: false, sets: list[], pipes: list[], samplers: list[rhi.sampler_mode(gpu, true, true, 0), rhi.sampler(gpu, true, true)], placed: list[], planes: list[], rays: list[],
+        guests: list[], seen: list[], solid: list[], leaves: list[], airy: list[], shades: list[], clouds: list[], glows: 0, showKoni: false, shady: false, figures: 0, figureEnds: list[] }
+    x.placed.reserve(sc.PLACES*sc.PLACE)
+    for i in 0..CASCADES { x.shades.add(Shade { things: list[], land: list[] }) }
+    // Until somebody says otherwise nobody is dyed.
+    let undyed = List<f32>.filled(sc.DYED*sc.LOOK, 0.0)
+    rhi.write_f32s(view x.boneBuf, sc.BONES*48, undyed)
+    for i in 0..(SUN+CASCADES) { x.frameBufs.add(rhi.buf(gpu, sizeOf<c.Frame>() as u64, 16)) }
+    if x.places.mapped == 0 || x.koniCorners.mapped == 0 || x.corners.mapped == 0 || x.indices.mapped == 0 || x.boneBuf.mapped == 0 || x.wereBuf.mapped == 0 || x.cloth.all == 0 || x.fur.all == 0 {
+        x.failure = 1
+        return take x
+    }
+    rhi.write_f32s(view x.corners, 0, view t.corners)
+    rhi.write_u32s(view x.indices, 0, view t.indices)
+    let source = address(view k.data)
+    rhi.write_raw(view x.koniCorners, 0, source+k.cornersAt, (k.corners as u64)*72)
+    rhi.write_raw(view x.koniIndices, 0, source+k.indicesAt, (k.indices as u64)*4)
+    var layers: List<f32> = list[if q.furLayers == 0 { BARE } else { 0.0 as f32 }]
+    for i in 0..q.furLayers { layers.add(((i+1) as f32)/(q.furLayers as f32)) }
+    rhi.write_f32s(view x.layers, 0, view layers)
+    let quad: List<f32> = list[-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0]
+    rhi.write_f32s(view x.quad, 0, view quad)
+    let square: List<f32> = list[-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0]
+    rhi.write_f32s(view x.square, 0, view square)
+    let round: List<u32> = list[0 as u32, 1, 2, 0, 2, 3]
+    rhi.write_u32s(view x.squareIndex, 0, view round)
+    rhi.write_f32s(view x.paintBuf, 0, view t.field.paints)
+    var failed = rhi.upload(gpu, edit x.fur, view fur) != 0
+    if !again {
+        let woven = wool.picture()
+        failed = failed || rhi.upload(gpu, edit x.cloth, view woven) != 0
+    }
+    if failed {
+        x.failure = 2
+        return take x
+    }
+    for i in 0..(CASCADES+1) {
+        let frame = if i == 0 { 0 as u64 } else { SUN+i-1 }
+        let slots: List<rhi.Slot> = list[rhi.uniform_slot(0, view x.frameBufs[frame]), rhi.uniform_slot(1, view x.frameBufs[PAST]), rhi.texture_slot(2, x.cloth.all, x.samplers[0]),
+            rhi.storage_slot(3, view x.lampBuf), rhi.storage_slot(4, view x.boneBuf), rhi.texture_slot(5, x.fur.all, x.samplers[1]), rhi.storage_slot(6, view x.wereBuf), rhi.storage_slot(7, view x.paintBuf)]
+        x.sets.add(rhi.set(gpu, view slots, rhi.STAGE_GRAPHICS))
+    }
+    makePipes(gpu, edit x, doors)
+    if t.field.pieces.length > 0 { blockPipes(gpu, edit x, doors) }
+    if t.visitors.movers.length > 0 {
+        let shaders: List<List<u8>> = list[code("visitor_vert"), code("visitor_shadow"), code("visitor_frag"), code("visitor_hole_frag")]
+        let made = guests.card(gpu, view t.visitors, doors.camera, x.sets[0].layout, doors.sun, doors.scene, doors.colors, x.samplers[0], view shaders)
+        if made.failure != 0 { x.failure = made.failure }
+        x.guests.add(take made)
+    }
+    return take x
+}
+
+const BONE_BYTES: u64 = sc.BONES*48+sc.DYED*sc.LOOK*4
+
+func larger(a: u64, b: u64): u64 { return if a > b { a } else { b } }
+func least(a: u32, b: u32): u32 { return if a < b { a } else { b } }
+
+/// The picture of the wool, for the one that follows; this one is only to be freed after.
+pub func clothOut(x: edit Drawn): List<rhi.Img> {
+    if x.cloth.all == 0 { return list[] }
+    let one = rhi.alias(view x.cloth)
+    x.cloth = rhi.empty_img()
+    return list[take one]
+}
+
+pub func free(gpu: view vk.Gpu, x: view Drawn) {
+    for one in x.guests { guests.free(gpu, view one) }
+    for one in x.pipes { rhi.free_pipe(gpu, view one) }
+    for one in x.sets { rhi.free_set(gpu, view one) }
+    if x.cloth.all != 0 { rhi.free_img(gpu, view x.cloth) }
+    rhi.free_img(gpu, view x.fur)
+    rhi.free_buf(gpu, view x.corners)
+    rhi.free_buf(gpu, view x.indices)
+    rhi.free_buf(gpu, view x.places)
+    rhi.free_buf(gpu, view x.koniCorners)
+    rhi.free_buf(gpu, view x.koniIndices)
+    rhi.free_buf(gpu, view x.layers)
+    rhi.free_buf(gpu, view x.quad)
+    rhi.free_buf(gpu, view x.glowBuf)
+    rhi.free_buf(gpu, view x.lampBuf)
+    rhi.free_buf(gpu, view x.boneBuf)
+    rhi.free_buf(gpu, view x.wereBuf)
+    rhi.free_buf(gpu, view x.faceBuf)
+    rhi.free_buf(gpu, view x.paintBuf)
+    rhi.free_buf(gpu, view x.square)
+    rhi.free_buf(gpu, view x.squareIndex)
+    for b in x.frameBufs { rhi.free_buf(gpu, view b) }
+    for one in x.samplers { rhi.free_sampler(gpu, one) }
+}
+
+// ---------- pipelines ----------
+
+func pipe(gpu: view vk.Gpu, x: edit Drawn, vert: view str, frag: view str, r: view rhi.Raster, pass: u64, layouts: view List<u64>) {
+    let v = code(vert)
+    var f: List<u8> = list[]
+    if frag != "" { f = code(frag) }
+    let made = rhi.graphics_pipe(gpu, view v, view f, r, pass, layouts)
+    if made.pipeline == 0 {
+        print("KonRender: no pipeline {vert} {frag}")
+        x.failure = 3
+    }
+    x.pipes.add(take made)
+}
+
+func thingRaster(colors: u32): rhi.Raster {
+    var r = rhi.raster(colors, true)
+    r.floats = list[3 as u32, 3, 3, 3]
+    r.instance_floats = list[4 as u32, 4]
+    return take r
+}
+
+func koniRaster(colors: u32): rhi.Raster {
+    var r = rhi.raster(colors, true)
+    r.floats = list[3 as u32, 3, 2, 4, 4, 2]
+    r.instance_floats = list[1 as u32]
+    return take r
+}
+
+func makePipes(gpu: view vk.Gpu, x: edit Drawn, doors: Doors) {
+    let dark: List<u64> = list[x.sets[0].layout]
+    let own: List<u64> = list[doors.camera, x.sets[0].layout]
+    var shadow = thingRaster(0)
+    shadow.depth_bias = true
+    shadow.depth_clamp = true
+    pipe(gpu, edit x, "thing_shadow", "", view shadow, doors.sun, view dark)
+    var koniShadow = koniRaster(0)
+    koniShadow.depth_bias = true
+    koniShadow.depth_clamp = true
+    pipe(gpu, edit x, "koni_shadow", "", view koniShadow, doors.sun, view dark)
+    // Blades and petals have no back side to leave out, and little is gained by it for the rest.
+    let thing = thingRaster(doors.colors)
+    pipe(gpu, edit x, "thing_vert", "thing_frag", view thing, doors.scene, view own)
+    var koni = koniRaster(doors.colors)
+    koni.cull = 2
+    pipe(gpu, edit x, "koni_vert", "koni_frag", view koni, doors.scene, view own)
+    var sky = rhi.raster(doors.colors, true)
+    sky.floats = list[2 as u32]
+    sky.push_bytes = sizeOf<skyf.Rays>() as u32
+    pipe(gpu, edit x, "sky_vert", "sky_frag", view sky, doors.scene, view own)
+    var cloud = thingRaster(1)
+    cloud.alpha = true
+    cloud.depth_write = false
+    pipe(gpu, edit x, "thing_vert", "cloud_frag", view cloud, doors.late, view own)
+    var glow = rhi.raster(1, true)
+    glow.floats = list[2 as u32]
+    glow.instance_floats = list[4 as u32, 4]
+    glow.depth_write = false
+    glow.additive = true
+    pipe(gpu, edit x, "glow_vert", "glow_frag", view glow, doors.late, view own)
+}
+
+func blockPipes(gpu: view vk.Gpu, x: edit Drawn, doors: Doors) {
+    let dark: List<u64> = list[x.sets[0].layout]
+    let own: List<u64> = list[doors.camera, x.sets[0].layout]
+    var land = rhi.raster(doors.colors, true)
+    land.floats = list[2 as u32]
+    land.instance_floats = list[2 as u32]
+    land.cull = 2
+    land.push_bytes = sizeOf<block.Stood>() as u32
+    pipe(gpu, edit x, "block_vert", "block_frag", view land, doors.scene, view own)
+    pipe(gpu, edit x, "block_vert", "leaf_frag", view land, doors.scene, view own)
+    var shadow = rhi.raster(0, true)
+    shadow.floats = list[2 as u32]
+    shadow.instance_floats = list[2 as u32]
+    shadow.depth_bias = true
+    shadow.depth_clamp = true
+    shadow.push_bytes = sizeOf<block.Stood>() as u32
+    pipe(gpu, edit x, "block_shadow", "", view shadow, doors.sun, view dark)
+    pipe(gpu, edit x, "block_vert", "drift_frag", view land, doors.scene, view own)
+}
+
+// ---------- what the game changes between two pictures ----------
+
+/// Gives the card the faces it does not have yet. Before a picture is begun, while the card is at rest with the last one.
+pub func fetch(gpu: view vk.Gpu, x: edit Drawn, t: edit sc.Stage) {
+    if t.field.pieces.length == 0 { return }
+    if !t.field.painted {
+        rhi.write_f32s(view x.paintBuf, 0, view t.field.paints)
+        t.field.painted = true
+    }
+    // It grows by half, and goes down again when most of it stands empty.
+    if x.faceBuf.buffer.size < t.field.total*8 || x.faceBuf.mapped == 0 || x.faceBuf.buffer.size > 33554432 && x.faceBuf.buffer.size > t.field.total*32 {
+        rhi.free_buf(gpu, view x.faceBuf)
+        x.faceBuf = rhi.buf(gpu, (t.field.total+t.field.total/2+200000)*8, 128)
+        t.field.fresh.clear()
+        for i in 0..t.field.pieces.length { t.field.fresh.add(i) }
+    }
+    for i in t.field.fresh { rhi.write_f32s(view x.faceBuf, t.field.pieces[i].start*8, view t.field.pieces[i].data) }
+    t.field.fresh.clear()
+}
+
+func ends(l: block.Lay): bool { return ((l.more.w+0.5) as u32)%4 > 0 }
+
+/// How deep the water is at each corner of its sheet, in the order of the corners. The card has it in the next picture.
+pub func soundings(t: edit sc.Stage, x: view Drawn, deep: view List<f32>): bool {
+    if t.waterCount == 0 || deep.length == 0 { return false }
+    let from = (t.indices[t.waterFirst as u64] as u64)*shapes.CORNER
+    let many = deep.length*shapes.CORNER
+    if from+many > t.corners.length { return false }
+    for i, value in deep { t.corners[from+i*shapes.CORNER+6] = value }
+    var all: List<f32> = list[]
+    all.addAll(t.corners.slice(from, from+many))
+    rhi.write_f32s(view x.corners, from*4, view all)
+    return true
+}
+/// Kind `k` in other colours or a little bent: `m` has its corners in the same order as the mesh it was made of. The card has it in the
+/// next picture, and nothing is built anew. False when it is another shape.
+pub func repaint(t: edit sc.Stage, x: view Drawn, k: u64, m: view shapes.Mesh): bool {
+    if k >= t.kinds.length || m.indices.length == 0 || t.kinds[k].count as u64 != m.indices.length { return false }
+    let first = t.indices[t.kinds[k].first as u64]
+    if first < m.indices[0] { return false }
+    let from = (first-m.indices[0]) as u64*shapes.CORNER
+    if from+m.corners.length > t.corners.length { return false }
+    for i, value in m.corners { t.corners[from+i] = value }
+    rhi.write_f32s(view x.corners, from*4, m.corners)
+    return true
+}
+
+/// Koni's pose: 12 numbers a bone, already in the world, and the face's corners as they are now.
+pub func pose(x: edit Drawn, bones: view List<f32>, faceFirst: u32, face: view List<f32>) {
+    // Where they were, for how fast they go over the picture; in the first one they stood.
+    if x.were.length == bones.length { rhi.write_f32s(view x.wereBuf, 0, view x.were) } else { rhi.write_f32s(view x.wereBuf, 0, bones) }
+    x.were.clear()
+    x.were.addAll(bones.slice(0, bones.length))
+    rhi.write_f32s(view x.boneBuf, 0, bones)
+    // Place and normal lead each corner of 18 numbers.
+    let count = face.length/6
+    if x.koniCorners.mapped == 0 || ((faceFirst as u64)+count)*72 > x.koniCorners.buffer.size { return }
+    unsafe {
+        let to = x.koniCorners.mapped+(faceFirst as u64)*72
+        for i in 0..count {
+            for k in 0..(6 as u64) { *((to+i*72+k*4) as *f32) = face[i*6+k] }
+        }
+    }
+}
+
+// ---------- what each pass will draw ----------
+
+// The six planes of a view as 4 numbers each: a point is inside when all give 0 or more.
+func planesOf(m: s.Mat4, out: edit List<f32>) {
+    out.clear()
+    let pairs: List<f32> = list[1.0, -1.0]
+    for row in 0..(3 as u32) {
+        for sign in pairs {
+            if row == 2 && sign > 0.0 { continue }
+            let a = mt.at(m, 3, 0)+sign*mt.at(m, row, 0)
+            let b = mt.at(m, 3, 1)+sign*mt.at(m, row, 1)
+            let d = mt.at(m, 3, 2)+sign*mt.at(m, row, 2)
+            let l = s.sqrt(a*a+b*b+d*d)+0.0000001
+            out.add(a/l)
+            out.add(b/l)
+            out.add(d/l)
+            out.add((mt.at(m, 3, 3)+sign*mt.at(m, row, 3))/l)
+        }
+    }
+}
+
+/// How much of a tree is to be seen, 0..1: none of it round the eye or on the line from there to Koni.
+func seen(px: f32, py: f32, pz: f32, size: f32, crown: f32, eye: s.Vec3, heart: s.Vec3): f32 {
+    let ex = eye.x-px
+    let ez = eye.z-pz
+    let round = s.sqrt(ex*ex+ez*ez)-crown*size*s.clamp(1.0-(eye.y-py)/size, 0.0, 1.0)
+    let near = shapes.soft(0.9, 2.6, round)
+    let dx = heart.x-eye.x
+    let dz = heart.z-eye.z
+    let along = -(ex*dx+ez*dz)/(dx*dx+dz*dz+0.0001)
+    if along <= 0.0 { return near }
+    // Beside Koni or behind it a tree hides nothing.
+    let k = s.min(along, 1.0)
+    let gx = ex+dx*k
+    let gz = ez+dz*k
+    let gap = s.sqrt(gx*gx+gz*gz)-crown*size*s.clamp(1.0-(eye.y+(heart.y-eye.y)*k-py)/size, 0.0, 1.0)
+    return s.min(near, s.max(shapes.soft(0.35, 1.3, gap), shapes.soft(0.92, 1.12, along)))
+}
+
+func gather(x: edit Drawn, kinds: view List<sc.Kind>, t: view vis.Visitors, m: s.Mat4, eye: s.Vec3, sun: bool, grassReach: f32, heart: s.Vec3, without: u64, f: c.Frame, out: edit List<Batch>) {
+    planesOf(m, edit x.planes)
+    out.clear()
+    // Small things stand on and before large ones: drawn first, they spare the card the ground, hills and mountains behind them.
+    var order: List<u64> = list[]
+    for i in 0..kinds.length {
+        var at = order.length
+        while at > 0 && kinds[order[at-1]].radius > kinds[i].radius { at -= 1 }
+        order.insert(at, i)
+    }
+    for turn in order {
+        let k = view kinds[turn]
+        if turn == without || sun && !k.casts { continue }
+        let reach = if k.grass { grassReach } else { k.reach }
+        for part in 0..(2 as u32) {
+            if part == 1 && k.farCount == k.count && k.farFirst == k.first { continue }
+            let bone = if k.visitor > 0 { t.movers[(k.visitor-1) as u64].first as f32 } else { 0.0 as f32 }
+            let first = (x.placed.length/sc.PLACE) as u32
+            var i: u64 = 0
+            while i < k.places.length {
+                let at_ = c.bend(f, s.vec3(k.places[i], k.places[i+1], k.places[i+2]))
+                let px = at_.x
+                let py = at_.y
+                let pz = at_.z
+                let r = k.radius*s.abs(k.places[i+3])
+                let dx = px-eye.x
+                let dz = pz-eye.z
+                let far = s.sqrt(dx*dx+dz*dz)
+                var inside = far-r < reach
+                if part == 0 && far >= k.farFrom { inside = false }
+                if part == 1 && far < k.farFrom { inside = false }
+                var p: u64 = 0
+                while inside && p < x.planes.length {
+                    if x.planes[p]*px+x.planes[p+1]*(py+r*0.4)+x.planes[p+2]*pz+x.planes[p+3] < -r { inside = false }
+                    p += 4
+                }
+                var left: f32 = 1.0
+                if inside && !sun && k.crown > 0.0 && far < 16.0 {
+                    left = seen(px, py, pz, k.places[i+3], k.crown, eye, heart)
+                    if left < 0.01 { inside = false }
+                }
+                if inside && x.placed.length < sc.PLACES*sc.PLACE {
+                    for n in 0..sc.PLACE { x.placed.add(k.places[i+n]) }
+                    // So much of it stays (shaders/thing_frag.kon).
+                    if left < 0.99 {
+                        let glow = x.placed.length-1
+                        x.placed[glow] = -left
+                    }
+                    // A visitor's tint is its first bone.
+                    if k.visitor > 0 {
+                        let tint = x.placed.length-2
+                        x.placed[tint] = bone
+                    }
+                    // Grass sinks into the ground before it is left out, so that nothing pops up.
+                    if k.grass {
+                        let at = x.placed.length-sc.PLACE+3
+                        x.placed[at] = x.placed[at]*s.clamp((reach-far)*0.22, 0.05, 1.0)
+                    }
+                }
+                i += sc.PLACE
+            }
+            let made = (x.placed.length/sc.PLACE) as u32-first
+            if made > 0 {
+                let index = if part == 0 { k.first } else { k.farFirst }
+                let count = if part == 0 { k.count } else { k.farCount }
+                out.add(Batch { index: index, count: count, first: first, instances: made, visitor: k.visitor })
+            }
+        }
+    }
+}
+
+func groundIn(t: block.Stood): c.Ground { return c.Ground { ex: s.xyz(t.gx), up: s.xyz(t.gu), ez: c.cross(s.xyz(t.gx), s.xyz(t.gu)) } }
+
+/// Writes down which faces of the land the planes of `m` hold, nearest first: `part` 0 the solid faces that look toward the eye, 1 the leaves, 2 everything, for the sun, 3 the clouds.
+func gatherBlocks(x: edit Drawn, t: view sc.Stage, m: s.Mat4, eye: s.Vec3, part: u32, out: edit List<Strip>) {
+    if t.field.laid.length == 0 || x.faceBuf.mapped == 0 { return }
+    planesOf(m, edit x.planes)
+    let world = c.roundOf(t.frame)
+    let sun = s.xyz(t.frame.sun)
+    // Nearest first, in rings: what they hide costs the card nothing.
+    var rings: List<List<u64>> = list[]
+    for i in 0..(48 as u64) { rings.add(list[]) }
+    for i, one in t.field.laid {
+        let p = view t.field.pieces[one.piece]
+        if p.data.length == 0 || p.airy != (part == 3) || part == 1 && p.counts[blocks.LEAF] == 0 && !ends(one.lay) || part == 0 && ends(one.lay) { continue }
+        let at = blocks.middle(world, p, one.lay)
+        var inside = true
+        var k: u64 = 0
+        while inside && k < x.planes.length {
+            if x.planes[k]*at.x+x.planes[k+1]*at.y+x.planes[k+2]*at.z+x.planes[k+3] < -at.w { inside = false }
+            k += 4
+        }
+        if !inside { continue }
+        let far = s.length3(s.sub3(s.xyz(at), eye))
+        rings[s.min(s.sqrt(far)*1.1, 47.0) as u32 as u64].add(i)
+    }
+    for ring in rings {
+        for i in ring {
+            let one = t.field.laid[i]
+            let p = view t.field.pieces[one.piece]
+            let g_ = groundIn(x.lay[i])
+            let sees = blocks.sight(world, p, one.lay, g_, eye)
+            let lit = blocks.lit(world, one.lay, g_, sun)
+            if part != 2 && !sees.near { continue }
+            var from: u32 = p.start as u32
+            var run: u32 = 0
+            for g in 0..blocks.GROUPS {
+                let count = p.counts[g]
+                let wanted = part == 3 && blocks.looks(sees, g) || part == 2 && lit[g] || part < 2 && (ends(one.lay) || (part == 1) == (g == blocks.LEAF)) && blocks.looks(sees, g)
+                if wanted { run += count }
+                if !wanted || g == blocks.LEAF {
+                    if run > 0 {
+                        out.add(Strip { lay: i as u32, first: from, count: run })
+                        if part < 2 { x.faces += run as u64 }
+                        from += run
+                    }
+                    run = 0
+                    if !wanted { from += count }
+                }
+            }
+        }
+    }
+}
+
+
+func same(a: s.Vec4, b: s.Vec4): bool { return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w }
+
+/// Whether the ground has turned, closed or moved under the picture since the last one by more than a shadow may be late.
+pub func leaps(x: view Drawn, f: c.Frame): bool {
+    if !x.past { return true }
+    let o = x.frames[0]
+    let turn = s.abs(f.turnX.x-o.turnX.x)+s.abs(f.turnX.y-o.turnX.y)+s.abs(f.turnX.z-o.turnX.z)+s.abs(f.turnZ.x-o.turnZ.x)+s.abs(f.turnZ.y-o.turnZ.y)+s.abs(f.turnZ.z-o.turnZ.z)
+    return !same(f.rims, o.rims) || s.abs(f.fold.x-o.fold.x)+s.abs(f.fold.y-o.fold.y) > 0.3 || turn > 0.0006
+}
+
+/// Writes down what the coming picture shows, seen by the renderer's camera `cam`, `width` x `height`; `right`, `up`, `ahead`: the camera's ways, `tall`: the tangent of
+/// half its angle; `fresh`: which of the sun's pictures are drawn anew.
+pub func prepare(x: edit Drawn, t: view sc.Stage, cam: p.Camera, right: s.Vec3, up: s.Vec3, ahead: s.Vec3, tall: f32, fresh: [bool; 4]) {
+    let wide = cam.screen.x/cam.screen.y
+    var f = t.frame
+    f.view_proj = cam.view_proj
+    f.eye = s.extend(t.eye, f.eye.w)
+    f.screen = cam.screen
+    f.right = s.extend(right, 0.0)
+    f.up = s.extend(up, 2.0*tall*cam.screen.w)
+    let lamps = least((t.lamps.length/8) as u32, sc.LAMPS as u32)
+    // Only the feet that stand in the picture and near: every point of the land asks each of them.
+    planesOf(cam.view_proj, edit x.planes)
+    var soles: List<f32> = list[]
+    var at: u64 = 0
+    while at+3 < t.feet.length && soles.length < sc.FEET*4 {
+        let foot = s.vec4(t.feet[at], t.feet[at+1], t.feet[at+2], t.feet[at+3])
+        at += 4
+        let reach = foot.w*2.6
+        var inside = s.length3(s.sub3(s.xyz(foot), t.eye)) < 62.0
+        var k: u64 = 0
+        while inside && k < x.planes.length {
+            if x.planes[k]*foot.x+x.planes[k+1]*foot.y+x.planes[k+2]*foot.z+x.planes[k+3] < -reach { inside = false }
+            k += 4
+        }
+        if inside { for v in list[foot.x, foot.y, foot.z, foot.w] { soles.add(v) } }
+    }
+    let feet = (soles.length/4) as u32
+    f.count = s.vec4(lamps as f32, f.count.y, f.count.z, feet as f32)
+    // The shaders know the plain picture by a mist below 0 (common.kon).
+    if x.quality.plain { f.fog.w = -1.0 }
+    // Whether the ball or the way the land is unrolled has turned since the last picture: then all of it has to be placed twice.
+    var last = f
+    if x.past { last = x.frames[0] }
+    let turned = !(same(f.rims, last.rims) && same(f.fold, last.fold) && same(f.clear, last.clear) && same(f.turnX, last.turnX) && same(f.turnY, last.turnY) && same(f.turnZ, last.turnZ))
+    f.deep.y = if turned { 1.0 } else { 0.0 }
+    x.frames.clear()
+    x.frames.add(f)
+    x.frames.add(last)
+    let suns = [cam.shadow0, cam.shadow1, cam.shadow2, cam.shadow3]
+    for m in suns {
+        var g = f
+        g.sun_view = m
+        x.frames.add(g)
+    }
+    x.past = true
+    let each = sizeOf<c.Frame>() as u64
+    unsafe {
+        let at = x.frames.data() as u64
+        for i in 0..x.frames.length { rhi.write_raw(view x.frameBufs[i], 0, at+each*i, each) }
+    }
+    if lamps > 0 { rhi.write_f32s(view x.lampBuf, 0, view t.lamps) }
+    if feet > 0 { rhi.write_f32s(view x.lampBuf, c.FEET*4, view soles) }
+    x.glows = least((t.glows.length/8) as u32, sc.GLOWS as u32)
+    if x.glows > 0 { rhi.write_f32s(view x.glowBuf, 0, view t.glows) }
+
+    x.placed.clear()
+    x.faces = 0
+    x.lay.clear()
+    let world = c.roundOf(f)
+    for one in t.field.laid { x.lay.add(block.stood(world, one.lay, blocks.blockGround(world, one.lay))) }
+    let heart = s.vec3(f.koni.x, f.koni.y+0.5*f.koni.w, f.koni.z)
+    let without: u64 = if t.aloft { t.ground } else { 100000 }
+    var batches: List<Batch> = list[]
+    gather(edit x, view t.kinds, view t.visitors, cam.view_proj, t.eye, false, x.quality.grass, heart, without, f, edit batches)
+    x.seen = take batches
+    var strips: List<Strip> = list[]
+    gatherBlocks(edit x, t, cam.view_proj, t.eye, 0, edit strips)
+    x.solid = take strips
+    var leaves: List<Strip> = list[]
+    gatherBlocks(edit x, t, cam.view_proj, t.eye, 1, edit leaves)
+    x.leaves = take leaves
+    var airy: List<Strip> = list[]
+    if !x.quality.plain && t.frame.deep.z > 0.0 { gatherBlocks(edit x, t, cam.view_proj, t.eye, 3, edit airy) }
+    x.airy = take airy
+    x.shady = x.quality.shadows > 0 && !x.quality.plain && f.sun.w > 0.01
+    for i in 0..CASCADES {
+        var things: List<Batch> = list[]
+        var land: List<Strip> = list[]
+        if x.shady && fresh[i] {
+            gather(edit x, view t.kinds, view t.visitors, suns[i], t.eye, true, 0.0, heart, without, f, edit things)
+            gatherBlocks(edit x, t, suns[i], t.eye, 2, edit land)
+        }
+        x.shades[i] = Shade { things: take things, land: take land }
+    }
+    x.clouds.clear()
+    if !t.aloft {
+        for k in t.clouds {
+            let first = (x.placed.length/sc.PLACE) as u32
+            if x.placed.length+k.places.length > sc.PLACES*sc.PLACE { break }
+            for n in k.places { x.placed.add(n) }
+            let made = (k.places.length/sc.PLACE) as u32
+            if made > 0 { x.clouds.add(Batch { index: k.first, count: k.count, first: first, instances: made, visitor: 0 }) }
+        }
+    }
+    rhi.write_f32s(view x.places, 0, view x.placed)
+    for edit one in x.guests { guests.pose(edit one, view t.visitors) }
+    x.drawn = x.placed.length/sc.PLACE
+    x.showKoni = t.showKoni
+    x.figures = t.figures
+    x.figureEnds.clear()
+    x.figureEnds.addAll(t.figureEnds.slice(0, t.figureEnds.length))
+    let half = s.scale3(right, tall*wide)
+    let down = s.scale3(up, -tall)
+    x.rays.clear()
+    x.rays.add(skyf.Rays { middle: s.extend(ahead, 0.0), right: s.extend(half, 0.0), down: s.extend(down, 0.0) })
+}
+
+// ---------- into the renderer's open passes ----------
+
+/// The layer of a skin over which no fur is drawn: it is as light as the tips of the hair would be (shaders/koni_frag.kon). To make it as thick
+/// as the hair too tears it open at its seams, where two corners share a place but not a way out.
+const BARE: f32 = -1.0
+
+/// The figures' triangles: the fur of the bodies, that of the limbs, and without `fur` what is smooth. Of many figures only those that the stage shows.
+func drawFigures(cmd: u64, x: view Drawn, all: u32, body: u32, limbs: u32, layers: u32, fur: bool) {
+    let many = x.figureEnds.length/3
+    let part = x.figures > 0 && x.figures < many
+    if !part && !fur {
+        unsafe { vkCmdDrawIndexed(cmd, all, 1, 0, 0, 0) }
+        return
+    }
+    // The first layer of the fur is the skin itself, drawn without it.
+    let layer: u32 = if fur { 1 } else { 0 }
+    let bodies = if part { x.figureEnds[x.figures-1] } else { body }
+    let arms = if part { x.figureEnds[many+x.figures-1] } else { limbs }
+    let smooth = if fur { 0 as u32 } else if part { x.figureEnds[many*2+x.figures-1] } else { all-body-limbs }
+    unsafe {
+        vkCmdDrawIndexed(cmd, bodies, layers, 0, 0, layer)
+        vkCmdDrawIndexed(cmd, arms, layers, body, 0, layer)
+        if smooth > 0 { vkCmdDrawIndexed(cmd, smooth, layers, body+limbs, 0, layer) }
+    }
+}
+
+func pushOf<T>(cmd: u64, one: view rhi.Pipe, values: view List<T>) where T: Copy {
+    unsafe { rhi.push_raw(cmd, one, values.data() as u64, sizeOf<T>() as u32) }
+}
+
+func drawBatches(cmd: u64, batches: view List<Batch>) {
+    for b in batches { if b.visitor == 0 { unsafe { vkCmdDrawIndexed(cmd, b.count, b.instances, b.index, 0, b.first) } } }
+}
+
+func rowsOf(batches: view List<Batch>): List<guests.Row> {
+    var out: List<guests.Row> = list[]
+    for b in batches { if b.visitor > 0 { out.add(guests.Row { who: b.visitor-1, first: b.first, instances: b.instances }) } }
+    return take out
+}
+
+func drawLand(laid: edit List<block.Stood>, lay: view List<block.Stood>, one_: view rhi.Pipe, cmd: u64, strips: view List<Strip>) {
+    var last: u32 = 4294967295
+    for one in strips {
+        if one.lay != last {
+            last = one.lay
+            laid.clear()
+            laid.add(lay[one.lay as u64])
+            pushOf(cmd, one_, laid)
+        }
+        unsafe { vkCmdDrawIndexed(cmd, 6, one.count, 0, 0, one.first) }
+    }
+}
+
+/// Into the sun's picture `which`, whose pass and viewport are open.
+pub func drawSun(x: edit Drawn, scratch: edit rhi.Scratch, cmd: u64, which: u64) {
+    if !x.shady || x.failure != 0 { return }
+    let set = x.sets[which+1].set
+    if x.shades[which].things.length > 0 {
+        rhi.bind1(edit scratch, cmd, view x.pipes[PIPE_SHADOW], set)
+        rhi.bind_mesh2(edit scratch, cmd, x.corners.buffer.buffer, x.places.buffer.buffer, x.indices.buffer.buffer)
+        drawBatches(cmd, view x.shades[which].things)
+        let rows = rowsOf(view x.shades[which].things)
+        let places = x.places.buffer.buffer
+        if x.guests.length > 0 && rows.length > 0 { guests.draw(edit x.guests[0], edit scratch, cmd, view rows, 0, set, places) }
+    }
+    if x.shades[which].land.length > 0 && x.pipes.length > PIPE_BLOCK_SHADOW {
+        rhi.bind1(edit scratch, cmd, view x.pipes[PIPE_BLOCK_SHADOW], set)
+        rhi.bind_mesh2(edit scratch, cmd, x.square.buffer.buffer, x.faceBuf.buffer.buffer, x.squareIndex.buffer.buffer)
+        drawLand(edit x.laid, view x.lay, view x.pipes[PIPE_BLOCK_SHADOW], cmd, view x.shades[which].land)
+    }
+    if x.showKoni {
+        rhi.bind1(edit scratch, cmd, view x.pipes[PIPE_KONI_SHADOW], set)
+        rhi.bind_mesh2(edit scratch, cmd, x.koniCorners.buffer.buffer, x.layers.buffer.buffer, x.koniIndices.buffer.buffer)
+        drawFigures(cmd, view x, x.koniCount, x.furBody, x.furLimbs, 1, false)
+    }
+}
+
+/// Into the G-buffer, whose pass is open; `camera`: the renderer's set with the camera.
+pub func drawScene(x: edit Drawn, scratch: edit rhi.Scratch, cmd: u64, camera: u64) {
+    if x.failure != 0 || x.rays.length == 0 { return }
+    let set = x.sets[0].set
+    let places = x.places.buffer.buffer
+    if x.showKoni {
+        rhi.bind2(edit scratch, cmd, view x.pipes[PIPE_KONI], camera, set)
+        rhi.bind_mesh2(edit scratch, cmd, x.koniCorners.buffer.buffer, x.layers.buffer.buffer, x.koniIndices.buffer.buffer)
+        drawFigures(cmd, view x, x.koniCount, x.furBody, x.furLimbs, 1, false)
+        // An antler, arm or foot in front of the body stands over all of the body's layers, not between them.
+        if x.quality.furLayers > 0 { drawFigures(cmd, view x, x.furBody+x.furLimbs, x.furBody, x.furLimbs, x.quality.furLayers, true) }
+    }
+    if x.seen.length > 0 {
+        rhi.bind2(edit scratch, cmd, view x.pipes[PIPE_THING], camera, set)
+        rhi.bind_mesh2(edit scratch, cmd, x.corners.buffer.buffer, places, x.indices.buffer.buffer)
+        drawBatches(cmd, view x.seen)
+        let rows = rowsOf(view x.seen)
+        if x.guests.length > 0 && rows.length > 0 { guests.draw(edit x.guests[0], edit scratch, cmd, view rows, camera, set, places) }
+    }
+    if x.pipes.length > PIPE_BLOCK_SHADOW {
+        rhi.bind_mesh2(edit scratch, cmd, x.square.buffer.buffer, x.faceBuf.buffer.buffer, x.squareIndex.buffer.buffer)
+        if x.solid.length > 0 {
+            rhi.bind2(edit scratch, cmd, view x.pipes[PIPE_BLOCK], camera, set)
+            drawLand(edit x.laid, view x.lay, view x.pipes[PIPE_BLOCK], cmd, view x.solid)
+        }
+        if x.leaves.length > 0 {
+            rhi.bind2(edit scratch, cmd, view x.pipes[PIPE_LEAF], camera, set)
+            drawLand(edit x.laid, view x.lay, view x.pipes[PIPE_LEAF], cmd, view x.leaves)
+        }
+        if x.airy.length > 0 {
+            rhi.bind2(edit scratch, cmd, view x.pipes[PIPE_DRIFT], camera, set)
+            drawLand(edit x.laid, view x.lay, view x.pipes[PIPE_DRIFT], cmd, view x.airy)
+        }
+    }
+    rhi.bind2(edit scratch, cmd, view x.pipes[PIPE_SKY], camera, set)
+    pushOf(cmd, view x.pipes[PIPE_SKY], view x.rays)
+    rhi.draw(edit scratch, cmd, x.quad.buffer.buffer, 6, 1)
+}
+
+/// Over the lit picture: clouds, then what only glows.
+pub func drawLate(x: edit Drawn, scratch: edit rhi.Scratch, cmd: u64, camera: u64) {
+    if x.failure != 0 { return }
+    let set = x.sets[0].set
+    if x.clouds.length > 0 {
+        rhi.bind2(edit scratch, cmd, view x.pipes[PIPE_CLOUD], camera, set)
+        rhi.bind_mesh2(edit scratch, cmd, x.corners.buffer.buffer, x.places.buffer.buffer, x.indices.buffer.buffer)
+        drawBatches(cmd, view x.clouds)
+    }
+    if x.glows > 0 {
+        rhi.bind2(edit scratch, cmd, view x.pipes[PIPE_GLOW], camera, set)
+        rhi.draw_instanced(edit scratch, cmd, x.quad.buffer.buffer, x.glowBuf.buffer.buffer, 6, x.glows)
+    }
+}

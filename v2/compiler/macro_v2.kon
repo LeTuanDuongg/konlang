@@ -1,0 +1,1693 @@
+// Macros (spec 26.85, docs/v3/language/COMPACT_SYNTAX.md). A macro is a template; a call becomes its text with the
+// arguments in it, before anything else reads the program:
+//
+//     macro require(condition: expr, code: expr) {      func open(width: u64): i32 {
+//         if !condition {                                   expanded__ {
+//             print(textOf(condition))                          if !(width > 0) {
+//             return code                         ->                print("width > 0")
+//         }                                                         return 4
+//     }                                                         }
+//     func open(width: u64): i32 {                          }
+//         try require!(width > 0, 4)                        ...
+//
+// The arguments are copied as they stand and keep their places; the template's text has the place of the call, and
+// remembers its own (`Origin.made`), so an error names both. All checks run on the result.
+//
+// Names: what a template binds gets a number of its own at each call, `total__m3`. What its file declares or imports is
+// reached in another file by a hidden import. A name that is left (`print`, `List`) must not be hidden at the call.
+//
+// Nothing here computes: no file, clock or environment is read. Macros do not lead back to themselves, and what they write
+// has a limit, so expansion ends.
+import "derive_v2.kon" as derive
+import "constant_names_v2.kon" as constants
+import "parser.kon" as parser
+import "syntax.kon" as syn
+import "tokens.kon" as tok
+
+pub struct Expansion {
+    bytes: List<u8>
+    origins: List<derive.Origin>
+    removed: List<u64>
+    // The hidden imports: the unit that has it, the unit it means, and where its name is in `bytes`.
+    links: List<u64>
+    // What was written again, for `kon expand`: where it was, and where it is in `bytes`.
+    pieces: List<u64>
+    // Of each call in the program: where it is, and where its macro is declared.
+    calls: List<u64>
+    // Of a refusal: the bytes, what is wrong and what to write; `wrong` is empty when all is well. `hidden` tells
+    // K2-MACRO-002 from K2-MACRO-001. `made` is a place in the macro, or 0.
+    start: u64
+    end: u64
+    made: u64
+    hidden: bool
+    wrong: List<u8>
+    fix: List<u8>
+}
+
+// What stands at a place of a template that is not copied as it is.
+enum Act implements Copy {
+    // A name the template binds.
+    Local
+    // One that is a field of a struct pattern too: `P { x }`, which becomes `P { x: x7 }`.
+    Field
+    // A parameter (`data`), and in `view x` with its word.
+    Given
+    Viewed
+    // What the macro's file declares, and a module it imports (`data` is its unit).
+    Own
+    Module
+    // `textOf(x)`.
+    Text
+    // A call of a macro: `data` counts the calls.
+    Call
+    // `for x in items` over an `expr...` parameter: `data` counts the loops.
+    Loop
+    // `{a=}` in a text: `data` is the node of `a=`, which is shown as written, whatever `a` is called here. Then the `=`.
+    Written
+    Gone
+}
+struct Word implements Copy {
+    start: u64
+    end: u64
+    act: Act
+    data: u64
+    // A parameter that a method is called on.
+    receiver: bool
+}
+struct Macro {
+    node: u64
+    unit: u64
+    // 0 an expression, 1 statements, 2 declarations.
+    form: u64
+    given: List<u64>
+    words: List<Word>
+    // The `for` loops written out once for each argument. Their names count as parameters after the written ones.
+    loops: List<u64>
+    // How often what is given may run, 2 for more than once; for a block, whether it stands in a loop.
+    runs: List<u64>
+    // Names that keep their spelling: parameters of the functions a template declares.
+    kept: List<u64>
+    // Names that mean something outside of the template (tokens).
+    free: List<u64>
+    leaves: bool
+    unsafely: bool
+    // Whether it calls something, and how deep the macros in it go.
+    acts: bool
+    deep: u64
+    // 0 not looked at, 1 being looked at, 2 done.
+    state: u64
+}
+struct Called implements Copy {
+    node: u64
+    macro_: u64
+    // The macro whose template has the call, or 0.
+    inside: u64
+    // The `try` before it, or 0; whether it is a statement of its own, or a declaration.
+    tried: u64
+    stated: bool
+    top: bool
+}
+struct Argument implements Copy {
+    node: u64
+    from: u64
+}
+// One call being written: its macro (0 for the program's own text), its number, and what each parameter stands for.
+struct Frame {
+    macro_: u64
+    number: u64
+    firsts: List<u64>
+    counts: List<u64>
+    given: List<Argument>
+}
+struct Work {
+    out: Expansion
+    macros: List<Macro>
+    calls: List<Called>
+    // The calls in the program's own text, in order.
+    outer: List<Word>
+    frames: List<Frame>
+    units: List<parser.SourceRange>
+    // What is being written: into which unit, for which call, since where, and how many calls so far. The count starts
+    // again in each declaration, and `top` counts the calls that make declarations in this file: a unit that is built alone
+    // (units_v2.kon) does not read the bodies of others, and must give the names they have.
+    unit: u64
+    site_start: u64
+    site_end: u64
+    from: u64
+    number: u64
+    top: u64
+    // The letters after `__` that no name in the program has.
+    letters: u64
+    shown: bool
+}
+
+const MOST: u64 = 16777216
+const DEEPEST: u64 = 100
+
+func ast(tree: view syn.Output, id: u64): syn.Node { return tree.nodes[id - 1] }
+
+func put(out: edit List<u8>, words: str) {
+    out.addAll(words)
+}
+func put_bytes(out: edit List<u8>, source: ViewSlice<u8>, start: u64, end: u64) {
+    for i in start..end { out.add(source[i]) }
+}
+func put_token(out: edit List<u8>, source: ViewSlice<u8>, tree: view syn.Output, token: u64) {
+    let word = tree.tokens[token - 1]
+    put_bytes(edit out, source, word.start, word.end)
+}
+func put_number(out: edit List<u8>, value: u64) {
+    if value >= 10 { put_number(edit out, value / 10) }
+    out.add((48 + value % 10) as u8)
+}
+func spelled(source: ViewSlice<u8>, tree: view syn.Output, token: u64, words: str): bool {
+    let word = tree.tokens[token - 1]
+    if word.end - word.start != words.byteLength { return false }
+    for i in 0..words.byteLength { if source[word.start + i] != words.byte(i) { return false } }
+    return true
+}
+func same_text(source: ViewSlice<u8>, a: u64, a_end: u64, b: u64, b_end: u64): bool {
+    if a_end - a != b_end - b { return false }
+    for i in 0..a_end - a { if source[a + i] != source[b + i] { return false } }
+    return true
+}
+func same(source: ViewSlice<u8>, tree: view syn.Output, left: u64, right: u64): bool {
+    let a = tree.tokens[left - 1]
+    let b = tree.tokens[right - 1]
+    return same_text(source, a.start, a.end, b.start, b.end)
+}
+// The first token of `names` with the spelling of `token`, or 0.
+func among(source: ViewSlice<u8>, tree: view syn.Output, names: view List<u64>, token: u64): u64 {
+    for i in 0..names.length { if same(source, tree, names[i], token) { return names[i] } }
+    return 0
+}
+func members(tree: view syn.Output, head: u64): List<u64> {
+    var out: List<u64> = list[]
+    var next = head
+    while next != 0 {
+        let entry = tree.edges[next - 1]
+        out.add(entry.value)
+        next = entry.next
+    }
+    return take out
+}
+func unit_of(units: view List<parser.SourceRange>, at: u64): u64 {
+    for i in 0..units.length { if at >= units[i].start && at < units[i].end { return i + 1 } }
+    return 0
+}
+func within(ranges: view List<u64>, at: u64): bool {
+    var i: u64 = 0
+    while i < ranges.length {
+        if at >= ranges[i] && at < ranges[i + 1] { return true }
+        i += 2
+    }
+    return false
+}
+func refuse(w: edit Work, start: u64, end: u64, hidden: bool, words: str, fix: str) {
+    if w.out.wrong.length > 0 { return }
+    w.out.start = start
+    w.out.end = end
+    w.out.hidden = hidden
+    put(edit w.out.wrong, words)
+    put(edit w.out.fix, fix)
+}
+// The same, about a name: `words` go around it.
+func refuse_named(w: edit Work, source: ViewSlice<u8>, tree: view syn.Output, node: syn.Node, hidden: bool, before: str, token: u64, after: str, fix: str) {
+    if w.out.wrong.length > 0 { return }
+    w.out.start = node.start
+    w.out.end = node.end
+    w.out.hidden = hidden
+    put(edit w.out.wrong, before)
+    put_token(edit w.out.wrong, source, tree, token)
+    put(edit w.out.wrong, after)
+    put(edit w.out.fix, fix)
+}
+func refused(w: view Work): bool { return w.out.wrong.length > 0 }
+
+// ---- reading the program ----
+
+// `imports` has four numbers for each import: the unit with it, the unit it names, and the bytes of its name.
+pub func prepare(source: ViewSlice<u8>, tree: view syn.Output, ranges: edit List<parser.SourceRange>, imports: view List<u64>, shown: bool): Expansion {
+    var w = Work {
+        out: Expansion { bytes: list[], origins: list[], removed: list[], links: list[], pieces: list[], calls: list[], start: 0, end: 0, made: 0, hidden: false, wrong: list[], fix: list[] },
+        macros: list[], calls: list[], outer: list[], frames: list[], units: list[], unit: 0, site_start: 0, site_end: 0, from: 0, number: 0, top: 0, letters: 1, shown: shown,
+    }
+    var any = false
+    for i in 0..tree.nodes.length {
+        let kind = tree.nodes[i].kind
+        if kind == syn.Kind.MacroCall || kind == syn.Kind.Macro { any = true }
+    }
+    if !any { return take w.out }
+    for i in 0..ranges.length { w.units.add(ranges[i]) }
+    w.letters = letters_free(source, 109)
+    declared(edit w, source, tree)
+    if refused(view w) { return take w.out }
+    called(edit w, source, tree, imports)
+    if refused(view w) { return take w.out }
+    for i in 0..w.macros.length {
+        template(edit w, source, tree, i + 1, imports)
+        if refused(view w) { return take w.out }
+    }
+    for i in 0..w.macros.length {
+        settle(edit w, source, tree, i + 1, 1)
+        if refused(view w) { return take w.out }
+    }
+    for i in 0..w.calls.length {
+        check(edit w, source, tree, i + 1, imports)
+        if refused(view w) { return take w.out }
+    }
+    write_program(edit w, source, tree, edit ranges, imports)
+    return take w.out
+}
+
+// How many of this letter after `__` make a spelling that no name in the program has.
+pub func letters_free(source: ViewSlice<u8>, letter: u8): u64 {
+    var most: u64 = 0
+    var at: u64 = 0
+    while at + 2 < source.length {
+        if source[at] != 95 || source[at + 1] != 95 || source[at + 2] != letter {
+            at += 1
+            continue
+        }
+        at += 2
+        var run: u64 = 0
+        while at < source.length && source[at] == letter {
+            run += 1
+            at += 1
+        }
+        if run > most { most = run }
+    }
+    return most + 1
+}
+
+func declared(w: edit Work, source: ViewSlice<u8>, tree: view syn.Output) {
+    let items = members(tree, ast(tree, tree.root).head)
+    for i in 0..items.length {
+        let item = ast(tree, items[i])
+        if item.kind != syn.Kind.Macro { continue }
+        let unit = unit_of(view w.units, item.start)
+        if i > 0 && ast(tree, items[i - 1]).kind == syn.Kind.Attribute {
+            refuse(edit w, item.start, item.end, false, "macro: an attribute cannot stand before a macro", "write it before what the macro declares, inside the template")
+            return
+        }
+        for j in 0..w.macros.length {
+            if w.macros[j].unit != unit || !same(source, tree, ast(tree, w.macros[j].node).a, item.a) { continue }
+            refuse_named(edit w, source, tree, item, false, "macro: a second macro `", item.a, "` in this file", "give one of them another name")
+            return
+        }
+        let given = members(tree, item.head)
+        for j in 0..given.length {
+            let parameter = ast(tree, given[j])
+            let last = j + 1 == given.length
+            if parameter.flags == 0 {
+                refuse_named(edit w, source, tree, parameter, false, "macro: what `", parameter.a, "` takes is a word, not a type", "write `expr`, `expr...`, `view place`, `edit place`, `take place`, `type`, `name` or `block`")
+                return
+            }
+            for k in 0..j {
+                if !same(source, tree, ast(tree, given[k]).a, parameter.a) { continue }
+                refuse_named(edit w, source, tree, parameter, false, "macro: a second parameter `", parameter.a, "`", "give one of them another name")
+                return
+            }
+            if parameter.flags == syn.MacroBlock && !last {
+                refuse(edit w, parameter.start, parameter.end, false, "macro: a call writes its block after the arguments, so this parameter comes last", "move it to the end")
+                return
+            }
+            var more = false
+            if !last { more = j + 2 < given.length || ast(tree, given[j + 1]).flags != syn.MacroBlock }
+            if parameter.flags == syn.MacroExprs && more {
+                refuse(edit w, parameter.start, parameter.end, false, "macro: `expr...` takes all arguments that are left, so only a block can follow it", "move it to the end")
+                return
+            }
+        }
+        if item.c == 2 {
+            let body = members(tree, ast(tree, item.b).head)
+            for j in 0..body.length {
+                let kind = ast(tree, body[j]).kind
+                if kind != syn.Kind.Macro && kind != syn.Kind.Import && kind != syn.Kind.ForeignFunction { continue }
+                refuse(edit w, ast(tree, body[j]).start, ast(tree, body[j]).end, false, "macro: a template cannot hold a macro, an import or an `extern`", "write it in the file itself")
+                return
+            }
+        }
+        w.macros.add(Macro { node: items[i], unit: unit, form: item.c, given: take given, words: list[], loops: list[], runs: list[], kept: list[], free: list[], leaves: false, unsafely: false, acts: false, deep: 1, state: 0 })
+    }
+}
+
+// The macro whose text `at` stands in, or 0.
+func inside_macro(w: view Work, tree: view syn.Output, at: u64): u64 {
+    for i in 0..w.macros.length {
+        let node = ast(tree, w.macros[i].node)
+        if at >= node.start && at < node.end { return i + 1 }
+    }
+    return 0
+}
+
+// The unit that `token` names as a module in `unit`, or 0.
+func module(source: ViewSlice<u8>, tree: view syn.Output, imports: view List<u64>, unit: u64, token: u64): u64 {
+    let word = tree.tokens[token - 1]
+    var i: u64 = 0
+    while i < imports.length {
+        if imports[i] == unit && same_text(source, imports[i + 2], imports[i + 3], word.start, word.end) { return imports[i + 1] }
+        i += 4
+    }
+    return 0
+}
+
+func called(w: edit Work, source: ViewSlice<u8>, tree: view syn.Output, imports: view List<u64>) {
+    // A call's `try` and statement come after it in the tree.
+    var place: List<u64> = List<u64>.filled(tree.nodes.length, 0)
+    for i in 0..tree.nodes.length {
+        let node = tree.nodes[i]
+        if node.kind == syn.Kind.MacroCall {
+            let unit = unit_of(view w.units, node.start)
+            let callee = ast(tree, node.a)
+            var name = callee.a
+            var from = unit
+            if callee.kind == syn.Kind.Member {
+                name = callee.b
+                from = module(source, tree, imports, unit, ast(tree, callee.a).a)
+                if from == 0 {
+                    refuse_named(edit w, source, tree, callee, false, "macro: no module `", ast(tree, callee.a).a, "` is imported here", "write `import \"path.kon\" as name` at the top of the file")
+                    return
+                }
+            }
+            var found: u64 = 0
+            var other: u64 = 0
+            for k in 0..w.macros.length {
+                if !same(source, tree, ast(tree, w.macros[k].node).a, name) { continue }
+                if w.macros[k].unit == from { found = k + 1 } else { other = k + 1 }
+            }
+            if found == 0 {
+                var fix: str = "write `macro` and what it does in this file, or import the file that has it; a function is called without the `!`"
+                if other != 0 { fix = "it is in another file: call it as `module.name!(...)`, with the name that file is imported by" }
+                refuse_named(edit w, source, tree, callee, false, "macro: there is no macro `", name, "` here", fix)
+                return
+            }
+            if from != unit && (ast(tree, w.macros[found - 1].node).flags & 1) == 0 {
+                refuse_named(edit w, source, tree, callee, false, "macro: `", name, "` is not `pub`", "write `pub macro` in its file")
+                return
+            }
+            let inside = inside_macro(view w, tree, node.start)
+            w.calls.add(Called { node: i + 1, macro_: found, inside: inside, tried: 0, stated: false, top: false })
+            place.set(i, w.calls.length)
+        } else if node.kind == syn.Kind.Try && node.a != 0 && place[node.a - 1] != 0 {
+            var held = w.calls[place[node.a - 1] - 1]
+            held.tried = i + 1
+            w.calls.set(place[node.a - 1] - 1, held)
+            place.set(i, place[node.a - 1])
+        } else if node.kind == syn.Kind.ExpressionStatement && node.a != 0 && place[node.a - 1] != 0 {
+            var held = w.calls[place[node.a - 1] - 1]
+            held.stated = true
+            w.calls.set(place[node.a - 1] - 1, held)
+        }
+    }
+    tops(edit w, tree, view place, tree.root)
+    for i in 0..w.macros.length {
+        let node = ast(tree, w.macros[i].node)
+        if node.c == 2 { tops(edit w, tree, view place, node.b) }
+    }
+}
+// The calls among the declarations of `list`.
+func tops(w: edit Work, tree: view syn.Output, place: view List<u64>, id: u64) {
+    let items = members(tree, ast(tree, id).head)
+    for i in 0..items.length {
+        if ast(tree, items[i]).kind != syn.Kind.MacroCall || place[items[i] - 1] == 0 { continue }
+        var held = w.calls[place[items[i] - 1] - 1]
+        held.top = true
+        w.calls.set(place[items[i] - 1] - 1, held)
+    }
+}
+
+// The name an expression starts at, through fields and elements: its token, or 0.
+func root(tree: view syn.Output, id: u64): u64 {
+    var at = id
+    while at != 0 {
+        let node = ast(tree, at)
+        if node.kind == syn.Kind.Name { return node.a }
+        if node.kind != syn.Kind.Member && node.kind != syn.Kind.Index && node.kind != syn.Kind.Group { return 0 }
+        at = node.a
+    }
+    return 0
+}
+// A name, or a field or element of one.
+func is_place(tree: view syn.Output, id: u64): bool {
+    let node = ast(tree, id)
+    return (node.kind == syn.Kind.Name || node.kind == syn.Kind.Member || node.kind == syn.Kind.Index) && root(tree, id) != 0
+}
+// `transaction shop` and `handle edit files` name what is already there.
+func again(tree: view syn.Output, given: syn.Node): bool {
+    let value = ast(tree, given.b)
+    return value.kind == syn.Kind.Capability && value.first == given.first
+}
+
+// The names bound by the nodes `first`..`last`: those of blocks and closures into `names`, those of functions and of type
+// parameters into `kept`. A pattern does not bind the name of a constant of its file, `held`.
+func binders(source: ViewSlice<u8>, tree: view syn.Output, held: view List<u64>, first: u64, last: u64, names: edit List<u64>, kept: edit List<u64>) {
+    for id in first..last + 1 {
+        let node = ast(tree, id)
+        if node.kind == syn.Kind.BindingPattern && constants.of(tree, source, held, node.a) == constants.Name.Compares { continue }
+        if node.kind == syn.Kind.Binding || node.kind == syn.Kind.For || node.kind == syn.Kind.BindingPattern || node.kind == syn.Kind.Region { names.add(node.a) }
+        if node.kind == syn.Kind.Given && !again(tree, node) { names.add(node.a) }
+        if node.kind == syn.Kind.Builder && node.c != 0 { names.add(node.c) }
+        if node.kind == syn.Kind.TypeParameter { kept.add(node.a) }
+        if node.kind == syn.Kind.Attribute && node.c != 0 { kept.add(node.c) }
+        if node.kind == syn.Kind.Closure || node.kind == syn.Kind.Function || node.kind == syn.Kind.MethodSignature || node.kind == syn.Kind.Handler {
+            var next = node.head
+            while next != 0 {
+                let entry = tree.edges[next - 1]
+                next = entry.next
+                let parameter = ast(tree, entry.value)
+                if parameter.kind != syn.Kind.Parameter { continue }
+                // The parameters of a section, `(* 2)`, have no name to change.
+                if node.kind == syn.Kind.Closure && (node.flags & syn.SectionFunction) != 0 { continue }
+                if node.kind == syn.Kind.Closure { names.add(parameter.a) } else { kept.add(parameter.a) }
+            }
+        }
+    }
+}
+// The first of the nodes that make up `id`: they stand just before it.
+func first_node(tree: view syn.Output, id: u64): u64 {
+    let start = ast(tree, id).start
+    var first = id
+    while first > 1 && ast(tree, first - 1).start >= start && ast(tree, first - 1).end <= ast(tree, id).end { first -= 1 }
+    return first
+}
+// The declaration named by `token` in `unit`: its node, or 0.
+func top_level(source: ViewSlice<u8>, tree: view syn.Output, unit: parser.SourceRange, token: u64): u64 {
+    var next = ast(tree, tree.root).head
+    while next != 0 {
+        let entry = tree.edges[next - 1]
+        next = entry.next
+        let item = ast(tree, entry.value)
+        if item.start < unit.start || item.end > unit.end { continue }
+        let named = item.kind == syn.Kind.Struct || item.kind == syn.Kind.Enum || item.kind == syn.Kind.Interface || item.kind == syn.Kind.Function || item.kind == syn.Kind.Constant || item.kind == syn.Kind.TypeAlias || item.kind == syn.Kind.ForeignFunction || item.kind == syn.Kind.Actor
+        if named && same(source, tree, item.a, token) { return entry.value }
+    }
+    return 0
+}
+
+func add_word(words: edit List<Word>, word: Word) {
+    // In order; what holds another word comes first.
+    var at = words.length
+    words.add(word)
+    while at > 0 && (words[at - 1].start > word.start || (words[at - 1].start == word.start && words[at - 1].end < word.end)) {
+        words.set(at, words[at - 1])
+        at -= 1
+    }
+    words.set(at, word)
+}
+
+// What is known of a token, 0 for nothing: of those of the body by their place, and of those in `{...}` of its texts, which
+// come after all others, one by one.
+struct Marks {
+    low: u64
+    body: List<u64>
+    quoted: List<u64>
+    func of(view self, token: u64): u64 {
+        if token < self.low { return 0 }
+        if token - self.low < self.body.length { return self.body[token - self.low] }
+        var i: u64 = 0
+        while i < self.quoted.length {
+            if self.quoted[i] == token { return self.quoted[i + 1] }
+            i += 2
+        }
+        return 0
+    }
+    func put(edit self, token: u64, mark: u64) {
+        if token - self.low < self.body.length {
+            self.body.set(token - self.low, mark)
+            return
+        }
+        var i: u64 = 0
+        while i < self.quoted.length {
+            if self.quoted[i] == token {
+                self.quoted.set(i + 1, mark)
+                return
+            }
+            i += 2
+        }
+        self.quoted.add(token)
+        self.quoted.add(mark)
+    }
+}
+
+// What a template's words stand for, and what cannot stand in one.
+func template(w: edit Work, source: ViewSlice<u8>, tree: view syn.Output, index: u64, imports: view List<u64>) {
+    let id = w.macros[index - 1].node
+    let form = w.macros[index - 1].form
+    let unit = w.macros[index - 1].unit
+    let node = ast(tree, id)
+    let body = ast(tree, node.b)
+    let public = (node.flags & 1) != 0
+    var takes: List<u32> = list[]
+    var named: List<u64> = list[]
+    let given = members(tree, node.head)
+    for i in 0..given.length {
+        takes.add(ast(tree, given[i]).flags)
+        named.add(ast(tree, given[i]).a)
+    }
+    let first = first_node(tree, node.b)
+    var words: List<Word> = list[]
+    var names: List<u64> = list[]
+    var kept: List<u64> = list[]
+    let held = constants.declared(tree, w.units[unit - 1].start, w.units[unit - 1].end)
+    binders(source, tree, view held, first, node.b, edit names, edit kept)
+    for at in first..node.b {
+        let item = ast(tree, at)
+        if item.kind != syn.Kind.BindingPattern || parameter(source, tree, view named, item.a) != 0 || constants.of(tree, source, view held, item.a) != constants.Name.Refused { continue }
+        refuse_named(edit w, source, tree, item, false, "macro: `", item.a, "` is a constant, and a name with a small first letter reads as a new one, so this could mean both", "give the part another name, or compare in a condition: `n when n == ...`")
+        return
+    }
+    // The names that calls in the template give to a `name` parameter are bound there.
+    for i in 0..w.calls.length {
+        if w.calls[i].inside != index { continue }
+        let call = ast(tree, w.calls[i].node)
+        let other = members(tree, ast(tree, w.macros[w.calls[i].macro_ - 1].node).head)
+        let written = members(tree, call.head)
+        for k in 0..written.length {
+            if k < other.length && ast(tree, other[k]).flags == syn.MacroName && ast(tree, written[k]).kind == syn.Kind.Name { names.add(ast(tree, written[k]).a) }
+        }
+        var start = call.start
+        if w.calls[i].tried != 0 && (w.macros[w.calls[i].macro_ - 1].form == 1 || leaving(tree, w.macros[w.calls[i].macro_ - 1].node)) { start = ast(tree, w.calls[i].tried).start }
+        add_word(edit words, Word { start: start, end: call.end, act: Act.Call, data: i + 1, receiver: false })
+    }
+    if form == 2 {
+        let items = members(tree, body.head)
+        for i in 0..items.length {
+            let item = ast(tree, items[i])
+            if item.kind == syn.Kind.Struct || item.kind == syn.Kind.Enum || item.kind == syn.Kind.Interface || item.kind == syn.Kind.Function || item.kind == syn.Kind.Constant || item.kind == syn.Kind.TypeAlias || item.kind == syn.Kind.Actor { names.add(item.a) }
+        }
+    }
+    // By token of the body: 1 stays as it is, 2 may hold all of `expr...`, 3 is a block's statement, 4 a method's receiver,
+    // 5 is dealt with.
+    let low = node.first
+    var marks = Marks { low: low, body: List<u64>.filled(node.last - low + 1, 0), quoted: list[] }
+    var loops: List<u64> = list[]
+    // Where a loop turns, where other code starts, and where a `break` has its loop.
+    var turns: List<u64> = list[]
+    var cuts: List<u64> = list[]
+    var ends: List<u64> = list[]
+    var leaves = false
+    var unsafely = false
+    for at in first..node.b + 1 {
+        let item = ast(tree, at)
+        if item.kind == syn.Kind.Closure || item.kind == syn.Kind.Function {
+            cuts.add(item.start)
+            cuts.add(item.end)
+        }
+        if item.kind == syn.Kind.Closure || item.kind == syn.Kind.While {
+            turns.add(item.start)
+            turns.add(item.end)
+        }
+        if item.kind == syn.Kind.While {
+            ends.add(item.start)
+            ends.add(item.end)
+        }
+        if (item.kind == syn.Kind.While || item.kind == syn.Kind.For) && item.d != 0 { marks.put(item.d, 7) }
+        if item.kind == syn.Kind.For {
+            let from = root(tree, item.b)
+            var all = false
+            if from != 0 && ast(tree, item.b).kind == syn.Kind.Name {
+                let which = parameter(source, tree, view named, from)
+                all = which != 0 && takes[which - 1] == syn.MacroExprs
+            }
+            let part = ast(tree, item.c)
+            if all {
+                loops.add(at)
+                if item.d != 0 { marks.put(item.d, 5) }
+                marks.put(from, 5)
+                marks.put(item.a, 5)
+                add_word(edit words, Word { start: item.start, end: item.end, act: Act.Loop, data: loops.length, receiver: false })
+            } else {
+                turns.add(part.start)
+                turns.add(part.end)
+                ends.add(part.start)
+                ends.add(part.end)
+            }
+        }
+    }
+    for at in first..node.b + 1 {
+        let item = ast(tree, at)
+        let cut = within(view cuts, item.start)
+        match item.kind {
+            syn.Kind.Return => { if !cut { leaves = true } }
+            syn.Kind.Try => { if !cut { leaves = true } }
+            syn.Kind.Break => { if item.a != 0 && names_loop(source, tree, first, node.b, view loops, item) { marks.put(item.a, 7) } else if item.a != 0 || !within(view ends, item.start) { refuse(edit w, item.start, item.end, true, "macro: this `break` would leave a loop around the call, which the call does not show", "let the caller give the block that leaves the loop, or `return` and call the macro with `try`") } }
+            syn.Kind.Continue => { if item.a != 0 && names_loop(source, tree, first, node.b, view loops, item) { marks.put(item.a, 7) } else if item.a != 0 || !within(view ends, item.start) { refuse(edit w, item.start, item.end, true, "macro: this `continue` would go on with a loop around the call, which the call does not show", "let the caller give the block that goes on, or `return` and call the macro with `try`") } }
+            syn.Kind.Await => { refuse(edit w, item.start, item.end, true, "macro: the call would not show that this waits", "await before the call, and give the macro the value") }
+            syn.Kind.Unsafe => { unsafely = true }
+            syn.Kind.Member => { if item.b >= low && item.b <= node.last { marks.put(item.b, 1) } }
+            syn.Kind.NamedArgument => { marks.put(item.a, 1) }
+            syn.Kind.Initializer => { marks.put(item.a, 1) }
+            syn.Kind.PatternField => { if (item.flags & 1) != 0 { marks.put(item.a, 6) } else { marks.put(item.a, 1) } }
+            syn.Kind.Field => { marks.put(item.a, 1) }
+            syn.Kind.Variant => { marks.put(item.a, 1) }
+            syn.Kind.Handler => { marks.put(item.a, 1) }
+            syn.Kind.MethodSignature => { marks.put(item.a, 1) }
+            syn.Kind.Attribute => { marks.put(item.a, 1) }
+            syn.Kind.Handle => { marks.put(item.first, 1) }
+            syn.Kind.Transaction => { marks.put(item.first, 1) }
+            syn.Kind.Region => { marks.put(item.first, 1) }
+            syn.Kind.Defer => { marks.put(item.first, 1) }
+            syn.Kind.Struct => { methods(tree, item, edit marks) }
+            syn.Kind.Enum => { methods(tree, item, edit marks) }
+            syn.Kind.Actor => {
+                marks.put(item.first, 1)
+                methods(tree, item, edit marks)
+            }
+            syn.Kind.MacroCall => {
+                // The word of the call is written by its expansion; `module.name` is not a value.
+                let callee = ast(tree, item.a)
+                marks.put(callee.first, 5)
+                spreads(tree, item, edit marks)
+            }
+            syn.Kind.Call => {
+                spreads(tree, item, edit marks)
+                let callee = ast(tree, item.a)
+                if callee.kind == syn.Kind.Member {
+                    let from = root(tree, callee.a)
+                    if from >= low { marks.put(from, 4) }
+                }
+                if callee.kind == syn.Kind.Name && callee.a >= low && spelled(source, tree, callee.a, "textOf") {
+                    var which: u64 = 0
+                    if item.count == 1 {
+                        let argument = ast(tree, tree.edges[item.head - 1].value)
+                        if argument.kind == syn.Kind.Name {
+                            which = parameter(source, tree, view named, argument.a)
+                            if which == 0 { which = loop_name(source, tree, view loops, argument.a, named.length) }
+                            if which != 0 { marks.put(argument.a, 5) }
+                        }
+                    }
+                    if which == 0 { refuse(edit w, item.start, item.end, false, "macro: `textOf` gives the text of one parameter", "write the name of a parameter in it") }
+                    marks.put(callee.a, 5)
+                    add_word(edit words, Word { start: item.start, end: item.end, act: Act.Text, data: which, receiver: false })
+                }
+            }
+            syn.Kind.List => { spreads(tree, item, edit marks) }
+            syn.Kind.Array => { spreads(tree, item, edit marks) }
+            syn.Kind.Tuple => { spreads(tree, item, edit marks) }
+            syn.Kind.ExpressionStatement => {
+                let value = ast(tree, item.a)
+                if value.kind == syn.Kind.Name { marks.put(value.a, 3) }
+            }
+            _ => {}
+        }
+        if refused(view w) { return }
+    }
+    // What changes, moves or keeps a parameter.
+    for at in first..node.b + 1 {
+        let item = ast(tree, at)
+        var from: u64 = 0
+        var does: str = "changes"
+        var needs = syn.MacroEdit
+        if item.kind == syn.Kind.Assignment || item.kind == syn.Kind.RawStore { from = root(tree, item.a) }
+        if item.kind == syn.Kind.For && item.op == tok.Kind.Edit { from = root(tree, item.b) }
+        if item.kind == syn.Kind.For && item.op == tok.Kind.Take {
+            from = root(tree, item.b)
+            does = "moves"
+            needs = syn.MacroTake
+        }
+        if item.kind == syn.Kind.Capability && item.op != tok.Kind.View {
+            from = root(tree, item.a)
+            if item.op == tok.Kind.Take {
+                does = "moves"
+                needs = syn.MacroTake
+            } else { does = "lends out" }
+        }
+        if from == 0 || from < low { continue }
+        var which = parameter(source, tree, view named, from)
+        var kind = syn.MacroExpr
+        if which != 0 { kind = takes[which - 1] } else { which = loop_name(source, tree, view loops, from, named.length) }
+        if which == 0 || kind == needs || kind == syn.MacroTake || kind == syn.MacroName { continue }
+        w.out.start = item.start
+        w.out.end = item.end
+        w.out.hidden = true
+        put(edit w.out.wrong, "macro: the template ")
+        put(edit w.out.wrong, does)
+        put(edit w.out.wrong, " `")
+        put_token(edit w.out.wrong, source, tree, from)
+        put(edit w.out.wrong, "`")
+        if needs == syn.MacroEdit && item.kind == syn.Kind.Capability { put(edit w.out.wrong, " to be changed") }
+        put(edit w.out.wrong, ", and a call would not show it")
+        if needs == syn.MacroTake { put(edit w.out.fix, "take it as a `take place`; the call then writes `take`") } else { put(edit w.out.fix, "take it as an `edit place`; the call then writes `edit`") }
+        return
+    }
+    // `view x` of a parameter: the argument may be no place.
+    for at in first..node.b + 1 {
+        let item = ast(tree, at)
+        if item.kind != syn.Kind.Capability || item.op != tok.Kind.View || ast(tree, item.a).kind != syn.Kind.Name { continue }
+        let from = ast(tree, item.a).a
+        if from < low { continue }
+        var which = parameter(source, tree, view named, from)
+        if which != 0 && takes[which - 1] != syn.MacroExpr { continue }
+        if which == 0 { which = loop_name(source, tree, view loops, from, named.length) }
+        if which == 0 { continue }
+        marks.put(from, 5)
+        add_word(edit words, Word { start: item.start, end: item.end, act: Act.Viewed, data: which, receiver: false })
+    }
+    for at in first_node(tree, node.b)..node.b + 1 {
+        let item = ast(tree, at)
+        if item.kind != syn.Kind.TextFragment || item.op != tok.Kind.Eq { continue }
+        var equals = item.end - 1
+        while source[equals] != 61 { equals -= 1 }
+        add_word(edit words, Word { start: item.start - 1, end: item.start, act: Act.Written, data: at, receiver: false })
+        add_word(edit words, Word { start: equals, end: item.end, act: Act.Gone, data: 0, receiver: false })
+    }
+    var free: List<u64> = list[]
+    for token in body.first..body.last + 1 {
+        classify(edit w, source, tree, index, token, marks.of(token), false, view cuts, view named, view takes, view loops, view names, view kept, imports, edit words, edit free)
+        if refused(view w) { return }
+    }
+    for i in tree.source_tokens..tree.tokens.length {
+        let token = tree.tokens[i]
+        if token.start < body.start || token.end > body.end { continue }
+        var mark = marks.of(i + 1)
+        if i > tree.source_tokens && tree.tokens[i - 1].kind == tok.Kind.Dot && tree.tokens[i - 1].end == token.start { mark = 1 }
+        classify(edit w, source, tree, index, i + 1, mark, true, view cuts, view named, view takes, view loops, view names, view kept, imports, edit words, edit free)
+        if refused(view w) { return }
+    }
+    if form == 2 && unsafely {
+        refuse(edit w, node.start, node.end, true, "macro: this declares code with `unsafe`, and a call among declarations would not show it", "put the `unsafe` in a function of this file, and call that from the template")
+        return
+    }
+    if public {
+        for i in 0..words.length {
+            if words[i].act != Act.Own { continue }
+            let item = ast(tree, words[i].data)
+            if (item.flags & 1) != 0 { continue }
+            refuse_named(edit w, source, tree, node, false, "macro: `", item.a, "` is not `pub`, and this macro is for other files", "write `pub` before it, or leave it out of the template")
+            w.out.start = words[i].start
+            w.out.end = words[i].end
+            return
+        }
+    }
+    let m = edit w.macros[index - 1]
+    m.leaves = leaves && form != 2
+    m.unsafely = unsafely
+    for i in 0..words.length { m.words.add(words[i]) }
+    for i in 0..loops.length { m.loops.add(loops[i]) }
+    for i in 0..kept.length { m.kept.add(kept[i]) }
+    for i in 0..free.length { m.free.add(free[i]) }
+    for i in 0..turns.length { m.runs.add(turns[i]) }
+}
+
+// Whether a template can leave the function around the call: the same rule as in `template`, for a macro read later.
+func leaving(tree: view syn.Output, id: u64): bool {
+    let node = ast(tree, id)
+    if node.c == 2 { return false }
+    let first = first_node(tree, node.b)
+    var cuts: List<u64> = list[]
+    for at in first..node.b + 1 {
+        if ast(tree, at).kind == syn.Kind.Closure {
+            cuts.add(ast(tree, at).start)
+            cuts.add(ast(tree, at).end)
+        }
+    }
+    for at in first..node.b + 1 {
+        let kind = ast(tree, at).kind
+        if (kind == syn.Kind.Return || kind == syn.Kind.Try) && !within(view cuts, ast(tree, at).start) { return true }
+    }
+    return false
+}
+
+func methods(tree: view syn.Output, item: syn.Node, marks: edit Marks) {
+    let all = members(tree, item.head)
+    for i in 0..all.length {
+        let member = ast(tree, all[i])
+        if member.kind == syn.Kind.Function { marks.put(member.a, 1) }
+    }
+}
+// Arguments and elements: `f(items)` may take all of an `expr...`.
+func spreads(tree: view syn.Output, item: syn.Node, marks: edit Marks) {
+    let all = members(tree, item.head)
+    for i in 0..all.length {
+        let value = ast(tree, all[i])
+        if value.kind == syn.Kind.Name && value.a >= marks.low && marks.of(value.a) == 0 { marks.put(value.a, 2) }
+    }
+}
+// Which parameter `token` names, from 1, or 0.
+func parameter(source: ViewSlice<u8>, tree: view syn.Output, named: view List<u64>, token: u64): u64 {
+    for i in 0..named.length { if same(source, tree, named[i], token) { return i + 1 } }
+    return 0
+}
+// The loop over `expr...` whose name `token` is, as a parameter after the `written` ones; the innermost one.
+func loop_name(source: ViewSlice<u8>, tree: view syn.Output, loops: view List<u64>, token: u64, written: u64): u64 {
+    let at = tree.tokens[token - 1].start
+    var found: u64 = 0
+    var from: u64 = 0
+    for i in 0..loops.length {
+        let loop = ast(tree, loops[i])
+        let body = ast(tree, loop.c)
+        if at < body.start || at >= body.end || body.start < from || !same(source, tree, loop.a, token) { continue }
+        found = written + i + 1
+        from = body.start
+    }
+    return found
+}
+
+func in_closure(tree: view syn.Output, id: u64, at: u64): bool {
+    for i in first_node(tree, ast(tree, id).b)..id {
+        let node = ast(tree, i)
+        if node.kind == syn.Kind.Closure && at >= node.start && at < node.end { return true }
+    }
+    return false
+}
+
+func classify(w: edit Work, source: ViewSlice<u8>, tree: view syn.Output, index: u64, token: u64, mark: u64, quoted: bool, cuts: view List<u64>, named: view List<u64>, takes: view List<u32>, loops: view List<u64>, names: view List<u64>, kept: view List<u64>, imports: view List<u64>, words: edit List<Word>, free: edit List<u64>) {
+    let word = tree.tokens[token - 1]
+    let place = syn.Node { kind: syn.Kind.Name, first: token, last: token, start: word.start, end: word.end, a: token, b: 0, c: 0, d: 0, head: 0, count: 0, op: tok.Kind.Invalid, flags: 0 }
+    if (word.kind == tok.Kind.SelfValue || word.kind == tok.Kind.SelfType) && !within(cuts, word.start) && w.macros[index - 1].form != 2 {
+        refuse(edit w, word.start, word.end, true, "macro: `self` would be the caller's, and the call does not show it", "take it as a parameter")
+        return
+    }
+    if word.kind != tok.Kind.Ident || mark == 5 || spelled(source, tree, token, "_") { return }
+    var which = parameter(source, tree, named, token)
+    var kind: u32 = 0
+    if which != 0 { kind = takes[which - 1] }
+    if kind == syn.MacroName || (kind == syn.MacroType && mark != 1) {
+        add_word(edit words, Word { start: word.start, end: word.end, act: Act.Given, data: which, receiver: false })
+        return
+    }
+    // The name of a loop of the template, which is no variable.
+    if mark == 7 {
+        add_word(edit words, Word { start: word.start, end: word.end, act: Act.Local, data: 0, receiver: false })
+        return
+    }
+    if mark == 1 || (token > 1 && tree.tokens[token - 2].kind == tok.Kind.Dot && !quoted) { return }
+    let turned = loop_name(source, tree, loops, token, named.length)
+    if turned != 0 {
+        which = turned
+        kind = syn.MacroExpr
+    }
+    if which != 0 {
+        if quoted {
+            refuse_named(edit w, source, tree, place, false, "macro: `", token, "` may be any expression, and text in quotes takes only simple ones", "write `let shown = ` and the parameter on the line before, and put `shown` in the text")
+            return
+        }
+        if kind == syn.MacroBlock && mark != 3 {
+            refuse_named(edit w, source, tree, place, false, "macro: `", token, "` is a block, which stands as a statement of its own", "write it alone on a line")
+            return
+        }
+        if kind == syn.MacroBlock && in_closure(tree, w.macros[index - 1].node, word.start) {
+            refuse_named(edit w, source, tree, place, true, "macro: a `return` or `try` in the block `", token, "` would leave this closure, not the function of the caller", "run the block in the template itself, or let the caller write the closure")
+            return
+        }
+        if kind == syn.MacroExprs && mark != 2 {
+            refuse_named(edit w, source, tree, place, false, "macro: `", token, "` is any number of arguments", "write `for x in items`, or give all of them to a call or a list: `list[items]`")
+            return
+        }
+        // A capture, a state of a transaction and a handler take a name, not an expression.
+        var bare = false
+        for i in first_node(tree, ast(tree, w.macros[index - 1].node).b)..w.macros[index - 1].node {
+            let item = ast(tree, i)
+            if (item.kind == syn.Kind.Given || item.kind == syn.Kind.Capture) && item.a == token { bare = true }
+            if item.kind == syn.Kind.PatternField && (item.flags & 1) != 0 && item.a == token { bare = true }
+        }
+        if bare {
+            refuse_named(edit w, source, tree, place, false, "macro: a name has to stand here, and `", token, "` may be any expression", "take it as a `name`, or bind it with `let` first")
+            return
+        }
+        add_word(edit words, Word { start: word.start, end: word.end, act: Act.Given, data: which, receiver: mark == 4 && (kind == syn.MacroExpr || kind == syn.MacroView) })
+        return
+    }
+    if among(source, tree, kept, token) != 0 { return }
+    if mark == 6 {
+        var start = word.start
+        if tree.tokens[token - 2].kind == tok.Kind.Edit { start = tree.tokens[token - 2].start }
+        add_word(edit words, Word { start: start, end: word.end, act: Act.Field, data: token, receiver: false })
+        return
+    }
+    if among(source, tree, names, token) != 0 {
+        add_word(edit words, Word { start: word.start, end: word.end, act: Act.Local, data: 0, receiver: false })
+        return
+    }
+    let unit = w.macros[index - 1].unit
+    if (token < tree.source_tokens || quoted && token < tree.tokens.length) && tree.tokens[token].kind == tok.Kind.Dot {
+        let target = module(source, tree, imports, unit, token)
+        if target != 0 {
+            add_word(edit words, Word { start: word.start, end: word.end, act: Act.Module, data: target, receiver: false })
+            return
+        }
+    }
+    let own = top_level(source, tree, w.units[unit - 1], token)
+    if own != 0 {
+        add_word(edit words, Word { start: word.start, end: word.end, act: Act.Own, data: own, receiver: false })
+        return
+    }
+    if among(source, tree, view free, token) == 0 { free.add(token) }
+}
+
+// ---- what a macro does with what it is given ----
+
+// Looks at the macros a template calls first: none leads back to itself, and an argument runs as often as they run it.
+func settle(w: edit Work, source: ViewSlice<u8>, tree: view syn.Output, index: u64, down: u64) {
+    if w.macros[index - 1].state == 2 { return }
+    let node = ast(tree, w.macros[index - 1].node)
+    if w.macros[index - 1].state == 1 {
+        refuse_named(edit w, source, tree, node, false, "macro: `", node.a, "` leads back to itself, so its expansion would not end", "write a function: it can call itself")
+        return
+    }
+    let started = edit w.macros[index - 1]
+    started.state = 1
+    var deep: u64 = 1
+    for i in 0..w.calls.length {
+        if w.calls[i].inside != index { continue }
+        if down <= DEEPEST { settle(edit w, source, tree, w.calls[i].macro_, down + 1) }
+        if refused(view w) { return }
+        if w.macros[w.calls[i].macro_ - 1].deep >= deep { deep = w.macros[w.calls[i].macro_ - 1].deep + 1 }
+        if deep > DEEPEST || down > DEEPEST {
+            refuse_named(edit w, source, tree, node, false, "macro: `", node.a, "` goes through more than 100 macros, one in the other", "write a function")
+            return
+        }
+    }
+    var turns: List<u64> = list[]
+    for i in 0..w.macros[index - 1].runs.length { turns.add(w.macros[index - 1].runs[i]) }
+    let written = w.macros[index - 1].given.length
+    let count = written + w.macros[index - 1].loops.length
+    var runs = List<u64>.filled(count, 0)
+    for i in 0..w.macros[index - 1].words.length {
+        let word = w.macros[index - 1].words[i]
+        if word.act != Act.Given && word.act != Act.Viewed { continue }
+        var times: u64 = 1
+        if within(view turns, word.start) { times = 2 }
+        for k in 0..w.calls.length {
+            if w.calls[k].inside != index { continue }
+            let call = ast(tree, w.calls[k].node)
+            if word.start < call.start || word.end > call.end { continue }
+            let other = w.calls[k].macro_ - 1
+            if call.b != 0 && word.start >= ast(tree, call.b).start {
+                times *= w.macros[other].runs[w.macros[other].given.length - 1]
+                continue
+            }
+            let given = members(tree, call.head)
+            for j in 0..given.length {
+                if word.start < ast(tree, given[j]).start || word.end > ast(tree, given[j]).end { continue }
+                var into = j
+                while into > 0 && (into >= w.macros[other].given.length || ast(tree, w.macros[other].given[into]).flags == syn.MacroBlock) { into -= 1 }
+                times *= w.macros[other].runs[into]
+            }
+        }
+        var total = runs[word.data - 1] + times
+        if total > 2 { total = 2 }
+        runs.set(word.data - 1, total)
+    }
+    // What a loop does with its name is done with each argument.
+    for i in 0..count - written {
+        let loop = ast(tree, w.macros[index - 1].loops[count - written - 1 - i])
+        var named: List<u64> = list[]
+        for j in 0..written { named.add(ast(tree, w.macros[index - 1].given[j]).a) }
+        let which = parameter(source, tree, view named, ast(tree, loop.b).a)
+        var total = runs[which - 1] + runs[count - 1 - i]
+        if within(view turns, loop.start) { total *= 2 }
+        if total > 2 { total = 2 }
+        runs.set(which - 1, total)
+    }
+    let acting = acts(view w, tree, node.b)
+    let done = edit w.macros[index - 1]
+    done.acts = acting
+    done.deep = deep
+    done.runs = take runs
+    done.state = 2
+}
+
+// ---- the calls ----
+
+// Whether something in `id` runs: a call, or what can fail or wait. A macro is what it says.
+func acts(w: view Work, tree: view syn.Output, id: u64): bool {
+    for at in first_node(tree, id)..id + 1 {
+        let kind = ast(tree, at).kind
+        if kind == syn.Kind.Call || kind == syn.Kind.Try || kind == syn.Kind.Await { return true }
+        if kind != syn.Kind.MacroCall { continue }
+        for i in 0..w.calls.length { if w.calls[i].node == at && w.macros[w.calls[i].macro_ - 1].acts { return true } }
+    }
+    return false
+}
+// Whether a name in the tokens of `id` is spelled as `token`.
+func mentions(source: ViewSlice<u8>, tree: view syn.Output, id: u64, token: u64): bool {
+    let node = ast(tree, id)
+    for at in node.first..node.last + 1 {
+        if tree.tokens[at - 1].kind == tok.Kind.Ident && same(source, tree, at, token) { return true }
+    }
+    for i in tree.source_tokens..tree.tokens.length {
+        let word = tree.tokens[i]
+        if word.start >= node.start && word.end <= node.end && word.kind == tok.Kind.Ident && same(source, tree, i + 1, token) { return true }
+    }
+    return false
+}
+
+func check(w: edit Work, source: ViewSlice<u8>, tree: view syn.Output, index: u64, imports: view List<u64>) {
+    let held = w.calls[index - 1]
+    let call = ast(tree, held.node)
+    let node = ast(tree, w.macros[held.macro_ - 1].node)
+    let form = w.macros[held.macro_ - 1].form
+    let given = members(tree, node.head)
+    let written = members(tree, call.head)
+    w.out.made = node.start
+    if form == 2 && !held.top {
+        refuse_named(edit w, source, tree, call, false, "macro: `", node.a, "` makes declarations, so it is called where they stand", "move the call to the top of the file, outside of functions")
+        return
+    }
+    if form != 2 && held.top {
+        refuse_named(edit w, source, tree, call, false, "macro: `", node.a, "` makes no declarations, so it cannot stand here", "call it in a function")
+        return
+    }
+    if form == 1 && !held.stated {
+        refuse_named(edit w, source, tree, call, false, "macro: `", node.a, "` is statements and gives no value", "call it on a line of its own; a macro written `=> expression` gives a value")
+        return
+    }
+    if w.macros[held.macro_ - 1].leaves && held.tried == 0 {
+        refuse_named(edit w, source, tree, call, true, "macro: `", node.a, "` can leave the function it is called in", "write `try` before the call")
+        return
+    }
+    if form == 1 && !w.macros[held.macro_ - 1].leaves && held.tried != 0 {
+        refuse_named(edit w, source, tree, call, false, "macro: `", node.a, "` never leaves the function, so `try` says something untrue", "leave out `try`")
+        return
+    }
+    if w.macros[held.macro_ - 1].unsafely && !in_unsafe(view w, tree, held.node) {
+        refuse_named(edit w, source, tree, call, true, "macro: `", node.a, "` does something `unsafe`, and the call does not say so", "write the call in an `unsafe {{ }}` block")
+        return
+    }
+    // The arguments.
+    var count = given.length
+    var blocks = false
+    var rest = false
+    if count > 0 && ast(tree, given[count - 1]).flags == syn.MacroBlock {
+        blocks = true
+        count -= 1
+    }
+    if count > 0 && ast(tree, given[count - 1]).flags == syn.MacroExprs {
+        rest = true
+        count -= 1
+    }
+    if blocks && call.b == 0 {
+        refuse_named(edit w, source, tree, call, false, "macro: `", node.a, "` takes a block after its arguments", "write the block on the line of the call, as a statement of its own")
+        return
+    }
+    if !blocks && call.b != 0 {
+        refuse_named(edit w, source, tree, call, false, "macro: `", node.a, "` takes no block", "leave the block out")
+        return
+    }
+    if written.length < count || (!rest && written.length > count) {
+        refuse_named(edit w, source, tree, call, false, "macro: `", node.a, "` takes ", "")
+        put_number(edit w.out.wrong, count)
+        if rest { put(edit w.out.wrong, " or more") }
+        put(edit w.out.wrong, " arguments, and this call has ")
+        put_number(edit w.out.wrong, written.length)
+        put(edit w.out.fix, "it is declared as `")
+        let open = tree.tokens[node.a - 1].start
+        var close = ast(tree, node.b).start
+        while close > open && source[close - 1] != 41 { close -= 1 }
+        put_bytes(edit w.out.fix, source, open, close)
+        put(edit w.out.fix, "`")
+        return
+    }
+    for i in 0..written.length {
+        var slot = i
+        if slot > count { slot = count }
+        let takes = ast(tree, given[slot]).flags
+        let name = ast(tree, given[slot]).a
+        let value = ast(tree, written[i])
+        if value.kind == syn.Kind.NamedArgument {
+            refuse(edit w, value.start, value.end, false, "macro: an argument of a macro has no name", "write only the value, in the order of the parameters")
+            return
+        }
+        if takes == syn.MacroName && value.kind != syn.Kind.Name {
+            refuse_named(edit w, source, tree, value, false, "macro: `", name, "` is a name", "write one word")
+            return
+        }
+        if takes == syn.MacroType && !(value.kind == syn.Kind.Name || value.kind == syn.Kind.Instantiate || (value.kind == syn.Kind.Member && ast(tree, value.a).kind == syn.Kind.Name)) {
+            refuse_named(edit w, source, tree, value, false, "macro: `", name, "` is a type", "write its name; `type Name = ...` gives one to a type that has none")
+            return
+        }
+        if takes == syn.MacroView || takes == syn.MacroEdit || takes == syn.MacroTake {
+            var word = tok.Kind.View
+            var fix: str = "write `view` and the name of what is lent, or a field of it"
+            if takes == syn.MacroEdit {
+                word = tok.Kind.Edit
+                fix = "write `edit` and the name of what is changed, or a field of it"
+            }
+            if takes == syn.MacroTake {
+                word = tok.Kind.Take
+                fix = "write `take` and the name of what is given away, or a field of it"
+            }
+            if value.kind != syn.Kind.Capability || value.op != word || !is_place(tree, value.a) {
+                refuse_named(edit w, source, tree, value, true, "macro: the call has to show what happens to `", name, "`", fix)
+                return
+            }
+            if acts(view w, tree, value.a) {
+                refuse_named(edit w, source, tree, value, true, "macro: what is called here would run each time the template uses `", name, "`", "bind its value with `let` before the call")
+                return
+            }
+            // `swap!(edit all[i], edit i)`: which element it is would change on the way.
+            for k in 0..written.length {
+                let other = ast(tree, written[k])
+                if k == i || other.kind != syn.Kind.Capability || other.op == tok.Kind.View || ast(tree, value.a).kind == syn.Kind.Name { continue }
+                let from = root(tree, other.a)
+                if from == 0 || !indexed_by(source, tree, value.a, from) { continue }
+                refuse_named(edit w, source, tree, value, true, "macro: which element this is depends on `", from, "`, which the same call changes", "copy the index with `let` before the call")
+                return
+            }
+        }
+        if (takes == syn.MacroExpr || takes == syn.MacroExprs) && w.macros[held.macro_ - 1].runs[slot] > 1 && acts(view w, tree, written[i]) {
+            refuse_named(edit w, source, tree, value, true, "macro: the template uses `", name, "` more than once, so what is called here would run more than once", "bind the value with `let` before the call")
+            return
+        }
+        // A parameter of a function that the template declares keeps its name, so it must not catch one from here.
+        for k in 0..w.macros[held.macro_ - 1].kept.length {
+            let own = w.macros[held.macro_ - 1].kept[k]
+            if !mentions(source, tree, written[i], own) { continue }
+            refuse_named(edit w, source, tree, value, true, "macro: a parameter in the template is called `", own, "` too, and would be meant instead", "give one of them another name")
+            return
+        }
+    }
+    if call.b != 0 && w.macros[held.macro_ - 1].runs[given.length - 1] > 1 { stays_in_loop(edit w, tree, call.b) }
+    if refused(view w) { return }
+    if held.inside == 0 {
+        hides(edit w, source, tree, held, imports)
+        return
+    }
+    // In a template, only the parameters of what it declares keep a name that could hide one.
+    var wanted: List<u64> = list[]
+    var seen: List<u64> = list[]
+    means(view w, held.macro_, w.macros[held.inside - 1].unit, edit wanted, edit seen, tree)
+    for i in 0..wanted.length {
+        let there = among(source, tree, view w.macros[held.inside - 1].kept, wanted[i])
+        if there == 0 { continue }
+        refuse_named(edit w, source, tree, call, true, "macro: the template uses `", there, "`, and a parameter here would be meant instead", "give the parameter another name")
+        w.out.made = tree.tokens[wanted[i] - 1].start
+        return
+    }
+}
+
+// Whether `token` is spelled in an index of the place `id`.
+func indexed_by(source: ViewSlice<u8>, tree: view syn.Output, id: u64, token: u64): bool {
+    var at = id
+    while at != 0 {
+        let node = ast(tree, at)
+        if node.kind == syn.Kind.Index && mentions(source, tree, node.b, token) { return true }
+        if node.kind == syn.Kind.Name { return false }
+        at = node.a
+    }
+    return false
+}
+
+// The call stands in an `unsafe` block of the same function.
+func in_unsafe(w: view Work, tree: view syn.Output, id: u64): bool {
+    let call = ast(tree, id)
+    var open: u64 = 0
+    var closed: u64 = 0
+    // What holds a node comes after it.
+    for at in id..tree.nodes.length {
+        let node = tree.nodes[at]
+        if node.start > call.start || node.end < call.end { continue }
+        if node.kind == syn.Kind.Unsafe { return true }
+        if node.kind == syn.Kind.Closure || node.kind == syn.Kind.Function || node.kind == syn.Kind.Macro { return false }
+    }
+    return false
+}
+
+// Whether a `break` or `continue` names a loop of the template that is one in the result too: a `for` over `expr...` is not.
+func names_loop(source: ViewSlice<u8>, tree: view syn.Output, first: u64, last: u64, written: view List<u64>, leaving: syn.Node): bool {
+    for at in first..last + 1 {
+        let loop = ast(tree, at)
+        if loop.kind != syn.Kind.While && loop.kind != syn.Kind.For || loop.d == 0 { continue }
+        if loop.start > leaving.start || loop.end < leaving.end || !same(source, tree, loop.d, leaving.a) { continue }
+        for i in 0..written.length { if written[i] == at { return false } }
+        return true
+    }
+    return false
+}
+
+// A block that the template runs in a loop of its own must not hold a `break` for a loop at the call
+// that has no name there; a name means the same loop wherever it stands.
+func stays_in_loop(w: edit Work, tree: view syn.Output, block: u64) {
+    var ends: List<u64> = list[]
+    for at in first_node(tree, block)..block + 1 {
+        let node = ast(tree, at)
+        if node.kind != syn.Kind.While && node.kind != syn.Kind.For { continue }
+        ends.add(node.start)
+        ends.add(node.end)
+    }
+    for at in first_node(tree, block)..block + 1 {
+        let node = ast(tree, at)
+        if (node.kind != syn.Kind.Break && node.kind != syn.Kind.Continue) || node.a != 0 || within(view ends, node.start) { continue }
+        refuse(edit w, node.start, node.end, true, "macro: the template runs this block in a loop of its own, and this would mean that loop", "note it in a `var` and test that after the call")
+        return
+    }
+}
+
+// The names that a macro's text, written into `unit`, means as that file does: tokens. The rest goes by a hidden import.
+func means(w: view Work, macro_: u64, unit: u64, out: edit List<u64>, seen: edit List<u64>, tree: view syn.Output) {
+    for i in 0..seen.length { if seen[i] == macro_ { return } }
+    seen.add(macro_)
+    let m = view w.macros[macro_ - 1]
+    for i in 0..m.free.length { out.add(m.free[i]) }
+    if m.unit == unit {
+        for i in 0..m.words.length {
+            if m.words[i].act == Act.Own { out.add(ast(tree, m.words[i].data).a) }
+            if m.words[i].act != Act.Module { continue }
+            let node = ast(tree, m.node)
+            for token in node.first..node.last + 1 { if tree.tokens[token - 1].start == m.words[i].start { out.add(token) } }
+        }
+    }
+    for i in 0..w.calls.length { if w.calls[i].inside == macro_ { means(w, w.calls[i].macro_, unit, edit out, edit seen, tree) } }
+}
+
+func hides(w: edit Work, source: ViewSlice<u8>, tree: view syn.Output, held: Called, imports: view List<u64>) {
+    let call = ast(tree, held.node)
+    let unit = unit_of(view w.units, call.start)
+    var wanted: List<u64> = list[]
+    var seen: List<u64> = list[]
+    means(view w, held.macro_, unit, edit wanted, edit seen, tree)
+    // The declaration around the call.
+    var item: u64 = 0
+    var next = ast(tree, tree.root).head
+    while next != 0 {
+        let entry = tree.edges[next - 1]
+        next = entry.next
+        let node = ast(tree, entry.value)
+        if node.start <= call.start && call.end <= node.end { item = entry.value }
+    }
+    var names: List<u64> = list[]
+    var kept: List<u64> = list[]
+    let own = constants.declared(tree, w.units[unit - 1].start, w.units[unit - 1].end)
+    binders(source, tree, view own, first_node(tree, item), item, edit names, edit kept)
+    for i in 0..w.calls.length {
+        let other = ast(tree, w.calls[i].node)
+        if other.start < ast(tree, item).start || other.end > ast(tree, item).end { continue }
+        let given = members(tree, ast(tree, w.macros[w.calls[i].macro_ - 1].node).head)
+        let written = members(tree, other.head)
+        for k in 0..written.length { if k < given.length && ast(tree, given[k]).flags == syn.MacroName && ast(tree, written[k]).kind == syn.Kind.Name { names.add(ast(tree, written[k]).a) } }
+    }
+    for i in 0..kept.length { names.add(kept[i]) }
+    for i in 0..wanted.length {
+        var there = among(source, tree, view names, wanted[i])
+        // What the file itself declares hides a name that the macro's file does not know.
+        if there == 0 && w.macros[held.macro_ - 1].unit != unit {
+            let own = top_level(source, tree, w.units[unit - 1], wanted[i])
+            if own != 0 { there = ast(tree, own).a }
+            if module(source, tree, imports, unit, wanted[i]) != 0 { there = wanted[i] }
+        }
+        if there == 0 { continue }
+        refuse_named(edit w, source, tree, call, true, "macro: the template uses `", wanted[i], "`, and a name in this file would be meant instead", "give yours another name")
+        w.out.made = tree.tokens[wanted[i] - 1].start
+        return
+    }
+}
+
+// ---- writing ----
+
+// What was written since the last time has the place of the call; `made` is where the template says it.
+func placed(w: edit Work, made: u64) {
+    let last = w.out.bytes.length
+    if last > w.from { w.out.origins.add(derive.Origin { first: w.from, last: last, start: w.site_start, end: w.site_end, linear: false, made: made }) }
+    w.from = last
+}
+func copied(w: edit Work, source: ViewSlice<u8>, start: u64, end: u64) {
+    if end <= start { return }
+    let first = w.out.bytes.length
+    put_bytes(edit w.out.bytes, source, start, end)
+    w.out.origins.add(derive.Origin { first: first, last: w.out.bytes.length, start: start, end: end, linear: true, made: 0 })
+    w.from = w.out.bytes.length
+}
+// Text of a template: each line is a piece of its own, from its first letter on, so that a message can name it.
+func quoted(w: edit Work, source: ViewSlice<u8>, start: u64, end: u64) {
+    var from = start
+    var led = true
+    for at in start..end {
+        if led && source[at] > 32 {
+            if at > from { placed(edit w, from) }
+            from = at
+            led = false
+        }
+        if source[at] == 10 { led = true }
+        w.out.bytes.add(source[at])
+    }
+    placed(edit w, from)
+}
+
+func write_program(w: edit Work, source: ViewSlice<u8>, tree: view syn.Output, ranges: edit List<parser.SourceRange>, imports: view List<u64>) {
+    w.frames.add(Frame { macro_: 0, number: 0, firsts: list[], counts: list[], given: list[] })
+    for i in 0..w.calls.length {
+        let held = w.calls[i]
+        if held.inside != 0 { continue }
+        let call = ast(tree, held.node)
+        var start = call.start
+        if held.tried != 0 && w.macros[held.macro_ - 1].leaves { start = ast(tree, held.tried).start }
+        add_word(edit w.outer, Word { start: start, end: call.end, act: Act.Call, data: i + 1, receiver: false })
+        w.out.calls.add(start)
+        w.out.calls.add(call.end)
+        w.out.calls.add(ast(tree, w.macros[held.macro_ - 1].node).start)
+    }
+    let items = members(tree, ast(tree, tree.root).head)
+    var led = items.length
+    var at: u64 = 0
+    var tops: u64 = 0
+    for i in 0..items.length {
+        let item = ast(tree, items[i])
+        if item.kind == syn.Kind.Attribute {
+            if led == items.length { led = i }
+            continue
+        }
+        var from = i
+        if led != items.length { from = led }
+        led = items.length
+        if item.kind == syn.Kind.Macro {
+            w.out.removed.add(item.start)
+            piece(edit w, item.start, item.end, 0, 0)
+            continue
+        }
+        let start = ast(tree, items[from]).start
+        while at < w.outer.length && w.outer[at].start < start { at += 1 }
+        if at == w.outer.length || w.outer[at].start >= item.end { continue }
+        if item.kind == syn.Kind.MacroCall && from != i {
+            refuse(edit w, item.start, item.end, false, "macro: an attribute cannot stand before a macro call", "write it in the template, before what it declares")
+            return
+        }
+        if w.out.bytes.length == 0 { put_bytes(edit w.out.bytes, source, 0, source.length) }
+        let unit = unit_of(view w.units, item.start)
+        if unit != w.unit { tops = 0 }
+        w.unit = unit
+        w.number = 0
+        w.top = 0
+        if item.kind == syn.Kind.MacroCall {
+            tops += 1
+            w.top = tops
+        }
+        w.out.bytes.add(10)
+        let begin = w.out.bytes.length
+        w.from = begin
+        emit(edit w, source, tree, start, item.end, 1, imports)
+        if refused(view w) { return }
+        // A constant ends with its line.
+        let last = w.out.bytes.length
+        w.out.bytes.add(10)
+        ranges.add(parser.SourceRange { start: begin, end: w.out.bytes.length })
+        piece(edit w, start, item.end, begin, last)
+        for k in from..i + 1 { w.out.removed.add(ast(tree, items[k]).start) }
+    }
+    // The names of the hidden imports, outside of every range that is parsed.
+    var i: u64 = 0
+    while i < w.out.links.length {
+        w.out.bytes.add(10)
+        let first = w.out.bytes.length
+        let target = w.out.links[i + 1]
+        hidden_name(edit w, source, target, imports)
+        w.out.links.set(i + 2, first)
+        w.out.links.set(i + 3, w.out.bytes.length)
+        i += 4
+    }
+}
+
+func piece(w: edit Work, start: u64, end: u64, first: u64, last: u64) {
+    w.out.pieces.add(start)
+    w.out.pieces.add(end)
+    w.out.pieces.add(first)
+    w.out.pieces.add(last)
+}
+
+func hidden_name(w: edit Work, source: ViewSlice<u8>, target: u64, imports: view List<u64>) {
+    var i: u64 = 0
+    var named = false
+    while i < imports.length && !named {
+        if imports[i + 1] == target {
+            put_bytes(edit w.out.bytes, source, imports[i + 2], imports[i + 3])
+            named = true
+        }
+        i += 4
+    }
+    if !named { put(edit w.out.bytes, "module") }
+    if w.shown { return }
+    marked(edit w)
+    put(edit w.out.bytes, "u")
+    put_number(edit w.out.bytes, target)
+}
+// The name a call of the macro gives to a local of its template.
+func local_name(w: edit Work, source: ViewSlice<u8>, start: u64, end: u64, frame: u64) {
+    put_bytes(edit w.out.bytes, source, start, end)
+    marked(edit w)
+    if w.top != 0 {
+        put_number(edit w.out.bytes, w.top)
+        put(edit w.out.bytes, "d")
+    }
+    put_number(edit w.out.bytes, w.frames[frame - 1].number)
+}
+func marked(w: edit Work) {
+    put(edit w.out.bytes, "__")
+    for i in 0..w.letters { w.out.bytes.add(109) }
+}
+func reach(w: edit Work, source: ViewSlice<u8>, target: u64, imports: view List<u64>) {
+    var i: u64 = 0
+    var known = false
+    while i < w.out.links.length {
+        if w.out.links[i] == w.unit && w.out.links[i + 1] == target { known = true }
+        i += 4
+    }
+    if !known {
+        w.out.links.add(w.unit)
+        w.out.links.add(target)
+        w.out.links.add(0)
+        w.out.links.add(0)
+    }
+    hidden_name(edit w, source, target, imports)
+}
+
+func word_count(w: view Work, frame: u64): u64 {
+    let macro_ = w.frames[frame - 1].macro_
+    if macro_ == 0 { return w.outer.length }
+    return w.macros[macro_ - 1].words.length
+}
+func word_at(w: view Work, frame: u64, index: u64): Word {
+    let macro_ = w.frames[frame - 1].macro_
+    if macro_ == 0 { return w.outer[index] }
+    return w.macros[macro_ - 1].words[index]
+}
+
+// The source bytes `start`..`end`, as they stand in `frame`.
+func emit(w: edit Work, source: ViewSlice<u8>, tree: view syn.Output, start: u64, end: u64, frame: u64, imports: view List<u64>) {
+    let own = w.frames[frame - 1].macro_ == 0
+    let count = word_count(view w, frame)
+    var low: u64 = 0
+    var high = count
+    while low < high {
+        let middle = (low + high) / 2
+        if word_at(view w, frame, middle).start < start { low = middle + 1 } else { high = middle }
+    }
+    var at = start
+    while low < count && at < end {
+        let word = word_at(view w, frame, low)
+        low += 1
+        if word.start < at || word.end > end { continue }
+        if word.start >= end { break }
+        if own { copied(edit w, source, at, word.start) } else { quoted(edit w, source, at, word.start) }
+        act(edit w, source, tree, word, frame, imports)
+        if refused(view w) { return }
+        at = word.end
+    }
+    if own { copied(edit w, source, at, end) } else { quoted(edit w, source, at, end) }
+    if w.out.bytes.length > source.length + MOST {
+        refuse(edit w, w.site_start, w.site_end, false, "macro: this expands to more than 16 MiB of text", "write a function, or a loop that runs")
+    }
+}
+
+func act(w: edit Work, source: ViewSlice<u8>, tree: view syn.Output, word: Word, frame: u64, imports: view List<u64>) {
+    let index = w.frames[frame - 1].macro_
+    match word.act {
+        Act.Call => { expand(edit w, source, tree, word, frame, imports) }
+        Act.Field => {
+            put_token(edit w.out.bytes, source, tree, word.data)
+            put(edit w.out.bytes, ": ")
+            act(edit w, source, tree, Word { start: word.start, end: word.end, act: Act.Local, data: 0, receiver: false }, frame, imports)
+        }
+        Act.Written => {
+            let shown = ast(tree, word.data)
+            for i in shown.start..shown.end {
+                let c = source[i]
+                if c == 34 || c == 92 { w.out.bytes.add(92) }
+                if c == 123 || c == 125 { w.out.bytes.add(c) }
+                w.out.bytes.add(c)
+            }
+            w.out.bytes.add(123)
+        }
+        Act.Gone => { }
+        Act.Local => {
+            local_name(edit w, source, word.start, word.end, frame)
+            placed(edit w, word.start)
+        }
+        Act.Own => {
+            let unit = w.macros[index - 1].unit
+            if unit != w.unit {
+                reach(edit w, source, unit, imports)
+                put(edit w.out.bytes, ".")
+            }
+            put_bytes(edit w.out.bytes, source, word.start, word.end)
+            placed(edit w, word.start)
+        }
+        Act.Module => {
+            if w.macros[index - 1].unit == w.unit { put_bytes(edit w.out.bytes, source, word.start, word.end) } else { reach(edit w, source, word.data, imports) }
+            placed(edit w, word.start)
+        }
+        Act.Text => {
+            let given = w.frames[frame - 1].given[w.frames[frame - 1].firsts[word.data - 1]]
+            text_of(edit w, source, ast(tree, given.node))
+            placed(edit w, word.start)
+        }
+        Act.Loop => {
+            let loop = ast(tree, w.macros[index - 1].loops[word.data - 1])
+            let body = ast(tree, loop.c)
+            var named: List<u64> = list[]
+            for j in 0..w.macros[index - 1].given.length { named.add(ast(tree, w.macros[index - 1].given[j]).a) }
+            let which = parameter(source, tree, view named, ast(tree, loop.b).a) - 1
+            let count = w.frames[frame - 1].counts[which]
+            let slot = named.length + word.data - 1
+            for i in 0..count {
+                var turn = Frame { macro_: index, number: w.frames[frame - 1].number, firsts: list[], counts: list[], given: list[] }
+                for j in 0..w.frames[frame - 1].given.length { turn.given.add(w.frames[frame - 1].given[j]) }
+                for j in 0..w.frames[frame - 1].firsts.length {
+                    turn.firsts.add(w.frames[frame - 1].firsts[j])
+                    turn.counts.add(w.frames[frame - 1].counts[j])
+                }
+                turn.firsts.set(slot, turn.firsts[which] + i)
+                turn.counts.set(slot, 1)
+                w.frames.add(take turn)
+                if i > 0 { put(edit w.out.bytes, "\n") }
+                block_word(edit w)
+                let numbered = loop.count != 0 && !spelled(source, tree, ast(tree, tree.edges[loop.head - 1].value).a, "_")
+                if numbered {
+                    // `for i, item in items`: the number of the copy, by the name the body has for it.
+                    let name = tree.tokens[ast(tree, tree.edges[loop.head - 1].value).a - 1]
+                    put(edit w.out.bytes, "{{\nlet ")
+                    local_name(edit w, source, name.start, name.end, frame)
+                    put(edit w.out.bytes, ": u64 = ")
+                    put_number(edit w.out.bytes, i)
+                    put(edit w.out.bytes, "\n")
+                    block_word(edit w)
+                }
+                placed(edit w, word.start)
+                let inner = w.frames.length
+                emit(edit w, source, tree, body.start, body.end, inner, imports)
+                if refused(view w) { return }
+                if numbered { put(edit w.out.bytes, "\n}}") }
+            }
+        }
+        Act.Given => { put_given(edit w, source, tree, word, frame, imports) }
+        Act.Viewed => { put_given(edit w, source, tree, word, frame, imports) }
+    }
+}
+func block_word(w: edit Work) { put(edit w.out.bytes, "expanded__ ") }
+
+func put_given(w: edit Work, source: ViewSlice<u8>, tree: view syn.Output, word: Word, frame: u64, imports: view List<u64>) {
+    let index = w.frames[frame - 1].macro_
+    var takes = syn.MacroExpr
+    if word.data <= w.macros[index - 1].given.length { takes = ast(tree, w.macros[index - 1].given[word.data - 1]).flags }
+    let first = w.frames[frame - 1].firsts[word.data - 1]
+    let count = w.frames[frame - 1].counts[word.data - 1]
+    for i in 0..count {
+        let given = w.frames[frame - 1].given[first + i]
+        let node = ast(tree, given.node)
+        if i > 0 { put(edit w.out.bytes, ", ") }
+        if takes == syn.MacroBlock { block_word(edit w) }
+        let place = is_place(tree, given.node)
+        let whole = place || node.kind == syn.Kind.Call || node.kind == syn.Kind.IntegerLiteral || node.kind == syn.Kind.FloatLiteral || node.kind == syn.Kind.StringLiteral || node.kind == syn.Kind.InterpolatedString || node.kind == syn.Kind.BooleanLiteral || node.kind == syn.Kind.List || node.kind == syn.Kind.Group
+        // `5.abs()` would not be read as a number and a method.
+        let dotted = !place && source[word.end] == 46
+        let apart = (takes == syn.MacroExpr || takes == syn.MacroExprs) && (!whole || dotted)
+        let lent = place && word.receiver
+        if apart || lent { put(edit w.out.bytes, "(") }
+        if place && (word.act == Act.Viewed || word.receiver) { put(edit w.out.bytes, "view ") }
+        placed(edit w, word.start)
+        emit(edit w, source, tree, node.start, node.end, given.from, imports)
+        if refused(view w) { return }
+        if apart || lent { put(edit w.out.bytes, ")") }
+        placed(edit w, word.start)
+    }
+}
+
+// The text of an argument, as a literal.
+func text_of(w: edit Work, source: ViewSlice<u8>, node: syn.Node) {
+    w.out.bytes.add(34)
+    for i in node.start..node.end {
+        let byte = source[i]
+        if byte == 34 || byte == 92 { w.out.bytes.add(92) }
+        if byte == 10 {
+            put(edit w.out.bytes, "\\n")
+            continue
+        }
+        if byte == 13 { continue }
+        if byte == 9 {
+            put(edit w.out.bytes, "\\t")
+            continue
+        }
+        if byte == 123 || byte == 125 { w.out.bytes.add(byte) }
+        w.out.bytes.add(byte)
+    }
+    w.out.bytes.add(34)
+}
+
+// What an argument is once the parameters it may name are looked up: `inner!(x)` in a template gives what `x` was given.
+func resolved(w: view Work, tree: view syn.Output, node: u64, frame: u64, out: edit List<Argument>) {
+    let written = ast(tree, node)
+    let macro_ = w.frames[frame - 1].macro_
+    if macro_ != 0 && written.kind == syn.Kind.Name {
+        for i in 0..w.macros[macro_ - 1].words.length {
+            let word = w.macros[macro_ - 1].words[i]
+            if word.start != written.start || word.act != Act.Given { continue }
+            let first = w.frames[frame - 1].firsts[word.data - 1]
+            for k in 0..w.frames[frame - 1].counts[word.data - 1] { out.add(w.frames[frame - 1].given[first + k]) }
+            return
+        }
+    }
+    out.add(Argument { node: node, from: frame })
+}
+
+func expand(w: edit Work, source: ViewSlice<u8>, tree: view syn.Output, word: Word, frame: u64, imports: view List<u64>) {
+    let held = w.calls[word.data - 1]
+    let call = ast(tree, held.node)
+    let node = ast(tree, w.macros[held.macro_ - 1].node)
+    let outermost = w.frames[frame - 1].macro_ == 0
+    let site_start = w.site_start
+    let site_end = w.site_end
+    if outermost {
+        w.site_start = word.start
+        w.site_end = word.end
+    }
+    let given = members(tree, node.head)
+    let written = members(tree, call.head)
+    var next = Frame { macro_: held.macro_, number: 0, firsts: list[], counts: list[], given: list[] }
+    for i in 0..given.length {
+        let takes = ast(tree, given[i]).flags
+        let first = next.given.length
+        next.firsts.add(first)
+        if takes == syn.MacroBlock { next.given.add(Argument { node: call.b, from: frame })
+        } else if takes == syn.MacroExprs {
+            for k in i..written.length { resolved(view w, tree, written[k], frame, edit next.given) }
+        } else {
+            var value = written[i]
+            if takes == syn.MacroView || takes == syn.MacroEdit || takes == syn.MacroTake { value = ast(tree, value).a }
+            resolved(view w, tree, value, frame, edit next.given)
+        }
+        next.counts.add(next.given.length - first)
+    }
+    for i in 0..w.macros[held.macro_ - 1].loops.length {
+        next.firsts.add(0)
+        next.counts.add(0)
+    }
+    w.number += 1
+    next.number = w.number
+    w.frames.add(take next)
+    let inner = w.frames.length
+    let body = ast(tree, node.b)
+    placed(edit w, node.start)
+    if node.c == 0 {
+        if !held.stated { put(edit w.out.bytes, "(") }
+        placed(edit w, body.start)
+        emit(edit w, source, tree, body.start, body.end, inner, imports)
+        if !held.stated { put(edit w.out.bytes, ")") }
+    } else if node.c == 1 {
+        block_word(edit w)
+        placed(edit w, body.start)
+        emit(edit w, source, tree, body.start, body.end, inner, imports)
+    } else { emit(edit w, source, tree, body.start + 1, body.end - 1, inner, imports) }
+    placed(edit w, node.start)
+    w.site_start = site_start
+    w.site_end = site_end
+}

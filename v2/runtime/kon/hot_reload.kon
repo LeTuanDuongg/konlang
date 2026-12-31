@@ -1,0 +1,1391 @@
+// The H3 host on Windows: v2/lib/hot_reload.c in Kon (docs/v3/research/PURE_KON_RUNTIME.md). Loads a private copy of
+// a game library, keeps the state, swaps code between calls, and migrates live state across layout changes (the
+// compiler's KHSM schema, or the game's own save and load). Made into a library object beside the compiler:
+// kon build hot_reload.kon --kon-opt --shared -o runtime/hot_reload.o   (with runtime/tweak.o)
+// shortcut: one game per process, called from one thread.
+import "win32.kon" as w
+
+extern "C" func kon_v2_alloc(bytes: u64): *u8
+extern "C" func kon_v2_realloc(block: *u8, bytes: u64): *u8
+extern "C" func kon_v2_free(block: *u8)
+extern "C" func kon_tweak_bind(table: *u8): i32
+extern "C" func kon_tweak_table(): *u8
+extern "C" func CopyFileW(from_: *u16, to: *u16, fail_if_exists: i32): i32
+@link_name("GetProcAddress")
+extern "C" func proc_address(module: u64, name: *u8): u64
+// A Kon function's address, for the table of allocation functions a game library is given.
+@link_name("EncodePointer")
+extern "C" func encode_allocate(f: Func<u64, *u8>): u64
+@link_name("EncodePointer")
+extern "C" func encode_resize(f: Func<*u8, u64, *u8>): u64
+@link_name("EncodePointer")
+extern "C" func encode_release(f: Func<*u8, unit>): u64
+extern "C" func DecodePointer(p: u64): u64
+@link_name("EncodePointer")
+extern "C" func encode_handler(f: Func<*u8, i32>): u64
+extern "C" func AddVectoredExceptionHandler(first: u32, handler: u64): u64
+extern "C" func RtlCaptureContext(context: *u8)
+
+// The game library's functions, called through their addresses.
+@call_pointer
+extern "C" func call_number(f: u64): u64
+@call_pointer
+extern "C" func call_pointer(f: u64): *u8
+@call_pointer
+extern "C" func call_leave(f: u64)
+@call_pointer
+extern "C" func call_with(f: u64, a: *u8)
+@call_pointer
+extern "C" func call_with_two(f: u64, a: *u8, b: *u8)
+@call_pointer
+extern "C" func call_step(f: u64, a: *u8, dt: f64)
+@call_pointer
+extern "C" func call_schema(f: u64, length: *u8): *u8
+@call_pointer
+extern "C" func call_upgrade(f: u64, schema: *u8, length: u64, from_: *u8, to: *u8): u64
+
+const MIGRATED: i32 = 1
+const OK: i32 = 0
+const COPY: i32 = -1
+const LOAD: i32 = -2
+const NOT_GAME: i32 = -3
+const LAYOUT: i32 = -4
+const MEMORY: i32 = -5
+const VERSION: u64 = 1
+const PATH: u64 = 4096
+
+// A game: library 0, copy (heap text) 8, size 16, alignment 24, layout 32 (4 words), init 64, step 72, render 80,
+// drop 88, on_reload 96, save 104, load_state 112, schema 120; 128 bytes.
+const GAME: u64 = 128
+// The host's state: game 0, the next game 128, a game being let go 256, state 384, path length 392, copies 400,
+// offered 408 (4 words), seen 440 (size, modified, device, id), share name 472, share table 480, allocations 488,
+// live blocks 496, the allocation table 504 (3 words), scratch 528 (64 bytes), file information 592 (64 bytes), the
+// stamp just taken 656 (4 words), path 688 (4096 bytes); guarded 4784, broken 4792, a guarded call is open 4800, it
+// trapped 4808, its thread 4816, the exception handler 4824, the ring of the game's blocks 4832 (before, after), the
+// registers of the open call 4848 (a block of 1232 bytes), the state being loaded 4856.
+@static_bytes(4864)
+extern "C" func host_block(): *u8
+
+func host(): *u8 {
+    unsafe { return host_block() }
+}
+func game(): *u8 { return w.at8(host(), 0) }
+func next_game(): *u8 { return w.at8(host(), 128) }
+func spare_game(): *u8 { return w.at8(host(), 256) }
+func state(): *u8 { return w.pointer8(w.get64(host(), 384)) }
+func set_state(p: *u8) { w.put64(host(), 384, w.address8(p)) }
+func path(): *u8 { return w.at8(host(), 688) }
+func path_length(): u64 { return w.get64(host(), 392) }
+
+export func kon_hot_path_reset() {
+    w.put64(host(), 392, 0)
+    w.put8(path(), 0, 0)
+}
+export func kon_hot_path_byte(value: u8) {
+    let length = path_length()
+    if length + 1 < PATH {
+        w.put8(path(), length, value)
+        w.put8(path(), length + 1, 0)
+        w.put64(host(), 392, length + 1)
+    }
+}
+
+// ---------- the file ----------
+// UTF-8 text at `text` as a heap UTF-16 string, or null when it is not valid UTF-8.
+func wide_of(text: *u8): *u16 {
+    let length = w.length8(text)
+    var count: i32 = 0
+    unsafe { count = w.MultiByteToWideChar(65001, 8, text, (length + 1) as i32, w.null16(), 0) }
+    if count <= 0 { return w.null16() }
+    let out = w.heap16((count as u64) + 1)
+    unsafe { count = w.MultiByteToWideChar(65001, 8, text, (length + 1) as i32, out, count) }
+    if count <= 0 {
+        w.unheap16(out)
+        return w.null16()
+    }
+    return out
+}
+// Size, modification time, volume and file index of the path, from one handle, into `out` (4 words).
+func stamp(out: *u8): bool {
+    let name = wide_of(path())
+    if w.is_null16(name) { return false }
+    // Share deletion so the compiler can still publish the next build.
+    var file: u64 = 0
+    unsafe { file = w.CreateFileW(name, 128, 7, w.null8(), 3, 0, 0) }
+    w.unheap16(name)
+    if file == 18446744073709551615 { return false }
+    let data = w.at8(host(), 592)
+    w.fill(data, 64, 0)
+    var good: i32 = 0
+    unsafe {
+        good = w.GetFileInformationByHandle(file, data)
+        let closed = w.CloseHandle(file)
+    }
+    if good == 0 { return false }
+    // BY_HANDLE_FILE_INFORMATION: last write 20, volume 28, size high 32, low 36, index high 44, low 48.
+    w.put64(out, 0, (w.get32(data, 32) as u64) << 32 | (w.get32(data, 36) as u64))
+    w.put64(out, 8, (w.get32(data, 24) as u64) << 32 | (w.get32(data, 20) as u64))
+    w.put64(out, 16, w.get32(data, 28) as u64)
+    w.put64(out, 24, (w.get32(data, 44) as u64) << 32 | (w.get32(data, 48) as u64))
+    return true
+}
+func copy_file(to: *u8): bool {
+    let from_ = wide_of(path())
+    let target = wide_of(to)
+    var done: i32 = 0
+    if !w.is_null16(from_) && !w.is_null16(target) {
+        unsafe { done = CopyFileW(from_, target, 0) }
+    }
+    if !w.is_null16(from_) { w.unheap16(from_) }
+    if !w.is_null16(target) { w.unheap16(target) }
+    return done != 0
+}
+func remove_file(name: *u8) {
+    let target = wide_of(name)
+    if w.is_null16(target) { return }
+    unsafe { let removed = w.DeleteFileW(target) }
+    w.unheap16(target)
+}
+// The copy by its full path, past the DLL search path, as kon run starts from another folder.
+func open_library(name: *u8): u64 {
+    let target = wide_of(name)
+    if w.is_null16(target) { return 0 }
+    let full = w.heap16(4200)
+    var length: u32 = 0
+    unsafe { length = w.GetFullPathNameW(target, 4200, full, w.null8()) }
+    var library: u64 = 0
+    if length != 0 && length < 4200 {
+        unsafe { library = w.LoadLibraryExW(full, 0, 0) }
+    }
+    w.unheap16(full)
+    w.unheap16(target)
+    return library
+}
+func find(library: u64, name: str): u64 {
+    unsafe { return w.GetProcAddress(library, name) }
+}
+// Memory for the state at a multiple of `alignment`; the block's own address sits in the word before it.
+func state_memory(size: u64, alignment: u64): *u8 {
+    var align = alignment
+    if align < 16 { align = 16 }
+    let block = w.heap(size + align + 8)
+    if w.is_null8(block) { return block }
+    let start = (w.address8(block) + 8 + align - 1) / align * align
+    w.put64(w.pointer8(start - 8), 0, w.address8(block))
+    return w.pointer8(start)
+}
+func state_release(placed: *u8) {
+    if w.is_null8(placed) { return }
+    w.unheap(w.pointer8(w.get64(w.pointer8(w.address8(placed) - 8), 0)))
+}
+
+// ---------- the KHSM schema ----------
+const KHSM_UNIT: u64 = 1
+const KHSM_BOOL: u64 = 2
+const KHSM_INT: u64 = 3
+const KHSM_FLOAT: u64 = 4
+const KHSM_STRING: u64 = 5
+const KHSM_LIST: u64 = 6
+const KHSM_BOX: u64 = 9
+const KHSM_ARRAY: u64 = 10
+const KHSM_STRUCT: u64 = 11
+const KHSM_ENUM: u64 = 12
+const KHSM_NONE: u64 = 4294967295
+const MAX_DEPTH: u64 = 64
+
+struct Field implements Copy {
+    // Where its name is in the schema's bytes, and how long.
+    name: u64
+    name_length: u64
+    alias: u64
+    alias_length: u64
+    offset: u64
+    ty: u64
+}
+struct Variant {
+    name: u64
+    name_length: u64
+    fields: List<Field>
+}
+struct Kind {
+    kind: u64
+    flags: u64
+    size: u64
+    align: u64
+    count: u64
+    elem: u64
+    fields: List<Field>
+    variants: List<Variant>
+    // A range type's first and last value, in 64 bits by its sign.
+    ranged: bool
+    low: u64
+    last: u64
+    // What the type is, down to its last part: two types with one print are the same, bounds and invariants included.
+    print: u64
+}
+struct Schema {
+    types: List<Kind>
+    root: u64
+    good: bool
+}
+struct Cursor {
+    buffer: *u8
+    length: u64
+    at: u64
+    good: bool
+}
+func read8(c: edit Cursor): u64 {
+    if c.at + 1 > c.length {
+        c.good = false
+        return 0
+    }
+    let value = w.get8(c.buffer, c.at) as u64
+    c.at += 1
+    return value
+}
+func read16(c: edit Cursor): u64 {
+    let low = read8(edit c)
+    return low | read8(edit c) << 8
+}
+func read32(c: edit Cursor): u64 {
+    let low = read16(edit c)
+    return low | read16(edit c) << 16
+}
+// A slice of `n` bytes: where it starts.
+func slice(c: edit Cursor, n: u64): u64 {
+    if c.at + n > c.length {
+        c.good = false
+        return 0
+    }
+    let start = w.address8(c.buffer) + c.at
+    c.at += n
+    return start
+}
+func no_schema(): Schema { return Schema { types: list[], root: 0, good: false } }
+func parse_schema(buffer: *u8, length: u64): Schema {
+    if w.is_null8(buffer) || length < 16 { return no_schema() }
+    if w.get8(buffer, 0) != 75 || w.get8(buffer, 1) != 72 || w.get8(buffer, 2) != 83 || w.get8(buffer, 3) != 77 { return no_schema() }
+    var c = Cursor { buffer: buffer, length: length, at: 4, good: true }
+    let version = read32(edit c)
+    let count = read32(edit c)
+    let root = read32(edit c)
+    if !c.good || version != 1 || count == 0 || count > 65536 || root >= count { return no_schema() }
+    var s = Schema { types: list[], root: root, good: false }
+    for i in 0..count {
+        var t = Kind { kind: 0, flags: 0, size: 0, align: 0, count: 0, elem: 0, fields: list[], variants: list[], ranged: false, low: 0, last: 0, print: 0 }
+        t.kind = read8(edit c)
+        t.flags = read8(edit c)
+        let pad = read16(edit c)
+        t.size = read32(edit c)
+        t.align = read32(edit c)
+        t.count = read32(edit c)
+        t.elem = read32(edit c)
+        let fields = read32(edit c)
+        if !c.good || t.elem != KHSM_NONE && t.elem >= count || fields > 65536 { return no_schema() }
+        for f in 0..fields {
+            let name_length = read32(edit c)
+            let name = slice(edit c, name_length)
+            let offset = read32(edit c)
+            let ty = read32(edit c)
+            if !c.good || ty >= count { return no_schema() }
+            var current = name_length
+            var alias: u64 = 0
+            var length_: u64 = 0
+            if t.kind == KHSM_STRUCT {
+                for j in 0..name_length {
+                    if w.get8(w.pointer8(name), j) != 124 { continue }
+                    if j == 0 || j + 1 == name_length || alias != 0 { return no_schema() }
+                    current = j
+                    alias = name + j + 1
+                    length_ = name_length - j - 1
+                }
+            }
+            t.fields.add(Field { name: name, name_length: current, alias: alias, alias_length: length_, offset: offset, ty: ty })
+        }
+        if t.kind == KHSM_INT && fields == 1 && t.fields[0].name_length == 16 {
+            t.ranged = true
+            t.low = w.get64(w.pointer8(t.fields[0].name), 0)
+            t.last = w.get64(w.pointer8(t.fields[0].name), 8)
+        }
+        let variants = read32(edit c)
+        if !c.good || variants > 65536 { return no_schema() }
+        for v in 0..variants {
+            let name_length = read32(edit c)
+            let name = slice(edit c, name_length)
+            let vfields = read32(edit c)
+            if !c.good || vfields > 65536 { return no_schema() }
+            var variant = Variant { name: name, name_length: name_length, fields: list[] }
+            for f in 0..vfields {
+                let offset = read32(edit c)
+                let ty = read32(edit c)
+                if !c.good || ty >= count { return no_schema() }
+                variant.fields.add(Field { name: 0, name_length: 0, alias: 0, alias_length: 0, offset: offset, ty: ty })
+            }
+            t.variants.add(take variant)
+        }
+        s.types.add(take t)
+    }
+    print_types(edit s)
+    s.good = true
+    return take s
+}
+@wraps
+func mix(hash: u64, value: u64): u64 {
+    let out = (hash ^ value) * 1099511628211
+    return out ^ out >> 29
+}
+func mix_name(hash: u64, name: u64, length: u64): u64 {
+    var out = mix(hash, length)
+    for i in 0..length { out = mix(out, w.get8(w.pointer8(name), i) as u64) }
+    return out
+}
+// The prints: first of each type alone, then again and again with those of its parts.
+func print_types(s: edit Schema) {
+    for i in 0..s.types.length { s.types[i].print = s.types[i].kind }
+    var next: List<u64> = list[]
+    for round in 0..MAX_DEPTH {
+        next.clear()
+        for i in 0..s.types.length {
+            var h = mix(mix(mix(mix(14695981039346656037, s.types[i].kind), s.types[i].flags & 1), s.types[i].size), s.types[i].count)
+            let elem = s.types[i].elem
+            if elem == KHSM_NONE { h = mix(h, 0) } else { h = mix(h, s.types[elem].print) }
+            for f in 0..s.types[i].fields.length {
+                let field = s.types[i].fields[f]
+                h = mix(mix(mix_name(h, field.name, field.name_length), field.offset), s.types[field.ty].print)
+            }
+            for v in 0..s.types[i].variants.length {
+                h = mix_name(h, s.types[i].variants[v].name, s.types[i].variants[v].name_length)
+                for f in 0..s.types[i].variants[v].fields.length {
+                    let field = s.types[i].variants[v].fields[f]
+                    h = mix(mix(h, field.offset), s.types[field.ty].print)
+                }
+                h = mix(h, s.types[i].variants[v].fields.length)
+            }
+            next.add(h)
+        }
+        for i in 0..s.types.length { s.types[i].print = next[i] }
+    }
+}
+func same_type(os: view Schema, oti: u64, ns: view Schema, nti: u64): bool {
+    return oti < os.types.length && nti < ns.types.length && os.types[oti].print == ns.types[nti].print
+}
+// Whether these 64 bits are a value of the integer type.
+func in_range(s: view Schema, ti: u64, v: u64): bool {
+    if !s.types[ti].ranged { return true }
+    if s.types[ti].flags & 1 != 0 { return s.types[ti].low as i64 <= v as i64 && v as i64 <= s.types[ti].last as i64 }
+    return s.types[ti].low <= v && v <= s.types[ti].last
+}
+func same_name(a: u64, b: u64, length: u64): bool {
+    if length == 0 { return true }
+    return w.same_bytes(w.pointer8(a), w.pointer8(b), length)
+}
+
+// Aliases are directional. Only consult the new schema's alias, and prefer a current name anywhere in the old struct.
+func source_field(fields: view List<Field>, to: Field): u64 {
+    var alias = KHSM_NONE
+    for i in 0..fields.length {
+        let old = fields[i]
+        if old.name_length == to.name_length && same_name(old.name, to.name, to.name_length) { return i }
+        if to.alias != 0 && old.name_length == to.alias_length && same_name(old.name, to.alias, to.alias_length) { alias = i }
+    }
+    return alias
+}
+
+func zero_safe(s: view Schema, ti: u64, depth: u64): bool {
+    if depth >= MAX_DEPTH || ti >= s.types.length { return false }
+    let kind = s.types[ti].kind
+    if kind == KHSM_UNIT || kind == KHSM_BOOL || kind == KHSM_FLOAT || kind == KHSM_STRING { return true }
+    // A `where` condition stands as the count: nobody asked it about zero.
+    if kind == KHSM_INT { return s.types[ti].count == 0 && in_range(s, ti, 0) }
+    // A list without elements.
+    if kind == KHSM_LIST { return true }
+    // A Box is never null: zero bytes are not a Box (attack round 4, finding 03). A value holding one is zero-filled
+    // only where `fillable` says the migration fills every Box.
+    if kind == KHSM_ARRAY {
+        let elem = s.types[ti].elem
+        return elem != KHSM_NONE && zero_safe(s, elem, depth + 1)
+    }
+    if kind == KHSM_STRUCT {
+        // Nobody asked its @invariant.
+        if s.types[ti].count != 0 { return false }
+        for i in 0..s.types[ti].fields.length {
+            if !zero_safe(s, s.types[ti].fields[i].ty, depth + 1) { return false }
+        }
+        return true
+    }
+    if kind == KHSM_ENUM {
+        for v in 0..s.types[ti].variants.length {
+            for f in 0..s.types[ti].variants[v].fields.length {
+                if !zero_safe(s, s.types[ti].variants[v].fields[f].ty, depth + 1) { return false }
+            }
+        }
+        return true
+    }
+    return false
+}
+
+// Whether a value of new type `nti`, zero-filled, is a valid value once `migrate` has copied the old value of type
+// `oti` into it: zero bytes are already valid, or every Box in it is filled from the old value. The new elements of a
+// growing List<Box<T>> are; a Box field the new version added is not, since nothing old fills it (attack round 4,
+// finding 03, 2026-12-22: it stayed null).
+func fillable(os: view Schema, oti: u64, ns: view Schema, nti: u64, depth: u64): bool {
+    // Of the same type every part is copied.
+    if zero_safe(ns, nti, depth) || same_type(os, oti, ns, nti) { return true }
+    if depth >= MAX_DEPTH || oti >= os.types.length || nti >= ns.types.length { return false }
+    let kind = ns.types[nti].kind
+    if kind != os.types[oti].kind { return false }
+    if kind == KHSM_BOX {
+        let oe = os.types[oti].elem
+        let ne = ns.types[nti].elem
+        return oe != KHSM_NONE && ne != KHSM_NONE && fillable(os, oe, ns, ne, depth + 1)
+    }
+    // `migrate` leaves an integer in its bounds.
+    if kind == KHSM_INT { return ns.types[nti].count == 0 }
+    if kind == KHSM_ARRAY {
+        let oe = os.types[oti].elem
+        let ne = ns.types[nti].elem
+        return oe != KHSM_NONE && ne != KHSM_NONE && os.types[oti].count >= ns.types[nti].count && fillable(os, oe, ns, ne, depth + 1)
+    }
+    if kind != KHSM_STRUCT || ns.types[nti].count != 0 { return false }
+    for nf in 0..ns.types[nti].fields.length {
+        let to = ns.types[nti].fields[nf]
+        if zero_safe(ns, to.ty, depth + 1) { continue }
+        let index = source_field(view os.types[oti].fields, to)
+        if index == KHSM_NONE || !fillable(os, os.types[oti].fields[index].ty, ns, to.ty, depth + 1) { return false }
+    }
+    return true
+}
+
+// Releases heap memory owned by a zero-safe value before it is overwritten or shrunk.
+func drop_value(s: view Schema, ti: u64, p: *u8, depth: u64) {
+    if depth >= MAX_DEPTH || ti >= s.types.length { return }
+    let kind = s.types[ti].kind
+    if kind == KHSM_STRING {
+        let data = w.get64(p, 0)
+        if data != 0 { unsafe { kon_hot_counted_release(w.pointer8(data)) } }
+        w.fill(p, 24, 0)
+    } else if kind == KHSM_LIST {
+        let data = w.get64(p, 0)
+        let elem = s.types[ti].elem
+        if data != 0 && elem != KHSM_NONE {
+            let size = s.types[elem].size
+            for i in 0..w.get64(p, 8) { drop_value(s, elem, w.pointer8(data + i * size), depth + 1) }
+            unsafe { kon_hot_counted_release(w.pointer8(data)) }
+        }
+        w.fill(p, 24, 0)
+    } else if kind == KHSM_BOX {
+        let inner = w.get64(p, 0)
+        let elem = s.types[ti].elem
+        if inner != 0 && elem != KHSM_NONE {
+            drop_value(s, elem, w.pointer8(inner), depth + 1)
+            unsafe { kon_hot_counted_release(w.pointer8(inner)) }
+        }
+        w.put64(p, 0, 0)
+    } else if kind == KHSM_ARRAY {
+        let elem = s.types[ti].elem
+        if elem != KHSM_NONE {
+            let size = s.types[elem].size
+            for i in 0..s.types[ti].count { drop_value(s, elem, w.at8(p, i * size), depth + 1) }
+        }
+    } else if kind == KHSM_STRUCT {
+        for i in 0..s.types[ti].fields.length {
+            let field = s.types[ti].fields[i]
+            drop_value(s, field.ty, w.at8(p, field.offset), depth + 1)
+        }
+    } else if kind == KHSM_ENUM {
+        let tag = w.get64(p, 0)
+        if tag < s.types[ti].variants.length {
+            for f in 0..s.types[ti].variants[tag].fields.length {
+                let field = s.types[ti].variants[tag].fields[f]
+                drop_value(s, field.ty, w.at8(p, field.offset), depth + 1)
+            }
+        }
+    }
+}
+
+// The integer at p of `size` bytes, widened with or without its sign.
+func read_int(p: *u8, size: u64, signed: bool): u64 {
+    var bits: u64 = 0
+    if size == 1 { bits = w.get8(p, 0) as u64 }
+    else if size == 2 { bits = (w.get8(p, 0) as u64) | (w.get8(p, 1) as u64) << 8 }
+    else if size == 4 { bits = w.get32(p, 0) as u64 }
+    else if size == 8 { bits = w.get64(p, 0) }
+    if !signed || size >= 8 || size == 0 { return bits }
+    let shift = 64 - size * 8
+    return ((bits << shift) as i64 >> (shift as i64)) as u64
+}
+func write_int(p: *u8, size: u64, bits: u64) {
+    if size == 1 { w.put8(p, 0, (bits & 255) as u8) }
+    else if size == 2 {
+        w.put8(p, 0, (bits & 255) as u8)
+        w.put8(p, 1, (bits >> 8 & 255) as u8)
+    } else if size == 4 { w.put32(p, 0, (bits & 4294967295) as u32) }
+    else if size == 8 { w.put64(p, 0, bits) }
+}
+func read_float(p: *u8, size: u64): f64 {
+    if size == 4 {
+        unsafe { return *((w.address8(p)) as *f32) as f64 }
+    }
+    unsafe { return *((w.address8(p)) as *f64) }
+}
+func write_float(p: *u8, size: u64, value: f64) {
+    if size == 4 {
+        unsafe { *((w.address8(p)) as *f32) = value as f32 }
+    } else {
+        unsafe { *((w.address8(p)) as *f64) = value }
+    }
+}
+func allocate(bytes: u64): *u8 {
+    var size = bytes
+    if size == 0 { size = 1 }
+    unsafe { return kon_hot_counted_alloc(size) }
+}
+
+// What a migration could not bring over, for the one who changed the code: the place in the state, and why.
+const NOTE_KIND: i32 = 1
+const NOTE_FIT: i32 = 2
+const NOTE_PROMISE: i32 = 3
+const NOTE_ELEMENTS: i32 = 4
+const NOTE_VARIANT: i32 = 5
+const NOTE_GONE: i32 = 6
+const NOTE_NEW: i32 = 7
+const NOTES: u64 = 32
+const NOTE_TEXT: u64 = 120
+// How many notes 0, how long the trail is 8; the notes from 16, each why 0, length 8, text 16; then the trail to the value
+// at hand, each step's name 0 and length 8, no name for an element.
+const NOTE: u64 = 136
+const TRAIL: u64 = 4368
+@static_bytes(5424)
+extern "C" func notes_block(): *u8
+func notes(): *u8 {
+    unsafe { return notes_block() }
+}
+func enter(name: u64, length: u64) {
+    let steps = w.get64(notes(), 8)
+    if steps <= MAX_DEPTH {
+        w.put64(notes(), TRAIL + steps * 16, name)
+        w.put64(notes(), TRAIL + steps * 16 + 8, length)
+    }
+    w.put64(notes(), 8, steps + 1)
+}
+func leave() { w.put64(notes(), 8, w.get64(notes(), 8) - 1) }
+func no_notes() {
+    w.put64(notes(), 0, 0)
+    w.put64(notes(), 8, 0)
+}
+func note(why: i32) {
+    let count = w.get64(notes(), 0)
+    if count == NOTES { return }
+    let one = w.at8(notes(), 16 + count * NOTE)
+    var length: u64 = 0
+    for i in 0..w.get64(notes(), 8) {
+        if i > MAX_DEPTH { break }
+        let name = w.get64(notes(), TRAIL + i * 16)
+        // An element has no name: `items[]`.
+        if name == 0 {
+            if length + 2 <= NOTE_TEXT {
+                w.put8(one, 16 + length, 91)
+                w.put8(one, 17 + length, 93)
+                length += 2
+            }
+            continue
+        }
+        if i > 0 && length < NOTE_TEXT {
+            w.put8(one, 16 + length, 46)
+            length += 1
+        }
+        for k in 0..w.get64(notes(), TRAIL + i * 16 + 8) {
+            if length < NOTE_TEXT {
+                w.put8(one, 16 + length, w.get8(w.pointer8(name), k))
+                length += 1
+            }
+        }
+    }
+    w.put64(one, 0, why as u64)
+    w.put64(one, 8, length)
+    for i in 0..count {
+        let other = w.at8(notes(), 16 + i * NOTE)
+        if w.get64(other, 0) == why as u64 && w.get64(other, 8) == length && w.same_bytes(w.at8(other, 16), w.at8(one, 16), length) { return }
+    }
+    w.put64(notes(), 0, count + 1)
+}
+export func kon_hot_notes(): u32 { return w.get64(notes(), 0) as u32 }
+export func kon_hot_note_why(which: u32): i32 {
+    if which as u64 >= w.get64(notes(), 0) { return 0 }
+    return w.get64(w.at8(notes(), 16 + (which as u64) * NOTE), 0) as i32
+}
+export func kon_hot_note_byte(which: u32, at: u32): i32 {
+    if which as u64 >= w.get64(notes(), 0) { return -1 }
+    let one = w.at8(notes(), 16 + (which as u64) * NOTE)
+    if at as u64 >= w.get64(one, 8) { return -1 }
+    return w.get8(one, 16 + (at as u64)) as i32
+}
+
+// The old integer as the new type's, when it is one of its values: never cut, never outside its bounds.
+func carry_int(os: view Schema, oti: u64, op: *u8, ns: view Schema, nti: u64, np: *u8): bool {
+    let osize = os.types[oti].size
+    let nsize = ns.types[nti].size
+    let osigned = os.types[oti].flags & 1 != 0
+    let nsigned = ns.types[nti].flags & 1 != 0
+    if osize == nsize && osigned == nsigned && !ns.types[nti].ranged {
+        w.copy(np, op, nsize)
+        return true
+    }
+    if osize > 8 || nsize > 8 { return false }
+    let v = read_int(op, osize, osigned)
+    let negative = osigned && v >> 63 != 0
+    let all: u64 = 18446744073709551615
+    if nsigned {
+        let top = all >> (65 - nsize * 8)
+        if negative && all - v > top || !negative && v > top { return false }
+    } else if negative || v > all >> (64 - nsize * 8) { return false }
+    if !in_range(ns, nti, v) { return false }
+    write_int(np, nsize, v)
+    return true
+}
+
+func migrate(os: view Schema, oti: u64, op: *u8, ns: view Schema, nti: u64, np: *u8, depth: u64) {
+    if depth >= MAX_DEPTH || oti >= os.types.length || nti >= ns.types.length { return }
+    let kind = os.types[oti].kind
+    if kind != ns.types[nti].kind {
+        note(NOTE_KIND)
+        return
+    }
+    let osize = os.types[oti].size
+    let nsize = ns.types[nti].size
+    if kind == KHSM_BOOL {
+        if w.get8(op, 0) != 0 { w.put8(np, 0, 1) } else { w.put8(np, 0, 0) }
+    } else if kind == KHSM_INT && ns.types[nti].count != 0 && !same_type(os, oti, ns, nti) {
+        // Only the same `where` condition is known to hold for the old value; else what init made stays.
+        note(NOTE_PROMISE)
+    } else if kind == KHSM_INT {
+        if !carry_int(os, oti, op, ns, nti, np) {
+            note(NOTE_FIT)
+            // What init made stays. A new element of a list holds zero, which may be no value of a range type.
+            if nsize <= 8 && !in_range(ns, nti, read_int(np, nsize, ns.types[nti].flags & 1 != 0)) { write_int(np, nsize, ns.types[nti].low) }
+        }
+    } else if kind == KHSM_FLOAT {
+        if (osize == 4 || osize == 8) && (nsize == 4 || nsize == 8) { write_float(np, nsize, read_float(op, osize)) }
+    } else if kind == KHSM_STRING {
+        let old_data = w.get64(np, 0)
+        if old_data != 0 { unsafe { kon_hot_counted_release(w.pointer8(old_data)) } }
+        w.fill(np, 24, 0)
+        let data = w.get64(op, 0)
+        let length = w.get64(op, 8)
+        if data != 0 && length > 0 {
+            let copy = allocate(length + 1)
+            if !w.is_null8(copy) {
+                w.copy(copy, w.pointer8(data), length)
+                w.put8(copy, length, 0)
+                w.put64(np, 0, w.address8(copy))
+                w.put64(np, 8, length)
+                w.put64(np, 16, length + 1)
+            }
+        }
+    } else if kind == KHSM_ARRAY {
+        let oe = os.types[oti].elem
+        let ne = ns.types[nti].elem
+        if oe == KHSM_NONE || ne == KHSM_NONE { return }
+        var common = os.types[oti].count
+        if ns.types[nti].count < common { common = ns.types[nti].count }
+        let oes = os.types[oe].size
+        let nes = ns.types[ne].size
+        enter(0, 0)
+        for i in 0..common { migrate(os, oe, w.at8(op, i * oes), ns, ne, w.at8(np, i * nes), depth + 1) }
+        leave()
+    } else if kind == KHSM_STRUCT {
+        // One with an @invariant comes over whole or not at all: some old and some new fields may break it together.
+        if ns.types[nti].count != 0 && !same_type(os, oti, ns, nti) {
+            note(NOTE_PROMISE)
+            return
+        }
+        var used = List<bool>.filled(os.types[oti].fields.length, false)
+        for nf in 0..ns.types[nti].fields.length {
+            let to = ns.types[nti].fields[nf]
+            let index = source_field(view os.types[oti].fields, to)
+            enter(to.name, to.name_length)
+            if index == KHSM_NONE { note(NOTE_NEW) } else {
+                let from_ = os.types[oti].fields[index]
+                used[index] = true
+                migrate(os, from_.ty, w.at8(op, from_.offset), ns, to.ty, w.at8(np, to.offset), depth + 1)
+            }
+            leave()
+        }
+        for of in 0..os.types[oti].fields.length {
+            let from_ = os.types[oti].fields[of]
+            if !used[of] {
+                enter(from_.name, from_.name_length)
+                note(NOTE_GONE)
+                leave()
+            }
+        }
+    } else if kind == KHSM_BOX {
+        let oe = os.types[oti].elem
+        let ne = ns.types[nti].elem
+        if oe == KHSM_NONE || ne == KHSM_NONE { return }
+        let ob = w.get64(op, 0)
+        let nb = w.get64(np, 0)
+        if ob != 0 && nb != 0 { migrate(os, oe, w.pointer8(ob), ns, ne, w.pointer8(nb), depth + 1) }
+        else if ob != 0 && nb == 0 && fillable(os, oe, ns, ne, depth + 1) {
+            let size = ns.types[ne].size
+            let fresh = allocate(size)
+            if !w.is_null8(fresh) {
+                if size > 0 { w.fill(fresh, size, 0) }
+                w.put64(np, 0, w.address8(fresh))
+                migrate(os, oe, w.pointer8(ob), ns, ne, fresh, depth + 1)
+            }
+        }
+    } else if kind == KHSM_LIST {
+        let oe = os.types[oti].elem
+        let ne = ns.types[nti].elem
+        if oe == KHSM_NONE || ne == KHSM_NONE { return }
+        let odata = w.get64(op, 0)
+        let olen = w.get64(op, 8)
+        var ndata = w.get64(np, 0)
+        let nlen = w.get64(np, 8)
+        let ncap = w.get64(np, 16)
+        let oes = os.types[oe].size
+        let nes = ns.types[ne].size
+        var common = olen
+        if nlen < common { common = nlen }
+        // The elements there are take over their old ones, and the list its old length: unless new ones cannot be made.
+        if olen > nlen && !fillable(os, oe, ns, ne, depth + 1) {
+            note(NOTE_ELEMENTS)
+            return
+        }
+        enter(0, 0)
+        if odata != 0 && ndata != 0 {
+            for i in 0..common { migrate(os, oe, w.pointer8(odata + i * oes), ns, ne, w.pointer8(ndata + i * nes), depth + 1) }
+        }
+        if olen < nlen {
+            if ndata != 0 {
+                for i in olen..nlen { drop_value(ns, ne, w.pointer8(ndata + i * nes), depth + 1) }
+            }
+            w.put64(np, 8, olen)
+        } else {
+            let need = olen * nes
+            if olen > ncap {
+                var grown = w.null8()
+                var size = need
+                if size == 0 { size = 1 }
+                if ndata != 0 {
+                    unsafe { grown = kon_hot_counted_resize(w.pointer8(ndata), size) }
+                } else { grown = allocate(size) }
+                if w.is_null8(grown) {
+                    leave()
+                    return
+                }
+                ndata = w.address8(grown)
+                w.put64(np, 0, ndata)
+                w.put64(np, 16, olen)
+            }
+            if nes > 0 { w.fill(w.pointer8(ndata + common * nes), (olen - common) * nes, 0) }
+            if odata != 0 {
+                for i in common..olen { migrate(os, oe, w.pointer8(odata + i * oes), ns, ne, w.pointer8(ndata + i * nes), depth + 1) }
+            }
+            w.put64(np, 8, olen)
+        }
+        leave()
+    } else if kind == KHSM_ENUM {
+        let otag = w.get64(op, 0)
+        let ntag = w.get64(np, 0)
+        if otag >= os.types[oti].variants.length { return }
+        let oname = os.types[oti].variants[otag].name
+        let oname_length = os.types[oti].variants[otag].name_length
+        var found = KHSM_NONE
+        for v in 0..ns.types[nti].variants.length {
+            if found == KHSM_NONE && ns.types[nti].variants[v].name_length == oname_length && same_name(ns.types[nti].variants[v].name, oname, oname_length) { found = v }
+        }
+        if found == KHSM_NONE {
+            note(NOTE_VARIANT)
+            return
+        }
+        var common = os.types[oti].variants[otag].fields.length
+        if ns.types[nti].variants[found].fields.length < common { common = ns.types[nti].variants[found].fields.length }
+        if ntag != found {
+            if !zero_safe(ns, nti, depth + 1) && !same_type(os, oti, ns, nti) { return }
+            drop_value(ns, nti, np, depth + 1)
+            w.fill(np, nsize, 0)
+            w.put64(np, 0, found)
+        }
+        for f in 0..common {
+            let from_ = os.types[oti].variants[otag].fields[f]
+            let to = ns.types[nti].variants[found].fields[f]
+            migrate(os, from_.ty, w.at8(op, from_.offset), ns, to.ty, w.at8(np, to.offset), depth + 1)
+        }
+    }
+}
+
+// ---------- loading ----------
+// Lets the library go. What still runs in it, the thread of the sound device, ends first.
+func let_go(library: u64) {
+    let leave = find(library, "kon_hot_leave")
+    unsafe {
+        if leave != 0 { call_leave(leave) }
+        let freed = w.FreeLibrary(library)
+    }
+}
+func unload(g: *u8) {
+    let library = w.get64(g, 0)
+    if library != 0 { let_go(library) }
+    let copy = w.get64(g, 8)
+    if copy != 0 {
+        remove_file(w.pointer8(copy))
+        w.unheap(w.pointer8(copy))
+    }
+    w.fill(g, GAME, 0)
+}
+
+// Every block the game asks for, counted: allocations since the host started, and blocks still held.
+// In a guarded host (kon_hot_guard) each block is also linked into a ring, so that all of them can be given back when a
+// trap leaves the state half changed. The links take 16 bytes before the block and keep its alignment.
+const LINKS: u64 = 16
+func guarded(): bool { return w.get64(host(), 4784) != 0 }
+func broken(): bool { return w.get64(host(), 4792) != 0 }
+func set_broken(value: u64) { w.put64(host(), 4792, value) }
+func ring(): u64 { return w.address8(host()) + 4832 }
+func link_block(link: *u8): *u8 {
+    let after = w.get64(w.pointer8(ring()), 8)
+    w.put64(link, 0, ring())
+    w.put64(link, 8, after)
+    w.put64(w.pointer8(after), 0, w.address8(link))
+    w.put64(w.pointer8(ring()), 8, w.address8(link))
+    return w.at8(link, LINKS)
+}
+func unlink_block(link: *u8) {
+    let before = w.get64(link, 0)
+    let after = w.get64(link, 8)
+    w.put64(w.pointer8(before), 8, after)
+    w.put64(w.pointer8(after), 0, before)
+}
+func release_all() {
+    while w.get64(w.pointer8(ring()), 8) != ring() { kon_hot_counted_release(w.pointer8(w.get64(w.pointer8(ring()), 8) + LINKS)) }
+}
+export func kon_hot_counted_alloc(bytes: u64): *u8 {
+    var block = w.null8()
+    var wanted = bytes
+    if guarded() {
+        if bytes > 18446744073709551615 - LINKS { return block }
+        wanted += LINKS
+    }
+    unsafe { block = kon_v2_alloc(wanted) }
+    if !w.is_null8(block) {
+        w.put64(host(), 488, w.get64(host(), 488) + 1)
+        w.put64(host(), 496, w.get64(host(), 496) + 1)
+        if guarded() { return link_block(block) }
+    }
+    return block
+}
+export func kon_hot_counted_resize(block: *u8, bytes: u64): *u8 {
+    if w.is_null8(block) { return kon_hot_counted_alloc(bytes) }
+    var moved = w.null8()
+    if !guarded() {
+        unsafe { moved = kon_v2_realloc(block, bytes) }
+        if !w.is_null8(moved) { w.put64(host(), 488, w.get64(host(), 488) + 1) }
+        return moved
+    }
+    if bytes > 18446744073709551615 - LINKS { return moved }
+    let link = w.pointer8(w.address8(block) - LINKS)
+    unlink_block(link)
+    unsafe { moved = kon_v2_realloc(link, bytes + LINKS) }
+    if w.is_null8(moved) {
+        let kept = link_block(link)
+        return moved
+    }
+    w.put64(host(), 488, w.get64(host(), 488) + 1)
+    return link_block(moved)
+}
+export func kon_hot_counted_release(block: *u8) {
+    if w.is_null8(block) { return }
+    if w.get64(host(), 496) != 0 { w.put64(host(), 496, w.get64(host(), 496) - 1) }
+    var start = block
+    if guarded() {
+        start = w.pointer8(w.address8(block) - LINKS)
+        unlink_block(start)
+    }
+    unsafe { kon_v2_free(start) }
+}
+export func kon_hot_allocations(): u64 { return w.get64(host(), 488) }
+export func kon_hot_live_blocks(): u64 { return w.get64(host(), 496) }
+
+// Optional: another table a game library is given at every load, as std/play.kon's (play_host sets it).
+export func kon_hot_share(name: *u8, table: *u8) {
+    w.put64(host(), 472, w.address8(name))
+    w.put64(host(), 480, w.address8(table))
+}
+
+func read_game(g: *u8): bool {
+    let library = w.get64(g, 0)
+    let version = find(library, "kon_hot_version")
+    if version == 0 { return false }
+    var said: u64 = 0
+    unsafe { said = call_number(version) }
+    if said != VERSION { return false }
+    let describe = find(library, "kon_hot_layout")
+    let attach = find(library, "kon_hot_attach")
+    w.put64(g, 64, find(library, "kon_hot_init"))
+    w.put64(g, 72, find(library, "kon_hot_step"))
+    w.put64(g, 80, find(library, "kon_hot_render"))
+    w.put64(g, 88, find(library, "kon_hot_drop"))
+    w.put64(g, 96, find(library, "kon_hot_on_reload"))
+    w.put64(g, 104, find(library, "kon_hot_save"))
+    w.put64(g, 112, find(library, "kon_hot_load_state"))
+    w.put64(g, 120, find(library, "kon_hot_schema"))
+    if describe == 0 || attach == 0 || w.get64(g, 64) == 0 || w.get64(g, 72) == 0 || w.get64(g, 80) == 0 || w.get64(g, 88) == 0 { return false }
+    // Six words: the layout fingerprint, the state's size and alignment.
+    let facts = w.at8(host(), 528)
+    w.fill(facts, 48, 0)
+    unsafe { call_with(describe, facts) }
+    w.copy(w.at8(g, 32), facts, 32)
+    w.put64(g, 16, w.get64(facts, 32))
+    let alignment = w.get64(facts, 40)
+    w.put64(g, 24, alignment)
+    if alignment == 0 || alignment & (alignment - 1) != 0 { return false }
+    let memory = w.at8(host(), 504)
+    unsafe {
+        w.put64(memory, 0, DecodePointer(encode_allocate(kon_hot_counted_alloc)))
+        w.put64(memory, 8, DecodePointer(encode_resize(kon_hot_counted_resize)))
+        w.put64(memory, 16, DecodePointer(encode_release(kon_hot_counted_release)))
+        call_with(attach, memory)
+    }
+    let tweaks = find(library, "kon_tweak_attach")
+    if tweaks != 0 {
+        unsafe { call_with(tweaks, kon_tweak_table()) }
+    }
+    let share = w.get64(host(), 472)
+    if share != 0 {
+        var shared: u64 = 0
+        unsafe { shared = proc_address(library, w.pointer8(share)) }
+        if shared != 0 {
+            unsafe { call_with(shared, w.pointer8(w.get64(host(), 480))) }
+        }
+    }
+    return true
+}
+
+func same_offer(now: *u8): bool { return w.same_bytes(now, w.at8(host(), 440), 32) }
+
+// Whether the file differs from the last one offered to kon_hot_load.
+export func kon_hot_changed(): i32 {
+    let now = w.at8(host(), 656)
+    if stamp(now) && !same_offer(now) { return 1 }
+    return 0
+}
+
+// The copy's name: the path, ".hot-", the process and a count.
+func copy_name(): *u8 {
+    let length = path_length()
+    let name = w.heap(length + 48)
+    w.copy(name, path(), length)
+    var at = w.put_text(name, length, ".hot-")
+    var pid: u32 = 0
+    unsafe { pid = w.GetCurrentProcessId() }
+    at = decimal(name, at, pid as u64)
+    w.put8(name, at, 45)
+    let copies = w.get64(host(), 400) + 1
+    w.put64(host(), 400, copies)
+    at = decimal(name, at + 1, copies & 4294967295)
+    w.put8(name, at, 0)
+    return name
+}
+func decimal(out: *u8, at: u64, value: u64): u64 {
+    var digits: u64 = 1
+    var rest = value / 10
+    while rest > 0 {
+        digits += 1
+        rest = rest / 10
+    }
+    var n = value
+    for i in 0..digits {
+        w.put8(out, at + digits - 1 - i, (48 + n % 10) as u8)
+        n = n / 10
+    }
+    return at + digits
+}
+
+// The state made for the library being loaded, so that a trap in its hooks can let go of it.
+func set_loading_state(fresh: *u8) { w.put64(host(), 4856, w.address8(fresh)) }
+
+func table_of(library: u64): *u8 {
+    let table = find(library, "kon_hot_tweaks")
+    if table == 0 { return w.null8() }
+    unsafe { return call_pointer(table) }
+}
+
+// The steps of `@saved` (spec 26.96) in `library`: makes the state at `to` out of the one at `from_`, which stays as it is,
+// when they know its schema.
+func upgrade(library: u64, schema: *u8, length: u64, from_: *u8, to: *u8): bool {
+    let steps = find(library, "kon_hot_upgrade")
+    if steps == 0 { return false }
+    unsafe { return call_upgrade(steps, schema, length, from_, to) != 0 }
+}
+
+// allow_migrate: 0 no other layout, 1 any, 2 only through the libraries' own save and load.
+func load_internal(allow_migrate: i32, force_migrate: bool): i32 {
+    no_notes()
+    let now = w.at8(host(), 656)
+    if !stamp(now) { return COPY }
+    // Remember the attempted version only: a file published during this load is seen by the next poll.
+    w.copy(w.at8(host(), 440), now, 32)
+    let next = next_game()
+    w.fill(next, GAME, 0)
+    let name = copy_name()
+    w.put64(next, 8, w.address8(name))
+    if !copy_file(name) || !stamp(now) || !same_offer(now) {
+        unload(next)
+        return COPY
+    }
+    w.put64(next, 0, open_library(name))
+    if w.get64(next, 0) == 0 {
+        unload(next)
+        return LOAD
+    }
+    if !read_game(next) {
+        unload(next)
+        return NOT_GAME
+    }
+    if !stamp(now) || !same_offer(now) {
+        unload(next)
+        return COPY
+    }
+    w.copy(w.at8(host(), 408), w.at8(next, 32), 32)
+    let g = game()
+    let running = !w.is_null8(state())
+    if broken() {
+        unload(next)
+        return LAYOUT
+    }
+    let differs = running && (w.get64(next, 16) != w.get64(g, 16) || w.get64(next, 24) != w.get64(g, 24) || !w.same_bytes(w.at8(next, 32), w.at8(g, 32), 32))
+    if running && (differs || force_migrate) {
+        if allow_migrate == 0 {
+            unload(next)
+            return LAYOUT
+        }
+        let hooks = w.get64(g, 104) != 0 && w.get64(next, 112) != 0
+        var old_schema = no_schema()
+        var new_schema = no_schema()
+        if !hooks {
+            if allow_migrate == 2 || w.get64(g, 120) == 0 || w.get64(next, 120) == 0 {
+                unload(next)
+                return LAYOUT
+            }
+            let lengths = w.at8(host(), 528)
+            var old_bytes = w.null8()
+            var new_bytes = w.null8()
+            unsafe {
+                old_bytes = call_schema(w.get64(g, 120), lengths)
+                new_bytes = call_schema(w.get64(next, 120), w.at8(lengths, 8))
+            }
+            old_schema = parse_schema(old_bytes, w.get64(lengths, 0))
+            new_schema = parse_schema(new_bytes, w.get64(lengths, 8))
+            if !old_schema.good || !new_schema.good {
+                unload(next)
+                return LAYOUT
+            }
+        }
+        var bound: i32 = 0
+        unsafe { bound = kon_tweak_bind(table_of(w.get64(next, 0))) }
+        if bound == 0 {
+            unload(next)
+            return NOT_GAME
+        }
+        var size = w.get64(next, 16)
+        if size == 0 { size = 1 }
+        let fresh = state_memory(size, w.get64(next, 24))
+        if w.is_null8(fresh) {
+            unload(next)
+            return MEMORY
+        }
+        set_loading_state(fresh)
+        if hooks {
+            // A KonBuf: data, length, capacity.
+            let saved = w.at8(host(), 528 + 16)
+            w.fill(saved, 24, 0)
+            unsafe {
+                call_with_two(w.get64(g, 104), state(), saved)
+                call_with(w.get64(next, 64), fresh)
+                call_with_two(w.get64(next, 112), fresh, saved)
+            }
+            let data = w.get64(saved, 0)
+            if data != 0 { kon_hot_counted_release(w.pointer8(data)) }
+        } else {
+            var old_bytes = w.null8()
+            unsafe { old_bytes = call_schema(w.get64(g, 120), w.at8(host(), 528)) }
+            if !upgrade(w.get64(next, 0), old_bytes, w.get64(host(), 528), state(), fresh) {
+                unsafe { call_with(w.get64(next, 64), fresh) }
+                migrate(view old_schema, old_schema.root, state(), view new_schema, new_schema.root, fresh, 0)
+            }
+        }
+        // The new library's hook runs before the old library goes: when it traps, the old one is still there.
+        let on_reload = w.get64(next, 96)
+        if on_reload != 0 { unsafe { call_with(on_reload, fresh) } }
+        unsafe { call_with(w.get64(g, 88), state()) }
+        state_release(state())
+        set_state(fresh)
+        set_loading_state(w.null8())
+        let old = spare_game()
+        w.copy(old, g, GAME)
+        w.copy(g, next, GAME)
+        w.fill(next, GAME, 0)
+        unload(old)
+        return MIGRATED
+    }
+    let first = !running
+    if first {
+        var size = w.get64(next, 16)
+        if size == 0 { size = 1 }
+        let fresh = state_memory(size, w.get64(next, 24))
+        if w.is_null8(fresh) {
+            unload(next)
+            return MEMORY
+        }
+        set_state(fresh)
+    }
+    // Only accept live cells after checking the game layout. No address from the old library may survive its unload.
+    var bound: i32 = 0
+    unsafe { bound = kon_tweak_bind(table_of(w.get64(next, 0))) }
+    if bound == 0 {
+        if w.get64(g, 0) == 0 {
+            state_release(state())
+            set_state(w.null8())
+        }
+        unload(next)
+        return NOT_GAME
+    }
+    let on_reload = w.get64(next, 96)
+    if w.get64(g, 0) == 0 { unsafe { call_with(w.get64(next, 64), state()) } }
+    else if on_reload != 0 { unsafe { call_with(on_reload, state()) } }
+    let old = spare_game()
+    w.copy(old, g, GAME)
+    w.copy(g, next, GAME)
+    w.fill(next, GAME, 0)
+    unload(old)
+    return OK
+}
+
+export func kon_hot_load(): i32 { return load_internal(0, false) }
+export func kon_hot_load_live(): i32 { return load_internal(1, false) }
+export func kon_hot_migrate(): i32 { return load_internal(1, true) }
+
+export func kon_hot_running(): i32 {
+    if w.is_null8(state()) { return 0 }
+    return 1
+}
+export func kon_hot_step(dt: f64) {
+    if w.is_null8(state()) || broken() { return }
+    unsafe { call_step(w.get64(game(), 72), state(), dt) }
+}
+export func kon_hot_render() {
+    if w.is_null8(state()) || broken() { return }
+    unsafe { call_with(w.get64(game(), 80), state()) }
+}
+export func kon_hot_layout_word(wanted: i32, index: i32): u64 {
+    if index < 0 || index > 3 { return 0 }
+    if wanted != 0 { return w.get64(host(), 408 + (index as u64) * 8) }
+    return w.get64(game(), 32 + (index as u64) * 8)
+}
+
+// FNV-1a of what the game's save writes, or 0 without save; the blocks it takes are not counted.
+export func kon_hot_state_checksum(): u64 {
+    let save = w.get64(game(), 104)
+    if w.is_null8(state()) || broken() || save == 0 { return 0 }
+    let allocations = w.get64(host(), 488)
+    let live = w.get64(host(), 496)
+    let saved = w.at8(host(), 528 + 16)
+    w.fill(saved, 24, 0)
+    unsafe { call_with_two(save, state(), saved) }
+    var hash: u64 = 14695981039346656037
+    let data = w.get64(saved, 0)
+    for i in 0..w.get64(saved, 8) { hash = w.fnv(hash, w.get8(w.pointer8(data), i) as u64) }
+    if data != 0 { kon_hot_counted_release(w.pointer8(data)) }
+    w.put64(host(), 488, allocations)
+    w.put64(host(), 496, live)
+    return hash
+}
+
+// ---- a state from elsewhere (std/hot_image.kon): frozen images are written from, and given back to, the running game ----
+export func kon_hot_state(): *u8 { return state() }
+// The running library's schema; its length goes to the scratch's word at 552.
+func own_schema(): *u8 {
+    w.put64(host(), 552, 0)
+    let f = w.get64(game(), 120)
+    if w.is_null8(state()) || f == 0 { return w.null8() }
+    unsafe { return call_schema(f, w.at8(host(), 552)) }
+}
+export func kon_hot_schema_bytes(): *u8 { return own_schema() }
+export func kon_hot_schema_length(): u64 {
+    let bytes = own_schema()
+    return w.get64(host(), 552)
+}
+export func kon_hot_state_block(bytes: u64, alignment: u64): *u8 {
+    if bytes == 0 { return state_memory(1, alignment) }
+    return state_memory(bytes, alignment)
+}
+export func kon_hot_value_block(bytes: u64): *u8 { return kon_hot_counted_alloc(bytes) }
+
+func replace_state(fresh: *u8) {
+    if !broken() { unsafe { call_with(w.get64(game(), 88), state()) } }
+    set_broken(0)
+    state_release(state())
+    set_state(fresh)
+    let on_reload = w.get64(game(), 96)
+    if on_reload != 0 { unsafe { call_with(on_reload, state()) } }
+}
+// Puts `next`, a whole state of the layout `schema` describes, in place of the running game's: as it is when the layout
+// is the same, else migrated onto a fresh one. The host owns `next` from here on. A layout it cannot read frees nothing
+// but `next` itself.
+export func kon_hot_adopt(next: *u8, schema: *u8, length: u64): i32 {
+    no_notes()
+    let mine = own_schema()
+    let own = w.get64(host(), 552)
+    if w.is_null8(mine) {
+        state_release(next)
+        return LAYOUT
+    }
+    if own == length && w.same_bytes(mine, schema, length) {
+        replace_state(next)
+        return OK
+    }
+    let old_schema = parse_schema(schema, length)
+    if !old_schema.good {
+        state_release(next)
+        return LAYOUT
+    }
+    let new_schema = parse_schema(mine, own)
+    var fresh = w.null8()
+    if new_schema.good { fresh = kon_hot_state_block(w.get64(game(), 16), w.get64(game(), 24)) }
+    if !w.is_null8(fresh) && !upgrade(w.get64(game(), 0), schema, length, next, fresh) {
+        unsafe { call_with(w.get64(game(), 64), fresh) }
+        migrate(view old_schema, old_schema.root, next, view new_schema, new_schema.root, fresh, 0)
+    }
+    drop_value(view old_schema, old_schema.root, next, 0)
+    state_release(next)
+    if w.is_null8(fresh) { return LAYOUT }
+    replace_state(fresh)
+    return MIGRATED
+}
+
+// ---- going on after a trap: see hot_reload.c ----
+const ILLEGAL_INSTRUCTION: u32 = 3221225501
+const CONTEXT_BYTES: u64 = 1232
+export func kon_hot_guard(): i32 {
+    if !guarded() && w.is_null8(state()) && w.get64(host(), 496) == 0 {
+        let registers = state_memory(CONTEXT_BYTES, 16)
+        if w.is_null8(registers) { return 0 }
+        w.put64(host(), 4848, w.address8(registers))
+        w.put64(host(), 4832, ring())
+        w.put64(host(), 4840, ring())
+        w.put64(host(), 4784, 1)
+    }
+    if guarded() { return 1 }
+    return 0
+}
+export func kon_hot_broken(): i32 {
+    if broken() { return 1 }
+    return 0
+}
+func within(g: *u8, at: u64): bool {
+    let base = w.get64(g, 0)
+    if base == 0 { return false }
+    let header = w.get32(w.pointer8(base), 60) as u64
+    return at >= base && at < base + (w.get32(w.pointer8(base + header), 80) as u64)
+}
+// EXCEPTION_POINTERS: the record (code 0, address 16) and the registers. -1 goes on with them, 0 looks further.
+export func kon_hot_on_exception(fault: *u8): i32 {
+    if w.get64(host(), 4800) == 0 { return 0 }
+    var thread: u64 = 0
+    unsafe { thread = w.GetCurrentThreadId() as u64 }
+    let record = w.pointer8(w.get64(fault, 0))
+    if thread != w.get64(host(), 4816) || w.get32(record, 0) != ILLEGAL_INSTRUCTION { return 0 }
+    if !within(game(), w.get64(record, 16)) && !within(next_game(), w.get64(record, 16)) { return 0 }
+    w.put64(host(), 4800, 0)
+    w.put64(host(), 4808, 1)
+    w.copy(w.pointer8(w.get64(fault, 8)), w.pointer8(w.get64(host(), 4848)), CONTEXT_BYTES)
+    return -1
+}
+const TRAPPED: i32 = -6
+// `what` 0 is step, 1 render, 2 loading the newer library at the host's path as a patch: another layout of the state
+// needs `save` and `load`; 3 the same for any layout, 4 `init` again. TRAPPED: it trapped, or the state is broken already; else 0, or what the load gave.
+export func kon_hot_guarded_call(what: i32, dt: f64): i32 {
+    if w.is_null8(state()) || broken() { return TRAPPED }
+    if guarded() {
+        unsafe {
+            if w.get64(host(), 4824) == 0 { w.put64(host(), 4824, AddVectoredExceptionHandler(1, DecodePointer(encode_handler(kon_hot_on_exception)))) }
+            w.put64(host(), 4816, w.GetCurrentThreadId() as u64)
+            w.put64(host(), 4808, 0)
+            RtlCaptureContext(w.pointer8(w.get64(host(), 4848)))
+        }
+        // A trap comes back to this place.
+        if w.get64(host(), 4808) != 0 {
+            set_broken(1)
+            if what >= 2 {
+                unload(next_game())
+                let made = w.pointer8(w.get64(host(), 4856))
+                if !w.is_null8(made) { state_release(made) }
+                set_loading_state(w.null8())
+            }
+            return TRAPPED
+        }
+        w.put64(host(), 4800, 1)
+    }
+    var answer: i32 = 0
+    if what == 2 { answer = load_internal(2, false) }
+    else if what == 3 { answer = load_internal(1, false) }
+    else if what == 4 {
+        // The state from the start, by the code that runs now. The old one goes when init is through.
+        var size = w.get64(game(), 16)
+        if size == 0 { size = 1 }
+        let fresh = state_memory(size, w.get64(game(), 24))
+        if w.is_null8(fresh) { answer = MEMORY } else {
+            set_loading_state(fresh)
+            unsafe {
+                call_with(w.get64(game(), 64), fresh)
+                call_with(w.get64(game(), 88), state())
+            }
+            state_release(state())
+            set_state(fresh)
+            set_loading_state(w.null8())
+        }
+    }
+    else if what == 0 { unsafe { call_step(w.get64(game(), 72), state(), dt) } }
+    else { unsafe { call_with(w.get64(game(), 80), state()) } }
+    w.put64(host(), 4800, 0)
+    return answer
+}
+export func kon_hot_recover(): i32 {
+    if !broken() { return OK }
+    release_all()
+    w.fill(state(), w.get64(game(), 16), 0)
+    let again = next_game()
+    w.fill(again, GAME, 0)
+    let copy = w.get64(game(), 8)
+    let_go(w.get64(game(), 0))
+    w.fill(game(), GAME, 0)
+    w.put64(again, 8, copy)
+    w.put64(again, 0, open_library(w.pointer8(copy)))
+    var good = w.get64(again, 0) != 0
+    if good { good = read_game(again) }
+    if good { unsafe { good = kon_tweak_bind(table_of(w.get64(again, 0))) != 0 } }
+    if !good {
+        unload(again)
+        state_release(state())
+        set_state(w.null8())
+        set_broken(0)
+        unsafe { let bound = kon_tweak_bind(w.null8()) }
+        return LOAD
+    }
+    w.copy(game(), again, GAME)
+    return OK
+}
+
+// Ends the game. The next kon_hot_load starts again from init.
+export func kon_hot_close() {
+    if !w.is_null8(state()) {
+        if broken() { release_all() } else { unsafe { call_with(w.get64(game(), 88), state()) } }
+        set_broken(0)
+        state_release(state())
+        set_state(w.null8())
+    }
+    unsafe { let bound = kon_tweak_bind(w.null8()) }
+    unload(game())
+}

@@ -1,0 +1,1049 @@
+// store: keys and values in one file, in order of the keys, kept through a power cut. std/db.kon puts tables of structs on it,
+// which is what a program wants most of the time.
+//
+//     import disk
+//     import store
+//
+//     let file = (disk.open("notes.kdb")).unwrap()
+//     var kept = (store.open(Box(take file) as dyn disk.Disk)).unwrap()
+//     let words = kept.tree("words")
+//     let put = kept.put(words, view key, view value)       // keys and values are bytes
+//     let done = kept.commit()                               // all since the last commit, or nothing of it
+//
+// A tree is a B+ tree of pages of 4096 bytes. A page that the last commit wrote is never written over: a change makes a new
+// page, and the pages above it up to the root. A commit writes the new pages, waits for the disk, writes one page that says
+// where the roots are, and waits again. So the file holds the last commit or the one before, whatever moment the power goes.
+// The two pages that say it lie at 0 and 1 and take turns.
+import "bytes.kon" as raw
+import "disk.kon" as disks
+import "sort.kon" as sort
+import "xxhash.kon" as sums
+
+pub enum Trouble derive(Copy, Show, Order) {
+    /// The file holds something else, or was written by a later version.
+    NotAStore
+    /// A page is not what was written there.
+    Damaged
+    /// The disk refused to read or to write.
+    Disk
+}
+
+const PAGE: u64 = 4096
+/// The longest key.
+pub const MOST_KEY: u64 = 1000
+// A longer value lies in pages of its own.
+const MOST_NEAR: u64 = 1000
+const FAR: u64 = 32768
+
+// Of every page: its checksum at 0, the commit it was made for at 8, its kind at 16, how many cells it has at 18, where they
+// begin at 20, how many bytes among them are lost at 22, and a page at 24: the first child, or the one that follows.
+// Behind that where each cell begins, in order of the keys. The cells grow from the end of the page towards them.
+const HEAD: u64 = 32
+const LEAF: u8 = 1
+const BRANCH: u8 = 2
+const RUN: u8 = 3
+const FREE: u8 = 4
+const START: u8 = 5
+const MAGIC: u64 = 0x45524F54534E4F4B
+const VERSION: u32 = 1
+// Pages of the free list hold runs: the first page and how many.
+const RUNS: u64 = 254
+
+struct Frame {
+    number: u64
+    bytes: List<u8>
+    dirty: bool
+    used: bool
+}
+struct Held {
+    name: String
+    root: u64
+    count: u64
+    keptRoot: u64
+    keptCount: u64
+    inFile: bool
+}
+struct Step derive(Copy) {
+    page: u64
+    at: u64
+}
+struct Found derive(Copy) {
+    at: u64
+    same: bool
+}
+/// One tree of a store.
+pub opaque struct Tree derive(Copy) { at: u64 }
+
+// ---------- pages ----------
+
+func get16(page: view List<u8>, at: u64): u64 { return raw.u16At(page, at) as u64 }
+func get64(page: view List<u8>, at: u64): u64 { return raw.u64At(page, at) }
+func set16(page: edit List<u8>, at: u64, value: u64) {
+    page[at] = (value & 255) as u8
+    page[at + 1] = (value >> 8 & 255) as u8
+}
+func set32(page: edit List<u8>, at: u64, value: u64) { for i in 0..(4 as u64) { page[at + i] = (value >> i * 8 & 255) as u8 } }
+func set64(page: edit List<u8>, at: u64, value: u64) { for i in 0..(8 as u64) { page[at + i] = (value >> i * 8 & 255) as u8 } }
+func add16(out: edit List<u8>, value: u64) {
+    out.add((value & 255) as u8)
+    out.add((value >> 8 & 255) as u8)
+}
+func add32(out: edit List<u8>, value: u64) { for i in 0..(4 as u64) { out.add((value >> i * 8 & 255) as u8) } }
+func add64(out: edit List<u8>, value: u64) { for i in 0..(8 as u64) { out.add((value >> i * 8 & 255) as u8) } }
+
+func turnOf(page: view List<u8>): u64 { return get64(page, 8) }
+func countOf(page: view List<u8>): u64 { return get16(page, 18) }
+func cellAt(page: view List<u8>, i: u64): u64 { return get16(page, HEAD + i * 2) }
+// How many bytes stand before the key.
+func keyFrom(page: view List<u8>): u64 { return if page[16] == LEAF { 6 } else { 10 } }
+func keyLength(page: view List<u8>, cell: u64): u64 { return get16(page, cell) & (FAR - 1) }
+func cellLength(page: view List<u8>, cell: u64): u64 {
+    let key = keyLength(page, cell)
+    if page[16] != LEAF { return 10 + key }
+    if get16(page, cell) & FAR != 0 { return 14 + key }
+    return 6 + key + raw.u32At(page, cell + 2) as u64
+}
+// What the cells and their places take.
+func usedBy(page: view List<u8>): u64 { return PAGE - get16(page, 20) - get16(page, 22) + countOf(page) * 2 }
+func childOf(page: view List<u8>, k: u64): u64 { return if k == 0 { get64(page, 24) } else { get64(page, cellAt(page, k - 1) + 2) } }
+func setChild(page: edit List<u8>, k: u64, child: u64) {
+    let at = if k == 0 { 24 as u64 } else { cellAt(view page, k - 1) + 2 }
+    set64(edit page, at, child)
+}
+func blank(kind: u8, turn: u64): List<u8> {
+    var page = List<u8>.filled(PAGE, 0)
+    set64(edit page, 8, turn)
+    page[16] = kind
+    set16(edit page, 20, PAGE)
+    return take page
+}
+func keyOf(page: view List<u8>, i: u64): List<u8> {
+    let cell = cellAt(page, i)
+    let from_ = cell + keyFrom(page)
+    return list[..page.slice(from_, from_ + keyLength(page, cell))]
+}
+// Below 0 when the key of a cell comes before `key`.
+func compare(page: view List<u8>, cell: u64, key: view List<u8>): i64 {
+    let from_ = cell + keyFrom(page)
+    let length = keyLength(page, cell)
+    let both = if length < key.length { length } else { key.length }
+    let mine = page.slice(from_, from_ + both)
+    for i in 0..both { if mine[i] != key[i] { return mine[i] as i64 - key[i] as i64 } }
+    return length as i64 - key.length as i64
+}
+// The first cell whose key is not before `key`.
+func find(page: view List<u8>, key: view List<u8>): Found {
+    var low: u64 = 0
+    var high = countOf(page)
+    var same = false
+    while low < high {
+        let middle = (low + high) / 2
+        let order = compare(page, cellAt(page, middle), key)
+        if order < 0 { low = middle + 1 } else {
+            high = middle
+            if order == 0 { same = true }
+        }
+    }
+    return Found { at: low, same: same }
+}
+// The child under which `key` belongs.
+func childFor(page: view List<u8>, key: view List<u8>): u64 {
+    let found = find(page, key)
+    return if found.same { found.at + 1 } else { found.at }
+}
+// Puts the cells side by side again.
+func tidy(page: edit List<u8>) {
+    let old = page.clone()
+    var top = PAGE
+    for i in 0..countOf(view old) {
+        let cell = cellAt(view old, i)
+        let length = cellLength(view old, cell)
+        top -= length
+        for j in 0..length { page[top + j] = old[cell + j] }
+        set16(edit page, HEAD + i * 2, top)
+    }
+    set16(edit page, 20, top)
+    set16(edit page, 22, 0)
+}
+func fits(page: view List<u8>, length: u64): bool { return usedBy(page) + length + 2 <= PAGE - HEAD }
+func insert(page: edit List<u8>, i: u64, cell: ViewSlice<u8>) {
+    let count = countOf(view page)
+    if get16(view page, 20) - (HEAD + count * 2) < cell.length + 2 { tidy(edit page) }
+    let top = get16(view page, 20) - cell.length
+    for j in 0..cell.length { page[top + j] = cell[j] }
+    var at = HEAD + count * 2
+    while at > HEAD + i * 2 {
+        page[at] = page[at - 2]
+        page[at + 1] = page[at - 1]
+        at -= 2
+    }
+    set16(edit page, at, top)
+    set16(edit page, 18, count + 1)
+    set16(edit page, 20, top)
+}
+func cut(page: edit List<u8>, i: u64) {
+    let count = countOf(view page)
+    let cell = cellAt(view page, i)
+    let lost = get16(view page, 22) + cellLength(view page, cell)
+    set16(edit page, 22, lost)
+    for at in HEAD + i * 2..HEAD + (count - 1) * 2 { page[at] = page[at + 2] }
+    set16(edit page, 18, count - 1)
+}
+func sumOf(page: view List<u8>, number: u64): u64 { return sums.xxh3(page.slice(8, PAGE), number) }
+// Whether what the page says of itself lies inside it.
+func sound(page: view List<u8>): bool {
+    if page[16] != LEAF && page[16] != BRANCH { return true }
+    let count = countOf(page)
+    let top = get16(page, 20)
+    if HEAD + count * 2 > top || top > PAGE || get16(page, 22) > PAGE - top { return false }
+    for i in 0..count {
+        let cell = cellAt(page, i)
+        if cell < top || cell + 14 > PAGE && cell + keyFrom(page) > PAGE { return false }
+        if cell + cellLength(page, cell) > PAGE { return false }
+    }
+    return true
+}
+
+// ---------- the store ----------
+
+pub opaque struct Store {
+    disk: Box<dyn disks.Disk>
+    // The pages in memory. The first is always empty and stands for one that could not be read.
+    frames: List<Frame>
+    // Where a page is among them, and 0 when it is not.
+    places: List<u32>
+    most: u64
+    hand: u64
+    // The number of the commit that is being prepared.
+    turn: u64
+    root: u64
+    end: u64
+    free: List<u64>
+    // Pages of the last commit that the next one no longer needs, and the pages that hold its free list.
+    left: List<u64>
+    chain: List<u64>
+    keptRoot: u64
+    keptEnd: u64
+    keptFree: List<u64>
+    // How many pages the file is long.
+    long: u64
+    trees: List<Held>
+    changes: u64
+    wrong: Option<Trouble>
+
+    /// What went wrong, if anything. From then on reading finds nothing and no commit is made; open the file again.
+    pub func trouble(view self): Option<Trouble> { return self.wrong }
+    /// How many commits the file has seen.
+    pub func commits(view self): u64 { return self.turn - 1 }
+    /// How many bytes the file takes.
+    pub func size(view self): u64 { return self.end * PAGE }
+    /// Changes with every change.
+    pub func change(view self): u64 { return self.changes }
+    /// How many keys a tree has.
+    pub func count(view self, tree: Tree): u64 { return self.trees[tree.at].count }
+    /// The memory for pages, 32 MB when nothing is said. Pages that are changed and not committed may go to the file early.
+    pub func remember(edit self, bytes: u64) { self.most = if bytes / PAGE < 64 { 64 } else { bytes / PAGE } }
+
+    func fail(edit self, why: Trouble) { if self.wrong.isNone() { self.wrong = some(why) } }
+
+    // ----- pages in memory -----
+    func put_frame(edit self, number: u64, bytes: List<u8>, dirty: bool): u64 {
+        while self.places.length <= number { self.places.add(0) }
+        self.frames.add(Frame { number: number, bytes: take bytes, dirty: dirty, used: true })
+        self.places[number] = self.frames.length as u32 - 1
+        return self.frames.length - 1
+    }
+    func drop_frame(edit self, at: u64) {
+        self.places[self.frames[at].number] = 0
+        let last = (self.frames.pop()).unwrap()
+        if at < self.frames.length {
+            self.places[last.number] = at as u32
+            self.frames[at] = take last
+        }
+    }
+    func load(edit self, number: u64): u64 {
+        if number < self.places.length && self.places[number] != 0 {
+            let at = self.places[number] as u64
+            self.frames[at].used = true
+            return at
+        }
+        if self.wrong.isSome() { return 0 }
+        if number < 2 || number >= self.end {
+            self.fail(Trouble.Damaged)
+            return 0
+        }
+        var bytes = List<u8>.filled(PAGE, 0)
+        if !self.disk.read(number * PAGE, edit bytes) {
+            self.fail(Trouble.Disk)
+            return 0
+        }
+        if get64(view bytes, 0) != sumOf(view bytes, number) || !sound(view bytes) {
+            self.fail(Trouble.Damaged)
+            return 0
+        }
+        return self.put_frame(number, take bytes, false)
+    }
+    // Between two calls from outside: no more pages than were asked for.
+    func rest(edit self) {
+        if self.frames.length <= self.most { return }
+        var looked: u64 = 0
+        while self.frames.length > self.most && looked < self.frames.length * 2 {
+            self.hand = if self.hand + 1 < self.frames.length { self.hand + 1 } else { 1 }
+            looked += 1
+            if self.frames[self.hand].used {
+                self.frames[self.hand].used = false
+                continue
+            }
+            if self.frames[self.hand].dirty {
+                let written = self.write_out()
+                if !written { return }
+            }
+            let at = self.hand
+            self.drop_frame(at)
+        }
+    }
+    // Writes all changed pages. None of them is one that the last commit needs.
+    func write_out(edit self): bool {
+        var numbers: List<u64> = list[]
+        for frame in self.frames { if frame.dirty { numbers.add(frame.number) } }
+        sort.sort(edit numbers)
+        var i: u64 = 0
+        while i < numbers.length {
+            // Neighbours go in one piece.
+            var piece: List<u8> = list[]
+            let first = numbers[i]
+            while i < numbers.length && numbers[i] == first + piece.length / PAGE && piece.length < PAGE * 256 {
+                let at = self.places[numbers[i]] as u64
+                let sum = sumOf(view self.frames[at].bytes, numbers[i])
+                set64(edit self.frames[at].bytes, 0, sum)
+                piece.addAll(self.frames[at].bytes.slice(0, PAGE))
+                self.frames[at].dirty = false
+                i += 1
+            }
+            if !self.disk.write(first * PAGE, view piece) {
+                self.fail(Trouble.Disk)
+                return false
+            }
+        }
+        return true
+    }
+    func allocate(edit self): u64 {
+        if some(number) = self.free.pop() { return number }
+        self.end += 1
+        return self.end - 1
+    }
+    func make(edit self, kind: u8): u64 {
+        let number = self.allocate()
+        let page = blank(kind, self.turn)
+        let at = self.put_frame(number, take page, true)
+        return number
+    }
+    // Nobody needs this page after the next commit.
+    func release(edit self, number: u64) {
+        let at = self.load(number)
+        if at == 0 { return }
+        let fresh = turnOf(view self.frames[at].bytes) == self.turn
+        self.drop_frame(at)
+        if fresh { self.free.add(number) } else { self.left.add(number) }
+    }
+    // The page may be changed from here on: if the last commit needs it, what is in memory becomes another page.
+    func own(edit self, number: u64): u64 {
+        let at = self.load(number)
+        if at == 0 { return number }
+        if turnOf(view self.frames[at].bytes) == self.turn {
+            self.frames[at].dirty = true
+            return number
+        }
+        let other = self.allocate()
+        while self.places.length <= other { self.places.add(0) }
+        self.places[number] = 0
+        self.places[other] = at as u32
+        self.left.add(number)
+        self.frames[at].number = other
+        self.frames[at].dirty = true
+        set64(edit self.frames[at].bytes, 8, self.turn)
+        return other
+    }
+
+    // ----- trees -----
+    func way(edit self, root: u64, key: view List<u8>): List<Step> {
+        var path: List<Step> = list[]
+        var number = root
+        while path.length < 64 {
+            let at = self.load(number)
+            if at == 0 { return list[] }
+            if self.frames[at].bytes[16] == LEAF {
+                path.add(Step { page: number, at: find(view self.frames[at].bytes, key).at })
+                return take path
+            }
+            if self.frames[at].bytes[16] != BRANCH { break }
+            let child = childFor(view self.frames[at].bytes, key)
+            path.add(Step { page: number, at: child })
+            number = childOf(view self.frames[at].bytes, child)
+        }
+        self.fail(Trouble.Damaged)
+        return list[]
+    }
+    // Makes the pages of a way ones that may be changed, from the root down. Gives the root.
+    func own_way(edit self, path: edit List<Step>): u64 {
+        for i in 0..path.length {
+            let before = path[i].page
+            let now = self.own(before)
+            path[i].page = now
+            if i > 0 && now != before {
+                let above = self.load(path[i - 1].page)
+                setChild(edit self.frames[above].bytes, path[i - 1].at, now)
+            }
+        }
+        return path[0].page
+    }
+    func value_at(edit self, at: u64, i: u64): List<u8> {
+        let cell = cellAt(view self.frames[at].bytes, i)
+        let length = raw.u32At(view self.frames[at].bytes, cell + 2) as u64
+        let from_ = cell + 6 + keyLength(view self.frames[at].bytes, cell)
+        if get16(view self.frames[at].bytes, cell) & FAR == 0 { return list[..self.frames[at].bytes.slice(from_, from_ + length)] }
+        var out: List<u8> = list[]
+        var number = get64(view self.frames[at].bytes, from_)
+        while out.length < length {
+            let part = self.load(number)
+            if part == 0 { return list[] }
+            if self.frames[part].bytes[16] != RUN {
+                self.fail(Trouble.Damaged)
+                return list[]
+            }
+            let more = if length - out.length < PAGE - HEAD { length - out.length } else { PAGE - HEAD }
+            out.addAll(self.frames[part].bytes.slice(HEAD, HEAD + more))
+            number = get64(view self.frames[part].bytes, 24)
+        }
+        return take out
+    }
+    func release_value(edit self, at: u64, i: u64) {
+        let cell = cellAt(view self.frames[at].bytes, i)
+        if get16(view self.frames[at].bytes, cell) & FAR == 0 { return }
+        var number = get64(view self.frames[at].bytes, cell + 6 + keyLength(view self.frames[at].bytes, cell))
+        while number != 0 && self.wrong.isNone() {
+            let part = self.load(number)
+            let next = get64(view self.frames[part].bytes, 24)
+            self.release(number)
+            number = next
+        }
+    }
+    // A leaf's cell. A long value goes into pages of its own first.
+    func leaf_cell(edit self, key: view List<u8>, value: view List<u8>): List<u8> {
+        var cell: List<u8> = list[]
+        let far = value.length > MOST_NEAR
+        cell.reserve(6 + key.length + if far { 8 } else { value.length })
+        add16(edit cell, if far { key.length | FAR } else { key.length })
+        add32(edit cell, value.length)
+        cell.addAll(key.slice(0, key.length))
+        if !far {
+            cell.addAll(value.slice(0, value.length))
+            return take cell
+        }
+        var next: u64 = 0
+        var parts = (value.length + PAGE - HEAD - 1) / (PAGE - HEAD)
+        while parts > 0 {
+            parts -= 1
+            let from_ = parts * (PAGE - HEAD)
+            let to = if from_ + PAGE - HEAD < value.length { from_ + PAGE - HEAD } else { value.length }
+            let number = self.make(RUN)
+            let at = self.load(number)
+            for i in from_..to { self.frames[at].bytes[HEAD + i - from_] = value[i] }
+            set64(edit self.frames[at].bytes, 24, next)
+            next = number
+        }
+        add64(edit cell, next)
+        return take cell
+    }
+    // Puts a cell at its place in the last page of the way, and what a full page gives up in the one above. Gives the root.
+    func put_cell(edit self, path: edit List<Step>, cell: List<u8>): u64 {
+        var more = take cell
+        while some(step) = path.pop() {
+            let at = self.load(step.page)
+            if fits(view self.frames[at].bytes, more.length) {
+                insert(edit self.frames[at].bytes, step.at, more.slice(0, more.length))
+                return if path.length > 0 { path[0].page } else { step.page }
+            }
+            more = self.split(step.page, step.at, view more)
+            if path.length > 0 { continue }
+            // The root was full: one above it.
+            let root = self.make(BRANCH)
+            let top = self.load(root)
+            set64(edit self.frames[top].bytes, 24, step.page)
+            insert(edit self.frames[top].bytes, 0, more.slice(0, more.length))
+            return root
+        }
+        return 0
+    }
+    // Shares a full page and one cell more between it and a new page. Gives the cell for the page above.
+    func split(edit self, number: u64, i: u64, cell: view List<u8>): List<u8> {
+        let at = self.load(number)
+        let old = self.frames[at].bytes.clone()
+        let kind = old[16]
+        let count = countOf(view old)
+        // What comes at the end, as rising numbers do, leaves the full page full.
+        var cut_ = count
+        if i < count {
+            var half: u64 = 0
+            cut_ = 0
+            while half < (PAGE - HEAD) / 2 {
+                let length = if cut_ == i { cell.length } else { cellLength(view old, cellAt(view old, if cut_ < i { cut_ } else { cut_ - 1 })) }
+                half += length + 2
+                cut_ += 1
+            }
+            if cut_ > count { cut_ = count }
+        }
+        var low = blank(kind, self.turn)
+        var high = blank(kind, self.turn)
+        set64(edit low, 24, get64(view old, 24))
+        var above: List<u8> = list[]
+        let right = self.allocate()
+        for j in 0..count + 1 {
+            let from_ = if j == i { 0 as u64 } else { cellAt(view old, if j < i { j } else { j - 1 }) }
+            let part = if j == i { cell.slice(0, cell.length) } else { old.slice(from_, from_ + cellLength(view old, from_)) }
+            if j < cut_ {
+                insert(edit low, j, part)
+                continue
+            }
+            if j == cut_ {
+                let key = raw.u16At(part, 0) as u64 & (FAR - 1)
+                let before = if kind == LEAF { 6 as u64 } else { 10 }
+                var short = key
+                if kind == LEAF && cut_ > 0 {
+                    // As much of the key as tells it from the one before.
+                    let last = keyOf(view low, cut_ - 1)
+                    short = 0
+                    while short < last.length && short < key && last[short] == part[before + short] { short += 1 }
+                    if short < key { short += 1 }
+                }
+                add16(edit above, short)
+                add64(edit above, right)
+                above.addAll(part.slice(before, before + short))
+                if kind == BRANCH {
+                    set64(edit high, 24, raw.u64At(part, 2))
+                    continue
+                }
+            }
+            let end = countOf(view high)
+            insert(edit high, end, part)
+        }
+        self.frames[at].bytes = take low
+        self.frames[at].dirty = true
+        let made = self.put_frame(right, take high, true)
+        return take above
+    }
+    // Joins the pages of a way that hold little with a neighbour, from the last one up. Gives the root.
+    func join(edit self, path: List<Step>): u64 {
+        var level = path.length - 1
+        while level > 0 {
+            let at = self.load(path[level].page)
+            if usedBy(view self.frames[at].bytes) >= PAGE / 4 { break }
+            let above = self.load(path[level - 1].page)
+            let count = countOf(view self.frames[above].bytes)
+            if count == 0 { break }
+            // The cell above that stands between the two.
+            let between = if path[level - 1].at < count { path[level - 1].at } else { count - 1 }
+            let first = childOf(view self.frames[above].bytes, between)
+            let second = childOf(view self.frames[above].bytes, between + 1)
+            let low = self.load(first)
+            let high = self.load(second)
+            if low == 0 || high == 0 { return 0 }
+            let branch = self.frames[low].bytes[16] == BRANCH
+            let key = keyOf(view self.frames[above].bytes, between)
+            let extra = if branch { key.length + 12 } else { 0 }
+            if usedBy(view self.frames[low].bytes) + usedBy(view self.frames[high].bytes) + extra > PAGE - HEAD { break }
+            let kept = self.own(first)
+            setChild(edit self.frames[above].bytes, between, kept)
+            let to = self.load(kept)
+            let from_ = self.frames[high].bytes.clone()
+            if branch {
+                var cell: List<u8> = list[]
+                add16(edit cell, key.length)
+                add64(edit cell, get64(view from_, 24))
+                cell.addAll(key.slice(0, key.length))
+                let end = countOf(view self.frames[to].bytes)
+                insert(edit self.frames[to].bytes, end, cell.slice(0, cell.length))
+            }
+            for i in 0..countOf(view from_) {
+                let cell = cellAt(view from_, i)
+                let end = countOf(view self.frames[to].bytes)
+                insert(edit self.frames[to].bytes, end, from_.slice(cell, cell + cellLength(view from_, cell)))
+            }
+            cut(edit self.frames[above].bytes, between)
+            self.release(second)
+            level -= 1
+        }
+        // A root with one child, or with nothing, is not needed.
+        var root = path[0].page
+        while self.wrong.isNone() {
+            let at = self.load(root)
+            if countOf(view self.frames[at].bytes) > 0 { break }
+            let only = if self.frames[at].bytes[16] == BRANCH { get64(view self.frames[at].bytes, 24) } else { 0 }
+            self.release(root)
+            root = only
+            if root == 0 { break }
+        }
+        return root
+    }
+    func find_in(edit self, root: u64, key: view List<u8>): Option<List<u8>> {
+        if root == 0 { return none }
+        let path = self.way(root, key)
+        if path.length == 0 { return none }
+        let last = path[path.length - 1]
+        let at = self.load(last.page)
+        if !find(view self.frames[at].bytes, key).same { return none }
+        return some(self.value_at(at, last.at))
+    }
+    // The root after the key has this value, and whether the key is new.
+    func put_in(edit self, root: u64, key: view List<u8>, value: view List<u8>): Step {
+        if root == 0 {
+            let leaf = self.make(LEAF)
+            let cell = self.leaf_cell(key, value)
+            let at = self.load(leaf)
+            insert(edit self.frames[at].bytes, 0, cell.slice(0, cell.length))
+            return Step { page: leaf, at: 1 }
+        }
+        var path = self.way(root, key)
+        if path.length == 0 { return Step { page: root, at: 0 } }
+        let top = self.own_way(edit path)
+        let last = path[path.length - 1]
+        let at = self.load(last.page)
+        let there = find(view self.frames[at].bytes, key).same
+        if there {
+            self.release_value(at, last.at)
+            // Pages went, so it may stand elsewhere.
+            let now = self.load(last.page)
+            cut(edit self.frames[now].bytes, last.at)
+        }
+        let cell = self.leaf_cell(key, value)
+        let grown = self.put_cell(edit path, take cell)
+        return Step { page: grown, at: if there { 0 } else { 1 } }
+    }
+    // The root without the key, and whether it was there.
+    func remove_in(edit self, root: u64, key: view List<u8>): Step {
+        if root == 0 { return Step { page: 0, at: 0 } }
+        var path = self.way(root, key)
+        if path.length == 0 { return Step { page: root, at: 0 } }
+        let last = path[path.length - 1]
+        let seen = self.load(last.page)
+        if !find(view self.frames[seen].bytes, key).same { return Step { page: root, at: 0 } }
+        let top = self.own_way(edit path)
+        let number = path[path.length - 1].page
+        let at = self.load(number)
+        self.release_value(at, last.at)
+        let now = self.load(number)
+        cut(edit self.frames[now].bytes, last.at)
+        return Step { page: self.join(take path), at: 1 }
+    }
+
+    /// The tree with this name; one that is not there yet is empty, and in the file once it holds something.
+    pub func tree(edit self, name: view str): Tree {
+        for i, held in self.trees { if held.name == name { return Tree { at: i } } }
+        var root: u64 = 0
+        var count: u64 = 0
+        let top = self.root
+        let key = text(name)
+        let kept = self.find_in(top, view key)
+        if some(where_) = view kept {
+            if where_.length == 16 {
+                root = get64(where_, 0)
+                count = get64(where_, 8)
+            } else { self.fail(Trouble.Damaged) }
+        }
+        self.trees.add(Held { name: String(name), root: root, count: count, keptRoot: root, keptCount: count, inFile: kept.isSome() })
+        return Tree { at: self.trees.length - 1 }
+    }
+    /// The names of all trees that hold something.
+    pub func names(edit self): List<String> {
+        var out: List<String> = list[]
+        for held in self.trees { if held.root != 0 { out.add(held.name.clone()) } }
+        let top = self.root
+        var at = Cursor { path: list[], key: list[], value: list[], seen: 0, begun: false, back: false, far: false }
+        while at.step(edit self, top) {
+            let name = String.fromBytes(at.key.clone()) ?: continue
+            var known = false
+            for held in self.trees { if held.name == name { known = true } }
+            if !known { out.add(take name) }
+        }
+        sort.sort(edit out)
+        return take out
+    }
+    /// The value of a key.
+    pub func get(edit self, tree: Tree, key: view List<u8>): Option<List<u8>> {
+        self.rest()
+        let root = self.trees[tree.at].root
+        return self.find_in(root, key)
+    }
+    /// Gives the key this value, whether it had one or not. False when the key is longer than `MOST_KEY`, or when something
+    /// is wrong (`trouble`).
+    pub func put(edit self, tree: Tree, key: view List<u8>, value: view List<u8>): bool {
+        if key.length > MOST_KEY || value.length >= 4294967296 || self.wrong.isSome() { return false }
+        self.rest()
+        let root = self.trees[tree.at].root
+        let done = self.put_in(root, key, value)
+        self.trees[tree.at].root = done.page
+        self.trees[tree.at].count += done.at
+        self.changes += 1
+        return self.wrong.isNone()
+    }
+    /// Takes the key away. False when it was not there.
+    pub func remove(edit self, tree: Tree, key: view List<u8>): bool {
+        if self.wrong.isSome() { return false }
+        self.rest()
+        let root = self.trees[tree.at].root
+        let done = self.remove_in(root, key)
+        self.trees[tree.at].root = done.page
+        self.trees[tree.at].count -= done.at
+        if done.at != 0 { self.changes += 1 }
+        return done.at != 0
+    }
+    /// Takes all keys away.
+    pub func clear(edit self, tree: Tree) {
+        if self.wrong.isSome() { return }
+        var all: List<u64> = list[self.trees[tree.at].root]
+        while some(number) = all.pop() {
+            if number == 0 || self.wrong.isSome() { continue }
+            let at = self.load(number)
+            let branch = self.frames[at].bytes[16] == BRANCH
+            for i in 0..countOf(view self.frames[at].bytes) + if branch { 1 } else { 0 } {
+                if branch {
+                    all.add(childOf(view self.frames[at].bytes, i))
+                    continue
+                }
+                // The pages of a long value go, and this one may stand elsewhere then.
+                let now = self.load(number)
+                self.release_value(now, i)
+            }
+            self.release(number)
+            self.rest()
+        }
+        self.trees[tree.at].root = 0
+        self.trees[tree.at].count = 0
+        self.changes += 1
+    }
+    /// Whether anything changed since the last commit.
+    pub func changed(view self): bool {
+        for held in self.trees { if held.root != held.keptRoot || held.count != held.keptCount { return true } }
+        return false
+    }
+    /// Keeps all that changed since the last commit. Once it says so, a power cut takes nothing of it back.
+    pub func commit(edit self): Result<unit, Trouble> {
+        if some(why) = self.wrong { return err(why) }
+        if !self.changed() { return ok(()) }
+        for i in 0..self.trees.length {
+            if self.trees[i].root == self.trees[i].keptRoot && self.trees[i].count == self.trees[i].keptCount { continue }
+            let key = text(self.trees[i].name)
+            let top = self.root
+            if self.trees[i].root == 0 {
+                let gone = self.remove_in(top, view key)
+                self.root = gone.page
+                continue
+            }
+            var value: List<u8> = list[]
+            add64(edit value, self.trees[i].root)
+            add64(edit value, self.trees[i].count)
+            let put = self.put_in(top, view key, view value)
+            self.root = put.page
+        }
+        if some(why) = self.wrong { return err(why) }
+        // From here on `free` is what the next commit may use: also what this one no longer needs.
+        let head = self.write_free()
+        if !self.write_out() { return err(Trouble.Disk) }
+        let number = self.turn % 2
+        let start = start_page(number, self.turn, self.root, self.end, head)
+        if !self.disk.flush() || !self.disk.write(number * PAGE, view start) || !self.disk.flush() {
+            self.fail(Trouble.Disk)
+            return err(Trouble.Disk)
+        }
+        self.turn += 1
+        for edit held in self.trees {
+            held.keptRoot = held.root
+            held.keptCount = held.count
+        }
+        self.keptRoot = self.root
+        self.keptFree = self.free.clone()
+        // The file gives back a long free end.
+        if self.long < self.end { self.long = self.end }
+        if self.long > self.end + 64 && self.disk.resize(self.end * PAGE) { self.long = self.end }
+        self.keptEnd = self.end
+        return ok(())
+    }
+    // Writes down which pages are free after this commit. Gives the first page of the list, or 0.
+    func write_free(edit self): u64 {
+        // The pages for the list come from those that are free already.
+        var own: List<u64> = list[]
+        let all = self.free.length + self.left.length + self.chain.length
+        let wanted = (all + RUNS - 1) / RUNS
+        for i in 0..wanted { own.add(self.allocate()) }
+        while some(number) = self.left.pop() { self.free.add(number) }
+        while some(number) = self.chain.pop() {
+            if number < self.places.length && self.places[number] != 0 { self.drop_frame(self.places[number] as u64) }
+            self.free.add(number)
+        }
+        sort.sort(edit self.free)
+        // Free pages at the end are no part of the file any more.
+        while self.free.length > 0 && self.free[self.free.length - 1] == self.end - 1 {
+            let gone = self.free.pop()
+            self.end -= 1
+        }
+        var head: u64 = 0
+        var i: u64 = 0
+        for number in own {
+            var page = blank(FREE, self.turn)
+            var count: u64 = 0
+            while i < self.free.length && count < RUNS {
+                let first = self.free[i]
+                var many: u64 = 0
+                while i < self.free.length && self.free[i] == first + many {
+                    many += 1
+                    i += 1
+                }
+                set64(edit page, HEAD + count * 16, first)
+                set64(edit page, HEAD + count * 16 + 8, many)
+                count += 1
+            }
+            set16(edit page, 18, count)
+            set64(edit page, 24, head)
+            head = number
+            let at = self.put_frame(number, take page, true)
+        }
+        self.chain = take own
+        // The lowest go first, so that the file stays short.
+        sort.sortBy(edit self.free, (a, b) => a > b)
+        return head
+    }
+    /// Forgets all that changed since the last commit.
+    pub func undo(edit self) {
+        if self.wrong.isSome() { return }
+        var at = self.frames.length
+        while at > 1 {
+            at -= 1
+            if turnOf(view self.frames[at].bytes) == self.turn { self.drop_frame(at) }
+        }
+        for edit held in self.trees {
+            held.root = held.keptRoot
+            held.count = held.keptCount
+        }
+        self.root = self.keptRoot
+        self.end = self.keptEnd
+        self.free = self.keptFree.clone()
+        self.left = list[]
+        self.changes += 1
+    }
+    /// Reads every page. None when all are as they were written, and each is used in one place or free.
+    pub func check(edit self): Option<Trouble> {
+        var seen = List<bool>.filled(self.end, false)
+        var all: List<u64> = list[self.root]
+        let names = self.names()
+        for name in names {
+            let tree = self.tree(name)
+            all.add(self.trees[tree.at].root)
+        }
+        all.addAll(self.chain.slice(0, self.chain.length))
+        while some(number) = all.pop() {
+            if number == 0 || self.wrong.isSome() { continue }
+            if number >= self.end || seen[number] {
+                self.fail(Trouble.Damaged)
+                break
+            }
+            seen[number] = true
+            self.rest()
+            let at = self.load(number)
+            let kind = self.frames[at].bytes[16]
+            if kind == RUN { all.add(get64(view self.frames[at].bytes, 24)) }
+            if kind == BRANCH { for k in 0..countOf(view self.frames[at].bytes) + 1 { all.add(childOf(view self.frames[at].bytes, k)) } }
+            if kind != LEAF { continue }
+            for i in 0..countOf(view self.frames[at].bytes) {
+                let cell = cellAt(view self.frames[at].bytes, i)
+                if get16(view self.frames[at].bytes, cell) & FAR == 0 { continue }
+                all.add(get64(view self.frames[at].bytes, cell + 6 + keyLength(view self.frames[at].bytes, cell)))
+            }
+        }
+        for number in self.free {
+            if number >= self.end || seen[number] {
+                self.fail(Trouble.Damaged)
+                break
+            }
+            seen[number] = true
+        }
+        for number in self.left { if number < self.end { seen[number] = true } }
+        // Each page has one place where it is used, or is free.
+        for number in 2..self.end { if !seen[number] { self.fail(Trouble.Damaged) } }
+        return self.wrong
+    }
+}
+func text(of: view str): List<u8> {
+    var out: List<u8> = list[]
+    for i in 0..of.byteLength { out.add(of.byte(i)) }
+    return take out
+}
+
+/// Goes through the keys of a tree in their order. It keeps its place when the tree changes in between.
+pub opaque struct Cursor {
+    path: List<Step>
+    key: List<u8>
+    value: List<u8>
+    seen: u64
+    begun: bool
+    back: bool
+    // From the very end, backwards.
+    far: bool
+
+    pub func keyBytes(view self): view List<u8> from self { return view self.key }
+    pub func valueBytes(view self): view List<u8> from self { return view self.value }
+    /// The next key and its value. False after the last one.
+    pub func next(edit self, store: edit Store, tree: Tree): bool {
+        store.rest()
+        let root = store.trees[tree.at].root
+        return self.step(edit store, root)
+    }
+    func step(edit self, store: edit Store, root: u64): bool {
+        if root == 0 { return false }
+        if self.path.length == 0 || self.seen != store.changes {
+            self.path = if self.far && !self.begun { last_way(edit store, root) } else { store.way(root, view self.key) }
+            self.seen = store.changes
+            if self.path.length == 0 { return false }
+            // Of the key it stands at: forwards not once more, backwards also itself at the start.
+            let last = self.path.length - 1
+            let at = store.load(self.path[last].page)
+            if self.begun != self.back && find(view store.frames[at].bytes, view self.key).same { self.path[last].at += 1 }
+        }
+        while true {
+            let last = self.path[self.path.length - 1]
+            let at = store.load(last.page)
+            if at == 0 { return false }
+            let count = countOf(view store.frames[at].bytes)
+            if if self.back { last.at > 0 } else { last.at < count } {
+                let i = if self.back { last.at - 1 } else { last.at }
+                self.key = keyOf(view store.frames[at].bytes, i)
+                self.value = store.value_at(at, i)
+                self.path[self.path.length - 1].at = if self.back { i } else { i + 1 }
+                self.begun = true
+                return store.wrong.isNone()
+            }
+            if !self.turn(edit store) { return false }
+        }
+        return false
+    }
+    // To the leaf beside this one.
+    func turn(edit self, store: edit Store): bool {
+        let gone = self.path.pop()
+        while some(step) = self.path.pop() {
+            let at = store.load(step.page)
+            if if self.back { step.at == 0 } else { step.at == countOf(view store.frames[at].bytes) } { continue }
+            let to = if self.back { step.at - 1 } else { step.at + 1 }
+            self.path.add(Step { page: step.page, at: to })
+            var number = childOf(view store.frames[at].bytes, to)
+            while self.path.length < 64 {
+                let next = store.load(number)
+                if next == 0 { return false }
+                let count = countOf(view store.frames[next].bytes)
+                self.path.add(Step { page: number, at: if self.back { count } else { 0 } })
+                if store.frames[next].bytes[16] != BRANCH { return true }
+                number = childOf(view store.frames[next].bytes, if self.back { count } else { 0 })
+            }
+            return false
+        }
+        // Past the end it stays there.
+        self.seen = store.changes + 1
+        return false
+    }
+}
+func last_way(store: edit Store, root: u64): List<Step> {
+    var path: List<Step> = list[]
+    var number = root
+    while path.length < 64 {
+        let at = store.load(number)
+        if at == 0 { return list[] }
+        let count = countOf(view store.frames[at].bytes)
+        path.add(Step { page: number, at: count })
+        if store.frames[at].bytes[16] != BRANCH { return take path }
+        number = childOf(view store.frames[at].bytes, count)
+    }
+    return list[]
+}
+/// From the first key that is not before `key`, upwards.
+pub func from(key: List<u8>): Cursor { return Cursor { path: list[], key: take key, value: list[], seen: 0, begun: false, back: false, far: false } }
+/// From the last key that is not behind `key`, downwards.
+pub func backFrom(key: List<u8>): Cursor { return Cursor { path: list[], key: take key, value: list[], seen: 0, begun: false, back: true, far: false } }
+/// From the last key of all, downwards.
+pub func backwards(): Cursor { return Cursor { path: list[], key: list[], value: list[], seen: 0, begun: false, back: true, far: true } }
+
+// ---------- opening ----------
+
+func start_page(number: u64, turn: u64, root: u64, end: u64, free: u64): List<u8> {
+    var page = blank(START, turn)
+    set64(edit page, HEAD, MAGIC)
+    set32(edit page, HEAD + 8, VERSION as u64)
+    set32(edit page, HEAD + 12, PAGE)
+    set64(edit page, HEAD + 16, root)
+    set64(edit page, HEAD + 24, end)
+    set64(edit page, HEAD + 32, free)
+    let sum = sumOf(view page, number)
+    set64(edit page, 0, sum)
+    return take page
+}
+// Whether these are the first two pages of a store that was being made when the power went: each byte is as it should be, or 0.
+func half_made(page: view List<u8>, whole: view List<u8>): bool {
+    for i in 0..page.length { if page[i] != 0 && page[i] != whole[i] { return false } }
+    return true
+}
+/// Opens the store on a disk, or makes an empty one on an empty disk.
+pub func open(disk: Box<dyn disks.Disk>): Result<Store, Trouble> {
+    var there = take disk
+    let size = there.size() ?: return err(Trouble.Disk)
+    var starts: List<List<u8>> = list[]
+    for i in 0..(2 as u64) {
+        var page = List<u8>.filled(PAGE, 0)
+        if size >= (i + 1) * PAGE { if !there.read(i * PAGE, edit page) { return err(Trouble.Disk) } }
+        else if size > i * PAGE {
+            var part = List<u8>.filled(size - i * PAGE, 0)
+            if !there.read(i * PAGE, edit part) { return err(Trouble.Disk) }
+            for k in 0..part.length { page[k] = part[k] }
+        }
+        starts.add(take page)
+    }
+    var best: Option<u64> = none
+    for i in 0..(2 as u64) {
+        if get64(view starts[i], HEAD) != MAGIC || get64(view starts[i], 0) != sumOf(view starts[i], i) { continue }
+        if raw.u32At(view starts[i], HEAD + 8) != VERSION || raw.u32At(view starts[i], HEAD + 12) as u64 != PAGE { return err(Trouble.NotAStore) }
+        let newer = if some(other) = best { turnOf(view starts[i]) > turnOf(view starts[other]) } else { true }
+        if newer { best = some(i) }
+    }
+    if best.isNone() {
+        if size > PAGE * 2 { return err(Trouble.NotAStore) }
+        var both: List<u8> = list[]
+        for i in 0..(2 as u64) {
+            let whole = start_page(i, i, 0, 2, 0)
+            if !half_made(view starts[i], view whole) { return err(Trouble.NotAStore) }
+            both.addAll(whole.slice(0, PAGE))
+        }
+        if !there.write(0, view both) || !there.flush() { return err(Trouble.Disk) }
+        starts = list[start_page(0, 0, 0, 2, 0), start_page(1, 1, 0, 2, 0)]
+        best = some(1)
+    }
+    let start = view starts[best ?: 0]
+    let turn = turnOf(start)
+    let root = get64(start, HEAD + 16)
+    let end = get64(start, HEAD + 24)
+    let nothing = Frame { number: 0, bytes: blank(LEAF, 0), dirty: false, used: true }
+    var out = Store { disk: take there, frames: list[take nothing], places: list[], most: 8192, hand: 0, turn: turn + 1, root: root, end: end, free: list[], left: list[], chain: list[], keptRoot: root, keptEnd: end, keptFree: list[], long: size / PAGE, trees: list[], changes: 1, wrong: none }
+    var next = get64(start, HEAD + 32)
+    while next != 0 {
+        let at = out.load(next)
+        if at == 0 { return err(out.wrong ?: Trouble.Damaged) }
+        let count = countOf(view out.frames[at].bytes)
+        if out.frames[at].bytes[16] != FREE || count > RUNS || out.chain.length > end { return err(Trouble.Damaged) }
+        out.chain.add(next)
+        for i in 0..count {
+            let first = get64(view out.frames[at].bytes, HEAD + i * 16)
+            let many = get64(view out.frames[at].bytes, HEAD + i * 16 + 8)
+            if first < 2 || first >= end || many > end - first || out.free.length + many > end { return err(Trouble.Damaged) }
+            for k in 0..many { out.free.add(first + k) }
+        }
+        next = get64(view out.frames[at].bytes, 24)
+    }
+    sort.sortBy(edit out.free, (a, b) => a > b)
+    out.keptFree = out.free.clone()
+    return ok(take out)
+}

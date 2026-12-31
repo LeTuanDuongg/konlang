@@ -1,0 +1,419 @@
+// Peer-to-peer rollback for 2 to 8 players. Each machine runs the whole game: its own input takes effect `delay`
+// frames later, a missing remote input is guessed (the player's last one), and when the real one differs the game goes
+// back to that frame and runs forward again. The game must be deterministic; its inputs are one u64 per player.
+//
+// This module keeps the inputs and says what to redo. The game keeps the saved states, in `slots()` places:
+//
+//     if session.canAdvance() {
+//         let at = session.addLocal(buttons)               // send `at` and `buttons` to the others, resend for a while
+//         if some(back) = session.takeRollback() {
+//             state = saved[session.slot(back)]
+//             for f in back..session.frame { session.inputs(f, edit now)  simulate(edit state, view now)
+//                                            saved[session.slot(f + 1)] = state }
+//         }
+//         session.inputs(session.frame, edit now)
+//         simulate(edit state, view now)
+//         session.advance()
+//         saved[session.slot(session.frame)] = state
+//     }
+//
+// Remote inputs arrive through addRemote in any order, repeated or lost and resent. To catch a game that is not
+// deterministic, give localHash and remoteHash the hash of the state after each confirmed frame and watch desync().
+//
+// Jitter smoothing: after tune(frameTime, minDelay, maxDelay), hand remote inputs to addRemoteAt with the time they
+// arrived (any clock, in the unit of frameTime). Each input's arrival is compared with when its frame is due; the
+// spread of that over the last JITTER_WINDOW inputs of each player is the jitter, and `delay` follows it: one frame up
+// at once when the jitter grows, one frame down only after a whole window of calm. When the delay grows, the frames in
+// between get the same input; when it shrinks, addLocal keeps the inputs already given and takes none until the
+// frame catches up. Send what localInput says for the frames you send, not your own copy.
+//
+// Which field differs: put `derive(FieldHashes)` on the state struct and on every struct inside it. Then
+// `state.fieldHashes("", edit paths, edit hashes)` lists each field's path ("hero.pos.y") and a hash of its value, in
+// declaration order. Give the hashes to localFields and remoteFields as well as the frame hash, keep the paths (they
+// are the same on every machine) and, once desync() reports a frame, desyncField() says which entry of `paths` differs
+// first. A field may be an integer, a float, a bool, a String, a List of integers or floats, or a struct with the same
+// derive; anything else does not compile.
+
+pub const HISTORY: u64 = 128
+// How many recent arrivals per player the jitter is measured over.
+pub const JITTER_WINDOW: u64 = 32
+// Recent frames whose field hashes are kept, on each side.
+pub const FIELD_FRAMES: u64 = 32
+
+// The generated method walks the fields at compile time (I11 `fieldsOf`, spec 26.20) and names only built-in types, so
+// it works in whatever module derives it.
+@generator
+struct FieldHashes {
+    @wraps
+    func fieldHashes(view self, prefix: view str, paths: edit List<String>, hashes: edit List<u64>) {
+        for field in fieldsOf<Self>() {
+            var path = String(prefix)
+            if prefix.byteLength > 0 {
+                path.append(".")
+            }
+            path.append(field.name)
+            var hash: u64 = 14695981039346656037
+            var leaf = true
+            if field.is<u64>() || field.is<u32>() || field.is<u16>() || field.is<u8>() {
+                hash = (hash ^ (field.get(self) as u64)) * 1099511628211
+            } else if field.is<i64>() || field.is<i32>() || field.is<i16>() || field.is<i8>() {
+                hash = (hash ^ ((field.get(self) as i64) as u64)) * 1099511628211
+            } else if field.is<f64>() {
+                hash = (hash ^ field.get(self).bits()) * 1099511628211
+            } else if field.is<f32>() {
+                hash = (hash ^ (field.get(self) as f64).bits()) * 1099511628211
+            } else if field.is<bool>() {
+                if field.get(self) {
+                    hash = (hash ^ 1) * 1099511628211
+                }
+            } else if field.is<String>() {
+                let size = field.get(self).byteLength
+                for i in 0..size {
+                    hash = (hash ^ (field.get(self).byte(i) as u64)) * 1099511628211
+                }
+            } else if field.is<List<u64>>() || field.is<List<u32>>() || field.is<List<u8>>() {
+                let size = field.get(self).length
+                for i in 0..size {
+                    hash = (hash ^ (field.get(self)[i] as u64)) * 1099511628211
+                }
+            } else if field.is<List<i64>>() || field.is<List<i32>>() {
+                let size = field.get(self).length
+                for i in 0..size {
+                    hash = (hash ^ ((field.get(self)[i] as i64) as u64)) * 1099511628211
+                }
+            } else if field.is<List<f64>>() {
+                let size = field.get(self).length
+                for i in 0..size {
+                    hash = (hash ^ field.get(self)[i].bits()) * 1099511628211
+                }
+            } else {
+                leaf = false
+                // Bound first: given straight as the argument, the slice is refused (K2-CALL-001).
+                let within = path.sliceBytes(0, path.byteLength)
+                field.get(self).fieldHashes(within, edit paths, edit hashes)
+            }
+            if leaf {
+                paths.add(take path)
+                hashes.add(hash)
+            }
+        }
+    }
+}
+
+pub struct Session {
+    pub players: u64
+    pub local: u64
+    pub delay: u64
+    pub maxPrediction: u64
+    // The next frame to simulate.
+    pub frame: u64
+    // Per player and place f % HISTORY: the frame the place holds (frame + 1, 0 when empty) and its real input.
+    known: List<u64>
+    real: List<u64>
+    // What each frame was simulated with.
+    used: List<u64>
+    // Per player, how many frames from 0 are all known.
+    upTo: List<u64>
+    // The earliest frame simulated with a wrong guess, plus 1; 0 when none.
+    wrong: u64
+    mine: List<u64>
+    mineAt: List<u64>
+    theirs: List<u64>
+    theirsAt: List<u64>
+    differs: u64
+    // Jitter smoothing, off while frameTime is 0. Per player and place: when an input arrived minus when its frame
+    // was due, the last JITTER_WINDOW of them; how many are held; the jitter they show, in frames.
+    frameTime: u64
+    minDelay: u64
+    maxDelay: u64
+    late: List<i64>
+    lateCount: List<u64>
+    jitterOf: List<u64>
+    sorted: List<i64>
+    // Frames in a row the delay could have been lower.
+    calm: u64
+    // Field hashes of the last FIELD_FRAMES frames, `fieldCount` per frame, and the frame each place holds (+ 1).
+    fieldCount: u64
+    mineFields: List<u64>
+    mineFieldsAt: List<u64>
+    theirFields: List<u64>
+    theirFieldsAt: List<u64>
+    // The first differing field at the desync frame, plus 1, once both sides' field hashes of it were here.
+    differsField: u64
+
+    // How many frames from 0 have every player's real input.
+    pub func confirmed(view self): u64 {
+        var low = self.upTo[0]
+        for p in 1..self.players {
+            if self.upTo[p] < low { low = self.upTo[p] }
+        }
+        return low
+    }
+
+    // How many of this player's frames from 0 are here: send it to them, and resend their inputs from it.
+    pub func received(view self, player: u64): u64 {
+        if player >= self.players { return 0 }
+        return self.upTo[player]
+    }
+
+    // False while guessing further would exceed maxPrediction: wait for the others.
+    pub func canAdvance(view self): bool {
+        return self.frame < self.confirmed() + self.maxPrediction
+    }
+
+    pub func slots(view self): u64 { return self.maxPrediction + 1 }
+    pub func slot(view self, frame: u64): u64 { return frame % (self.maxPrediction + 1) }
+
+    func store(edit self, player: u64, at: u64, input: u64) {
+        let place = player * HISTORY + at % HISTORY
+        self.known[place] = at + 1
+        self.real[place] = input
+        while self.known[player * HISTORY + self.upTo[player] % HISTORY] == self.upTo[player] + 1 {
+            self.upTo[player] = self.upTo[player] + 1
+        }
+    }
+
+    // This machine's input, for frame + delay, which is returned. A second call for the same frame changes nothing.
+    // While a shrinking delay catches up the input is not taken, and the last frame already given is returned.
+    pub func addLocal(edit self, input: u64): u64 {
+        if self.frameTime > 0 { self.follow() }
+        let at = self.frame + self.delay
+        let have = self.upTo[self.local]
+        if at < have { return have - 1 }
+        var f = have
+        while f <= at {
+            self.store(self.local, f, input)
+            f += 1
+        }
+        return at
+    }
+
+    // The input this machine gave for frame `at`, for sending; 0 when it is not given yet or too old to keep.
+    pub func localInput(view self, at: u64): u64 {
+        let have = self.upTo[self.local]
+        if at >= have || at + HISTORY <= have { return 0 }
+        return self.real[self.local * HISTORY + at % HISTORY]
+    }
+
+    // Turns on jitter smoothing: frames are `frameTime` apart on the clock addRemoteAt is given, and `delay` stays in
+    // minDelay..maxDelay (at most 16). frameTime 0 turns it off and leaves the delay where it is.
+    pub func tune(edit self, frameTime: u64, minDelay: u64, maxDelay: u64) {
+        var high = maxDelay
+        if high > 16 { high = 16 }
+        var low = minDelay
+        if low > high { low = high }
+        self.frameTime = frameTime
+        self.minDelay = low
+        self.maxDelay = high
+        self.calm = 0
+    }
+
+    // Like addRemote, and notes `now`, the time the input arrived, for the jitter of that player.
+    pub func addRemoteAt(edit self, player: u64, at: u64, input: u64, now: i64): bool {
+        if !self.addRemote(player, at, input) { return false }
+        if self.frameTime > 0 { self.noteArrival(player, at, now) }
+        return true
+    }
+
+    func noteArrival(edit self, player: u64, at: u64, now: i64) {
+        let held = self.lateCount[player]
+        let base = player * JITTER_WINDOW
+        self.late[base + held % JITTER_WINDOW] = now - (at * self.frameTime) as i64
+        self.lateCount[player] = held + 1
+        var count = held + 1
+        if count > JITTER_WINDOW { count = JITTER_WINDOW }
+        // Insertion sort of the window into `sorted`; the spread is the 90th percentile less the earliest.
+        for i in 0..count {
+            let value = self.late[base + i]
+            var j = i
+            while j > 0 && self.sorted[j - 1] > value {
+                self.sorted[j] = self.sorted[j - 1]
+                j -= 1
+            }
+            self.sorted[j] = value
+        }
+        let spread = (self.sorted[(count - 1) * 9 / 10] - self.sorted[0]) as u64
+        self.jitterOf[player] = (spread + self.frameTime - 1) / self.frameTime
+    }
+
+    // The largest jitter of any player, in frames.
+    pub func jitter(view self): u64 {
+        var most: u64 = 0
+        for p in 0..self.players {
+            if p != self.local && self.jitterOf[p] > most { most = self.jitterOf[p] }
+        }
+        return most
+    }
+
+    // The delay the measured jitter asks for.
+    pub func wantedDelay(view self): u64 {
+        var want = self.minDelay + self.jitter()
+        if want > self.maxDelay { want = self.maxDelay }
+        return want
+    }
+
+    func follow(edit self) {
+        let want = self.wantedDelay()
+        if want > self.delay {
+            self.delay = self.delay + 1
+            self.calm = 0
+        } else if want < self.delay {
+            self.calm = self.calm + 1
+            if self.calm >= JITTER_WINDOW {
+                self.delay = self.delay - 1
+                self.calm = 0
+            }
+        } else {
+            self.calm = 0
+        }
+    }
+
+    // Another player's input for frame `at`. Repeats and frames too far ahead to keep are dropped (false).
+    pub func addRemote(edit self, player: u64, at: u64, input: u64): bool {
+        if player >= self.players || player == self.local { return false }
+        if at < self.upTo[player] || at >= self.upTo[player] + HISTORY / 2 { return false }
+        if self.known[player * HISTORY + at % HISTORY] == at + 1 { return false }
+        self.store(player, at, input)
+        if at < self.frame && self.used[player * HISTORY + at % HISTORY] != input {
+            if self.wrong == 0 || at + 1 < self.wrong { self.wrong = at + 1 }
+        }
+        return true
+    }
+
+    // The frame to load and simulate again from, once; none when every guess so far held.
+    pub func takeRollback(edit self): Option<u64> {
+        if self.wrong == 0 { return none }
+        let back = self.wrong - 1
+        self.wrong = 0
+        return some(back)
+    }
+
+    // The inputs to simulate frame `at` with, one per player: the real one, or the player's last real one.
+    pub func inputs(edit self, at: u64, out: edit List<u64>) {
+        out.clear()
+        for p in 0..self.players {
+            let place = p * HISTORY + at % HISTORY
+            var value: u64 = 0
+            if self.known[place] == at + 1 {
+                value = self.real[place]
+            } else if self.upTo[p] > 0 {
+                value = self.real[p * HISTORY + (self.upTo[p] - 1) % HISTORY]
+            }
+            self.used[place] = value
+            out.add(value)
+        }
+    }
+
+    pub func advance(edit self) { self.frame = self.frame + 1 }
+
+    func compare(edit self, at: u64) {
+        let place = at % HISTORY
+        if at < self.confirmed() && self.mineAt[place] == at + 1 && self.theirsAt[place] == at + 1 &&
+            self.mine[place] != self.theirs[place] && (self.differs == 0 || at + 1 < self.differs) {
+            self.differs = at + 1
+            self.differsField = 0
+        }
+        self.pinField()
+    }
+
+    // The hash of the state after frame `at`. Only confirmed frames are compared, so report a frame again after
+    // simulating it again.
+    pub func localHash(edit self, at: u64, hash: u64) {
+        self.mine[at % HISTORY] = hash
+        self.mineAt[at % HISTORY] = at + 1
+        self.compare(at)
+    }
+
+    // Another machine's hash for a frame it had confirmed.
+    pub func remoteHash(edit self, at: u64, hash: u64) {
+        self.theirs[at % HISTORY] = hash
+        self.theirsAt[at % HISTORY] = at + 1
+        self.compare(at)
+    }
+
+    // The first frame found where the two machines' states differ.
+    pub func desync(view self): Option<u64> {
+        if self.differs == 0 { return none }
+        return some(self.differs - 1)
+    }
+
+    // This machine's field hashes after frame `at` (see the top of this file). False when their number is not the
+    // number given first.
+    pub func localFields(edit self, at: u64, hashes: view List<u64>): bool {
+        let kept = keepFields(edit self.fieldCount, at, hashes, edit self.mineFields, edit self.mineFieldsAt)
+        self.pinField()
+        return kept
+    }
+
+    // Another machine's field hashes after frame `at`.
+    pub func remoteFields(edit self, at: u64, hashes: view List<u64>): bool {
+        let kept = keepFields(edit self.fieldCount, at, hashes, edit self.theirFields, edit self.theirFieldsAt)
+        self.pinField()
+        return kept
+    }
+
+    // Notes the first differing field of the desync frame while both sides' hashes of it are kept.
+    func pinField(edit self) {
+        if self.differs == 0 || self.differsField != 0 || self.fieldCount == 0 { return }
+        let at = self.differs - 1
+        let place = at % FIELD_FRAMES
+        if self.mineFieldsAt[place] != at + 1 || self.theirFieldsAt[place] != at + 1 { return }
+        for i in 0..self.fieldCount {
+            if self.mineFields[place * self.fieldCount + i] != self.theirFields[place * self.fieldCount + i] {
+                self.differsField = i + 1
+                return
+            }
+        }
+    }
+
+    // At the frame desync() reports, the first field whose hash differs: an index into the paths of fieldHashes.
+    // None when there is no desync, or both sides' field hashes of that frame were not given within FIELD_FRAMES
+    // frames of each other.
+    pub func desyncField(view self): Option<u64> {
+        if self.differsField == 0 { return none }
+        return some(self.differsField - 1)
+    }
+}
+
+func keepFields(count: edit u64, at: u64, hashes: view List<u64>, store: edit List<u64>, tags: edit List<u64>): bool {
+    if count == 0 && hashes.length > 0 { count = hashes.length }
+    if hashes.length != count { return false }
+    while store.length < FIELD_FRAMES * count { store.add(0) }
+    let place = at % FIELD_FRAMES
+    for i in 0..count { store[place * count + i] = hashes[i] }
+    tags[place] = at + 1
+    return true
+}
+
+// `players` is 2 to 8, `local` this machine's player, `delay` at most 16 and `maxPrediction` 1 to 60 frames; values
+// outside are brought inside. The first `delay` frames have no input from anyone.
+pub func session(players: u64, local: u64, delay: u64, maxPrediction: u64): Session {
+    var count = players
+    if count < 2 { count = 2 }
+    if count > 8 { count = 8 }
+    var me = local
+    if me >= count { me = 0 }
+    var wait = delay
+    if wait > 16 { wait = 16 }
+    var ahead = maxPrediction
+    if ahead < 1 { ahead = 1 }
+    if ahead > 60 { ahead = 60 }
+    var upTo: List<u64> = list[]
+    var known: List<u64> = List<u64>.filled(count * HISTORY, 0)
+    var real: List<u64> = List<u64>.filled(count * HISTORY, 0)
+    for p in 0..count {
+        for f in 0..wait { known[p * HISTORY + f] = f + 1 }
+        upTo.add(wait)
+    }
+    return Session {
+        players: count, local: me, delay: wait, maxPrediction: ahead, frame: 0,
+        known: take known, real: take real, used: List<u64>.filled(count * HISTORY, 0), upTo: take upTo, wrong: 0,
+        mine: List<u64>.filled(HISTORY, 0), mineAt: List<u64>.filled(HISTORY, 0),
+        theirs: List<u64>.filled(HISTORY, 0), theirsAt: List<u64>.filled(HISTORY, 0), differs: 0,
+        frameTime: 0, minDelay: wait, maxDelay: wait, late: List<i64>.filled(count * JITTER_WINDOW, 0),
+        lateCount: List<u64>.filled(count, 0), jitterOf: List<u64>.filled(count, 0),
+        sorted: List<i64>.filled(JITTER_WINDOW, 0), calm: 0,
+        fieldCount: 0, mineFields: list[], mineFieldsAt: List<u64>.filled(FIELD_FRAMES, 0), theirFields: list[],
+        theirFieldsAt: List<u64>.filled(FIELD_FRAMES, 0), differsField: 0,
+    }
+}

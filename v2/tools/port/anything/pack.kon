@@ -1,0 +1,386 @@
+// A pack: a folder whose pack.json says what the original is, what the Kon port is and which functions they share, with
+// the recorded calls (vectors.jsonl) or program runs (cases/) beside it. docs/guide/KON_ANYTHING.md has the format.
+import "../../../lib/sys.kon" as sys
+import "../../../lib/json.kon" as json
+import "../../../lib/crypto.kon" as crypto
+import "../../common/bytes.kon" as text
+import "../../common/files.kon" as disk
+import "../../common/process.kon" as process
+import "library.kon" as libraries
+import "trouble.kon" as troubles
+import "values.kon" as values
+
+pub struct Function {
+    pub name: List<u8>
+    /// What the original calls it. The same, unless pack.json says "original".
+    pub original: List<u8>
+    pub parameters: List<values.Parameter>
+    pub result: values.Type
+    /// The original may raise, or give None, null or undefined: the port gives none.
+    pub fails: bool
+    /// C: the most bytes of a bytes or text result.
+    pub room: u64
+}
+
+/// Calls on one handle: what makes the handle, and the function that ends it ("" when there is none).
+pub struct Session {
+    pub open: Function
+    pub close: List<u8>
+    /// The most calls of a new session.
+    pub steps: u64
+}
+
+pub struct Pack {
+    /// Absolute, with '/', without one at the end.
+    pub folder: List<u8>
+    pub name: List<u8>
+    /// The original is a program run from a command line, not a module with functions.
+    pub program: bool
+    /// "python", "node" or "c".
+    pub host: List<u8>
+    /// Python and Node: the module. Absolute.
+    pub module: List<u8>
+    /// C: the sources. Absolute.
+    pub sources: List<List<u8>>
+    /// A program's command, its program absolute.
+    pub command: List<List<u8>>
+    /// The port's source. Absolute.
+    pub kon: List<u8>
+    /// What the port links besides: absolute paths and -l names.
+    pub links: List<List<u8>>
+    pub functions: List<Function>
+    /// The functions are calls on a handle, and a case is a script of them.
+    pub session: Option<Session>
+    /// C: the files of a fetched library its sources include, copied beside them before anything is built.
+    pub library: Option<libraries.Library>
+    /// Files of that library to compile too, by their paths in it.
+    pub compiled: List<List<u8>>
+    /// How the port is built, each compared on its own: "O0", "--release", "--kon-opt".
+    pub builds: List<List<u8>>
+    /// The exit code the original ends with when an exception nobody catches stops it. 0: it is compared like any other.
+    pub stopped: u32
+    /// Milliseconds one run may take.
+    pub timeout: u64
+}
+
+extern "C" func GetCurrentProcessId(): u32
+
+pub func listOf(document: view json.Document, node: u64): List<u8> {
+    let value = document.textOr(node, "")
+    return text.bytes(value.sliceBytes(0, value.byteLength))
+}
+
+pub func texts(document: view json.Document, node: u64): List<List<u8>> {
+    var out: List<List<u8>> = list[]
+    if document.isArray(node) {
+        let count = document.count(node)
+        for i in 0..count {
+            out.add(listOf(document, document.item(node, i)))
+        }
+    }
+    return out
+}
+
+func isName(value: view List<u8>): bool {
+    if value.length == 0 || value.length > 120 || (value[0] >= 48 && value[0] <= 57) {
+        return false
+    }
+    for i in 0..value.length {
+        let b = value[i]
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95) {
+            return false
+        }
+    }
+    return true
+}
+
+func parameter(document: view json.Document, node: u64): Result<values.Parameter, troubles.Trouble> {
+    var out = values.Parameter {
+        type_: values.typeOf(text.bytes("bool")).unwrap(),
+        ranged: false,
+        low: 0,
+        high: 0,
+        longest: 48,
+        corpus: false
+    }
+    var name: List<u8> = list[]
+    if document.isText(node) {
+        name = listOf(document, node)
+    } else {
+        name = listOf(document, document.get(node, "type"))
+    }
+    let type_ = values.typeOf(view name)
+    if type_.isNone() || type_.unwrap().kind == values.Kind.Nothing {
+        return err(troubles.trouble(
+                "pack.json: not a type (i8..i64, u8..u64, f32, f64, bool, bytes, text): ",
+                view name
+        ))
+    }
+    out.type_ = type_.unwrap()
+    if document.isObject(node) {
+        let range = document.get(node, "range")
+        if document.isArray(range) && document.count(range) == 2 {
+            out.ranged = true
+            out.low = document.intOr(document.item(range, 0), 0)
+            out.high = document.intOr(document.item(range, 1), 0)
+            if out.low > out.high || (!out.type_.signed && out.low < 0) {
+                return err(troubles.trouble(
+                        "pack.json: a range is [low, high] of whole numbers the type holds: ",
+                        view name
+                ))
+            }
+        }
+        let longest = document.intOr(document.get(node, "longest"), 48)
+        if longest < 0 || longest > 65536 {
+            return err(troubles.trouble("pack.json: longest is from 0 to 65536: ", view name))
+        }
+        out.longest = longest as u64
+        out.corpus = document.boolOr(document.get(node, "corpus"), false)
+        if out.corpus && out.type_.kind != values.Kind.Bytes && out.type_.kind != values.Kind.Text {
+            return err(troubles.trouble(
+                    "pack.json: only bytes or text can take a corpus: ",
+                    view name
+            ))
+        }
+    }
+    return ok(out)
+}
+
+func function(document: view json.Document, item: u64): Result<Function, troubles.Trouble> {
+    let name = listOf(document, document.get(item, "name"))
+    if !isName(view name) {
+        return err(troubles.trouble("pack.json: not a function name: ", view name))
+    }
+    var original = listOf(document, document.get(item, "original"))
+    if original.length == 0 {
+        original = text.copy(view name)
+    }
+    var parameters: List<values.Parameter> = list[]
+    let given = document.get(item, "parameters")
+    let width = document.count(given)
+    for k in 0..width {
+        parameters.add(try parameter(document, document.item(given, k)))
+    }
+    let room = document.intOr(document.get(item, "room"), 1048576)
+    if room < 1 || room > 1073741824 {
+        return err(troubles.trouble("pack.json: room is from 1 to 1073741824: ", view name))
+    }
+    return ok(Function {
+            name: take name,
+            original: take original,
+            parameters: take parameters,
+            result: values.typeOf(text.bytes("none")).unwrap(),
+            fails: document.boolOr(document.get(item, "fails"), false),
+            room: room as u64
+    })
+}
+
+pub func empty(): Pack {
+    return Pack {
+        folder: list[],
+        name: list[],
+        program: false,
+        host: list[],
+        module: list[],
+        sources: list[],
+        command: list[],
+        kon: list[],
+        links: list[],
+        functions: list[],
+        session: none,
+        library: none,
+        compiled: list[],
+        builds: list[],
+        stopped: 0,
+        timeout: 60000
+    }
+}
+
+/// Reads PACK/pack.json.
+pub func load(given: view List<u8>): Result<Pack, troubles.Trouble> {
+    let folder = disk.absolute(given)
+    let path = text.joined(view folder, text.bytes("pack.json"))
+    var data: List<u8> = list[]
+    if !sys.readFileAt(view path, edit data) {
+        return err(troubles.trouble("no pack.json in ", view folder))
+    }
+    let source = String.fromBytes(take data)
+    if source.isNone() {
+        return err(troubles.trouble("not UTF-8: ", view path))
+    }
+    let words = (take source).unwrap()
+    let document = json.parse(view words)
+    if !document.isValid() {
+        let why = document.errorText(view words)
+        return err(troubles.trouble("pack.json: ", text.bytes(why.sliceBytes(0, why.byteLength))))
+    }
+    let root = document.root()
+    let original = document.get(root, "original")
+    var out = empty()
+    out.folder = text.copy(view folder)
+    out.name = listOf(view document, document.get(root, "name"))
+    out.program = document.exists(document.get(original, "command"))
+    out.host = listOf(view document, document.get(original, "host"))
+    out.compiled = texts(view document, document.get(original, "compile"))
+    out.builds = texts(view document, document.get(root, "builds"))
+    out.stopped = document.intOr(document.get(original, "stopped"), 0) as u32
+    out.timeout = document.intOr(document.get(root, "timeoutMs"), 60000) as u64
+    if !isName(view out.name) {
+        return err(troubles.trouble(
+                "pack.json: name must be letters, digits and _: ",
+                view out.name
+        ))
+    }
+    if out.builds.length == 0 {
+        let all: List<str> = list["O0", "--release", "--kon-opt"]
+        for i in 0..all.length {
+            out.builds.add(text.bytes(all[i]))
+        }
+    }
+    for i in 0..out.builds.length {
+        if !text.isText(view out.builds[i], "O0") && !text.isText(view out.builds[i], "--release") && !text.isText(
+            view out.builds[i],
+            "--kon-opt"
+        ) {
+            return err(troubles.trouble(
+                    "pack.json: builds are O0, --release and --kon-opt: ",
+                    view out.builds[i]
+            ))
+        }
+    }
+    let manifest = listOf(view document, document.get(root, "library"))
+    if manifest.length > 0 {
+        out.library = some(try libraries.load(disk.within(view folder, view manifest)))
+    }
+    let kon = listOf(view document, document.get(root, "kon"))
+    if kon.length > 0 {
+        out.kon = disk.within(view folder, view kon)
+    }
+    let links = texts(view document, document.get(root, "link"))
+    for i in 0..links.length {
+        if text.startsWith(view links[i], "-l") {
+            out.links.add(text.copy(view links[i]))
+        } else {
+            out.links.add(disk.within(view folder, view links[i]))
+        }
+    }
+    if out.program {
+        let command = texts(view document, document.get(original, "command"))
+        if command.length == 0 {
+            return err(troubles.trouble("pack.json: original.command is empty", view kon))
+        }
+        let program = disk.which(view command[0])
+        if program.isNone() {
+            return err(troubles.trouble("the original's program was not found: ", view command[0]))
+        }
+        out.command.add((take program).unwrap())
+        for i in 1..command.length {
+            // A file of the pack is named by its path, since each case runs in a folder of its own.
+            let file = disk.within(view folder, view command[i])
+            if sys.existsAt(view file) {
+                out.command.add(take file)
+            } else {
+                out.command.add(text.copy(view command[i]))
+            }
+        }
+        return ok(take out)
+    }
+    if text.isText(view out.host, "c") {
+        let sources = texts(view document, document.get(original, "sources"))
+        for i in 0..sources.length {
+            out.sources.add(disk.within(view folder, view sources[i]))
+        }
+        if out.sources.length == 0 {
+            return err(troubles.trouble("pack.json: original.sources is empty", view kon))
+        }
+    } else if text.isText(view out.host, "python") || text.isText(view out.host, "node") {
+        let module = listOf(view document, document.get(original, "module"))
+        out.module = disk.within(view folder, view module)
+        if module.length == 0 || !sys.existsAt(view out.module) {
+            return err(troubles.trouble("the original's module was not found: ", view out.module))
+        }
+    } else {
+        return err(troubles.trouble(
+                "pack.json: original.host must be python, node or c, or original.command a program: ",
+                view out.host
+        ))
+    }
+    let functions = document.get(root, "functions")
+    let count = document.count(functions)
+    for i in 0..count {
+        let item = document.item(functions, i)
+        var one = try function(view document, item)
+        for k in 0..out.functions.length {
+            if text.same(view out.functions[k].name, view one.name) {
+                return err(troubles.trouble("pack.json: two functions are named ", view one.name))
+            }
+        }
+        let result = values.typeOf(listOf(view document, document.get(item, "result")))
+        if result.isNone() {
+            return err(troubles.trouble("pack.json: no result type for ", view one.name))
+        }
+        one.result = result.unwrap()
+        if one.fails && one.result.kind == values.Kind.Nothing {
+            return err(troubles.trouble(
+                    "pack.json: a call that gives nothing cannot fail: ",
+                    view one.name
+            ))
+        }
+        out.functions.add(take one)
+    }
+    let session = document.get(root, "session")
+    if document.isObject(session) {
+        let open = try function(view document, document.get(session, "open"))
+        let steps = document.intOr(document.get(session, "steps"), 16)
+        if steps < 1 || steps > 10000 {
+            return err(troubles.trouble("pack.json: steps is from 1 to 10000", text.bytes("")))
+        }
+        out.session = some(Session {
+                open: take open,
+                close: listOf(view document, document.get(session, "close")),
+                steps: steps as u64
+        })
+    }
+    if out.functions.length == 0 {
+        return err(troubles.trouble("pack.json names no functions: ", view out.name))
+    }
+    return ok(take out)
+}
+
+/// PACK/name, made when missing, for what is built and run. Each process has its own.
+pub func workFolder(pack: view Pack): List<u8> {
+    return workIn(view pack.folder)
+}
+
+/// The same under any folder.
+pub func workIn(top: view List<u8>): List<u8> {
+    let work = text.joined(top, text.bytes(".work"))
+    let made = sys.makeDirectoryAt(view work)
+    let ignore = text.joined(view work, text.bytes(".gitignore"))
+    if !sys.existsAt(view ignore) {
+        let everything = text.bytes("*\n")
+        let wrote = sys.writeFileAt(view ignore, view everything)
+    }
+    var own = text.bytes("run-")
+    unsafe {
+        text.addUint(edit own, GetCurrentProcessId() as u64)
+    }
+    let folder = text.joined(view work, view own)
+    let clean = disk.removeTree(view folder)
+    let fresh = sys.makeDirectoryAt(view folder)
+    return folder
+}
+
+pub func hex(data: view List<u8>): List<u8> {
+    let out = crypto.hexEncode(data)
+    return text.bytes(out.sliceBytes(0, out.byteLength))
+}
+
+/// The SHA-256 of a file in hex, or "" when it cannot be read.
+pub func fileDigest(path: view List<u8>): List<u8> {
+    var data: List<u8> = list[]
+    if !sys.readFileAt(path, edit data) {
+        return list[]
+    }
+    return hex(crypto.sha256(view data))
+}

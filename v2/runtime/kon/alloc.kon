@@ -1,0 +1,747 @@
+// The allocator of compiled programs on Windows: v2/runtime/alloc.c in Kon (roadmap item 15), the same design.
+// Made into a library object of kon-runtime.a: kon build alloc.kon --kon-opt --shared -o v2-alloc.o
+//
+// Each thread keeps two active small-block chunks of 1 MiB, one for the most common size (16 bytes, kept in a stack
+// of slots) and one for the other 63 size classes. A retired chunk stays mapped only while it holds live blocks;
+// frees from other threads go to a pending list or, for a retired chunk, under the lock. Requests above 1 KiB go to
+// the process heap, and from 1 MiB to "big" blocks that reserve address space and grow in place.
+//
+// Every block has a 16-byte header: `next` (a free-list link, or for a big block its reservation) and `tag` (the
+// chunk's address plus the size class, or LARGE). Not built here: the ASan pass-through (asan.kon, which
+// `--sanitize=address` links in its place) and the KON_V2_ALLOC_STATS counters of alloc.c's own tests.
+import "win32.kon" as w
+
+const LIMIT: u64 = 9223372036854775743
+const CHUNK: u64 = 1048576
+// Masks: every bit, and the bits above a chunk's or a page's size.
+const ALL_BITS: u64 = 18446744073709551615
+const CHUNK_MASK: u64 = 18446744073708503040
+const PAGE_MASK: u64 = 18446744073709486080
+const GRANULE: u64 = 16
+const CLASSES: u64 = 64
+const LARGE: u64 = 64
+const TINY_CAPACITY: u64 = 2048
+
+// Chunk: mapping 0, owner 8, prev 16, next 24, bins 32 (64 heads), pending 544, blocks 552, live 560, available 568.
+const CHUNK_HEAD: u64 = 576
+const C_MAPPING: u64 = 0
+const C_OWNER: u64 = 8
+const C_PREV: u64 = 16
+const C_NEXT: u64 = 24
+const C_BINS: u64 = 32
+const C_PENDING: u64 = 544
+const C_BLOCKS: u64 = 552
+const C_LIVE: u64 = 560
+const C_AVAILABLE: u64 = 568
+// ThreadCache: bins 0 (64 heads), active 512, sealed 520, at 528, remaining 536.
+const T_ACTIVE: u64 = 512
+const T_SEALED: u64 = 520
+const T_AT: u64 = 528
+const T_REMAINING: u64 = 536
+// Local, one per thread: tiny_count 0, tiny_tag 8, tiny cache 16, general cache 560, attached 1104, slots 1112.
+const L_TINY_COUNT: u64 = 0
+const L_TINY_TAG: u64 = 8
+const L_TINY: u64 = 16
+const L_GENERAL: u64 = 560
+const L_ATTACHED: u64 = 1104
+const L_SLOTS: u64 = 1112
+// The count of a chunk that nobody may give back.
+const TORN: u64 = 4611686018427387904
+// The process: chunks lock 0, big lock 8, INIT_ONCE 16, FLS index + 1 at 24, big cache 32 (64 blocks), cached 544,
+// 1 at 552 once the library that holds this code is going, lent 560, middle cache 568 (32 blocks), big blocks made so far 824.
+const G_CHUNKS_LOCK: u64 = 0
+const G_BIG_LOCK: u64 = 8
+const G_ONCE: u64 = 16
+const G_KEY: u64 = 24
+const G_BIG_CACHE: u64 = 32
+const G_BIG_CACHED: u64 = 544
+const G_GONE: u64 = 552
+const G_BIG_LENT: u64 = 560
+const G_MIDDLE: u64 = 568
+const G_BIG_MADE: u64 = 824
+
+const BIG: u64 = 131072
+// From here on a big block has address space to grow in place.
+const WIDE: u64 = 1048576
+const BIG_SLOTS: u64 = 64
+const BIG_RETAIN: u64 = 268435456
+// A block over this goes back to the system at once: it is asked for seldom, and would hold its memory for the whole program.
+const BIG_KEEP: u64 = 67108864
+const BIG_MIN_RESERVE: u64 = 268435456
+const BIG_PAGE: u64 = 65536
+// How much of the kept blocks may be out as blocks far larger than what was asked for.
+const BIG_LEND: u64 = 33554432
+// Big: base 0, reserved 8, committed 16, lent 24 (its bytes when it was handed out far too large, or 0), and at 32 how far on its
+// block begins. What the program gets begins 64 bytes after `base` and that.
+const BIG_HEAD: u64 = 48
+const B_SHIFT: u64 = 32
+// A processor takes a read for one of bytes that were just written when their addresses differ by a multiple of 4096, and waits: a loop
+// that reads one list and writes another took five times as long. So no two of 64 big blocks in a row begin at the same place in
+// their pages, and those that follow each other lie well apart.
+const BIG_STEP: u64 = 704
+// Middle: what the heap of Windows does not keep at hand itself.
+const MIDDLE: u64 = 16384
+const MIDDLE_SLOTS: u64 = 32
+
+@thread_bytes(17504)
+extern "C" func local_block(): *u8
+@static_bytes(832)
+extern "C" func process_block(): *u8
+
+extern "C" func FlsAlloc(callback: Func<*u8, unit>): u32
+extern "C" func FlsSetValue(index: u32, value: *u8): i32
+extern "C" func GetModuleHandleW(name: *u16): u64
+extern "C" func FlsFree(index: u32): i32
+extern "C" func GetModuleHandleExW(flags: u32, name: Func<*u8, unit>, module: *u8): i32
+extern "C" func atexit(callback: Func<unit>): i32
+extern "C" func InitOnceExecuteOnce(once: *u8, callback: Func<*u8, *u8, *u8, i32>, parameter: *u8, context: *u8): i32
+
+func here(): *u8 {
+    unsafe { return local_block() }
+}
+func shared(): *u8 {
+    unsafe { return process_block() }
+}
+func lock() {
+    unsafe { w.AcquireSRWLockExclusive(w.at8(shared(), G_CHUNKS_LOCK)) }
+}
+func unlock() {
+    unsafe { w.ReleaseSRWLockExclusive(w.at8(shared(), G_CHUNKS_LOCK)) }
+}
+func lock_big() {
+    unsafe { w.AcquireSRWLockExclusive(w.at8(shared(), G_BIG_LOCK)) }
+}
+func unlock_big() {
+    unsafe { w.ReleaseSRWLockExclusive(w.at8(shared(), G_BIG_LOCK)) }
+}
+
+// Fields reached by address: a field of a structure at `base`.
+func field(base: u64, offset: u64): u64 { return w.get64(w.pointer8(base), offset) }
+func set(base: u64, offset: u64, value: u64) { w.put64(w.pointer8(base), offset, value) }
+
+func block_size(class: u64): u64 { return 16 + (class + 1) * GRANULE }
+func size_class(tag: u64): u64 { return tag & (CLASSES - 1) }
+func payload(block: u64): *u8 { return w.pointer8(block + 16) }
+
+func push(head: u64, block: u64) {
+    set(block, 0, field(head, 0))
+    set(head, 0, block)
+}
+func pop(head: u64): u64 {
+    let block = field(head, 0)
+    set(head, 0, field(block, 0))
+    return block
+}
+
+// A CHUNK-aligned chunk: twice its size reserved, only the aligned part committed. Masking a small tag finds it.
+func chunk_new(owner: u64): u64 {
+    var mapping: u64 = 0
+    unsafe { mapping = w.VirtualAlloc(w.null8(), CHUNK * 2, 8192, 1) as u64 }
+    if mapping == 0 { return 0 }
+    let aligned = (mapping + CHUNK - 1) & CHUNK_MASK
+    var committed: u64 = 0
+    unsafe { committed = w.VirtualAlloc(w.pointer8(aligned), CHUNK, 4096, 4) as u64 }
+    if committed == 0 {
+        unsafe { let released = w.VirtualFree(w.pointer8(mapping), 0, 32768) }
+        return 0
+    }
+    set(aligned, C_MAPPING, mapping)
+    set(aligned, C_OWNER, owner)
+    return aligned
+}
+func chunk_release(chunk: u64) {
+    unsafe { let released = w.VirtualFree(w.pointer8(field(chunk, C_MAPPING)), 0, 32768) }
+}
+
+// Pending frees come from other threads. The current chunk keeps one warm reserve.
+func drain_active(cache: u64) {
+    let chunk = field(cache, T_ACTIVE)
+    if chunk == 0 { return }
+    while field(chunk, C_PENDING) != 0 {
+        let block = pop(chunk + C_PENDING)
+        push(cache + size_class(field(block, 8)) * 8, block)
+    }
+}
+
+func seal(local: u64, cache: u64) {
+    let chunk = field(cache, T_ACTIVE)
+    if chunk == 0 { return }
+    if cache == local + L_TINY {
+        while field(local, L_TINY_COUNT) != 0 {
+            let count = field(local, L_TINY_COUNT) - 1
+            set(local, L_TINY_COUNT, count)
+            push(cache, field(local, L_SLOTS + count * 8))
+        }
+        set(local, L_TINY_TAG, 0)
+    }
+    // Count once on retirement so same-thread allocation and free can use the active bins without locking or
+    // updating a shared live counter.
+    drain_active(cache)
+    var live = field(chunk, C_BLOCKS)
+    var torn = false
+    var available = field(chunk, C_AVAILABLE)
+    for i in 0..CLASSES {
+        let first = field(cache, i * 8)
+        set(chunk, C_BINS + i * 8, first)
+        set(cache, i * 8, 0)
+        if first != 0 { available = available | (1 as u64) << i }
+        var block = first
+        while block != 0 {
+            // More free blocks than were ever made: one was given back twice, and its list goes round. This also runs when the
+            // program ends, where Windows can end nothing any more: without this question it would run for ever.
+            if live == 0 {
+                torn = true
+                break
+            }
+            live -= 1
+            block = field(block, 0)
+        }
+    }
+    // Nobody knows what in it is free, so such a chunk stays.
+    if torn { live = TORN }
+    set(chunk, C_LIVE, live)
+    set(chunk, C_AVAILABLE, available)
+    set(cache, T_ACTIVE, 0)
+    set(cache, T_REMAINING, 0)
+    if live == 0 {
+        chunk_release(chunk)
+        return
+    }
+    let sealed = field(cache, T_SEALED)
+    if sealed != 0 { set(sealed, C_PREV, chunk) }
+    set(chunk, C_NEXT, sealed)
+    set(cache, T_SEALED, chunk)
+}
+
+func orphan_cache(local: u64, cache: u64) {
+    seal(local, cache)
+    // A thread holding a live payload can free it after this thread's storage is gone.
+    var chunk = field(cache, T_SEALED)
+    while chunk != 0 {
+        set(chunk, C_OWNER, 0)
+        chunk = field(chunk, C_NEXT)
+    }
+    set(cache, T_SEALED, 0)
+}
+
+// Windows calls this when a thread that allocated ends, with its state (a heap block holding its Local's address).
+func on_exit(value: *u8) {
+    if w.is_null8(value) { return }
+    let local = w.get64(value, 0)
+    lock()
+    orphan_cache(local, local + L_TINY)
+    orphan_cache(local, local + L_GENERAL)
+    set(local, L_ATTACHED, 0)
+    unlock()
+    w.unheap(value)
+}
+// Whether this code is in a library and not in the program: only a library can go while the process lives.
+func in_library(): bool {
+    let found = w.heap(16)
+    if w.is_null8(found) { return false }
+    w.put64(found, 0, 0)
+    w.put64(found, 8, 0)
+    // The module of an address, and the program's own; neither is held by the question.
+    var here_found: i32 = 0
+    unsafe { here_found = GetModuleHandleExW(6, on_exit, found) }
+    var program: u64 = 0
+    unsafe { program = GetModuleHandleW(w.null16()) }
+    let library = here_found != 0 && w.get64(found, 0) != program
+    w.unheap(found)
+    return library
+}
+// The library goes: Windows must not call on_exit in it any more. FlsFree calls it once more for every thread that
+// allocated. What still allocates after this (an atexit function registered earlier) does so without a thread's end.
+func detach() {
+    let g = shared()
+    w.put64(g, G_GONE, 1)
+    unsafe { let freed = FlsFree(w.get32(g, G_KEY) - 1) }
+}
+func key_init(once: *u8, parameter: *u8, context: *u8): i32 {
+    var key: u32 = 0
+    unsafe { key = FlsAlloc(on_exit) }
+    if key == 4294967295 { return 0 }
+    w.put32(shared(), G_KEY, key + 1)
+    if in_library() {
+        unsafe { let registered = atexit(detach) }
+    }
+    return 1
+}
+func attach(state: *u8): bool {
+    let g = shared()
+    var done: i32 = 0
+    unsafe { done = InitOnceExecuteOnce(w.at8(g, G_ONCE), key_init, w.null8(), w.null8()) }
+    if done == 0 { return false }
+    if w.get64(g, G_GONE) != 0 { return true }
+    var set_: i32 = 0
+    unsafe { set_ = FlsSetValue(w.get32(g, G_KEY) - 1, state) }
+    return set_ != 0
+}
+
+func bump(cache: u64, size: u64, class: u64): u64 {
+    let block = field(cache, T_AT)
+    set(cache, T_AT, block + size)
+    set(cache, T_REMAINING, field(cache, T_REMAINING) - size)
+    let active = field(cache, T_ACTIVE)
+    set(active, C_BLOCKS, field(active, C_BLOCKS) + 1)
+    set(block, 8, active | class)
+    return block
+}
+
+func small_slow(local: u64, cache: u64, size: u64, class: u64): *u8 {
+    if field(local, L_ATTACHED) == 0 {
+        let state = w.heap(8)
+        if w.is_null8(state) { return w.null8() }
+        w.put64(state, 0, local)
+        if !attach(state) {
+            w.unheap(state)
+            return w.null8()
+        }
+        set(local, L_ATTACHED, w.address8(state))
+    }
+    lock()
+    drain_active(cache)
+    if field(cache, class * 8) != 0 {
+        let block = pop(cache + class * 8)
+        unlock()
+        return payload(block)
+    }
+    let mask = (1 as u64) << class
+    var chunk = field(cache, T_SEALED)
+    while chunk != 0 {
+        if field(chunk, C_AVAILABLE) & mask != 0 {
+            let block = pop(chunk + C_BINS + class * 8)
+            if field(chunk, C_BINS + class * 8) == 0 { set(chunk, C_AVAILABLE, field(chunk, C_AVAILABLE) & (mask ^ ALL_BITS)) }
+            set(chunk, C_LIVE, field(chunk, C_LIVE) + 1)
+            unlock()
+            return payload(block)
+        }
+        chunk = field(chunk, C_NEXT)
+    }
+    unlock()
+    let fresh = chunk_new(cache)
+    if fresh == 0 { return w.null8() }
+    lock()
+    seal(local, cache)
+    set(cache, T_ACTIVE, fresh)
+    if cache == local + L_TINY { set(local, L_TINY_TAG, fresh) }
+    set(cache, T_AT, fresh + CHUNK_HEAD)
+    set(cache, T_REMAINING, CHUNK - CHUNK_HEAD)
+    unlock()
+    return payload(bump(cache, size, class))
+}
+
+// ---------- big blocks ----------
+// Big blocks (128 KiB and up) come from the system by themselves. A freed one keeps its pages for the next request it
+// fits, up to BIG_SLOTS blocks and BIG_RETAIN committed bytes; the smallest go first. What grows moves into a kept block,
+// or, from 1 MiB on, stays where it is: those reserve address space well beyond their size and commit only the pages in
+// use. A big block's header records its reservation in `next`; other large blocks keep 0 there.
+
+func big_room(big: u64): u64 { return field(big, 16) - field(big, B_SHIFT) - BIG_HEAD - 16 }
+func page_up(bytes: u64): u64 { return (bytes + BIG_PAGE - 1) & PAGE_MASK }
+
+func big_commit(big: u64, wanted: u64): bool {
+    let total = page_up(wanted)
+    let committed = field(big, 16)
+    if total <= committed { return true }
+    if total > field(big, 8) { return false }
+    var made: u64 = 0
+    unsafe { made = w.VirtualAlloc(w.pointer8(field(big, 0) + committed), total - committed, 4096, 4) as u64 }
+    if made == 0 { return false }
+    set(big, 16, total)
+    return true
+}
+func big_release(big: u64) {
+    unsafe { let released = w.VirtualFree(w.pointer8(field(big, 0)), 0, 32768) }
+}
+
+func big_reserve(bytes: u64): u64 {
+    let g = w.address8(shared())
+    lock_big()
+    let made_before = field(g, G_BIG_MADE)
+    set(g, G_BIG_MADE, made_before + 1)
+    unlock_big()
+    let shift = made_before % 64 * BIG_STEP % 4096
+    let need = BIG_HEAD + 16 + bytes + shift
+    if bytes < WIDE {
+        // As large as it has to be: with thousands of these alive, address space and a second call would cost more
+        // than moving the few that grow.
+        let whole = page_up(need)
+        var all_: u64 = 0
+        unsafe { all_ = w.VirtualAlloc(w.null8(), whole, 12288, 4) as u64 }
+        if all_ == 0 { return 0 }
+        set(all_, 0, all_)
+        set(all_, 8, whole)
+        set(all_, 16, whole)
+        set(all_, 24, 0)
+        set(all_, B_SHIFT, shift)
+        return all_
+    }
+    var reserve = need * 2
+    if need <= 68719476736 { reserve = need * 16 }
+    if reserve < BIG_MIN_RESERVE { reserve = BIG_MIN_RESERVE }
+    reserve = page_up(reserve)
+    var base: u64 = 0
+    unsafe { base = w.VirtualAlloc(w.null8(), reserve, 8192, 1) as u64 }
+    if base == 0 { return 0 }
+    // The first pages hold the record itself, so commit them before writing it.
+    let first = page_up(need)
+    var made: u64 = 0
+    unsafe { made = w.VirtualAlloc(w.pointer8(base), first, 4096, 4) as u64 }
+    if made == 0 {
+        unsafe { let released = w.VirtualFree(w.pointer8(base), 0, 32768) }
+        return 0
+    }
+    set(base, 0, base)
+    set(base, 8, reserve)
+    set(base, 16, first)
+    set(base, 24, 0)
+    set(base, B_SHIFT, shift)
+    return base
+}
+
+// The cached block with the least committed room that holds `bytes` without more than twice the room. What grows will
+// grow on: it may have up to eight times the room, while no more than BIG_LEND is out this way.
+func big_take(bytes: u64, grows: bool): u64 {
+    let g = w.address8(shared())
+    lock_big()
+    var best = BIG_SLOTS
+    for i in 0..BIG_SLOTS {
+        let big = field(g, G_BIG_CACHE + i * 8)
+        if big == 0 { continue }
+        let room = big_room(big)
+        if room < bytes { continue }
+        if room / 2 > bytes {
+            if !grows || room / 8 > bytes || field(g, G_BIG_LENT) + field(big, 16) > BIG_LEND { continue }
+        }
+        if best == BIG_SLOTS || room < big_room(field(g, G_BIG_CACHE + best * 8)) { best = i }
+    }
+    var found: u64 = 0
+    if best != BIG_SLOTS {
+        found = field(g, G_BIG_CACHE + best * 8)
+        set(g, G_BIG_CACHE + best * 8, 0)
+        set(g, G_BIG_CACHED, field(g, G_BIG_CACHED) - field(found, 16))
+        if big_room(found) / 2 > bytes {
+            set(found, 24, field(found, 16))
+            set(g, G_BIG_LENT, field(g, G_BIG_LENT) + field(found, 16))
+        }
+    }
+    unlock_big()
+    return found
+}
+
+// Keeps a freed block. Without a free place the smallest one goes, which may be this one.
+func big_give(big: u64) {
+    let g = w.address8(shared())
+    let bytes = field(big, 16)
+    var gone = big
+    lock_big()
+    set(g, G_BIG_LENT, field(g, G_BIG_LENT) - field(big, 24))
+    set(big, 24, 0)
+    if bytes <= BIG_KEEP && field(g, G_BIG_CACHED) + bytes <= BIG_RETAIN {
+        var place = BIG_SLOTS
+        var least = bytes
+        for i in 0..BIG_SLOTS {
+            let kept = field(g, G_BIG_CACHE + i * 8)
+            if kept == 0 {
+                place = i
+                gone = 0
+                break
+            }
+            if field(kept, 16) < least {
+                place = i
+                gone = kept
+                least = field(kept, 16)
+            }
+        }
+        if place != BIG_SLOTS {
+            if gone != 0 { set(g, G_BIG_CACHED, field(g, G_BIG_CACHED) - least) }
+            set(g, G_BIG_CACHE + place * 8, big)
+            set(g, G_BIG_CACHED, field(g, G_BIG_CACHED) + bytes)
+        }
+    }
+    unlock_big()
+    if gone != 0 { big_release(gone) }
+}
+
+func big_alloc(bytes: u64, grows: bool): *u8 {
+    if bytes > LIMIT - BIG_HEAD - 4096 { return w.null8() }
+    var big = big_take(bytes, grows)
+    if big == 0 { big = big_reserve(bytes) }
+    if big == 0 { return w.null8() }
+    return big_use(big)
+}
+
+func big_use(big: u64): *u8 {
+    let block = big + BIG_HEAD + field(big, B_SHIFT)
+    set(block, 0, big)
+    set(block, 8, LARGE)
+    return payload(block)
+}
+
+// Grows a big block: into a cached one with pages enough, or in place while its reservation lasts.
+func big_grow(block: u64, bytes: u64): *u8 {
+    let big = field(block, 0)
+    let room = big_room(big)
+    if bytes <= room { return payload(block) }
+    if bytes > LIMIT - BIG_HEAD - 4096 { return w.null8() }
+    var other: u64 = 0
+    // A page the system has to give costs some 4,000 cycles at its first write, five times what copying one costs. So
+    // a cached block comes first, but not for a few bytes more.
+    if bytes - room >= room / 4 { other = big_take(bytes, true) }
+    if other == 0 && big_commit(big, BIG_HEAD + 16 + field(big, B_SHIFT) + bytes) { return payload(block) }
+    if other == 0 { other = big_reserve(bytes) }
+    if other == 0 { return w.null8() }
+    let moved = big_use(other)
+    w.copy(moved, payload(block), room)
+    big_give(big)
+    return moved
+}
+
+// ---------- middle blocks ----------
+// From 16 to 128 KiB. The heap gives the pages of such a block back to the system when it is freed, and the next one costs some 4,000
+// cycles for each page at its first write: as long as filling it 20 times. So up to MIDDLE_SLOTS of them, 4 MiB at most, are kept.
+// `next` of one is twice its room and 1, which is no address of a big block.
+func middle_room(block: u64): u64 { return field(block, 0) / 2 }
+
+// Whole pages with the header, so that the next request fits more often, and 240 bytes: blocks that follow each other in the heap
+// do not begin at the same place in their pages then (BIG_STEP).
+func middle_bytes(bytes: u64): u64 { return ((bytes + 16 + 4095) & 18446744073709547520) + 240 }
+
+func middle_mark(block: u64, whole: u64): *u8 {
+    set(block, 0, (whole - 16) * 2 + 1)
+    set(block, 8, LARGE)
+    return payload(block)
+}
+
+// The kept block with the least room that holds `bytes`, and no more than twice that; or 0.
+func middle_take(bytes: u64): u64 {
+    let slots = w.address8(shared()) + G_MIDDLE
+    lock_big()
+    var best = MIDDLE_SLOTS
+    var least = bytes * 2 + 1
+    for i in 0..MIDDLE_SLOTS {
+        let block = field(slots, i * 8)
+        if block == 0 { continue }
+        let room = middle_room(block)
+        if room >= bytes && room < least {
+            best = i
+            least = room
+        }
+    }
+    var found: u64 = 0
+    if best != MIDDLE_SLOTS {
+        found = field(slots, best * 8)
+        set(slots, best * 8, 0)
+    }
+    unlock_big()
+    return found
+}
+
+func middle_alloc(bytes: u64): *u8 {
+    let kept = middle_take(bytes)
+    if kept != 0 { return payload(kept) }
+    let whole = middle_bytes(bytes)
+    var block: u64 = 0
+    unsafe { block = w.HeapAlloc(w.GetProcessHeap(), 0, whole) as u64 }
+    if block == 0 { return w.null8() }
+    return middle_mark(block, whole)
+}
+
+// Without a free place the smallest one goes, which may be this one.
+func middle_give(block: u64) {
+    let slots = w.address8(shared()) + G_MIDDLE
+    var gone = block
+    var least = middle_room(block)
+    var place = MIDDLE_SLOTS
+    lock_big()
+    for i in 0..MIDDLE_SLOTS {
+        let kept = field(slots, i * 8)
+        if kept == 0 {
+            place = i
+            gone = 0
+            break
+        }
+        if middle_room(kept) < least {
+            place = i
+            gone = kept
+            least = middle_room(kept)
+        }
+    }
+    if place != MIDDLE_SLOTS { set(slots, place * 8, block) }
+    unlock_big()
+    if gone != 0 { unsafe { let freed = w.HeapFree(w.GetProcessHeap(), 0, w.pointer8(gone)) } }
+}
+
+// A block of the heap, of `had` bytes, becomes a middle one of at least `bytes`.
+func middle_grow(block: u64, had: u64, bytes: u64): *u8 {
+    let kept = middle_take(bytes)
+    if kept != 0 {
+        w.copy(payload(kept), payload(block), had)
+        if field(block, 0) != 0 { middle_give(block) }
+        else { unsafe { let freed = w.HeapFree(w.GetProcessHeap(), 0, w.pointer8(block)) } }
+        return payload(kept)
+    }
+    let whole = middle_bytes(bytes)
+    var grown: u64 = 0
+    unsafe { grown = w.HeapReAlloc(w.GetProcessHeap(), 0, w.pointer8(block), whole) as u64 }
+    if grown == 0 { return w.null8() }
+    return middle_mark(grown, whole)
+}
+
+func large_alloc(bytes: u64): *u8 {
+    if bytes >= BIG { return big_alloc(bytes, false) }
+    if bytes >= MIDDLE { return middle_alloc(bytes) }
+    var block: u64 = 0
+    unsafe { block = w.HeapAlloc(w.GetProcessHeap(), 0, 16 + bytes) as u64 }
+    if block == 0 { return w.null8() }
+    set(block, 0, 0)
+    set(block, 8, LARGE)
+    return payload(block)
+}
+
+func alloc_non_tiny(local: u64, bytes: u64): *u8 {
+    if bytes > LIMIT { return w.null8() }
+    let class = (bytes - 1) / GRANULE
+    if class >= CLASSES { return large_alloc(bytes) }
+    let size = block_size(class)
+    let cache = local + L_GENERAL
+    if field(cache, class * 8) != 0 { return payload(pop(cache + class * 8)) }
+    if field(cache, T_REMAINING) >= size { return payload(bump(cache, size, class)) }
+    return small_slow(local, cache, size, class)
+}
+
+func tiny_empty(local: u64): *u8 {
+    let cache = local + L_TINY
+    if field(cache, 0) != 0 { return payload(pop(cache)) }
+    let size = block_size(0)
+    if field(cache, T_REMAINING) >= size { return payload(bump(cache, size, 0)) }
+    return small_slow(local, cache, size, 0)
+}
+
+// What the quick way of `kon_v2_alloc` leaves over.
+func alloc_rare(bytes: u64): *u8 {
+    let local = w.address8(here())
+    if bytes > GRANULE { return alloc_non_tiny(local, bytes) }
+    return tiny_empty(local)
+}
+
+// The usual way of `kon_v2_alloc` and `kon_v2_free` calls nobody and keeps nothing in a frame: a slot of 16 bytes, or a block
+// of its size that was given back. Everything else is the last thing they do, and so a jump (last_v2.kon).
+export func kon_v2_alloc(bytes: u64): *u8 {
+    let local = w.address8(here())
+    if bytes > GRANULE {
+        let class = (bytes - 1) / GRANULE
+        if class >= CLASSES { return alloc_rare(bytes) }
+        let head = local + L_GENERAL + class * 8
+        let block = field(head, 0)
+        if block == 0 { return alloc_rare(bytes) }
+        let next = field(block, 0)
+        set(head, 0, next)
+        return payload(block)
+    }
+    let count = field(local, L_TINY_COUNT)
+    if count == 0 { return alloc_rare(bytes) }
+    set(local, L_TINY_COUNT, count - 1)
+    return payload(field(local, L_SLOTS + (count - 1) * 8))
+}
+
+func free_retired_or_remote(chunk: u64, block: u64, class: u64) {
+    lock()
+    let owner = field(chunk, C_OWNER)
+    if owner != 0 && field(owner, T_ACTIVE) == chunk {
+        push(chunk + C_PENDING, block)
+    } else {
+        let live = field(chunk, C_LIVE) - 1
+        set(chunk, C_LIVE, live)
+        if live == 0 {
+            if owner != 0 {
+                let prev = field(chunk, C_PREV)
+                let next = field(chunk, C_NEXT)
+                if prev != 0 { set(prev, C_NEXT, next) } else { set(owner, T_SEALED, next) }
+                if next != 0 { set(next, C_PREV, prev) }
+            }
+            chunk_release(chunk)
+        } else if owner != 0 {
+            push(chunk + C_BINS + class * 8, block)
+            set(chunk, C_AVAILABLE, field(chunk, C_AVAILABLE) | (1 as u64) << class)
+        }
+    }
+    unlock()
+}
+
+func free_non_tiny(local: u64, block: u64, tag: u64) {
+    if tag == LARGE {
+        let next = field(block, 0)
+        if next & 1 != 0 { middle_give(block) }
+        else if next != 0 { big_give(next) }
+        else { unsafe { let freed = w.HeapFree(w.GetProcessHeap(), 0, w.pointer8(block)) } }
+        return
+    }
+    let chunk = tag & CHUNK_MASK
+    let class = size_class(tag)
+    let cache = local + L_GENERAL
+    if field(cache, T_ACTIVE) == chunk { push(cache + class * 8, block) }
+    else { free_retired_or_remote(chunk, block, class) }
+}
+
+// What the quick way of `kon_v2_free` leaves over.
+func free_rare(pointer: *u8) {
+    let local = w.address8(here())
+    let block = w.address8(pointer) - 16
+    let tag = field(block, 8)
+    if field(local, L_TINY_TAG) == tag { push(local + L_TINY, block) } else { free_non_tiny(local, block, tag) }
+}
+
+export func kon_v2_free(pointer: *u8) {
+    if w.is_null8(pointer) { return }
+    let block = w.address8(pointer) - 16
+    let tag = field(block, 8)
+    let local = w.address8(here())
+    if field(local, L_TINY_TAG) == tag {
+        let count = field(local, L_TINY_COUNT)
+        if count >= TINY_CAPACITY { return free_rare(pointer) }
+        set(local, L_SLOTS + count * 8, block)
+        set(local, L_TINY_COUNT, count + 1)
+        return
+    }
+    // A chunk lies at 1 MiB or above, so a large block is of none.
+    if tag == LARGE || field(local, L_GENERAL + T_ACTIVE) != tag & CHUNK_MASK { return free_rare(pointer) }
+    push(local + L_GENERAL + size_class(tag) * 8, block)
+}
+
+export func kon_v2_realloc(pointer: *u8, bytes: u64): *u8 {
+    if w.is_null8(pointer) { return kon_v2_alloc(bytes) }
+    if bytes > LIMIT { return w.null8() }
+    let block = w.address8(pointer) - 16
+    if field(block, 8) == LARGE {
+        let next = field(block, 0)
+        if next != 0 && next & 1 == 0 { return big_grow(block, bytes) }
+        var had: u64 = 0
+        if next != 0 {
+            had = middle_room(block)
+            if bytes <= had { return pointer }
+        } else if bytes >= MIDDLE { unsafe { had = w.HeapSize(w.GetProcessHeap(), 0, w.pointer8(block)) - 16 } }
+        if bytes >= BIG {
+            // Leaving the heap's sizes: a big block from here on, so later growth stays in place.
+            let moved = big_alloc(bytes, true)
+            if w.is_null8(moved) { return moved }
+            w.copy(moved, pointer, had)
+            if next != 0 { middle_give(block) }
+            else { unsafe { let freed = w.HeapFree(w.GetProcessHeap(), 0, w.pointer8(block)) } }
+            return moved
+        }
+        if bytes >= MIDDLE { return middle_grow(block, had, bytes) }
+        var grown: u64 = 0
+        unsafe { grown = w.HeapReAlloc(w.GetProcessHeap(), 0, w.pointer8(block), 16 + bytes) as u64 }
+        if grown == 0 { return w.null8() }
+        return payload(grown)
+    }
+    let have = block_size(size_class(field(block, 8))) - 16
+    if bytes <= have { return pointer }
+    let moved = kon_v2_alloc(bytes)
+    if w.is_null8(moved) { return moved }
+    w.copy(moved, pointer, have)
+    kon_v2_free(pointer)
+    return moved
+}

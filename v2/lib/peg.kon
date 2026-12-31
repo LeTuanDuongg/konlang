@@ -1,0 +1,825 @@
+// Parsers from grammars, without regular expressions (extra roadmap X6.10). The parts of a parsing expression grammar are
+// values made by named functions; rules give them names and use each other by name; the grammar is checked once, then
+// matched against text, and the result is a tree of the rules that matched.
+//
+//     var g = peg.grammar()
+//     g.token("number", peg.oneOrMore(peg.range("0", "9")))
+//     g.rule("sum", peg.seq(list[peg.named("number"), peg.zeroOrMore(peg.seq(list[peg.text("+"), peg.named("number")]))]))
+//     let parser = (take g).ready("sum").unwrap()
+//     match parser.parse("1+22") { ok(tree) => { ... } err(e) => { print(e.message("1+22")) } }
+//
+// A choice takes the first alternative that matches and never tries the others again, so a grammar has one meaning and no
+// ambiguity: put `<=` before `<`.
+//
+// Hostile text cannot exhaust the machine. The matcher keeps its own stack on the heap, so nesting never uses the
+// program's; more than `Limits.depth` rules inside each other is `TooDeep`; and every step is counted, so a parse
+// that would take more than `Limits.steps` ends as `TooMuchWork`. `parse` allows 1000 levels and a number of steps
+// proportional to the text's length, so its time is linear in it. Two grammars that could never end are refused by
+// `ready`: a rule that starts with itself, and a repetition of something that can match nothing.
+
+// Any limit on a repetition.
+const FOREVER: u64 = 18446744073709551615
+
+enum Kind derive(Copy) {
+    Text
+    Range
+    OneOf
+    NoneOf
+    AnyOne
+    End
+    Seq
+    Choice
+    Repeat
+    Ahead
+    NotAhead
+    Named
+    Rule
+}
+
+// `first` and `count` are a run of Part.items for Seq and Choice; `first` is the inner node for the kinds with one, and
+// the lowest scalar of a Range, whose highest is `count`. A Repeat keeps `least` and `most`.
+struct Node derive(Copy) {
+    kind: Kind
+    text: u64
+    first: u64
+    count: u64
+    least: u64
+    most: u64
+    token: bool
+}
+
+pub enum GrammarProblem derive(Copy) {
+    /// `named` uses this rule, or parsing starts with it, and nothing defines it.
+    Undefined
+    /// Two rules have this name.
+    DefinedTwice
+    /// The rule can start with itself without reading anything, so it would never end.
+    LeftRecursion
+    /// Something that can match nothing is repeated, so the repetition would never end.
+    EmptyLoop
+}
+
+pub struct GrammarError {
+    pub problem: GrammarProblem
+    /// The rule it is about, or in which it was found.
+    pub rule: String
+
+    pub func message(view self): String {
+        var out = String("rule `")
+        out.append(self.rule.sliceBytes(0, self.rule.byteLength))
+        match self.problem {
+            GrammarProblem.Undefined => { out.append("` is used but not defined; define it with `rule` or `token`, or check its spelling") }
+            GrammarProblem.DefinedTwice => { out.append("` is defined twice; rename one of them") }
+            GrammarProblem.LeftRecursion => {
+                out.append("` starts with itself, so it would never end; write the repeated part with `zeroOrMore`")
+            }
+            GrammarProblem.EmptyLoop => {
+                out.append("` repeats something that can match nothing, so it would never end; make the repeated part read at least one character")
+            }
+        }
+        return take out
+    }
+}
+
+pub enum Problem derive(Copy) {
+    /// The text does not follow the grammar.
+    Unexpected
+    /// More rules inside each other than `Limits.depth`.
+    TooDeep
+    /// More steps than `Limits.steps`.
+    TooMuchWork
+}
+
+pub struct ParseError {
+    pub problem: Problem
+    /// The byte offset the parser could not get past, or where a limit was reached.
+    pub at: u64
+    /// What could have come there, at most eight.
+    pub expected: List<String>
+
+    /// `line 2, column 5: expected number or "("`. `source` is the text that was parsed.
+    pub func message(view self, source: view str): String {
+        var line: u64 = 1
+        var column: u64 = 1
+        for i in 0..self.at {
+            let byte = source.byte(i)
+            if byte == 10 {
+                line += 1
+                column = 1
+            } else if byte < 128 || byte >= 192 { column += 1 }
+        }
+        var out = "line {line}, column {column}: "
+        match self.problem {
+            Problem.TooDeep => { out.append("nested too deeply") }
+            Problem.TooMuchWork => { out.append("the text takes too many steps to parse") }
+            Problem.Unexpected => {
+                out.append("expected ")
+                for i in 0..self.expected.length {
+                    if i > 0 {
+                        if i + 1 == self.expected.length { out.append(" or ") } else { out.append(", ") }
+                    }
+                    out.append(self.expected[i].sliceBytes(0, self.expected[i].byteLength))
+                }
+            }
+        }
+        return take out
+    }
+}
+
+pub struct Limits derive(Copy) {
+    pub depth: u64
+    pub steps: u64
+}
+
+/// What `parse` allows for a text of `length` bytes.
+pub func limitsFor(length: u64): Limits { return Limits { depth: 1000, steps: 10000 + length * 256 } }
+
+/// One rule that matched `source[start..end]`. Nodes are in the order they start; the nodes inside node i are
+/// i + 1 up to, not including, `next`.
+pub struct Match derive(Copy) {
+    rule: u64
+    pub start: u64
+    pub end: u64
+    pub next: u64
+}
+
+pub struct Tree {
+    nodes: List<Match>
+
+    /// How many rules matched. Node 0 is the start rule.
+    pub func count(view self): u64 { return self.nodes.length }
+    pub func node(view self, index: u64): Match { return self.nodes[index] }
+    /// Whether node `index` matched the rule with this number, from `Parser.ruleNumber`.
+    pub func isRule(view self, index: u64, rule: u64): bool { return self.nodes[index].rule == rule }
+    /// The first node inside `index`, if any.
+    pub func inside(view self, index: u64): Option<u64> {
+        if index + 1 < self.nodes[index].next { return some(index + 1) }
+        return none
+    }
+    /// The nodes directly inside `index`, in order.
+    pub func children(view self, index: u64): List<u64> {
+        var out: List<u64> = list[]
+        var at = index + 1
+        while at < self.nodes[index].next {
+            out.add(at)
+            at = self.nodes[at].next
+        }
+        return take out
+    }
+    /// The text node `index` matched; `source` is the text that was parsed.
+    pub func textOf(view self, index: u64, source: view str): view str from source {
+        return source.sliceBytes(self.nodes[index].start, self.nodes[index].end)
+    }
+}
+
+// The bytes of the scalar that starts at byte `at`: `str` is always valid UTF-8.
+func widthAt(text: view str, at: u64): u64 {
+    let byte = text.byte(at)
+    if byte < 128 { return 1 }
+    if byte < 224 { return 2 }
+    if byte < 240 { return 3 }
+    return 4
+}
+func scalarAt(text: view str, at: u64): u64 {
+    let width = widthAt(text, at)
+    let lead = text.byte(at) as u64
+    if width == 1 { return lead }
+    var value = lead & 31
+    if width == 3 { value = lead & 15 }
+    if width == 4 { value = lead & 7 }
+    for i in 1..width { value = value * 64 + (text.byte(at + i) as u64 & 63) }
+    return value
+}
+func hasScalar(set: view str, wanted: u64): bool {
+    var at: u64 = 0
+    while at < set.byteLength {
+        if scalarAt(set, at) == wanted { return true }
+        at += widthAt(set, at)
+    }
+    return false
+}
+func startsAt(text: view str, at: u64, piece: view str): bool {
+    if piece.byteLength > text.byteLength - at { return false }
+    for i in 0..piece.byteLength { if text.byte(at + i) != piece.byte(i) { return false } }
+    return true
+}
+
+@noalloc
+func rangeNeedsOneCharacterEach(low: u64, high: u64) {
+    let characters: [u64; 1] = [0]
+    let stop = characters[low + high + 1]
+}
+@noalloc
+func grammarHasNoRuleOfThatName(count: u64) {
+    let rules: [u64; 1] = [0]
+    let stop = rules[count + 1]
+}
+
+/// A piece of a grammar, made by the functions below. Its last node is the piece itself.
+pub struct Part {
+    nodes: List<Node>
+    items: List<u64>
+    // Literals, character sets and rule names.
+    texts: List<String>
+
+    func add(edit self, kind: Kind, first: u64, count: u64) {
+        self.nodes.add(Node { kind: kind, text: 0, first: first, count: count, least: 0, most: 0, token: false })
+    }
+    // Copies another piece in, renumbered, and gives the number of its last node here.
+    func join(edit self, other: view Part): u64 {
+        let nodes = self.nodes.length
+        let items = self.items.length
+        let texts = self.texts.length
+        for i in 0..other.nodes.length {
+            var node = other.nodes[i]
+            node.text += texts
+            match node.kind {
+                Kind.Seq => { node.first += items }
+                Kind.Choice => { node.first += items }
+                Kind.Repeat => { node.first += nodes }
+                Kind.Ahead => { node.first += nodes }
+                Kind.NotAhead => { node.first += nodes }
+                _ => { }
+            }
+            self.nodes.add(node)
+        }
+        for item in other.items { self.items.add(item + nodes) }
+        for text in other.texts { self.texts.add(text.clone()) }
+        return self.nodes.length - 1
+    }
+}
+
+func nothingYet(): Part { return Part { nodes: list[], items: list[], texts: list[] } }
+func one(kind: Kind, first: u64, count: u64): Part {
+    var part = nothingYet()
+    part.add(kind, first, count)
+    return take part
+}
+func withText(kind: Kind, value: view str): Part {
+    var part = one(kind, 0, 0)
+    part.texts.add(String(value))
+    return take part
+}
+func around(kind: Kind, inner: Part): Part {
+    var part = take inner
+    part.add(kind, part.nodes.length - 1, 0)
+    return take part
+}
+func run(kind: Kind, parts: view List<Part>): Part {
+    var part = nothingYet()
+    var lasts: List<u64> = list[]
+    for other in parts { lasts.add(part.join(other)) }
+    let first = part.items.length
+    part.items.addAll(lasts.slice(0, lasts.length))
+    part.add(kind, first, lasts.length)
+    return take part
+}
+
+/// Exactly this text.
+pub func text(literal: view str): Part { return withText(Kind.Text, literal) }
+/// One character from `low` to `high`, each a text of one character.
+pub func range(low: view str, high: view str): Part {
+    if low.byteLength == 0 || high.byteLength == 0 || widthAt(low, 0) != low.byteLength || widthAt(high, 0) != high.byteLength {
+        rangeNeedsOneCharacterEach(low.byteLength, high.byteLength)
+    }
+    return one(Kind.Range, scalarAt(low, 0), scalarAt(high, 0))
+}
+/// One character whose Unicode number is from `low` to `high`, for those a text literal cannot spell.
+pub func scalars(low: u64, high: u64): Part { return one(Kind.Range, low, high) }
+/// One character of `characters`.
+pub func oneOf(characters: view str): Part { return withText(Kind.OneOf, characters) }
+/// One character that is not in `characters`.
+pub func noneOf(characters: view str): Part { return withText(Kind.NoneOf, characters) }
+/// Any one character.
+pub func anyOne(): Part { return one(Kind.AnyOne, 0, 0) }
+/// The end of the text, reading nothing. `parse` requires it anyway.
+pub func end(): Part { return one(Kind.End, 0, 0) }
+/// The rule or token of this name, which may be defined later or be the one being defined.
+pub func named(rule: view str): Part { return withText(Kind.Named, rule) }
+
+/// All parts, one after the other.
+pub func seq(parts: List<Part>): Part { return run(Kind.Seq, parts) }
+/// The first of the parts that matches.
+pub func choice(parts: List<Part>): Part { return run(Kind.Choice, parts) }
+/// The part at least `least` and at most `most` times, as often as it matches.
+pub func times(part: Part, least: u64, most: u64): Part {
+    var out = around(Kind.Repeat, take part)
+    let last = out.nodes.length - 1
+    out.nodes[last].least = least
+    out.nodes[last].most = most
+    return take out
+}
+pub func zeroOrMore(part: Part): Part { return times(take part, 0, FOREVER) }
+pub func oneOrMore(part: Part): Part { return times(take part, 1, FOREVER) }
+pub func optional(part: Part): Part { return times(take part, 0, 1) }
+/// Matches where the part would, and reads nothing.
+pub func ahead(part: Part): Part { return around(Kind.Ahead, take part) }
+/// Matches where the part would not, and reads nothing.
+pub func notAhead(part: Part): Part { return around(Kind.NotAhead, take part) }
+
+pub struct Grammar {
+    all: Part
+
+    /// A named rule. It is a node of the tree, with the rules inside it below it.
+    pub func rule(edit self, name: view str, body: Part) { self.define(name, take body, false) }
+    /// A rule for one word of the language, such as a number or a name: it is a leaf of the tree, and an error where it was
+    /// expected says its name, not the characters it could start with.
+    pub func token(edit self, name: view str, body: Part) { self.define(name, take body, true) }
+
+    func define(edit self, name: view str, body: Part, token: bool) {
+        let inner = self.all.join(body)
+        self.all.texts.add(String(name))
+        let text = self.all.texts.length - 1
+        self.all.nodes.add(Node { kind: Kind.Rule, text: text, first: inner, count: 0, least: 0, most: 0, token: token })
+    }
+
+    // Whether each node can match without reading, given what is known so far.
+    func matchesNothing(view self, node: Node, known: view List<bool>): bool {
+        match node.kind {
+            Kind.Text => { return self.all.texts[node.text].byteLength == 0 }
+            Kind.Seq => {
+                for i in 0..node.count { if !known[self.all.items[node.first + i]] { return false } }
+                return true
+            }
+            Kind.Choice => {
+                for i in 0..node.count { if known[self.all.items[node.first + i]] { return true } }
+                return false
+            }
+            Kind.Repeat => { return node.least == 0 || known[node.first] }
+            Kind.Rule => { return known[node.first] }
+            Kind.Named => { return known[node.first] }
+            Kind.End => { return true }
+            Kind.Ahead => { return true }
+            Kind.NotAhead => { return true }
+            _ => { return false }
+        }
+    }
+    // The k-th node that can be tried at the same place as `at`, or none past the last.
+    func sameplace(view self, at: u64, k: u64, nothing: view List<bool>): Option<u64> {
+        let node = self.all.nodes[at]
+        match node.kind {
+            Kind.Seq => {
+                if k >= node.count { return none }
+                if k > 0 && !nothing[self.all.items[node.first + k - 1]] { return none }
+                return some(self.all.items[node.first + k])
+            }
+            Kind.Choice => {
+                if k >= node.count { return none }
+                return some(self.all.items[node.first + k])
+            }
+            Kind.Repeat => { if k == 0 { return some(node.first) } }
+            Kind.Rule => { if k == 0 { return some(node.first) } }
+            Kind.Named => { if k == 0 { return some(node.first) } }
+            Kind.Ahead => { if k == 0 { return some(node.first) } }
+            Kind.NotAhead => { if k == 0 { return some(node.first) } }
+            _ => { return none }
+        }
+        return none
+    }
+    func problem(view self, problem: GrammarProblem, rule: u64): GrammarError {
+        return GrammarError { problem: problem, rule: self.all.texts[self.all.nodes[rule].text].clone() }
+    }
+    func isRule(view self, at: u64): bool {
+        match self.all.nodes[at].kind {
+            Kind.Rule => { return true }
+            _ => { return false }
+        }
+    }
+    // The first rule whose definition holds node `wanted`, for a message.
+    func ruleHolding(view self, wanted: u64): u64 {
+        for r in 0..self.all.nodes.length {
+            if !self.isRule(r) { continue }
+            var seen: List<bool> = List<bool>.filled(self.all.nodes.length, false)
+            var work: List<u64> = list[self.all.nodes[r].first]
+            while some(at) = work.pop() {
+                if at == wanted { return r }
+                if seen[at] || self.isRule(at) { continue }
+                seen[at] = true
+                let node = self.all.nodes[at]
+                match node.kind {
+                    Kind.Seq => { for i in 0..node.count { work.add(self.all.items[node.first + i]) } }
+                    Kind.Choice => { for i in 0..node.count { work.add(self.all.items[node.first + i]) } }
+                    Kind.Repeat => { work.add(node.first) }
+                    Kind.Ahead => { work.add(node.first) }
+                    Kind.NotAhead => { work.add(node.first) }
+                    _ => { }
+                }
+            }
+        }
+        return wanted
+    }
+
+    // The rule of the name that node `at` holds, if there is one.
+    func definition(view self, name: view str): Option<u64> {
+        for r in 0..self.all.nodes.length {
+            if self.isRule(r) && self.all.texts[self.all.nodes[r].text].byteLength == name.byteLength &&
+                startsAt(name, 0, self.all.texts[self.all.nodes[r].text].sliceBytes(0, name.byteLength)) { return some(r) }
+        }
+        return none
+    }
+
+    /// Checks the grammar and makes the parser that starts with the rule or token `start`.
+    pub func ready(take self, start: view str): Result<Parser, GrammarError> {
+        var checked = take self
+        let first = checked.definition(start) ?: return err(GrammarError { problem: GrammarProblem.Undefined, rule: String(start) })
+        for i in 0..checked.all.nodes.length {
+            let node = checked.all.nodes[i]
+            var rule = false
+            match node.kind {
+                Kind.Rule => { rule = true }
+                Kind.Named => { }
+                _ => { continue }
+            }
+            let name = checked.all.texts[node.text].clone()
+            let at = checked.definition(name.sliceBytes(0, name.byteLength)) ?: return err(checked.problem(GrammarProblem.Undefined, i))
+            if rule && at != i { return err(checked.problem(GrammarProblem.DefinedTwice, i)) }
+            if !rule { checked.all.nodes[i].first = at }
+        }
+        if some(wrong) = checked.endless() { return err(take wrong) }
+        return ok(Parser { grammar: take checked.all, start: first })
+    }
+
+    // The two ways a grammar could match forever.
+    func endless(view self): Option<GrammarError> {
+        let count = self.all.nodes.length
+        var nothing: List<bool> = List<bool>.filled(count, false)
+        var changed = true
+        while changed {
+            changed = false
+            for i in 0..count {
+                if !nothing[i] && self.matchesNothing(self.all.nodes[i], nothing) {
+                    nothing[i] = true
+                    changed = true
+                }
+            }
+        }
+        for i in 0..count {
+            let node = self.all.nodes[i]
+            match node.kind {
+                Kind.Repeat => {
+                    if node.most > 1 && nothing[node.first] {
+                        return some(self.problem(GrammarProblem.EmptyLoop, self.ruleHolding(i)))
+                    }
+                }
+                _ => { }
+            }
+        }
+        // A depth-first walk over "tried at the same place": meeting a node still on the path is left recursion.
+        var state: List<u8> = List<u8>.filled(count, 0)
+        for root in 0..count {
+            if state[root] != 0 { continue }
+            var path: List<u64> = list[root]
+            var next: List<u64> = list[0]
+            state[root] = 1
+            while path.length > 0 {
+                let at = path[path.length - 1]
+                let k = next[next.length - 1]
+                match self.sameplace(at, k, nothing) {
+                    some(inner) => {
+                        next[next.length - 1] = k + 1
+                        if state[inner] == 1 {
+                            // Every cycle passes through a rule: only `named` can close one.
+                            var from_ = path.length
+                            while from_ > 0 {
+                                from_ -= 1
+                                if self.isRule(path[from_]) { break }
+                            }
+                            return some(self.problem(GrammarProblem.LeftRecursion, path[from_]))
+                        }
+                        if state[inner] == 0 {
+                            state[inner] = 1
+                            path.add(inner)
+                            next.add(0)
+                        }
+                    }
+                    none => {
+                        path.pop()
+                        next.pop()
+                        state[at] = 2
+                    }
+                }
+            }
+        }
+        return none
+    }
+}
+
+pub func grammar(): Grammar { return Grammar { all: nothingYet() } }
+
+// One node being matched: where it began, how many of its parts are done, and the tree's length before it.
+struct Frame derive(Copy) {
+    node: u64
+    start: u64
+    done: u64
+    mark: u64
+}
+
+struct Reach {
+    at: u64
+    nodes: List<u64>
+
+    func missed(edit self, at: u64, node: u64) {
+        if at > self.at {
+            self.at = at
+            self.nodes.clear()
+        }
+        if at < self.at || self.nodes.length == 8 { return }
+        for known in self.nodes { if known == node { return } }
+        self.nodes.add(node)
+    }
+}
+
+pub struct Parser {
+    grammar: Part
+    start: u64
+
+    /// The number `Tree.isRule` takes for the rule or token `name`; a name the grammar does not have stops the program.
+    pub func ruleNumber(view self, name: view str): u64 {
+        for r in 0..self.grammar.nodes.length {
+            match self.grammar.nodes[r].kind {
+                Kind.Rule => {
+                    let text = self.grammar.nodes[r].text
+                    if self.grammar.texts[text].byteLength == name.byteLength &&
+                        startsAt(name, 0, self.grammar.texts[text].sliceBytes(0, name.byteLength)) { return r }
+                }
+                _ => { }
+            }
+        }
+        grammarHasNoRuleOfThatName(self.grammar.nodes.length)
+        return 0
+    }
+
+    func limit(view self, problem: Problem, at: u64): ParseError {
+        return ParseError { problem: problem, at: at, expected: list[] }
+    }
+    // What an error calls node `at`.
+    func called(view self, at: u64): String {
+        let node = self.grammar.nodes[at]
+        var out = String("")
+        match node.kind {
+            Kind.Text => {
+                let piece = self.grammar.texts[node.text].sliceBytes(0, self.grammar.texts[node.text].byteLength)
+                if piece.byteLength == 1 && piece.byte(0) <= 32 { appendSet(edit out, piece) }
+                else {
+                    out.append("\"")
+                    out.append(piece)
+                    out.append("\"")
+                }
+            }
+            Kind.Rule => { out.append(self.grammar.texts[node.text].sliceBytes(0, self.grammar.texts[node.text].byteLength)) }
+            Kind.OneOf => { appendSet(edit out, self.grammar.texts[node.text].sliceBytes(0, self.grammar.texts[node.text].byteLength)) }
+            Kind.NoneOf => {
+                out.append("a character other than ")
+                appendSet(edit out, self.grammar.texts[node.text].sliceBytes(0, self.grammar.texts[node.text].byteLength))
+            }
+            Kind.Range => {
+                out.append("a character from ")
+                appendScalar(edit out, node.first)
+                out.append(" to ")
+                appendScalar(edit out, node.count)
+            }
+            Kind.End => { out.append("the end of the text") }
+            _ => { out.append("a character") }
+        }
+        return take out
+    }
+
+    /// The tree of the whole text, or where it stops following the grammar.
+    pub func parse(view self, source: view str): Result<Tree, ParseError> {
+        return self.parseWithin(source, limitsFor(source.byteLength))
+    }
+
+    /// `parse` with your own limits.
+    pub func parseWithin(view self, source: view str, limits: Limits): Result<Tree, ParseError> {
+        var tree: List<Match> = list[]
+        var stack: List<Frame> = list[]
+        var reach = Reach { at: 0, nodes: list[] }
+        var pos: u64 = 0
+        var depth: u64 = 0
+        var steps: u64 = 0
+        // Above zero inside a lookahead or a token, where a miss is not what the reader should hear about.
+        var quiet: u64 = 0
+        var node = self.start
+        var entering = true
+        var matched = false
+        while true {
+            steps += 1
+            if steps > limits.steps { return err(self.limit(Problem.TooMuchWork, pos)) }
+            if entering {
+                let n = self.grammar.nodes[node]
+                entering = false
+                matched = false
+                var opens = false
+                match n.kind {
+                    Kind.Text => {
+                        let piece = self.grammar.texts[n.text].sliceBytes(0, self.grammar.texts[n.text].byteLength)
+                        if startsAt(source, pos, piece) {
+                            matched = true
+                            pos += piece.byteLength
+                        }
+                    }
+                    Kind.End => { matched = pos == source.byteLength }
+                    Kind.Seq => { opens = true }
+                    Kind.Choice => { opens = true }
+                    Kind.Repeat => { opens = true }
+                    Kind.Named => {
+                        node = n.first
+                        entering = true
+                        continue
+                    }
+                    Kind.Ahead => {
+                        opens = true
+                        quiet += 1
+                    }
+                    Kind.NotAhead => {
+                        opens = true
+                        quiet += 1
+                    }
+                    Kind.Rule => {
+                        opens = true
+                        depth += 1
+                        if depth > limits.depth { return err(self.limit(Problem.TooDeep, pos)) }
+                        if n.token { quiet += 1 }
+                    }
+                    _ => {
+                        if pos < source.byteLength {
+                            let scalar = scalarAt(source, pos)
+                            match n.kind {
+                                Kind.Range => { matched = n.first <= scalar && scalar <= n.count }
+                                Kind.OneOf => {
+                                    matched = hasScalar(self.grammar.texts[n.text].sliceBytes(0, self.grammar.texts[n.text].byteLength), scalar)
+                                }
+                                Kind.NoneOf => {
+                                    matched = !hasScalar(self.grammar.texts[n.text].sliceBytes(0, self.grammar.texts[n.text].byteLength), scalar)
+                                }
+                                _ => { matched = true }
+                            }
+                            if matched { pos += widthAt(source, pos) }
+                        }
+                    }
+                }
+                if opens {
+                    stack.add(Frame { node: node, start: pos, done: 0, mark: tree.length })
+                    var inner = n.first
+                    match n.kind {
+                        Kind.Rule => { tree.add(Match { rule: node, start: pos, end: pos, next: 0 }) }
+                        Kind.Seq => { if n.count > 0 { inner = self.grammar.items[n.first] } }
+                        Kind.Choice => { if n.count > 0 { inner = self.grammar.items[n.first] } }
+                        Kind.Repeat => { if n.most == 0 { inner = FOREVER } }
+                        _ => { }
+                    }
+                    // Nothing to try inside: an empty seq and `times(part, 0, 0)` match, an empty choice does not.
+                    var hollow = inner == FOREVER
+                    match n.kind {
+                        Kind.Seq => { if n.count == 0 { hollow = true } }
+                        Kind.Choice => { if n.count == 0 { hollow = true } }
+                        _ => { }
+                    }
+                    if hollow {
+                        let frame = stack.pop()
+                        match n.kind {
+                            Kind.Choice => { matched = false }
+                            _ => { matched = n.least == 0 }
+                        }
+                    } else {
+                        node = inner
+                        entering = true
+                    }
+                } else if !matched && quiet == 0 { reach.missed(pos, node) }
+                continue
+            }
+            // A node has just matched or missed; `pos` is after what it read, or where it began. Tell the one around it.
+            if stack.length == 0 { break }
+            let top = stack.length - 1
+            let frame = stack[top]
+            let n = self.grammar.nodes[frame.node]
+            var closes = true
+            match n.kind {
+                Kind.Seq => {
+                    if matched && frame.done + 1 < n.count {
+                        stack[top].done = frame.done + 1
+                        node = self.grammar.items[n.first + frame.done + 1]
+                        closes = false
+                    }
+                }
+                Kind.Choice => {
+                    if !matched && frame.done + 1 < n.count {
+                        stack[top].done = frame.done + 1
+                        node = self.grammar.items[n.first + frame.done + 1]
+                        closes = false
+                    }
+                }
+                Kind.Repeat => {
+                    if matched && frame.done + 1 < n.most {
+                        stack[top].done = frame.done + 1
+                        node = n.first
+                        closes = false
+                    } else {
+                        var times = frame.done
+                        if matched { times += 1 }
+                        matched = times >= n.least
+                    }
+                }
+                Kind.Ahead => {
+                    quiet -= 1
+                    pos = frame.start
+                    shorten(edit tree, frame.mark)
+                }
+                Kind.NotAhead => {
+                    quiet -= 1
+                    pos = frame.start
+                    shorten(edit tree, frame.mark)
+                    matched = !matched
+                }
+                _ => {
+                    depth -= 1
+                    if n.token {
+                        quiet -= 1
+                        if matched { shorten(edit tree, frame.mark + 1) }
+                        else if quiet == 0 { reach.missed(frame.start, frame.node) }
+                    }
+                    if matched {
+                        tree[frame.mark].end = pos
+                        tree[frame.mark].next = tree.length
+                    }
+                }
+            }
+            if closes {
+                if !matched {
+                    pos = frame.start
+                    shorten(edit tree, frame.mark)
+                }
+                let closed = stack.pop()
+            } else { entering = true }
+        }
+        if matched && pos == source.byteLength { return ok(Tree { nodes: take tree }) }
+        var expected: List<String> = list[]
+        // After a match that stopped early, the text could also have ended there.
+        if matched && pos > reach.at { reach = Reach { at: pos, nodes: list[] } }
+        for one in reach.nodes { expected.add(self.called(one)) }
+        if matched && pos == reach.at { expected.add("the end of the text") }
+        if expected.length == 0 { expected.add("something else") }
+        return err(ParseError { problem: Problem.Unexpected, at: reach.at, expected: take expected })
+    }
+}
+
+// A set of characters as a reader would name it: white space by its names, then the others as they are.
+func appendSet(out: edit String, set: view str) {
+    var space = false
+    var tab = false
+    var line = false
+    var others = String("")
+    var i: u64 = 0
+    while i < set.byteLength {
+        let byte = set.byte(i)
+        let width = widthAt(set, i)
+        if byte == 32 { space = true }
+        else if byte == 9 { tab = true }
+        else if byte == 10 || byte == 13 { line = true }
+        else { others.append(set.sliceBytes(i, i + width)) }
+        i += width
+    }
+    var written = false
+    if space {
+        out.append("a space")
+        written = true
+    }
+    if tab {
+        if space && line { out.append(", ") } else if space { out.append(" or ") }
+        if !space { out.append("a ") }
+        out.append("tab")
+        written = true
+    }
+    if line {
+        if written { out.append(" or line break") } else { out.append("a line break") }
+        written = true
+    }
+    if others.byteLength > 0 {
+        if written { out.append(" or ") }
+        out.append("one of ")
+        out.append(others.sliceBytes(0, others.byteLength))
+    }
+}
+
+func shorten(tree: edit List<Match>, length: u64) {
+    while tree.length > length { tree.pop() }
+}
+
+func appendScalar(out: edit String, scalar: u64) {
+    var bytes: List<u8> = list[]
+    if scalar < 128 { bytes.add(scalar as u8) }
+    else if scalar < 2048 {
+        bytes.add((192 + scalar / 64) as u8)
+        bytes.add((128 + scalar % 64) as u8)
+    } else if scalar < 65536 {
+        bytes.add((224 + scalar / 4096) as u8)
+        bytes.add((128 + scalar / 64 % 64) as u8)
+        bytes.add((128 + scalar % 64) as u8)
+    } else {
+        bytes.add((240 + scalar / 262144) as u8)
+        bytes.add((128 + scalar / 4096 % 64) as u8)
+        bytes.add((128 + scalar / 64 % 64) as u8)
+        bytes.add((128 + scalar % 64) as u8)
+    }
+    if some(text) = String.fromBytes(take bytes) { out.append(text.sliceBytes(0, text.byteLength)) }
+}

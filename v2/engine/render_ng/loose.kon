@@ -1,0 +1,539 @@
+// KonRender: the cape, skirt or hair of a figure from a file, moving by itself. Which corners those are: ../model_loose.kon. Points are laid through them (corners that lie together
+// are one, and a fine mesh gets fewer points than corners), tied as the mesh is, and moved by std/cloth.kon in the world, so running, turning and wind are felt. Points that
+// go with the body are carried by the skeleton; the body is a handful of capsules, made from its own corners, that push the cloth off.
+//
+//     let who = gb.spawn(edit cast, edit scene, hero)
+//     var loose = ls.rig()
+//     for one in lo.guess(view cast.models[hero]) { ls.loosen(edit loose, view cast, who, view one.free, ls.like(one.what)) }     // or a choice of one's own
+//     ...the renderer, gb.attach...
+//     let wrong = ls.attach(gpu, edit r, view cast, edit loose)                    // 0, or the step that failed
+//     loose.wind = m.vec3(4.0, 0.0, 0.0)
+//     gb.update(edit cast, edit r, dt)                                             // each frame
+//     ls.step(edit loose, view cast, edit r, dt)
+import "../../gpu/shader.kon" as s
+import "../../gpu/vk_compute.kon" as vk
+import "../../lib/array.kon" as array
+import "../../lib/cloth.kon" as lc
+import "../../lib/math3d.kon" as m
+import "../../lib/physics3d.kon" as p3
+import "../model_file.kon" as mf
+import "../model_loose.kon" as lo
+import "cloths.kon" as air
+import "gltf_bridge.kon" as gb
+import "loose_shared.kon" as sh
+import "pbr.kon" as p
+import "renderer.kon" as rn
+import "rhi.kon" as rhi
+import "skin_shared.kon" as ss
+
+const REST: u64 = 20
+/// The most points a piece gets.
+const MOST: u64 = 900
+
+/// What a piece is like.
+pub struct Kind implements Copy {
+    /// Kilograms a square metre: silk 0.06, wool 0.4.
+    pub heavy: f64
+    /// How little it minds being bent: 0 stiff.
+    pub soft: f64
+    /// How strongly it goes back to where the skeleton has it: 0 cloth, 4 a lock of hair, 20 an ear.
+    pub shape: f64
+    /// How much the wind takes hold of it.
+    pub caught: f64
+    /// How much of its speed it loses in a second.
+    pub damping: f64
+}
+pub func fabric(): Kind { return Kind { heavy: 0.25, soft: 0.01, shape: 0.0, caught: 1.0, damping: 0.6 } }
+pub func hair(): Kind { return Kind { heavy: 0.5, soft: 0.0005, shape: 5.0, caught: 0.5, damping: 2.5 } }
+/// By what model_loose.guess calls it.
+pub func like(what: view str): Kind {
+    if what.byteLength == 4 && what.byte(0) == 104 { return hair() }
+    if what.byteLength == 4 && what.byte(0) == 116 || what.byteLength == 4 && what.byte(0) == 101 { return Kind { heavy: 1.0, soft: 0.0002, shape: 14.0, caught: 0.2, damping: 4.0 } }
+    return fabric()
+}
+
+/// A part of the body that pushes cloth off, in the space of the model's rest corners: from `a` to `b`, `wide` thick, on `bone`.
+pub struct Limb implements Copy {
+    pub a: m.Vec3
+    pub b: m.Vec3
+    pub wide: f64
+    pub bone: u32
+}
+pub struct Piece {
+    pub who: u64
+    pub kind: Kind
+    pub cloth: lc.Cloth
+    /// Every loose corner: which of the model's it is, and three points with their shares.
+    corners: List<u32>
+    points: List<u32>
+    shares: List<f32>
+    /// Triangles of them, and for each corner of the mesh that lies with others the first of these.
+    faces: List<u32>
+    same: List<u32>
+    /// Of each point: the corner it rides on, and how free it is.
+    pub lead: List<u32>
+    pub free: List<f32>
+    limbs: List<Limb>
+    /// Corners of the body the piece may lie on, where they are now and before, and which way they face; the lists that find the nearest.
+    under: List<u32>
+    skin: List<m.Vec3>
+    faced: List<m.Vec3>
+    went: List<m.Vec3>
+    heads: List<i64>
+    nexts: List<i64>
+    bodies: List<p3.Body3>
+    /// Where the skeleton has each point now, and where it had it.
+    pub carried: List<m.Vec3>
+    were: List<m.Vec3>
+    size: f64
+    first: bool
+    /// Each corner's place and direction in the model's space.
+    now: List<s.Vec3>
+    turned: List<s.Vec3>
+}
+pub struct Rig {
+    pub pieces: List<Piece>
+    pub wind: m.Vec3
+    pub gusty: f64
+    pub time: f64
+    pub parts: u64
+    out: List<f32>
+}
+pub func rig(): Rig { return Rig { pieces: list[], wind: m.vec3(0.0, 0.0, 0.0), gusty: 0.5, time: 0.0, parts: 8, out: list[] } }
+
+func wide(v: s.Vec3): m.Vec3 { return m.vec3(v.x as f64, v.y as f64, v.z as f64) }
+func thin(v: m.Vec3): s.Vec3 { return s.vec3(v.x as f32, v.y as f32, v.z as f32) }
+
+/// The body of a figure as capsules: one for each bone that holds some of its corners, but for those that are loose. (In the space of the rest corners.)
+pub func limbs(model: view mf.Model, free: view List<f32>): List<Limb> {
+    var out: List<Limb> = list[]
+    let count = model.rest.length / REST
+    var held: List<List<m.Vec3>> = list[]
+    for b in model.bones { held.add(list[]) }
+    for i in 0..count {
+        if free[i] > 0.0 { continue }
+        var best: u64 = 0
+        for k in 1..(4 as u64) { if model.rest[i * REST + 16 + k] > model.rest[i * REST + 16 + best] { best = k } }
+        if model.rest[i * REST + 16 + best] < 0.5 { continue }
+        held[model.rest[i * REST + 12 + best] as u64].add(m.vec3(model.rest[i * REST] as f64, model.rest[i * REST + 1] as f64, model.rest[i * REST + 2] as f64))
+    }
+    for b in 0..held.length {
+        let n = held[b].length
+        if n < 12 { continue }
+        var mid = m.vec3(0.0, 0.0, 0.0)
+        for q in held[b] { mid = mid.add(q.scale(1.0 / n as f64)) }
+        // Which way it is longest: what stretches most when it is turned by its own spread again and again.
+        var xx = 0.0
+        var xy = 0.0
+        var xz = 0.0
+        var yy = 0.0
+        var yz = 0.0
+        var zz = 0.0
+        for q in held[b] {
+            let d = q.sub(mid)
+            xx += d.x * d.x
+            xy += d.x * d.y
+            xz += d.x * d.z
+            yy += d.y * d.y
+            yz += d.y * d.z
+            zz += d.z * d.z
+        }
+        var axis = m.vec3(0.57, 0.6, 0.56)
+        for turn in 0..24 { axis = m.vec3(xx * axis.x + xy * axis.y + xz * axis.z, xy * axis.x + yy * axis.y + yz * axis.z, xz * axis.x + yz * axis.y + zz * axis.z).normalized() }
+        var low = 1.0e9
+        var high = -1.0e9
+        var round = 0.0
+        for q in held[b] {
+            let d = q.sub(mid)
+            let along = d.dot(axis)
+            low = m.minF(low, along)
+            high = m.maxF(high, along)
+            round += d.sub(axis.scale(along)).length() / n as f64
+        }
+        // (A figure's skin is nearer to its bone at some places than at others: a little less than all of it.)
+        let r = m.minF(round * 1.05, (high - low) * 0.5)
+        if r < 1.0e-6 { continue }
+        out.add(Limb { a: mid.add(axis.scale(low + r)), b: mid.add(axis.scale(high - r)), wide: r, bone: b as u32 })
+    }
+    return take out
+}
+
+/// Lets the corners of actor `who` that `free` says move by themselves. The number of the piece, or -1 when nothing of it is free.
+pub func loosen(all: edit Rig, c: view gb.Cast, who: u64, free: view List<f32>, kind: Kind): i64 {
+    let model = view c.models[c.actors[who].model]
+    if lo.many(free) == 0 || free.length != model.rest.length / REST { return -1 }
+    let hold = lo.held(model, free.clone(), 0.06)
+    let same = lo.welded(model)
+    let posed = mf.resting(model)
+    var made = Piece { who: who, kind: kind, cloth: lc.empty(), corners: list[], points: list[], shares: list[], faces: list[], same: list[], lead: list[], free: list[],
+        limbs: limbs(model, free), under: list[], skin: list[], faced: list[], went: list[], heads: list[], nexts: list[], bodies: list[], carried: list[], were: list[], size: 0.0, first: true, now: list[], turned: list[] }
+    // The corners of every triangle that has a free one.
+    var place = List<i64>.filled(hold.length, -1)
+    for t in 0..model.indices.length / 3 {
+        let (a, b, e) = (model.indices[t * 3] as u64, model.indices[t * 3 + 1] as u64, model.indices[t * 3 + 2] as u64)
+        if hold[a] == 0.0 && hold[b] == 0.0 && hold[e] == 0.0 { continue }
+        for k in list[a, b, e] {
+            if place[k] < 0 {
+                place[k] = made.corners.length as i64
+                made.corners.add(k as u32)
+            }
+            made.faces.add(place[k] as u32)
+        }
+    }
+    if made.corners.length < 3 { return -1 }
+    var first_of = List<i64>.filled(hold.length, -1)
+    var low = m.vec3(1.0e9, 1.0e9, 1.0e9)
+    var high = m.vec3(-1.0e9, -1.0e9, -1.0e9)
+    for i in 0..made.corners.length {
+        let w = same[made.corners[i] as u64] as u64
+        if first_of[w] < 0 { first_of[w] = i as i64 }
+        made.same.add(first_of[w] as u32)
+        let q = corner_of(view posed, made.corners[i])
+        low = m.vec3(m.minF(low.x, q.x), m.minF(low.y, q.y), m.minF(low.z, q.z))
+        high = m.vec3(m.maxF(high.x, q.x), m.maxF(high.y, q.y), m.maxF(high.z, q.z))
+    }
+    made.size = high.sub(low).length()
+    // Points: every place, or, of a fine mesh, one for each cell of a grid that gets wider until there are few enough.
+    var point = List<u32>.filled(made.corners.length, 0)
+    var side = 0.0
+    while true {
+        made.lead.clear()
+        var keys: List<(i64, u32)> = list[]
+        let cells = made.corners.length * 2 + 1
+        var heads = List<i64>.filled(cells, -1)
+        var nexts: List<i64> = list[]
+        for i in 0..made.corners.length {
+            if made.same[i] as u64 != i {
+                point[i] = point[made.same[i] as u64]
+                continue
+            }
+            var key = i as i64
+            if side > 0.0 {
+                let q = corner_of(view posed, made.corners[i]).sub(low)
+                key = ((q.x / side) as i64 * 1000003 + (q.y / side) as i64) * 1000003 + (q.z / side) as i64
+            }
+            let slot = (key % cells as i64) as u64
+            var j = heads[slot]
+            while j >= 0 && keys[j as u64].0 != key { j = nexts[j as u64] }
+            if j < 0 {
+                j = keys.length as i64
+                keys.add((key, i as u32))
+                nexts.add(heads[slot])
+                heads[slot] = j
+                made.lead.add(made.corners[i])
+            }
+            point[i] = j as u32
+        }
+        if made.lead.length <= MOST { break }
+        side = if side == 0.0 { made.size / 60.0 } else { side * 1.2 }
+    }
+    let n = made.lead.length
+    // How free a point is: as its freest corner, but held when one of them goes with the body and lies on the edge.
+    made.free = List<f32>.filled(n, 0.0)
+    var weigh = List<f64>.filled(n, 0.0)
+    for i in 0..made.corners.length { made.free[point[i] as u64] = s.max(made.free[point[i] as u64], hold[made.corners[i] as u64]) }
+    for i in 0..made.corners.length { if hold[made.corners[i] as u64] == 0.0 { made.free[point[i] as u64] = 0.0 } }
+    // Ties: along every edge of the mesh between points, and across each edge two triangles share.
+    var ties: List<List<u32>> = list[]
+    for i in 0..n { ties.add(list[]) }
+    var over: List<u64> = list[]
+    var faces: List<(u32, u32, u32)> = list[]
+    for t in 0..made.faces.length / 3 {
+        let (i, j, k) = (point[made.faces[t * 3] as u64], point[made.faces[t * 3 + 1] as u64], point[made.faces[t * 3 + 2] as u64])
+        let (a, b, e) = (corner_of(view posed, made.corners[made.faces[t * 3] as u64]), corner_of(view posed, made.corners[made.faces[t * 3 + 1] as u64]), corner_of(view posed, made.corners[made.faces[t * 3 + 2] as u64]))
+        let area = b.sub(a).cross(e.sub(a)).length() * 0.5
+        for q in list[i, j, k] { weigh[q as u64] += area * kind.heavy / 3.0 }
+        if i == j || j == k || i == k { continue }
+        faces.add((i, j, k))
+        for w in list[(i, j, k), (j, k, i), (k, i, j)] {
+            let (x, y) = if w.0 < w.1 { (w.0, w.1) } else { (w.1, w.0) }
+            tie(edit ties, x, y)
+            over.add((x as u64 * n + y as u64) * n + w.2 as u64)
+        }
+    }
+    var least = 0.0
+    for w in weigh { least += w / n as f64 }
+    for i in 0..n {
+        let mass = m.maxF(weigh[i], least * 0.2)
+        let added = made.cloth.point(corner_of(view posed, made.lead[i]), if made.free[i] > 0.0 { mass } else { 0.0 })
+        made.carried.add(corner_of(view posed, made.lead[i]))
+        made.were.add(corner_of(view posed, made.lead[i]))
+    }
+    for i in 0..n { for j in ties[i] { made.cloth.link(i as u64, j as u64, 0.0) } }
+    over = array.pick(over, array.grade(over))
+    for i in 1..over.length { if over[i] / n == over[i - 1] / n && over[i] != over[i - 1] { made.cloth.link(over[i] % n, over[i - 1] % n, kind.soft) } }
+    for f in faces { made.cloth.triangles.addAll(list[f.0, f.1, f.2]) }
+    made.cloth.damping = kind.damping
+    made.cloth.friction = 0.2
+    made.cloth.thickness = made.size * 0.012
+    // Each corner goes with the three nearest of its point and the points tied to that.
+    for i in 0..made.corners.length {
+        let q = corner_of(view posed, made.corners[i])
+        let own = point[i]
+        var near = [own, own, own]
+        var far = [corner_of(view posed, made.lead[own as u64]).sub(q).length(), 1.0e9, 1.0e9]
+        for x in 0..n { if x as u32 != own && (own in ties[x] || x as u32 in ties[own as u64]) {
+            let d = corner_of(view posed, made.lead[x]).sub(q).length()
+            for k in 1..(3 as u64) { if d < far[k] {
+                if k == 1 {
+                    far[2] = far[1]
+                    near[2] = near[1]
+                }
+                far[k] = d
+                near[k] = x as u32
+                break
+            } }
+        } }
+        var sum = 0.0
+        for k in 0..(3 as u64) {
+            far[k] = if far[k] > 1.0e8 { 0.0 } else { 1.0 / (far[k] * far[k] + made.size * made.size * 1.0e-10) }
+            sum += far[k]
+        }
+        for k in 0..(3 as u64) {
+            made.points.add(near[k])
+            made.shares.add((far[k] / sum) as f32)
+        }
+        made.now.add(thin(q))
+        made.turned.add(s.vec3(0.0, 1.0, 0.0))
+    }
+    under(edit made, view hold, view same, view posed)
+    for l in made.limbs { made.bodies.add(p3.bodyCapsule(m.vec3(0.0, 0.0, 0.0), 0.1, 0.1, 0.0)) }
+    all.pieces.add(take made)
+    return all.pieces.length as i64 - 1
+}
+/// The body's corners a piece may come to lie on: each place once, and of a fine figure only some.
+func under(made: edit Piece, hold: view List<f32>, same: view List<u32>, posed: view mf.Posed) {
+    var low = m.vec3(1.0e9, 1.0e9, 1.0e9)
+    var high = m.vec3(-1.0e9, -1.0e9, -1.0e9)
+    var own = List<bool>.filled(hold.length, false)
+    for k in made.corners {
+        own[k as u64] = true
+        let q = corner_of(posed, k)
+        low = m.vec3(m.minF(low.x, q.x), m.minF(low.y, q.y), m.minF(low.z, q.z))
+        high = m.vec3(m.maxF(high.x, q.x), m.maxF(high.y, q.y), m.maxF(high.z, q.z))
+    }
+    let more = made.size * 0.3
+    var near: List<u32> = list[]
+    for i in 0..hold.length {
+        if hold[i] > 0.0 || own[i] || same[i] as u64 != i { continue }
+        let q = corner_of(posed, i as u32)
+        if q.x > low.x - more && q.y > low.y - more && q.z > low.z - more && q.x < high.x + more && q.y < high.y + more && q.z < high.z + more { near.add(i as u32) }
+    }
+    let every = near.length / 1500 + 1
+    for i in 0..near.length { if i as u64 % every == 0 { made.under.add(near[i as u64]) } }
+    made.skin = List<m.Vec3>.filled(made.under.length, m.vec3(0.0, 0.0, 0.0))
+    made.faced = List<m.Vec3>.filled(made.under.length, m.vec3(0.0, 1.0, 0.0))
+    made.went = made.skin.clone()
+    made.nexts = List<i64>.filled(made.under.length, -1)
+    made.heads = List<i64>.filled(made.under.length * 2 + 1, -1)
+    if made.under.length > 0 { made.cloth.ground = List<lc.Ground>.filled(made.lead.length, lc.Ground { on: false, at: m.vec3(0.0, 0.0, 0.0), normal: m.vec3(0.0, 1.0, 0.0), vel: m.vec3(0.0, 0.0, 0.0) }) }
+}
+func cell_of(x: i64, y: i64, z: i64, cells: u64): u64 { return (((x % 100000) * 73856 + (y % 100000) * 19349 + (z % 100000) * 83492) % cells as i64 + cells as i64) as u64 % cells }
+/// Gives each point the bit of the body's skin that is nearest to it, if one is near.
+func lie_on(one: edit Piece, dt: f64) {
+    if one.under.length == 0 { return }
+    let side = one.size * 0.10
+    let cells = one.heads.length
+    for i in 0..cells { one.heads[i] = -1 }
+    for i in 0..one.skin.length {
+        let q = one.skin[i]
+        let slot = cell_of(m.floorF(q.x / side) as i64, m.floorF(q.y / side) as i64, m.floorF(q.z / side) as i64, cells)
+        one.nexts[i] = one.heads[slot]
+        one.heads[slot] = i as i64
+    }
+    for i in 0..one.lead.length {
+        one.cloth.ground[i].on = false
+        if one.free[i] == 0.0 { continue }
+        let q = one.cloth.pos[i]
+        let (x, y, z) = (m.floorF(q.x / side) as i64, m.floorF(q.y / side) as i64, m.floorF(q.z / side) as i64)
+        var best = side * side
+        for k in 0..(27 as i64) {
+            var j = one.heads[cell_of(x + k % 3 - 1, y + k / 3 % 3 - 1, z + k / 9 - 1, cells)]
+            while j >= 0 {
+                let far = one.skin[j as u64].sub(q).lengthSq()
+                if far < best {
+                    best = far
+                    one.cloth.ground[i].on = true
+                    one.cloth.ground[i].at = one.skin[j as u64]
+                    one.cloth.ground[i].normal = one.faced[j as u64]
+                    one.cloth.ground[i].vel = one.went[j as u64].scale(1.0 / dt)
+                }
+                j = one.nexts[j as u64]
+            }
+        }
+    }
+}
+func corner_of(posed: view mf.Posed, k: u32): m.Vec3 { return m.vec3(posed.vertices[k as u64 * 6] as f64, posed.vertices[k as u64 * 6 + 1] as f64, posed.vertices[k as u64 * 6 + 2] as f64) }
+func tie(ties: edit List<List<u32>>, a: u32, b: u32) { if !(b in ties[a as u64]) { ties[a as u64].add(b) } }
+
+/// Gives the card the pieces: after gltf_bridge.attach. 0, or 1 (memory) or 2 (a shader).
+pub func attach(gpu: view vk.Gpu, r: edit rn.Renderer, c: view gb.Cast, all: edit Rig): u32 {
+    if all.pieces.length == 0 { return 0 }
+    unsafe { let idle = vk.vkQueueWaitIdle(gpu.queue) }
+    var count: u64 = 0
+    for i in 0..all.pieces.length {
+        all.pieces[i].first = true
+        count += all.pieces[i].corners.length
+    }
+    all.out = List<f32>.filled(count * sh.FLOATS as u64, 0.0)
+    rhi.free_buf(gpu, view r.loose_buf)
+    rhi.free_pipe(gpu, view r.loose_step.pipe)
+    rhi.free_set(gpu, view r.loose_step.set)
+    r.loose_buf = rhi.buf(gpu, all.out.length * 4, 32)
+    if r.loose_buf.mapped == 0 { return 1 }
+    var target = r.vertices.buffer.buffer
+    if r.geometry != 0 { target = r.geometry }
+    let vertices = rhi.Slot { binding: 1, kind: rhi.KIND_STORAGE, buffer: target, range: r.scene.mesh.vertices.length * 4, image_view: 0, sampler: 0, layout: 0 }
+    r.loose_step = rn.compute_step(gpu, "loose_comp", list[rhi.storage_slot(0, view r.loose_buf), vertices, rhi.storage_slot(2, view r.extra)], sizeOf<sh.Push>() as u64)
+    r.loose_cell = list[sh.Push { count: count as u32, pad0: 0, pad1: 0, pad2: 0 }]
+    if r.loose_step.pipe.pipeline == 0 { return 2 }
+    step(edit all, c, edit r, 0.0)
+    return 0
+}
+
+/// Moves every piece on by `dt` seconds, after gltf_bridge.update, and tells the card. (0: only where the skeleton has them.)
+pub func step(all: edit Rig, c: view gb.Cast, r: edit rn.Renderer, dt: f64) {
+    if all.pieces.length == 0 || r.loose_cell.length == 0 { return }
+    let t = m.minF(dt, 0.05)
+    all.time += t
+    var at: u64 = 0
+    for i in 0..all.pieces.length {
+        let who = all.pieces[i].who
+        let model = view c.models[c.actors[who].model]
+        let stands = r.scene.items[c.actors[who].item].draw.model
+        carry(edit all.pieces[i], model, view r.palette, c.actors[who].palette, stands)
+        let blown = air.gust(air.air(all.wind, all.gusty, all.time), all.pieces[i].carried[0])
+        if t > 0.0 { move_on(edit all.pieces[i], blown, t, all.parts) }
+        shape(edit all.pieces[i], model, view r.palette, c.actors[who].palette, stands, c.actors[who].vertex, edit all.out, edit at)
+    }
+    rhi.write_f32s(view r.loose_buf, 0, view all.out)
+    r.skin_stamp += 1
+}
+
+func skinned(model: view mf.Model, palette: view List<f32>, joint: u32, corner: u32): ss.Skinned {
+    return ss.skin(model.rest.slice(0, model.rest.length), palette.slice(0, palette.length), corner, joint)
+}
+/// Where the skeleton has the points, and the body.
+func carry(one: edit Piece, model: view mf.Model, palette: view List<f32>, joint: u32, stands: s.Mat4) {
+    for i in 0..one.lead.length {
+        one.were[i] = one.carried[i]
+        one.carried[i] = wide(s.xyz(s.transform(stands, s.extend(skinned(model, palette, joint, one.lead[i]).pos, 1.0))))
+    }
+    for i in 0..one.under.length {
+        let v = skinned(model, palette, joint, one.under[i])
+        let q = wide(s.xyz(s.transform(stands, s.extend(v.pos, 1.0))))
+        one.went[i] = q.sub(one.skin[i])
+        one.skin[i] = q
+        one.faced[i] = wide(s.normalize3(s.xyz(s.transform(stands, s.extend(v.normal, 0.0)))))
+    }
+    for i in 0..one.limbs.length {
+        let l = one.limbs[i]
+        let j = ((joint + l.bone) * ss.JOINT_FLOATS) as u64
+        let ends = [thin(l.a), thin(l.b)]
+        var placed = [m.vec3(0.0, 0.0, 0.0), m.vec3(0.0, 0.0, 0.0)]
+        for k in 0..(2 as u64) {
+            let q = ends[k]
+            let here = s.vec3(palette[j] * q.x + palette[j + 1] * q.y + palette[j + 2] * q.z + palette[j + 3], palette[j + 4] * q.x + palette[j + 5] * q.y + palette[j + 6] * q.z + palette[j + 7],
+                palette[j + 8] * q.x + palette[j + 9] * q.y + palette[j + 10] * q.z + palette[j + 11])
+            placed[k] = wide(s.xyz(s.transform(stands, s.extend(here, 1.0))))
+        }
+        let grown = (s.length3(s.vec3(palette[j], palette[j + 4], palette[j + 8])) * s.length3(s.xyz(stands.c0))) as f64
+        let d = placed[1].sub(placed[0])
+        var body = p3.bodyCapsule(placed[0].lerp(placed[1], 0.5), l.wide * grown, d.length() * 0.5, 0.0)
+        body.rot = upright_to(d)
+        one.bodies[i] = body
+    }
+}
+/// The turn that takes up to `d`.
+func upright_to(d: m.Vec3): m.Quat {
+    let l = d.length()
+    if l < 1.0e-9 { return m.quatIdentity() }
+    let n = d.scale(1.0 / l)
+    if n.y < -0.9999 { return m.quatFromAxisAngle(m.vec3(1.0, 0.0, 0.0), m.pi()) }
+    return m.Quat { x: n.z, y: 0.0, z: -n.x, w: 1.0 + n.y }.normalized()
+}
+
+func move_on(one: edit Piece, blown: m.Vec3, dt: f64, parts: u64) {
+    let n = one.lead.length
+    // It is where the skeleton has it at first, and when the figure was put elsewhere at once.
+    var jumped = one.first
+    for i in 0..n { if one.free[i] == 0.0 && one.carried[i].sub(one.were[i]).length() > one.size * 0.75 { jumped = true } }
+    if jumped {
+        for i in 0..n {
+            one.cloth.pos[i] = one.carried[i]
+            one.cloth.vel[i] = m.vec3(0.0, 0.0, 0.0)
+            one.were[i] = one.carried[i]
+        }
+        one.first = false
+    }
+    let turns = (dt * 60.0 + 0.999) as u64
+    let each = dt / turns as f64
+    let back = 1.0 - m.expF(-one.kind.shape * each)
+    for k in 0..turns {
+        let along = (k + 1) as f64 / turns as f64
+        for i in 0..n { if one.free[i] == 0.0 { one.cloth.pos[i] = one.were[i].lerp(one.carried[i], along) } }
+        lie_on(edit one, dt)
+        lc.blow(edit one.cloth, blown, 1.2 * one.kind.caught, each)
+        lc.step(edit one.cloth, view one.bodies, each, parts)
+        for i in 0..n {
+            let f = one.free[i] as f64
+            if f == 0.0 { continue }
+            let home = one.were[i].lerp(one.carried[i], along)
+            let d = one.cloth.pos[i].sub(home)
+            let far = d.length()
+            // Half free: it strays by no more than a part of the piece's size.
+            let most = f * one.size * 0.6
+            if back > 0.0 || f < 1.0 && far > most {
+                let keep = (1.0 - back) * if f < 1.0 && far > most { most / far } else { 1.0 }
+                let moved = home.add(d.scale(keep))
+                one.cloth.vel[i] = one.cloth.vel[i].add(moved.sub(one.cloth.pos[i]).scale(1.0 / each))
+                one.cloth.pos[i] = moved
+            }
+        }
+    }
+}
+
+/// The corners through the points, their directions, and all of it for the card, in the model's own space.
+func shape(one: edit Piece, model: view mf.Model, palette: view List<f32>, joint: u32, stands: s.Mat4, base: u32, out: edit List<f32>, at: edit u64) {
+    let grown = s.dot3(s.xyz(stands.c0), s.xyz(stands.c0))
+    let still = one.first
+    for i in 0..one.corners.length {
+        let held = skinned(model, palette, joint, one.corners[i])
+        var moved = m.vec3(0.0, 0.0, 0.0)
+        if !still { for k in 0..(3 as u64) {
+            let q = one.points[i * 3 + k] as u64
+            moved = moved.add(one.cloth.pos[q].sub(one.carried[q]).scale(one.shares[i * 3 + k] as f64))
+        } }
+        // (Back into the model's space: a turn and a size, undone.)
+        let d = thin(moved)
+        let own = s.scale3(s.vec3(s.dot3(d, s.xyz(stands.c0)), s.dot3(d, s.xyz(stands.c1)), s.dot3(d, s.xyz(stands.c2))), 1.0 / grown)
+        let pos = s.add3(held.pos, own)
+        let before = if still { pos } else { one.now[i] }
+        let b = at + i as u64 * 10
+        out[b + 7] = before.x
+        out[b + 8] = before.y
+        out[b + 9] = before.z
+        one.now[i] = pos
+        one.turned[i] = s.vec3(0.0, 0.0, 0.0)
+    }
+    for t in 0..one.faces.length / 3 {
+        let (i, j, k) = (one.faces[t * 3] as u64, one.faces[t * 3 + 1] as u64, one.faces[t * 3 + 2] as u64)
+        let n = p.cross3(s.sub3(one.now[j], one.now[i]), s.sub3(one.now[k], one.now[i]))
+        for q in [i, j, k] { one.turned[one.same[q] as u64] = s.add3(one.turned[one.same[q] as u64], n) }
+    }
+    for i in 0..one.corners.length {
+        let n = one.turned[one.same[i] as u64]
+        let l = s.length3(n)
+        let held = skinned(model, palette, joint, one.corners[i])
+        let turned = if l > 0.0 { s.scale3(n, 1.0 / l) } else { held.normal }
+        let b = at + i as u64 * 10
+        out[b] = (base + one.corners[i]) as f32
+        out[b + 1] = one.now[i].x
+        out[b + 2] = one.now[i].y
+        out[b + 3] = one.now[i].z
+        out[b + 4] = turned.x
+        out[b + 5] = turned.y
+        out[b + 6] = turned.z
+    }
+    at += one.corners.length * 10
+}

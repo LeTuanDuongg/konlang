@@ -1,0 +1,120 @@
+// M:N execution of async frames on all cores (queued specs 1 phase 4 and 3 phase 2).
+//
+// M frames that only compute (they suspend with `yieldNow`, or on other frames of the same kind) run on N kept
+// threads: `parallelFor`'s, the process thread pool on Windows. A worker that finishes one frame takes the next
+// unfinished one, so a slow frame does not hold the others back. Each frame is polled by one thread at a time and
+// moves between threads only between polls, so the frame type must be `Send`; the checker proves that, and refuses a
+// frame that awaits the reactor: I/O is thread-affine and stays with `executor.kon` on the reactor's thread.
+//
+//     func step(t: edit multi.Task<sumFuture, u64>, run: view multi.Run) { multi.step(edit t, view run) }
+//     ...
+//     var tasks = multi.tasks(take frames)                  // List<sumFuture>
+//     let run = multi.run(64)                               // polls per turn
+//     while multi.unfinished(view tasks) > 0 { parallelFor(edit tasks, cores, step, view run) }
+//     let results = multi.results(take tasks)               // List<Option<u64>>, none when cancelled
+//
+// One `parallelFor` is one turn: each unfinished frame gets up to `budget` polls. Frames that yield more than that
+// wait for the next turn, so long frames share the cores fairly. `run.cancel()` from a frame's code or between turns
+// drops every unfinished frame at its next turn; dropping a frame is its cancellation cleanup (ASYNC_MODEL.md).
+import "std/future.kon" as future
+import "std/cancel.kon" as cancel
+import "std/sync.kon" as sync
+
+pub opaque struct Task<F, T> {
+    // Zero or one frame, and zero or one result: a list moves its element out without a copy.
+    frame: List<F>
+    result: List<T>
+    polls: u64
+    dropped: bool
+
+    pub func finished(view self): bool { return self.frame.length == 0 }
+    pub func cancelled(view self): bool { return self.dropped }
+    pub func polls(view self): u64 { return self.polls }
+}
+
+// What all workers share during a turn: the cancel flag and the poll budget.
+pub opaque struct Run {
+    stop: cancel.CancelToken
+    budget: u64
+    polls: sync.AtomicU64
+
+    pub func cancel(view self) { self.stop.cancel() }
+    pub func cancelled(view self): bool { return self.stop.isCancelled() }
+    // Polls so far; those of a frame being stepped are added at the end of its turn.
+    pub func polls(view self): u64 { return self.polls.load(MemoryOrder.Acquire) }
+}
+
+pub func run(budget: u64): Run {
+    var each = budget
+    if each == 0 { each = 1 }
+    return Run { stop: cancel.cancelToken(), budget: each, polls: sync.atomicU64(0) }
+}
+
+pub func task<F, T>(frame: F): Task<F, T> {
+    var one: List<F> = list[]
+    one.add(take frame)
+    return Task<F, T> { frame: take one, result: list[], polls: 0, dropped: false }
+}
+
+pub func tasks<F, T>(var frames: List<F>): List<Task<F, T>> {
+    var out: List<Task<F, T>> = list[]
+    out.reserve(frames.length)
+    while frames.length > 0 {
+        let frame = frames.remove(0)
+        var one: List<F> = list[]
+        one.add(take frame)
+        out.add(Task<F, T> { frame: take one, result: list[], polls: 0, dropped: false })
+    }
+    return take out
+}
+
+// Poll one frame until it is ready, the budget is spent or the run is cancelled.
+pub func step<F, T>(task: edit Task<F, T>, run: view Run) where F: future.Future<T> + Send, T: Send {
+    // Counted here and added once: a shared counter touched at each poll would be all that the cores do.
+    let before = task.polls
+    defer { run.polls.fetchAdd(task.polls - before, MemoryOrder.Relaxed) }
+    var left = run.budget
+    while left > 0 {
+        let held = task.frame.pop()
+        if some(frame) = take held {
+            if run.stop.isCancelled() {
+                // Dropped here, on this worker: the frame's owners are dropped with it.
+                task.dropped = true
+                return
+            }
+            var cx = future.context()
+            let polled = (take frame).poll(edit cx)
+            task.polls += 1
+            match take polled {
+                future.Poll.Ready(value) => {
+                    task.result.add(take value)
+                    return
+                }
+                future.Poll.Pending(next) => { task.frame.add(take next) }
+            }
+        } else {
+            return
+        }
+        left -= 1
+    }
+}
+
+// Frames neither finished nor dropped.
+pub func unfinished<F, T>(tasks: view List<Task<F, T>>): u64 {
+    var count: u64 = 0
+    for i in 0..tasks.length {
+        if tasks[i].frame.length > 0 { count += 1 }
+    }
+    return count
+}
+
+// Each frame's result in order; none for a frame that was cancelled.
+pub func results<F, T>(var tasks: List<Task<F, T>>): List<Option<T>> {
+    var out: List<Option<T>> = list[]
+    while tasks.length > 0 {
+        var task = tasks.remove(0)
+        let value = task.result.pop()
+        out.add(take value)
+    }
+    return take out
+}

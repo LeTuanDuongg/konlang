@@ -1,0 +1,154 @@
+// link: v2/async/identity.c
+// link: v2/async/reactor_win.c
+// link: -lws2_32
+// Generated async frames await reactor leaves (sleep, send, recv) on the ready queue.
+// Dropped frames retire their outstanding operations through `Reactor.retire`.
+import "std/future.kon" as future
+import "ready.kon" as asyncQueue
+import "reactor.kon" as reactor
+import "executor.kon" as executor
+import "io.kon" as io
+
+// The first lowering slice resolves awaited calls within this file only, so leaves are wrapped here.
+func sleep(millis: u32): io.Sleep { return io.sleep(millis) }
+func send(sock: u64, bytes: List<u8>): io.Send { return io.send(sock, take bytes) }
+func recv(sock: u64): io.Recv { return io.recv(sock) }
+
+async func exchange(client: u64, server: u64, value: u8): i32 {
+    let slept: bool = await sleep(2)
+    let sent: u64 = await send(client, list[value, value + 1])
+    let got: List<u8> = await recv(server)
+    if !slept || sent != 2 || got.length != 2 { return -1 }
+    return (got[0] as i32) + (got[1] as i32)
+}
+
+// Never finishes in this test: it is dropped while sleeping or while receiving.
+async func idle(sock: u64, millis: u32): i32 {
+    let slept: bool = await sleep(millis)
+    let got: List<u8> = await recv(sock)
+    if !slept { return -1 }
+    return got.length as i32
+}
+
+struct ExchangeParked {
+    slot: u64
+    frame: exchangeFuture
+}
+
+struct IdleParked {
+    slot: u64
+    frame: idleFuture
+}
+
+func unparkExchange(parked: edit List<ExchangeParked>, slot: u64): Option<exchangeFuture> {
+    for i in 0..parked.length {
+        if parked[i].slot == slot {
+            let found = parked.remove(i)
+            return some(take found.frame)
+        }
+    }
+    return none
+}
+
+func unparkIdle(parked: edit List<IdleParked>, slot: u64): Option<idleFuture> {
+    for i in 0..parked.length {
+        if parked[i].slot == slot {
+            let found = parked.remove(i)
+            return some(take found.frame)
+        }
+    }
+    return none
+}
+
+func main(): i32 {
+    var queue = asyncQueue.readyQueue().unwrap()
+    var io = reactor.open(view queue, 16).unwrap()
+    let listener = reactor.listen(8).unwrap()
+    let port = reactor.portOf(listener)
+    let c1 = io.connect(port).unwrap()
+    let s1 = io.accept(listener).unwrap()
+    let c2 = io.connect(port).unwrap()
+    let s2 = io.accept(listener).unwrap()
+
+    var exchanges: List<ExchangeParked> = list[]
+    var idles: List<IdleParked> = list[]
+    let first = queue.register().unwrap()
+    exchanges.add(ExchangeParked { slot: first.slot, frame: exchange(c1.id(), s1.id(), 20) })
+    let sleeper = queue.register().unwrap()
+    idles.add(IdleParked { slot: sleeper.slot, frame: idle(s2.id(), 60000) })
+    let receiver = queue.register().unwrap()
+    idles.add(IdleParked { slot: receiver.slot, frame: idle(c2.id(), 1) })
+
+    var cx = future.context()
+    var result: i32 = 0
+    var finished = false
+    var polls: i32 = 0
+    var events: i32 = 0
+    while polls < 200 {
+        let next = queue.takeReady()
+        if next.isNone() {
+            // Everything waits on the reactor. Once the exchange is done, stop when it goes quiet.
+            var limit: i32 = 5000
+            if finished { limit = 50 }
+            let event = io.pump(edit queue, limit)
+            if event.isNone() {
+                if finished { break }
+                return 20
+            }
+            if !event.unwrap().woke { return 21 }
+            events += 1
+            continue
+        }
+        let ticket = next.unwrap()
+        polls += 1
+        io.bind(edit cx, ticket)
+        if ticket.slot == first.slot {
+            let frame = unparkExchange(edit exchanges, ticket.slot)
+            if frame.isNone() { return 22 }
+            let current = (take frame).unwrap()
+            match (take current).poll(edit cx) {
+                future.Poll.Ready(value) => {
+                    if executor.settle(edit queue, ticket, edit cx, true) != executor.Step.Finished { return 23 }
+                    result = value
+                    finished = true
+                }
+                future.Poll.Pending(waiting) => {
+                    if executor.settle(edit queue, ticket, edit cx, false) != executor.Step.Parked { return 24 }
+                    exchanges.add(ExchangeParked { slot: ticket.slot, frame: take waiting })
+                }
+            }
+        } else {
+            let frame = unparkIdle(edit idles, ticket.slot)
+            if frame.isNone() { return 25 }
+            let current = (take frame).unwrap()
+            match (take current).poll(edit cx) {
+                future.Poll.Ready(value) => { return 26 }
+                future.Poll.Pending(waiting) => {
+                    if executor.settle(edit queue, ticket, edit cx, false) != executor.Step.Parked { return 27 }
+                    idles.add(IdleParked { slot: ticket.slot, frame: take waiting })
+                }
+            }
+        }
+    }
+    // sleep, send and recv each complete once for the exchange; the receiver's 1 ms sleep once.
+    if result != 41 || exchanges.length != 0 || idles.length != 2 || events != 4 { return 28 }
+    if io.outstanding() != 2 || io.held() != 2 { return 29 }
+
+    // Drop both idle frames: one waits on a 60 s timer, the other on a receive that never arrives.
+    let parkedIdle = list[sleeper, receiver]
+    for i in 0..parkedIdle.length {
+        let ticket = parkedIdle[i]
+        if queue.cancel(ticket) != asyncQueue.Cancel.Retire { return 30 }
+        let dropped = unparkIdle(edit idles, ticket.slot)
+        if dropped.isNone() { return 31 }
+        if io.retire(ticket) != 1 || !queue.retired(ticket) { return 32 }
+    }
+    // The canceled operations drain without waking anything and free their slots.
+    if io.pump(edit queue, 2000).isSome() { return 33 }
+    if io.outstanding() != 0 || io.held() != 0 || queue.takeReady().isSome() { return 34 }
+
+    if io.close() != 0 { return 35 }
+    if !reactor.closeSocket(c1) || !reactor.closeSocket(s1) || !reactor.closeSocket(c2) ||
+        !reactor.closeSocket(s2) || !reactor.closeSocket(listener) { return 36 }
+    return 0
+}

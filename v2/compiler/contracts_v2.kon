@@ -1,0 +1,439 @@
+// Opt-in effect contracts: H1 `@noalloc` and the E1 `@pure` / `@deterministic` addendum
+// (docs/v3/roadmap/TRACK_H_REALTIME.md, EFFECT_CAPABILITIES.md).
+//
+// One transitive mask per declaration combines the ownership effect summaries (io, allocate, unknown)
+// with the E2 capability classes (fs, net, clock, process, ffi). Foreign functions are primitives:
+// standard bridges by name, hardware operations and `@asm` externs as `hardware`, anything else as
+// ffi | unknown (fail closed). Bodies add heap constructions, dynamic calls and unsafe operations,
+// then take the union of their callees until nothing changes. A function that calls its parameter is charged with what
+// it is handed at each call (X3.2, effect_flow_v2.kon). A violation names a shortest call chain from the contracted
+// function to the offending operation.
+//
+// X3.1 thread tags (docs/v3/language/THREAD_TAGS.md): `@no_blocking`, `@render_thread` and `@audio_thread` refuse what
+// may keep the thread waiting. They need no proof about a call through a value: the program is complete, so such a call
+// is charged with every function it can reach.
+import "../ir/model_v2.kon" as ir
+import "../ownership/own_effects_v2.kon" as effects
+import "capabilities_v2.kon" as capabilities
+import "effect_flow_v2.kon" as flow
+import "../ownership/scoped_effects_v2.kon" as scoped
+import "attributes_v2.kon" as decl_attrs
+import "units_v2.kon" as units
+import "../ir/sync_types_v2.kon" as sync_types
+import "../ir/lock_types_v2.kon" as lock_types
+
+pub func io(): u64 { return 2 }
+pub func allocate(): u64 { return 4 }
+pub func unknown(): u64 { return 8 }
+pub func hardware(): u64 { return 512 }
+pub func dynamic(): u64 { return 1024 }
+pub func unsafe_code(): u64 { return 2048 }
+pub func atomic_access(): u64 { return 4096 }
+pub func synchronize(): u64 { return 8192 }
+// The effects below are computed for the thread tags only.
+// Waiting for time, for a message or for another thread to end.
+pub func waits(): u64 { return 16384 }
+// Waiting for `parallelFor`'s workers, which themselves may not wait.
+pub func forks(): u64 { return 32768 }
+// Foreign code that does not promise `@no_blocking`, or a builtin with no known summary.
+pub func unpromised(): u64 { return 65536 }
+// A lock the runtime holds for a few instructions inside a channel or a task scope.
+pub func short_lock(): u64 { return 131072 }
+// For `@terminates` only: a loop no `@decreases` measures, and a call that can lead back to the function it is in.
+pub func unmeasured(): u64 { return 262144 }
+pub func returning(): u64 { return 524288 }
+// An instruction written as `@asm`. Nobody knows here what it reads: the clock, the number of the core, chance.
+pub func own_instruction(): u64 { return 1048576 }
+
+// What each contract forbids.
+pub func noalloc_forbids(): u64 {
+    return allocate() | io() | capabilities.fs() | capabilities.net() | capabilities.process() | capabilities.ffi() |
+        unknown() | dynamic() | synchronize()
+}
+pub func pure_forbids(): u64 {
+    return io() | capabilities.fs() | capabilities.net() | capabilities.clock() | capabilities.process() |
+        capabilities.ffi() | unknown() | dynamic() | unsafe_code() | hardware() | atomic_access() | synchronize()
+}
+pub func deterministic_forbids(): u64 {
+    return capabilities.fs() | capabilities.net() | capabilities.clock() | capabilities.process() | capabilities.ffi() |
+        unknown() | dynamic() | atomic_access() | synchronize() | own_instruction()
+}
+
+pub func no_blocking_forbids(): u64 { return render_thread_forbids() | forks() }
+pub func render_thread_forbids(): u64 {
+    return io() | capabilities.fs() | capabilities.net() | capabilities.process() | synchronize() | waits() | unpromised()
+}
+pub func audio_thread_forbids(): u64 { return no_blocking_forbids() | allocate() | short_lock() }
+
+// `@terminates`: nothing that may wait for ever, no loop and no recursion without a measure.
+pub func terminates_forbids(): u64 { return render_thread_forbids() | unmeasured() | returning() }
+
+pub struct Hop implements Copy {
+    span: u64
+    callee: u64
+}
+
+pub struct Violation {
+    // The contracted declaration.
+    origin: u64
+    // The number of the contract (contract_word).
+    contract: u64
+    // The first forbidden effect bit reached.
+    effect: u64
+    // Where the chain ends: the offending node.
+    span: u64
+    hops: List<Hop>
+}
+
+func hardware_name(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, declaration: u64): bool {
+    let name = decl_attrs.linked_name(view m, view attributes, declaration)
+    let prefixes = list["kon_cpu_", "kon_port_", "kon_volatile_", "kon_fence_", "kon_atomic_"]
+    for p in 0..prefixes.length {
+        let word = prefixes[p]
+        if name.length < word.byteLength { continue }
+        var same = true
+        for k in 0..word.byteLength { if name[k] != word.byte(k) { same = false } }
+        if same { return true }
+    }
+    return false
+}
+
+func is_range(m: view ir.Module, declaration: u64): bool {
+    let name = capabilities.declaration_name(view m, declaration)
+    let word = "range"
+    if name.length != word.byteLength { return false }
+    for k in 0..word.byteLength { if name[k] != word.byte(k) { return false } }
+    return true
+}
+
+// Which declarations carry `@word`, directly or as an instance of a generic declaration that does:
+// instances are lowered from the same source, so they share its span.
+func carrying(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, word: str): List<bool> {
+    var out: List<bool> = list[]
+    for d in 0..m.declarations.length { out.add(false) }
+    // The places of those that carry it themselves, and by the low bits of where they begin whether to look for one at all.
+    var places: List<ir.Span> = list[]
+    var begins: List<bool> = list[]
+    for i in 0..attributes.length {
+        let d = attributes[i].declaration
+        if d == 0 || d > out.length || !decl_attrs.named(view attributes[i].name, word) || out[d - 1] { continue }
+        out.set(d - 1, true)
+        let own = m.declarations[d - 1].span
+        if own == 0 || own > m.spans.length { continue }
+        if begins.length == 0 { for k in 0..(4096 as u64) { begins.add(false) } }
+        begins.set(m.spans[own - 1].start & 4095, true)
+        places.add(m.spans[own - 1])
+    }
+    if places.length == 0 { return take out }
+    for d in 0..out.length {
+        let own = m.declarations[d].span
+        if out[d] || own == 0 || own > m.spans.length { continue }
+        let site = m.spans[own - 1]
+        if !begins[site.start & 4095] { continue }
+        for i in 0..places.length {
+            if places[i].start == site.start && places[i].source == site.source && places[i].end == site.end {
+                out.set(d, true)
+                break
+            }
+        }
+    }
+    return take out
+}
+
+// Effects of one node by itself, without its callees.
+func node_effects(m: view ir.Module, id: u64): u64 {
+    let n = m.nodes[id - 1]
+    // `for i in a..b` builds a `range` List that ownership lowering turns into a counted loop: no heap.
+    if n.kind == ir.NodeKind.Construct && n.a != 0 && n.a <= m.declarations.length &&
+        m.declarations[n.a - 1].kind == ir.DeclKind.Builtin && is_range(view m, n.a) { return 0 }
+    if n.kind == ir.NodeKind.Construct && n.ty != 0 && n.ty <= m.types.length {
+        let lock=lock_types.kind(view m,n.ty)
+        if lock==1 || lock==2 { return allocate() }
+        let k = m.types[n.ty - 1].kind
+        if k == ir.TypeKind.String || k == ir.TypeKind.List || k == ir.TypeKind.Map || k == ir.TypeKind.Set ||
+            k == ir.TypeKind.Box || k == ir.TypeKind.Shared || k == ir.TypeKind.AllocList { return allocate() }
+    }
+    if n.kind == ir.NodeKind.Unsafe || n.kind == ir.NodeKind.Dereference || n.kind == ir.NodeKind.RawStore { return unsafe_code() }
+    return 0
+}
+
+func named(m: view ir.Module, declaration: u64, word: str): bool {
+    let symbol = m.declarations[declaration - 1].symbol
+    return symbol != 0 && symbol <= m.symbols.length && sync_types.name_is(view m, m.symbols[symbol - 1].name, word)
+}
+
+// What a declaration without a body does to a thread that must not wait. A foreign function is known by what the
+// standard library's bridge of that name does, or promises to return at once with `@no_blocking`.
+func thread_effects(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, promised: view List<bool>, d: u64, bridge: u64, summary: u64): u64 {
+    if m.declarations[d - 1].kind == ir.DeclKind.Foreign {
+        let standard = decl_attrs.linked_name(view m, view attributes, d)
+        if decl_attrs.named(view standard, "kon_sys_sleep_ms") || decl_attrs.named(view standard, "kon_cpu_hlt") ||
+            decl_attrs.named(view standard, "kon_cpu_wfi") { return waits() }
+        let known = bridge & (capabilities.fs() | capabilities.net() | capabilities.process())
+        if known != 0 { return known }
+        if promised[d - 1] || scoped.square_root(view m, d) { return 0 }
+        if decl_attrs.own_code(view attributes, d) { return unpromised() }
+        if hardware_name(view m, view attributes, d) || (bridge != capabilities.ffi() && capabilities.starts_with(view standard, "kon_sys_")) { return 0 }
+        return unpromised()
+    }
+    let lock = lock_types.operation(view m, d)
+    if lock != 0 && lock <= 3 { return synchronize() }
+    if lock == 6 { return allocate() }
+    let atomic = sync_types.operation(view m, d)
+    if atomic == 6 { return waits() }
+    if atomic == 7 { return short_lock() }
+    if lock != 0 || atomic != 0 { return 0 }
+    if scoped.parallel_builtin(view m, d) { return forks() }
+    if scoped.channel_try_receive(view m, d) || scoped.scope_close_builtin(view m, d) { return short_lock() }
+    if scoped.channel_receive(view m, d) || scoped.channel_send(view m, d) || scoped.join_task(view m, d) ||
+        scoped.run_scope(view m, d) || scoped.pair_builtin(view m, d) || scoped.channel_builtin(view m, d) { return waits() }
+    if scoped.spawn_task(view m, d) || scoped.scope_channel_builtin(view m, d) || scoped.scope_sender_builtin(view m, d) ||
+        scoped.scope_receiver_builtin(view m, d) { return allocate() | short_lock() }
+    // A `dyn` call is charged with the methods it stands for (effect_flow_v2.kon), not with its missing summary.
+    if m.declarations[d - 1].kind == ir.DeclKind.Method { return 0 }
+    var value = summary & (io() | allocate())
+    if (summary & unknown()) != 0 { value = value | unpromised() }
+    return value
+}
+
+func is_measure(m: view ir.Module, id: u64): bool {
+    let n = m.nodes[id - 1]
+    return n.kind == ir.NodeKind.Call && n.call_target == ir.CallTargetKind.Declaration && n.a != 0 && named(view m, n.a, "$decreases")
+}
+
+// Whether the loop checks its `@decreases` before anything else in a round (measured_while in measure_lower_v2.kon).
+func measured_loop(m: view ir.Module, loop: ir.Node): bool {
+    if loop.b == 0 { return false }
+    let round = m.nodes[loop.b - 1]
+    if round.kind != ir.NodeKind.Block || round.operands.count != 2 { return false }
+    let first = m.nodes[m.node_inputs[round.operands.start] - 1]
+    if first.kind != ir.NodeKind.Block || first.operands.count != 4 { return false }
+    return is_measure(view m, m.node_inputs[first.operands.start + 1])
+}
+
+// What may go on for ever by itself, marked on its node and on the function around it.
+func mark_endless(m: view ir.Module, graph: view flow.Graph, local: edit List<u64>, base: edit List<u64>) {
+    var measured: List<bool> = list[]
+    for i in 0..m.nodes.length { measured.add(false) }
+    for i in 0..m.nodes.length {
+        let n = m.nodes[i]
+        if n.kind == ir.NodeKind.While && !measured_loop(view m, n) { local.set(i, local[i] | unmeasured()) }
+        // The check of a call stands right before it (measure_call).
+        if n.kind == ir.NodeKind.Block && n.operands.count == 2 && is_measure(view m, m.node_inputs[n.operands.start]) {
+            measured.set(m.node_inputs[n.operands.start + 1] - 1, true)
+        }
+    }
+    let back = flow.returning_calls(view graph, view measured)
+    for i in 0..back.length { local.set(back[i] - 1, local[back[i] - 1] | returning()) }
+    for d in 0..base.length {
+        if graph.bodies[d] == 0 { continue }
+        for i in 0..graph.nodes[d].length {
+            base.set(d, base[d] | (local[graph.nodes[d][i] - 1] & (unmeasured() | returning())))
+        }
+    }
+}
+
+struct Analysis {
+    graph: flow.Graph
+    // What each node does by itself.
+    local: List<u64>
+    contract: flow.Solved
+    thread: flow.Solved
+}
+
+// The transitive masks of every declaration: `contract` for `@noalloc`, `@pure` and `@deterministic`, which refuse a
+// call that nothing resolves, and `thread` for the thread tags, which charge it with all it can reach.
+func masks(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, threads: bool): Analysis {
+    let packages: List<capabilities.Package> = list[]
+    let bridges = capabilities.masks(view m, view attributes, view packages)
+    // The functions a cached build left out are known by what the build that lowered them found.
+    let left_out = units.seeds(view attributes)
+    let summaries = effects.infer_seeded(view m, view left_out.effects)
+    let graph = flow.build(view m)
+    let endless = threads && decl_attrs.any(view attributes, "terminates")
+    var local: List<u64> = list[]
+    for i in 0..m.nodes.length { local.add(node_effects(view m, i + 1)) }
+    var base: List<u64> = list[]
+    var thread_base: List<u64> = list[]
+    var assumed: List<u64> = list[]
+    let promised = carrying(view m, view attributes, "no_blocking")
+    let without_heap = carrying(view m, view attributes, "assume_noalloc")
+    for d in 0..m.declarations.length {
+        let declaration = m.declarations[d]
+        var value: u64 = 0
+        var waiting: u64 = 0
+        if graph.bodies[d] != 0 && declaration.kind != ir.DeclKind.Foreign {
+            for i in 0..graph.nodes[d].length { value = value | local[graph.nodes[d][i] - 1] }
+            waiting = value & allocate()
+        } else {
+            if declaration.kind == ir.DeclKind.Foreign {
+                if decl_attrs.has(view attributes, d + 1, "asm") { value = hardware() | own_instruction() }
+                else if hardware_name(view m, view attributes, d + 1) { value = hardware() }
+                // The backend makes one instruction of it, and its result is the same bits on every machine.
+                else if scoped.square_root(view m, d + 1) && !decl_attrs.own_code(view attributes, d + 1) { value = 0 }
+                // A bridge the sandbox does not know is ffi to it (attack round 4, finding 08); here it stays unverified.
+                else if bridges[d] != 0 && bridges[d] != capabilities.ffi() { value = bridges[d] }
+                else { value = capabilities.ffi() | unknown() }
+            } else {
+                // Builtins and imported functions: their verified summaries (io, allocate, unknown).
+                value = summaries[d] & (io() | allocate() | unknown())
+                // One bit stands for atomics and locks; a build that refuses because of it asks again with every body.
+                if declaration.kind != ir.DeclKind.Builtin && (summaries[d] & effects.shared_state()) != 0 { value = value | atomic_access() | synchronize() }
+                if sync_types.operation(view m,d+1)!=0 { value=value | atomic_access() }
+                let lock=lock_types.operation(view m,d+1)
+                if lock!=0 && lock<=3 { value=value | synchronize() }
+                if lock==4 || lock==5 { value=value | atomic_access() }
+                // Another thread runs the task's closure at a time of its own.
+                if scoped.spawn_task(view m, d + 1) { value = value | unknown() }
+            }
+            if threads { waiting = thread_effects(view m, view attributes, view promised, d + 1, bridges[d], summaries[d]) }
+        }
+        base.add(value)
+        thread_base.add(waiting)
+        // Preserve the existing allocation-only semantics of @assume_noalloc.
+        if without_heap[d] { assumed.add(allocate()) } else { assumed.add(0) }
+    }
+    let contract = flow.solve(view m, view graph, view base, view assumed, dynamic(), false)
+    var thread = flow.Solved { full: list[], fixed: list[], poly: list[], loose: list[] }
+    if threads {
+        for d in 0..m.declarations.length {
+            // A `dyn` method that no type in the program implements.
+            if graph.bodies[d] == 0 && m.declarations[d].kind == ir.DeclKind.Method && graph.stands[d].length == 0 {
+                thread_base.set(d, thread_base[d] | unpromised())
+            }
+        }
+        if endless { mark_endless(view m, view graph, edit local, edit thread_base) }
+        thread = flow.solve(view m, view graph, view thread_base, view assumed, unpromised(), true)
+    }
+    return Analysis { graph: take graph, local: take local, contract: take contract, thread: take thread }
+}
+
+func violation(m: view ir.Module, found: view Analysis, origin: u64, contract: u64, denied: u64): Violation {
+    let effect = first_bit(denied)
+    var path = flow.Path { steps: list[], span: 0 }
+    if by_reach(contract) {
+        path = flow.path(view m, view found.graph, view found.thread, view found.local, origin, effect, unpromised(), true)
+    } else {
+        path = flow.path(view m, view found.graph, view found.contract, view found.local, origin, effect, dynamic(), false)
+    }
+    var hops: List<Hop> = list[]
+    for i in 0..path.steps.length { hops.add(Hop { span: path.steps[i].span, callee: path.steps[i].callee }) }
+    return Violation { origin: origin, contract: contract, effect: effect, span: path.span, hops: take hops }
+}
+
+func first_bit(value: u64): u64 {
+    var bit: u64 = 1
+    while bit != 0 && (value & bit) == 0 { bit = bit * 2 }
+    return bit
+}
+
+func contract_count(): u64 { return 8 }
+// The thread tags and `@terminates` ask what a call through a value could reach at worst; the others ask for a proof.
+func by_reach(contract: u64): bool { return contract > 3 && contract != 8 }
+
+// The attribute that states a contract.
+func contract_word(contract: u64): str {
+    if contract == 1 { return "noalloc" }
+    if contract == 2 { return "pure" }
+    if contract == 3 { return "deterministic" }
+    if contract == 4 { return "no_blocking" }
+    if contract == 5 { return "render_thread" }
+    if contract == 7 { return "terminates" }
+    if contract == 8 { return "cached" }
+    return "audio_thread"
+}
+
+func contract_forbids(contract: u64): u64 {
+    if contract == 1 { return noalloc_forbids() }
+    if contract == 2 { return pure_forbids() }
+    if contract == 3 { return deterministic_forbids() }
+    if contract == 4 { return no_blocking_forbids() }
+    if contract == 5 { return render_thread_forbids() }
+    if contract == 7 { return terminates_forbids() }
+    if contract == 8 { return pure_forbids() }
+    return audio_thread_forbids()
+}
+
+// Whether the program states a thread tag: that check needs every body.
+pub func states_thread_tag(attributes: view List<decl_attrs.Attribute>): bool {
+    for i in 3..contract_count() { if by_reach(i + 1) && decl_attrs.any(view attributes, contract_word(i + 1)) { return true } }
+    return false
+}
+
+// The first contracted declaration, in declaration order, that reaches an effect its contract forbids.
+pub func check(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, deterministicSteps:bool): Option<Violation> {
+    var stated = deterministicSteps
+    var threads = false
+    for i in 0..contract_count() {
+        if !decl_attrs.any(view attributes, contract_word(i + 1)) { continue }
+        stated = true
+        if by_reach(i + 1) { threads = true }
+    }
+    if !stated { return none }
+    let analysis = masks(view m, view attributes, threads)
+    var stating: List<List<bool>> = list[]
+    for i in 0..contract_count() { stating.add(carrying(view m, view attributes, contract_word(i + 1))) }
+    for d in 0..m.declarations.length {
+        // On a foreign function `@no_blocking` is a promise, not a contract to check.
+        if m.declarations[d].kind == ir.DeclKind.Foreign { continue }
+        // Every contract the declaration states is checked: `@noalloc @pure` once checked only `@noalloc` (attack
+        // round 4, finding 05). The first one broken, in this order, is reported.
+        for i in 0..contract_count() {
+            let contract = i + 1
+            var states = stating[i][d]
+            if contract == 3 && deterministicSteps && m.declarations[d].kind == ir.DeclKind.Function && named(view m, d + 1, "step") { states = true }
+            if !states { continue }
+            var reached: u64 = 0
+            if by_reach(contract) { reached = analysis.thread.full[d] } else { reached = analysis.contract.full[d] }
+            let denied = reached & contract_forbids(contract)
+            if denied != 0 { return some(violation(view m, view analysis, d + 1, contract, denied)) }
+        }
+    }
+    return none
+}
+
+// Kernel-3: in `--no-runtime` without `@global_allocator`, reject heap allocation (`List`/`Box`/`String`).
+pub func core_heap_check(m: view ir.Module, attributes: view List<decl_attrs.Attribute>): Option<Violation> {
+    let analysis = masks(view m, view attributes, false)
+    for fi in 0..m.functions.length {
+        let decl_id = m.functions[fi].declaration
+        if decl_id == 0 || decl_id > m.declarations.length { continue }
+        let d = decl_id - 1
+        let decl = m.declarations[d]
+        if decl.kind != ir.DeclKind.Function && decl.kind != ir.DeclKind.Method { continue }
+        if decl.generics.count != 0 { continue }
+        if (analysis.contract.full[d] & allocate()) == 0 { continue }
+        return some(violation(view m, view analysis, decl_id, 1, allocate()))
+    }
+    return none
+}
+
+pub func contract_name(contract: u64): str {
+    if contract == 1 { return "@noalloc" }
+    if contract == 2 { return "@pure" }
+    if contract == 3 { return "@deterministic" }
+    if contract == 4 { return "@no_blocking" }
+    if contract == 5 { return "@render_thread" }
+    if contract == 7 { return "@terminates" }
+    if contract == 8 { return "@cached" }
+    return "@audio_thread"
+}
+
+pub func effect_name(effect: u64): str {
+    if effect==atomic_access() { return "a shared atomic operation" }
+    if effect==synchronize() { return "a blocking synchronization operation" }
+    if effect == waits() { return "a wait for time or for another thread" }
+    if effect == forks() { return "a wait for parallelFor" }
+    if effect == unpromised() { return "a call that may block" }
+    if effect == short_lock() { return "a lock inside the runtime" }
+    if effect == unmeasured() { return "a loop without `@decreases`" }
+    if effect == returning() { return "a call that can lead back to its own function without `@decreases`" }
+    if effect == io() { return "I/O" }
+    if effect == allocate() { return "heap allocation" }
+    if effect == unknown() { return "an unverified effect" }
+    if effect == hardware() { return "a hardware operation" }
+    if effect == own_instruction() { return "an instruction written as `@asm`" }
+    if effect == dynamic() { return "a dynamic call" }
+    if effect == unsafe_code() { return "unsafe code" }
+    return capabilities.effect_name(effect)
+}

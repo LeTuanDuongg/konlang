@@ -1,0 +1,2438 @@
+// project: kon new, add, remove, deps, sync and clean. A project is a folder with kon.toml and src/main.kon.
+//
+// Dependencies are local folders, each a project with its own kon.toml. kon sync stores each one's src/ in a
+// content-addressed cache under its SHA-256 fingerprint, records what it used in kon.lock, and fills
+// build/deps/<name>/, where code imports it, from the verified cache. With --offline, kon.lock and the cache alone
+// fill build/deps. There is no registry. A hash shows that a dependency changed, not that it can be trusted;
+// dependencies are source code you chose to run.
+//
+// shortcut: kon.toml is only what these commands write and read, a small part of TOML, and anything else is an error.
+// manifest_schema.kon holds its sections, fields and types, and words the errors.
+import "../lib/hash.kon" as hash
+import "../lib/path.kon" as paths
+import "../lib/sys.kon" as sys
+import "../lib/text.kon" as text
+import "../compiler/agents_v2.kon" as agents
+import "manifest_schema.kon" as schema
+import "templates.kon" as templates
+
+func say(first: str, value: view String, second: str) {
+    var message = text.of(first)
+    message.append(value)
+    message.append(second)
+    print(message)
+}
+
+// A dependency is a local folder (location) or a git repository (git) at a tag or a full commit (rev).
+struct Dependency {
+    name: String
+    location: String
+    git: String
+    tag: String
+    rev: String
+}
+
+// C inputs a package bundles, declared under [native]. Paths are relative to the package's src/ folder, so the
+// fingerprint, the cache and build/deps carry them with the Kon sources.
+struct Native {
+    sources: List<String>
+    include: List<String>
+    libs: List<String>
+    // [native-deps]: NAME:header:lib for each C library whose header kon bindgen turns into deps/NAME.
+    bindings: List<String>
+}
+
+func emptyNative(): Native {
+    var sources: List<String> = list[]
+    var include: List<String> = list[]
+    var libs: List<String> = list[]
+    var bindings: List<String> = list[]
+    return Native { sources: take sources, include: take include, libs: take libs, bindings: take bindings }
+}
+
+func copyList(values: view List<String>): List<String> {
+    var result: List<String> = list[]
+    var at: u64 = 0
+    while at < values.length {
+        result.add(text.copy(values[at]))
+        at += 1
+    }
+    return take result
+}
+
+func copyNative(native: view Native): Native {
+    return Native { sources: copyList(native.sources), include: copyList(native.include), libs: copyList(native.libs), bindings: copyList(native.bindings) }
+}
+
+// [capabilities]: allowed_effects limits what this package may do when it is a dependency (fs, net, process,
+// ffi, unsafe); approve_ffi and approve_unsafe name the dependencies whose ffi or unsafe the root project approves.
+// safe_only = true in the root builds with --safe-only: no unsafe blocks in a package that is not approved.
+struct Manifest {
+    name: String
+    version: String
+    dependencies: List<Dependency>
+    native: Native
+    declared: bool
+    effects: List<String>
+    approve: List<String>
+    approveUnsafe: List<String>
+    safeOnly: bool
+    // [workspace] members: folders below this one whose projects share this folder's kon.lock.
+    members: List<String>
+    // [platform]: the names of the project's host programs, and the source of each.
+    platforms: List<String>
+    hosts: List<String>
+    problem: String
+}
+
+func emptyManifest(): Manifest {
+    var dependencies: List<Dependency> = list[]
+    var effects: List<String> = list[]
+    var approve: List<String> = list[]
+    var approveUnsafe: List<String> = list[]
+    return Manifest { name: text.empty(), version: text.empty(), dependencies: take dependencies, native: emptyNative(), declared: false, effects: take effects, approve: take approve, approveUnsafe: take approveUnsafe, safeOnly: false, members: list[], problem: text.empty(), platforms: list[], hosts: list[] }
+}
+
+func onLine(line: u64, message: view String): String { return "line {line}: {message}" }
+func lineProblem(line: u64, message: str): String { return onLine(line, text.of(message)) }
+
+func parseManifest(source: view String): Manifest {
+    var manifest = emptyManifest()
+    let rows = text.lines(source)
+    var section = schema.Section.Nothing
+    // The fields read so far and the line of each: a second value for one is refused, not silently preferred.
+    var seen: List<String> = list[]
+    var seenAt: List<u64> = list[]
+    var at: u64 = 0
+    while at < rows.length {
+        let line = text.trim(rows[at])
+        let number = at + 1
+        at += 1
+        if line.byteLength == 0 || schema.starts(line, "#") { continue }
+        if schema.starts(line, "[") {
+            match schema.sectionOf(line) {
+                some(opened) => { section = opened }
+                none => {
+                    manifest.problem = onLine(number, schema.unknownSection(line))
+                    return take manifest
+                }
+            }
+            continue
+        }
+        let equals = text.of("=")
+        let found = text.find(line, equals)
+        if found.isNone() {
+            manifest.problem = lineProblem(number, "expected name = value")
+            return take manifest
+        }
+        let position = found.unwrap()
+        let rawKey = schema.piece(line, 0, position)
+        let key = text.trim(rawKey)
+        let rawValue = schema.piece(line, position + 1, line.byteLength)
+        let value = text.trim(rawValue)
+        let wrong = schema.problem(section, key, value)
+        if wrong.byteLength > 0 {
+            manifest.problem = onLine(number, wrong)
+            return take manifest
+        }
+        let whole = schema.fieldName(section, key)
+        for i in 0..seen.length {
+            if text.equal(seen[i], whole) {
+                let first = seenAt[i]
+                let twice = "{whole} is set twice, expected it once; the first is on line {first}"
+                manifest.problem = onLine(number, twice)
+                return take manifest
+            }
+        }
+        seen.add(take whole)
+        seenAt.add(number)
+        // The line fits the schema: below, a value is only read.
+        match section {
+            schema.Section.Package => {
+                if text.isText(key, "name") { manifest.name = plainText(value) } else { manifest.version = plainText(value) }
+            }
+            schema.Section.Dependencies => {
+                var keys: List<String> = list[]
+                var values: List<String> = list[]
+                schema.inlineTable(value, edit keys, edit values)
+                let place = schema.valueOf(keys, values, "path")
+                var location = text.empty()
+                if place.byteLength > 0 { location = schema.tidyPath(place) }
+                manifest.dependencies.add(Dependency {
+                    name: text.copy(key), location: take location, git: schema.valueOf(keys, values, "git"),
+                    tag: schema.valueOf(keys, values, "tag"), rev: schema.valueOf(keys, values, "rev")
+                })
+            }
+            schema.Section.NativeDeps => {
+                // NAME = { header = "zlib.h", lib = "z" }: kon sync makes deps/NAME from the header with kon bindgen.
+                var keys: List<String> = list[]
+                var values: List<String> = list[]
+                schema.inlineTable(value, edit keys, edit values)
+                let header = schema.valueOf(keys, values, "header")
+                let library = schema.valueOf(keys, values, "lib")
+                manifest.native.bindings.add("{key}:{header}:{library}")
+            }
+            schema.Section.Native => {
+                if text.isText(key, "sources") { manifest.native.sources = items(value) }
+                else if text.isText(key, "include") { manifest.native.include = items(value) }
+                else { manifest.native.libs = items(value) }
+            }
+            schema.Section.Capabilities => {
+                if text.isText(key, "safe_only") { manifest.safeOnly = text.isText(value, "true") }
+                else if text.isText(key, "approve_ffi") { manifest.approve = items(value) }
+                else if text.isText(key, "approve_unsafe") { manifest.approveUnsafe = items(value) }
+                else {
+                    manifest.declared = true
+                    manifest.effects = items(value)
+                }
+            }
+            schema.Section.Workspace => { manifest.members = items(value) }
+            // The compiler reads [app] itself, for every source it compiles (app_v2.kon).
+            schema.Section.App => { }
+            schema.Section.Platform => {
+                let file = plainText(value)
+                manifest.platforms.add(text.copy(key))
+                manifest.hosts.add(schema.tidyPath(file))
+            }
+            schema.Section.Nothing => { }
+        }
+    }
+    // A workspace root may be no package itself.
+    if manifest.name.byteLength == 0 && manifest.members.length > 0 && manifest.version.byteLength == 0 && manifest.dependencies.length == 0 {
+        return take manifest
+    }
+    if manifest.name.byteLength == 0 {
+        manifest.problem = text.of("[package].name is missing: [package] needs a name of letters, digits, - and _, starting with a letter")
+    }
+    return take manifest
+}
+// The value of a line that fits the schema.
+func plainText(value: view String): String {
+    match schema.unquoted(value) {
+        some(content) => { return take content }
+        none => { return text.empty() }
+    }
+}
+func items(value: view String): List<String> {
+    match schema.stringArray(value) {
+        some(found) => { return take found }
+        none => { return list[] }
+    }
+}
+
+// What is wrong with the text of a kon.toml, empty when nothing is.
+pub func manifestProblem(source: view String): String {
+    let manifest = parseManifest(source)
+    return text.copy(manifest.problem)
+}
+
+func manifestFile(directory: view String): String {
+    let name = text.of("kon.toml")
+    return paths.join(directory, name)
+}
+
+func loadManifest(directory: view String): Manifest {
+    let file = manifestFile(directory)
+    let content = text.readFileAt(file)
+    match take content {
+        some(source) => { return parseManifest(source) }
+        none => { }
+    }
+    var failed = emptyManifest()
+    failed.problem = text.of("cannot read kon.toml")
+    return take failed
+}
+
+struct Resolved {
+    name: String
+    version: String
+    location: String
+    fingerprint: String
+    native: Native
+    git: String
+    tag: String
+    rev: String
+    declared: bool
+    effects: List<String>
+    // The SHA-256 of its package.proof, or empty (spec 26.67).
+    proof: String
+}
+
+func emptyResolved(): Resolved {
+    return Resolved { name: text.empty(), version: text.empty(), location: text.empty(), fingerprint: text.empty(), native: emptyNative(), git: text.empty(), tag: text.empty(), rev: text.empty(), declared: false, effects: list[], proof: text.empty() }
+}
+
+// Where resolution fetches into, and the commits kon.lock pinned for each tag.
+struct Fetch {
+    root: String
+    locked: List<Resolved>
+}
+
+// Runs git with these arguments, keeping its output. The exit code, or -1 if git cannot start.
+func runGit(arguments: view List<String>, output: edit List<u8>): i32 {
+    sys.commandBegin()
+    let name = text.of("git")
+    let program = text.toBytes(name)
+    sys.commandArgument(program)
+    var at: u64 = 0
+    while at < arguments.length {
+        let bytes = text.toBytes(arguments[at])
+        sys.commandArgument(bytes)
+        at += 1
+    }
+    if !sys.runCommand(true, edit output) { return -1 }
+    return sys.commandExitCode()
+}
+
+func gitCheckout(root: view String, commit: view String): String {
+    var folder = text.copy(root)
+    folder.append("/git/")
+    folder.append(commit)
+    return take folder
+}
+
+// Fetches a git dependency into <cache>/git/<commit> and returns that folder. A commit already there is used
+// without the network; a tag uses the commit kon.lock pinned for it when that is there.
+func fetchGit(fetch: view Fetch, dependency: view Dependency): Option<String> {
+    var commit = text.copy(dependency.rev)
+    if commit.byteLength == 0 {
+        var at: u64 = 0
+        while at < fetch.locked.length {
+            if text.equal(fetch.locked[at].name, dependency.name) && text.equal(fetch.locked[at].git, dependency.git) && text.equal(fetch.locked[at].tag, dependency.tag) && schema.isCommit(fetch.locked[at].rev) {
+                commit = text.copy(fetch.locked[at].rev)
+            }
+            at += 1
+        }
+    }
+    if commit.byteLength > 0 {
+        let ready = gitCheckout(fetch.root, commit)
+        let manifestFile_ = manifestFile(ready)
+        let manifestBytes = text.toBytes(manifestFile_)
+        if sys.existsAt(manifestBytes) { return some(take ready) }
+    }
+    if !makeFolders(fetch.root) {
+        print("cannot create the cache folder")
+        return none
+    }
+    var staging = text.copy(fetch.root)
+    staging.append("/staging-git-")
+    let stamp = text.fromUint(sys.unixMillis() as u64)
+    staging.append(stamp)
+    var output: List<u8> = list[]
+    var clone: List<String> = list[]
+    clone.add(text.of("clone"))
+    clone.add(text.of("--quiet"))
+    clone.add(text.of("--no-checkout"))
+    clone.add(text.of("--"))
+    clone.add(text.copy(dependency.git))
+    clone.add(text.copy(staging))
+    let cloned = runGit(clone, edit output)
+    if cloned == -1 {
+        var message = text.of("git is needed to fetch ")
+        message.append(dependency.name)
+        message.append("; install git, or use --offline with an existing kon.lock")
+        print(message)
+        return none
+    }
+    if cloned != 0 {
+        let gone = removeTree(staging)
+        var message = text.of("cannot fetch ")
+        message.append(dependency.name)
+        message.append(" from ")
+        message.append(dependency.git)
+        print(message)
+        return none
+    }
+    var reference = text.copy(commit)
+    if reference.byteLength == 0 {
+        reference = text.of("refs/tags/")
+        reference.append(dependency.tag)
+    }
+    var checkout: List<String> = list[]
+    checkout.add(text.of("-C"))
+    checkout.add(text.copy(staging))
+    checkout.add(text.of("-c"))
+    checkout.add(text.of("advice.detachedHead=false"))
+    checkout.add(text.of("checkout"))
+    checkout.add(text.of("--quiet"))
+    checkout.add(text.of("--detach"))
+    checkout.add(take reference)
+    if runGit(checkout, edit output) != 0 {
+        let gone = removeTree(staging)
+        var message = text.copy(dependency.git)
+        if dependency.rev.byteLength > 0 {
+            message.append(" has no commit ")
+            message.append(dependency.rev)
+        } else if commit.byteLength > 0 {
+            message.append(" no longer has the commit kon.lock pinned for tag ")
+            message.append(dependency.tag)
+        } else {
+            message.append(" has no tag ")
+            message.append(dependency.tag)
+        }
+        print(message)
+        return none
+    }
+    var parse: List<String> = list[]
+    parse.add(text.of("-C"))
+    parse.add(text.copy(staging))
+    parse.add(text.of("rev-parse"))
+    parse.add(text.of("HEAD"))
+    if runGit(parse, edit output) != 0 {
+        let gone = removeTree(staging)
+        say("cannot read the commit of ", dependency.name, "")
+        return none
+    }
+    let printed = text.fromBytes(output)
+    var resolved = text.empty()
+    match take printed {
+        some(value) => { resolved = text.trim(value) }
+        none => { }
+    }
+    if !schema.isCommit(resolved) || (dependency.rev.byteLength > 0 && !text.equal(resolved, dependency.rev)) {
+        let gone = removeTree(staging)
+        say("git did not check out the expected commit of ", dependency.name, "")
+        return none
+    }
+    let final_ = gitCheckout(fetch.root, resolved)
+    var shelf = text.copy(fetch.root)
+    shelf.append("/git")
+    let stagingBytes = text.toBytes(staging)
+    let finalBytes = text.toBytes(final_)
+    if !makeFolders(shelf) || !sys.renameAt(stagingBytes, finalBytes) {
+        let gone = removeTree(staging)
+        let finalManifest = manifestFile(final_)
+        let finalManifestBytes = text.toBytes(finalManifest)
+        if !sys.existsAt(finalManifestBytes) {
+            say("cannot store the checkout of ", dependency.name, " in the cache")
+            return none
+        }
+    }
+    return some(take final_)
+}
+
+// The folder of a dependency: a path beside base, or a git checkout in the cache.
+func locate(fetch: view Fetch, base: view String, dependency: view Dependency): Option<String> {
+    if dependency.git.byteLength == 0 {
+        let joined = paths.join(base, dependency.location)
+        return some(schema.tidyPath(joined))
+    }
+    return fetchGit(fetch, dependency)
+}
+
+// Whether every declared native file and folder is present under directory/src.
+func nativePresent(directory: view String, native: view Native, name: view String): bool {
+    let srcName = text.of("src")
+    let source = paths.join(directory, srcName)
+    var at: u64 = 0
+    while at < native.sources.length {
+        let file = paths.join(source, native.sources[at])
+        let bytes = text.toBytes(file)
+        if !sys.existsAt(bytes) || text.isDirectoryAt(file) {
+            var message = text.copy(name)
+            message.append(" lists ")
+            message.append(native.sources[at])
+            message.append(" under [native] sources, but src/ has no such file")
+            print(message)
+            return false
+        }
+        at += 1
+    }
+    at = 0
+    while at < native.include.length {
+        let folder = paths.join(source, native.include[at])
+        if !text.isDirectoryAt(folder) {
+            var message = text.copy(name)
+            message.append(" lists ")
+            message.append(native.include[at])
+            message.append(" under [native] include, but src/ has no such folder")
+            print(message)
+            return false
+        }
+        at += 1
+    }
+    at = 0
+    while at < native.bindings.length {
+        let parts = bindingParts(native.bindings[at])
+        let file = paths.join(source, parts[1])
+        let bytes = text.toBytes(file)
+        if !sys.existsAt(bytes) {
+            var message = text.copy(name)
+            message.append(" lists ")
+            message.append(parts[1])
+            message.append(" under [native-deps], but src/ has no such file")
+            print(message)
+            return false
+        }
+        at += 1
+    }
+    return true
+}
+
+// NAME, header and lib of a [native-deps] entry.
+func bindingParts(entry: view String): List<String> {
+    let colon = text.of(":")
+    var parts = text.split(entry, colon)
+    while parts.length < 3 { parts.add(text.empty()) }
+    return take parts
+}
+
+// build/bindings.txt: for each [native-deps] entry of the project and its dependencies, the header and the bindings
+// file to make from it, one tab-separated pair per line, which kon reads after a sync. A dependency's bindings go below
+// its own copy (build/deps/PKG/deps/NAME), so `import "deps/NAME"` inside it finds them and its ffi stays its own.
+func writeBindings(base: view String, own: view Native, packages: view List<Resolved>): bool {
+    let lines = bindingLines(base, own, packages)
+    return writeBindingFile(lines)
+}
+
+// build/bindings.txt in the current folder, which kon reads right after this sync: paths are from here.
+func writeBindingFile(lines: view String): bool {
+    let file = text.of("build/bindings.txt")
+    let bytes = text.toBytes(file)
+    if lines.byteLength == 0 { return !sys.existsAt(bytes) || sys.removeFileAt(bytes) || stuck(file) }
+    if !ensureBuildFolder() { return false }
+    return text.writeFileAt(file, lines) || stuck(file)
+}
+
+func bindingLines(base: view String, own: view Native, packages: view List<Resolved>): String {
+    var lines = text.empty()
+    var at: u64 = 0
+    while at < own.bindings.length {
+        let parts = bindingParts(own.bindings[at])
+        let srcName = text.of("src")
+        let source = paths.join(base, srcName)
+        let header = paths.join(source, parts[1])
+        var output = text.of("build/deps/")
+        output.append(parts[0])
+        output.append("/")
+        output.append(parts[0])
+        output.append(".kon")
+        let place = paths.join(base, output)
+        let made = makeFolders(paths.parent(place))
+        lines.append(header)
+        lines.append("\t")
+        lines.append(place)
+        lines.append("\n")
+        at += 1
+    }
+    var p: u64 = 0
+    while p < packages.length {
+        var item: u64 = 0
+        while item < packages[p].native.bindings.length {
+            let parts = bindingParts(packages[p].native.bindings[item])
+            var folder = text.of("build/deps/")
+            folder.append(packages[p].name)
+            let copy = paths.join(base, folder)
+            let header = paths.join(copy, parts[1])
+            var output = text.copy(copy)
+            output.append("/deps/")
+            output.append(parts[0])
+            output.append("/")
+            output.append(parts[0])
+            output.append(".kon")
+            let made = makeFolders(paths.parent(output))
+            lines.append(header)
+            lines.append("\t")
+            lines.append(output)
+            lines.append("\n")
+            item += 1
+        }
+        p += 1
+    }
+    return take lines
+}
+
+// The header and output pairs build/bindings.txt lists, header first.
+pub func bindingJobs(): List<String> {
+    var jobs: List<String> = list[]
+    let content = text.readFile("build/bindings.txt")
+    match take content {
+        some(source) => {
+            let rows = text.lines(source)
+            let tab = text.of("\t")
+            var at: u64 = 0
+            while at < rows.length {
+                let parts = text.split(rows[at], tab)
+                if parts.length == 2 {
+                    jobs.add(text.copy(parts[0]))
+                    jobs.add(text.copy(parts[1]))
+                }
+                at += 1
+            }
+        }
+        none => { }
+    }
+    return take jobs
+}
+
+func contentFingerprint(directory: view String): Option<String> {
+    let srcName = text.of("src")
+    let source = paths.join(directory, srcName)
+    let found = paths.walk(source)
+    var all: List<u8> = list[]
+    match take found {
+        some(files) => {
+            var at: u64 = 0
+            while at < files.length {
+                let relative = schema.piece(files[at], source.byteLength, files[at].byteLength)
+                let nameBytes = text.toBytes(relative)
+                var step: u64 = 0
+                while step < nameBytes.length {
+                    all.add(nameBytes[step])
+                    step += 1
+                }
+                all.add(10)
+                var bytes: List<u8> = list[]
+                let path = text.toBytes(files[at])
+                if !sys.readFileAt(path, edit bytes) { return none }
+                let digest = hash.sha256(bytes)
+                let digestBytes = text.toBytes(digest)
+                step = 0
+                while step < digestBytes.length {
+                    all.add(digestBytes[step])
+                    step += 1
+                }
+                all.add(10)
+                at += 1
+            }
+        }
+        none => { return none }
+    }
+    return some(hash.sha256(all))
+}
+
+// Adds a dependency and everything it needs. False after saying what is wrong. The stack is the chain being followed.
+func visit(fetch: view Fetch, directory: view String, source: view Dependency, stack: edit List<String>, found: edit List<Resolved>): bool {
+    let declared = text.copy(source.name)
+    let manifest = loadManifest(directory)
+    if manifest.problem.byteLength > 0 {
+        var message = text.copy(directory)
+        message.append("/kon.toml: ")
+        message.append(manifest.problem)
+        print(message)
+        return false
+    }
+    if !text.equal(manifest.name, declared) {
+        var message = text.of("kon.toml at ")
+        message.append(directory)
+        message.append(" names its package ")
+        message.append(manifest.name)
+        message.append(", but it is listed as ")
+        message.append(declared)
+        print(message)
+        return false
+    }
+    var at: u64 = 0
+    while at < stack.length {
+        if text.equal(stack[at], manifest.name) {
+            let arrow = text.of(" -> ")
+            var message = text.of("dependency cycle: ")
+            let chain = text.join(stack, arrow)
+            message.append(chain)
+            message.append(" -> ")
+            message.append(manifest.name)
+            print(message)
+            return false
+        }
+        at += 1
+    }
+    at = 0
+    while at < found.length {
+        if text.equal(found[at].name, manifest.name) {
+            if text.equal(found[at].location, directory) { return true }
+            var message = text.of("two different folders are both called ")
+            message.append(manifest.name)
+            message.append(": ")
+            message.append(found[at].location)
+            message.append(" and ")
+            message.append(directory)
+            print(message)
+            return false
+        }
+        at += 1
+    }
+    stack.add(text.copy(manifest.name))
+    at = 0
+    while at < manifest.dependencies.length {
+        let place = locate(fetch, directory, manifest.dependencies[at])
+        match take place {
+            some(inner) => {
+                if !visit(fetch, inner, manifest.dependencies[at], edit stack, edit found) { return false }
+            }
+            none => { return false }
+        }
+        at += 1
+    }
+    let left = stack.pop()
+    if !nativePresent(directory, manifest.native, manifest.name) { return false }
+    let print_ = contentFingerprint(directory)
+    match take print_ {
+        some(value) => {
+            var rev = text.empty()
+            if source.git.byteLength > 0 { rev = schema.piece(directory, directory.byteLength - 40, directory.byteLength) }
+            found.add(Resolved { name: text.copy(manifest.name), version: text.copy(manifest.version), location: text.copy(directory), fingerprint: take value, native: copyNative(manifest.native), git: text.copy(source.git), tag: text.copy(source.tag), rev: take rev, declared: manifest.declared, effects: copyList(manifest.effects), proof: proofHash(directory) })
+        }
+        none => {
+            say("cannot read the src folder of ", manifest.name, "")
+            return false
+        }
+    }
+    return true
+}
+
+func appendArray(result: edit String, key: str, values: view List<String>) {
+    if values.length == 0 { return }
+    result.append(key)
+    result.append(" = [")
+    var at: u64 = 0
+    while at < values.length {
+        if at > 0 { result.append(", ") }
+        result.append("\"")
+        result.append(values[at])
+        result.append("\"")
+        at += 1
+    }
+    result.append("]\n")
+}
+
+func lockText(found: view List<Resolved>): String {
+    // Written in name order, so the same project always gives the same file.
+    var used: List<bool> = list[]
+    var at: u64 = 0
+    while at < found.length {
+        used.add(false)
+        at += 1
+    }
+    var result = text.of("# Written by kon sync. Do not edit by hand.\n")
+    var left = found.length
+    while left > 0 {
+        var best: u64 = 0
+        var hasBest = false
+        at = 0
+        while at < found.length {
+            if !used[at] {
+                if !hasBest || text.compare(found[at].name, found[best].name) < 0 {
+                    best = at
+                    hasBest = true
+                }
+            }
+            at += 1
+        }
+        used[best] = true
+        result.append("\n[[package]]\nname = \"")
+        result.append(found[best].name)
+        result.append("\"\nversion = \"")
+        result.append(found[best].version)
+        if found[best].git.byteLength > 0 {
+            result.append("\"\ngit = \"")
+            result.append(found[best].git)
+            if found[best].tag.byteLength > 0 {
+                result.append("\"\ntag = \"")
+                result.append(found[best].tag)
+            }
+            result.append("\"\nrev = \"")
+            result.append(found[best].rev)
+        } else {
+            result.append("\"\npath = \"")
+            result.append(found[best].location)
+        }
+        result.append("\"\nhash = \"")
+        result.append(found[best].fingerprint)
+        if found[best].proof.byteLength > 0 {
+            result.append("\"\nproof = \"")
+            result.append(found[best].proof)
+        }
+        result.append("\"\n")
+        appendArray(edit result, "sources", found[best].native.sources)
+        appendArray(edit result, "include", found[best].native.include)
+        appendArray(edit result, "libs", found[best].native.libs)
+        appendArray(edit result, "bindings", found[best].native.bindings)
+        if found[best].declared {
+            if found[best].effects.length == 0 {
+                result.append("capabilities = []\n")
+            } else {
+                appendArray(edit result, "capabilities", found[best].effects)
+            }
+        }
+        left -= 1
+    }
+    return take result
+}
+
+// Creates a folder and those above it. The path uses /.
+func makeFolders(path: view String): bool {
+    var at: u64 = 1
+    while at <= path.byteLength {
+        if at == path.byteLength || path.byte(at) == 47 {
+            let part = schema.piece(path, 0, at)
+            let bytes = text.toBytes(part)
+            if !sys.makeDirectoryAt(bytes) { return false }
+        }
+        at += 1
+    }
+    return true
+}
+
+// Deletes a folder made by these commands and all it holds.
+func removeTree(folder: view String): bool {
+    let found = text.listDirectoryAt(folder)
+    match take found {
+        some(names) => {
+            var at: u64 = 0
+            while at < names.length {
+                let full = paths.join(folder, names[at])
+                let bytes = text.toBytes(full)
+                if text.isDirectoryAt(full) {
+                    if !removeTree(full) { return false }
+                } else if !sys.removeFileAt(bytes) {
+                    return false
+                }
+                at += 1
+            }
+        }
+        none => { return false }
+    }
+    let bytes = text.toBytes(folder)
+    return sys.removeDirectoryAt(bytes)
+}
+
+func copyTree(from_: view String, to: view String): bool {
+    if !makeFolders(to) { return false }
+    let found = text.listDirectoryAt(from_)
+    match take found {
+        some(names) => {
+            var at: u64 = 0
+            while at < names.length {
+                let source = paths.join(from_, names[at])
+                let target = paths.join(to, names[at])
+                if text.isDirectoryAt(source) {
+                    if !copyTree(source, target) { return false }
+                } else {
+                    var bytes: List<u8> = list[]
+                    let sourceBytes = text.toBytes(source)
+                    let targetBytes = text.toBytes(target)
+                    if !sys.readFileAt(sourceBytes, edit bytes) { return false }
+                    if !sys.writeFileAt(targetBytes, bytes) { return false }
+                }
+                at += 1
+            }
+            return true
+        }
+        none => { return false }
+    }
+}
+
+// The content-addressed cache: %LOCALAPPDATA%/Kon/cache on Windows, ~/.kon/cache elsewhere.
+func cacheRoot(): Option<String> {
+    var value: List<u8> = list[]
+    var suffix = text.of("/.kon/cache")
+    if sys.isWindows() {
+        if !sys.environment("LOCALAPPDATA", edit value) { return none }
+        suffix = text.of("/Kon/cache")
+    } else if !sys.environment("HOME", edit value) {
+        return none
+    }
+    let base = text.fromBytes(value)
+    match take base {
+        some(folder) => {
+            var root = schema.tidyPath(folder)
+            root.append(suffix)
+            return some(take root)
+        }
+        none => { }
+    }
+    return none
+}
+
+func cacheEntry(root: view String, fingerprint: view String): String {
+    var entry = text.copy(root)
+    entry.append("/sha256/")
+    entry.append(fingerprint)
+    return take entry
+}
+
+// Whether a cached package still has the fingerprint it is stored under.
+func cachedIntact(entry: view String, fingerprint: view String): bool {
+    if !text.isDirectoryAt(entry) { return false }
+    let found = contentFingerprint(entry)
+    match take found {
+        some(value) => { return text.equal(value, fingerprint) }
+        none => { }
+    }
+    return false
+}
+
+// Stores a resolved package's src/ under its fingerprint. A damaged copy is replaced. The new copy is written to a
+// private folder, checked, then renamed into place, so a reader never sees a half-written entry.
+func storeInCache(root: view String, item: view Resolved): bool {
+    if !storeProof(root, item) { return false }
+    let entry = cacheEntry(root, item.fingerprint)
+    if cachedIntact(entry, item.fingerprint) { return true }
+    if text.isDirectoryAt(entry) {
+        say("the cached copy of ", item.name, " was damaged; replacing it")
+        if !removeTree(entry) {
+            say("cannot remove the damaged cached copy of ", item.name, "")
+            return false
+        }
+    }
+    var staging = text.copy(root)
+    staging.append("/staging-")
+    let stamp = text.fromUint(sys.unixMillis() as u64)
+    staging.append(stamp)
+    staging.append("-")
+    let tick = text.fromUint(sys.monotonicMillis() as u64)
+    staging.append(tick)
+    let srcName = text.of("src")
+    let source = paths.join(item.location, srcName)
+    let target = paths.join(staging, srcName)
+    if !copyTree(source, target) || !cachedIntact(staging, item.fingerprint) {
+        let gone = removeTree(staging)
+        say("cannot store ", item.name, " in the cache")
+        return false
+    }
+    var shelf = text.copy(root)
+    shelf.append("/sha256")
+    let stagingBytes = text.toBytes(staging)
+    let entryBytes = text.toBytes(entry)
+    if !makeFolders(shelf) || !sys.renameAt(stagingBytes, entryBytes) {
+        // Another kon may have stored the same content first.
+        let gone = removeTree(staging)
+        if cachedIntact(entry, item.fingerprint) { return true }
+        say("cannot store ", item.name, " in the cache")
+        return false
+    }
+    return true
+}
+
+// Fills build/deps from verified cache entries.
+func fillDeps(root: view String, packages: view List<Resolved>): bool {
+    let here = text.of(".")
+    return fillDepsAt(root, packages, here)
+}
+
+// fillDeps for the project in folder base.
+func fillDepsAt(root: view String, packages: view List<Resolved>, base: view String): bool {
+    let depsName = text.of("build/deps")
+    let deps = paths.join(base, depsName)
+    if text.isDirectoryAt(deps) && !removeTree(deps) {
+        print("cannot clear build/deps")
+        return false
+    }
+    if !makeFolders(deps) {
+        print("cannot create build/deps")
+        return false
+    }
+    let srcName = text.of("src")
+    var at: u64 = 0
+    while at < packages.length {
+        let entry = cacheEntry(root, packages[at].fingerprint)
+        if !text.isDirectoryAt(entry) {
+            var message = text.copy(packages[at].name)
+            message.append(" (")
+            message.append(packages[at].fingerprint)
+            message.append(") is not in the cache; run kon sync while its folder is available")
+            print(message)
+            return false
+        }
+        if !cachedIntact(entry, packages[at].fingerprint) {
+            say("the cached copy of ", packages[at].name, " does not match kon.lock; run kon sync while its folder is available")
+            return false
+        }
+        let source = paths.join(entry, srcName)
+        let target = paths.join(deps, packages[at].name)
+        if !copyTree(source, target) {
+            say("cannot copy ", packages[at].name, " into build/deps")
+            return false
+        }
+        at += 1
+    }
+    return true
+}
+
+func isFingerprint(value: view String): bool {
+    if value.byteLength != 64 { return false }
+    var at: u64 = 0
+    while at < value.byteLength {
+        let byte = value.byte(at)
+        if !((byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)) { return false }
+        at += 1
+    }
+    return true
+}
+
+struct LockFile {
+    packages: List<Resolved>
+    problem: String
+}
+
+// Reads kon.lock as lockText writes it. Anything else is a problem naming its line.
+func parseLock(source: view String): LockFile {
+    var packages: List<Resolved> = list[]
+    var result = LockFile { packages: take packages, problem: text.empty() }
+    let rows = text.lines(source)
+    var open = false
+    var current = emptyResolved()
+    var at: u64 = 0
+    while at <= rows.length {
+        var line = text.empty()
+        if at < rows.length { line = text.trim(rows[at]) }
+        let number = at + 1
+        let finished = at == rows.length
+        at += 1
+        if !finished && (line.byteLength == 0 || schema.starts(line, "#")) { continue }
+        if finished || text.isText(line, "[[package]]") {
+            if open {
+                let placed = current.location.byteLength > 0 || (current.git.byteLength > 0 && schema.isCommit(current.rev))
+                if !schema.isValidName(current.name) || !placed || !isFingerprint(current.fingerprint) {
+                    result.problem = lineProblem(number, "the package before this needs a name, a path or git with a full rev, and a 64-digit hash")
+                    return take result
+                }
+                result.packages.add(take current)
+                current = emptyResolved()
+            }
+            open = !finished
+            continue
+        }
+        let equals = text.of("=")
+        let found = text.find(line, equals)
+        var position: u64 = 0
+        var hasEquals = false
+        match found {
+            some(value) => {
+                position = value
+                hasEquals = true
+            }
+            none => { }
+        }
+        if !open || !hasEquals {
+            result.problem = lineProblem(number, "expected [[package]] or name = \"value\"")
+            return take result
+        }
+        let rawKey = schema.piece(line, 0, position)
+        let key = text.trim(rawKey)
+        let rawValue = schema.piece(line, position + 1, line.byteLength)
+        let trimmed = text.trim(rawValue)
+        if text.isText(key, "capabilities") {
+            let granted = schema.stringArray(trimmed)
+            match take granted {
+                some(list_) => {
+                    current.declared = true
+                    current.effects = take list_
+                }
+                none => {
+                    result.problem = lineProblem(number, "expected a list in square brackets")
+                    return take result
+                }
+            }
+            continue
+        }
+        if text.isText(key, "sources") || text.isText(key, "include") || text.isText(key, "libs") || text.isText(key, "bindings") {
+            let items = schema.stringArray(trimmed)
+            match take items {
+                some(list_) => {
+                    if text.isText(key, "sources") {
+                        current.native.sources = take list_
+                    } else if text.isText(key, "include") {
+                        current.native.include = take list_
+                    } else if text.isText(key, "bindings") {
+                        current.native.bindings = take list_
+                    } else {
+                        current.native.libs = take list_
+                    }
+                }
+                none => {
+                    result.problem = lineProblem(number, "expected a list in square brackets")
+                    return take result
+                }
+            }
+            continue
+        }
+        let plain = schema.unquoted(trimmed)
+        match take plain {
+            some(content) => {
+                if text.isText(key, "name") {
+                    current.name = take content
+                } else if text.isText(key, "version") {
+                    current.version = take content
+                } else if text.isText(key, "path") {
+                    current.location = take content
+                } else if text.isText(key, "hash") {
+                    current.fingerprint = take content
+                } else if text.isText(key, "proof") {
+                    if !isFingerprint(content) {
+                        result.problem = lineProblem(number, "proof is a 64-digit hash")
+                        return take result
+                    }
+                    current.proof = take content
+                } else if text.isText(key, "git") {
+                    current.git = take content
+                } else if text.isText(key, "tag") {
+                    current.tag = take content
+                } else if text.isText(key, "rev") {
+                    current.rev = take content
+                } else {
+                    result.problem = lineProblem(number, "only name, version, path, git, tag, rev, hash, proof, sources, include, libs, bindings and capabilities are known")
+                    return take result
+                }
+            }
+            none => {
+                result.problem = lineProblem(number, "expected a value in double quotes")
+                return take result
+            }
+        }
+    }
+    return take result
+}
+
+func resolveAll(manifest: view Manifest, fetch: view Fetch, found: edit List<Resolved>): bool {
+    let here = text.of(".")
+    return resolveAt(manifest, fetch, edit found, here)
+}
+
+// resolveAll for the project in folder here, whose path dependencies are relative to it.
+func resolveAt(manifest: view Manifest, fetch: view Fetch, found: edit List<Resolved>, here: view String): bool {
+    var stack: List<String> = list[]
+    stack.add(text.copy(manifest.name))
+    var at: u64 = 0
+    while at < manifest.dependencies.length {
+        let place = locate(fetch, here, manifest.dependencies[at])
+        match take place {
+            some(inner) => {
+                if !visit(fetch, inner, manifest.dependencies[at], edit stack, edit found) { return false }
+            }
+            none => { return false }
+        }
+        at += 1
+    }
+    return true
+}
+
+// The fetch context for this project: the cache and the packages kon.lock lists, if it can be read.
+func fetchContext(root: view String): Fetch {
+    let lockName = text.of("kon.lock")
+    return fetchContextAt(root, lockName)
+}
+
+func fetchContextAt(root: view String, lockFile: view String): Fetch {
+    var locked: List<Resolved> = list[]
+    let current = text.readFileAt(lockFile)
+    match take current {
+        some(content) => {
+            var parsed = parseLock(content)
+            if parsed.problem.byteLength == 0 {
+                while parsed.packages.length > 0 {
+                    let item = parsed.packages.pop()
+                    match take item {
+                        some(value) => { locked.add(take value) }
+                        none => { }
+                    }
+                }
+            }
+        }
+        none => { }
+    }
+    return Fetch { root: text.copy(root), locked: take locked }
+}
+
+// Resolves, stores each dependency in the cache, updates kon.lock and fills build/deps from the cache. With locked,
+// any difference from kon.lock is an error and nothing changes. With offline, kon.lock and the cache alone fill
+// build/deps, and no dependency folder is read.
+pub func sync(locked: bool, offline: bool): bool {
+    var packages: List<Resolved> = list[]
+    return syncInto(locked, offline, edit packages)
+}
+
+// The workspace this folder belongs to: its root, as a path from here, when it is the root or a listed member.
+func workspaceRoot(): Option<String> {
+    let here = text.of(".")
+    let own = loadManifest(here)
+    if own.problem.byteLength == 0 && own.members.length > 0 { return some(text.of(".")) }
+    var prefix = text.of("..")
+    var level: u64 = 0
+    while level < 4 {
+        let above = loadManifest(prefix)
+        if above.problem.byteLength == 0 && above.members.length > 0 && own.problem.byteLength == 0 {
+            var at: u64 = 0
+            while at < above.members.length {
+                let folder = paths.join(prefix, above.members[at])
+                let member = loadManifest(folder)
+                if member.problem.byteLength == 0 && text.equal(member.name, own.name) { return some(take prefix) }
+                at += 1
+            }
+        }
+        prefix.append("/..")
+        level += 1
+    }
+    return none
+}
+
+// kon sync in a workspace: every member's dependencies, once, in one kon.lock at the root; each member's build/deps
+// gets them all. Two members that need different contents under one name are refused.
+func syncWorkspace(top: view String, locked: bool, offline: bool, packages: edit List<Resolved>): bool {
+    let workspace = loadManifest(top)
+    let found_root = cacheRoot()
+    var root = text.empty()
+    match take found_root {
+        some(value) => { root = take value }
+        none => {
+            print("cannot find the cache folder: set LOCALAPPDATA on Windows or HOME elsewhere")
+            return false
+        }
+    }
+    let lockName = text.of("kon.lock")
+    let lockFile = paths.join(top, lockName)
+    let current = text.readFileAt(lockFile)
+    var hasLock = false
+    var lockSource = text.empty()
+    match take current {
+        some(content) => {
+            hasLock = true
+            lockSource = take content
+        }
+        none => { }
+    }
+    var folders: List<String> = list[]
+    if workspace.name.byteLength > 0 { folders.add(text.copy(top)) }
+    var at: u64 = 0
+    while at < workspace.members.length {
+        folders.add(paths.join(top, workspace.members[at]))
+        at += 1
+    }
+    var found: List<Resolved> = list[]
+    if offline {
+        if !hasLock {
+            print("--offline needs kon.lock at the workspace root; run kon sync while the dependency folders are available")
+            return false
+        }
+        var lock = parseLock(lockSource)
+        if lock.problem.byteLength > 0 {
+            say("kon.lock is damaged: ", lock.problem, "; run kon sync to rewrite it")
+            return false
+        }
+        while lock.packages.length > 0 {
+            let item = lock.packages.pop()
+            match take item {
+                some(value) => { found.add(take value) }
+                none => { }
+            }
+        }
+    } else {
+        let fetch = fetchContextAt(root, lockFile)
+        at = 0
+        while at < folders.length {
+            let manifest = loadManifest(folders[at])
+            if manifest.problem.byteLength > 0 {
+                var message = text.copy(folders[at])
+                message.append("/kon.toml: ")
+                message.append(manifest.problem)
+                print(message)
+                return false
+            }
+            if !nativePresent(folders[at], manifest.native, manifest.name) { return false }
+            var own: List<Resolved> = list[]
+            if !resolveAt(manifest, fetch, edit own, folders[at]) { return false }
+            approveEffects(manifest.approve, manifest.approveUnsafe, edit own)
+            while own.length > 0 {
+                let item = own.pop()
+                match take item {
+                    some(value) => {
+                        var same = false
+                        var step: u64 = 0
+                        while step < found.length {
+                            if text.equal(found[step].name, value.name) {
+                                if !text.equal(found[step].fingerprint, value.fingerprint) {
+                                    say("two members of the workspace need different contents of ", value.name, "; give them one version")
+                                    return false
+                                }
+                                same = true
+                            }
+                            step += 1
+                        }
+                        if !same { found.add(take value) }
+                    }
+                    none => { }
+                }
+            }
+            at += 1
+        }
+        let wanted = lockText(found)
+        let unchanged = hasLock && text.equal(lockSource, wanted)
+        if !unchanged && locked {
+            print("kon.lock at the workspace root does not match the dependencies; run kon sync to update it")
+            return false
+        }
+        at = 0
+        while at < found.length {
+            if !storeInCache(root, found[at]) { return false }
+            at += 1
+        }
+        if !unchanged && !text.writeFileAt(lockFile, wanted) {
+            print("cannot write kon.lock at the workspace root")
+            return false
+        }
+    }
+    at = 0
+    var lines = text.empty()
+    while at < folders.length {
+        if !fillDepsAt(root, found, folders[at]) { return false }
+        if !writeCapabilitiesAt(found, folders[at]) { return false }
+        let member = loadManifest(folders[at])
+        let own = bindingLines(folders[at], member.native, found)
+        lines.append(own)
+        at += 1
+    }
+    if !writeBindingFile(lines) { return false }
+    while found.length > 0 {
+        let item = found.pop()
+        match take item {
+            some(value) => { packages.add(take value) }
+            none => { }
+        }
+    }
+    return true
+}
+
+func syncInto(locked: bool, offline: bool, packages: edit List<Resolved>): bool {
+    let workspace = workspaceRoot()
+    if workspace.isSome() { return syncWorkspace((take workspace).unwrap(), locked, offline, edit packages) }
+    let here = text.of(".")
+    let manifest = loadManifest(here)
+    if manifest.problem.byteLength > 0 {
+        say("kon.toml: ", manifest.problem, "")
+        return false
+    }
+    let found_root = cacheRoot()
+    var root = text.empty()
+    match take found_root {
+        some(value) => { root = take value }
+        none => {
+            print("cannot find the cache folder: set LOCALAPPDATA on Windows or HOME elsewhere")
+            return false
+        }
+    }
+    let current = text.readFile("kon.lock")
+    var hasLock = false
+    var lockSource = text.empty()
+    match take current {
+        some(content) => {
+            hasLock = true
+            lockSource = take content
+        }
+        none => { }
+    }
+    var lock = parseLock(lockSource)
+    if offline {
+        if !hasLock {
+            print("--offline needs kon.lock; run kon sync while the dependency folders are available")
+            return false
+        }
+        if lock.problem.byteLength > 0 {
+            say("kon.lock is damaged: ", lock.problem, "; run kon sync to rewrite it")
+            return false
+        }
+        var at: u64 = 0
+        while at < manifest.dependencies.length {
+            var listed = false
+            var step: u64 = 0
+            while step < lock.packages.length {
+                if text.equal(lock.packages[step].name, manifest.dependencies[at].name) { listed = true }
+                step += 1
+            }
+            if !listed {
+                say("kon.lock has no ", manifest.dependencies[at].name, "; run kon sync while its folder is available")
+                return false
+            }
+            at += 1
+        }
+        if !fillDeps(root, lock.packages) { return false }
+        if !writeCapabilities(lock.packages) { return false }
+        if !writeBindings(here, manifest.native, lock.packages) { return false }
+        var step: u64 = 0
+        while step < lock.packages.length {
+            packages.add(Resolved { name: text.copy(lock.packages[step].name), version: text.copy(lock.packages[step].version), location: text.copy(lock.packages[step].location), fingerprint: text.copy(lock.packages[step].fingerprint), native: copyNative(lock.packages[step].native), git: text.copy(lock.packages[step].git), tag: text.copy(lock.packages[step].tag), rev: text.copy(lock.packages[step].rev), declared: lock.packages[step].declared, effects: copyList(lock.packages[step].effects), proof: text.copy(lock.packages[step].proof) })
+            step += 1
+        }
+        return true
+    }
+    var found: List<Resolved> = list[]
+    let fetch = fetchContext(root)
+    if !resolveAll(manifest, fetch, edit found) { return false }
+    approveEffects(manifest.approve, manifest.approveUnsafe, edit found)
+    let wanted = lockText(found)
+    let same = hasLock && text.equal(lockSource, wanted)
+    if !same {
+        if locked {
+            if hasLock && lock.problem.byteLength > 0 {
+                say("kon.lock is damaged: ", lock.problem, "; run kon sync to rewrite it")
+            } else {
+                print("kon.lock does not match the dependencies; run kon sync to update it")
+            }
+            return false
+        }
+        if hasLock && lock.problem.byteLength > 0 { say("kon.lock was damaged (", lock.problem, "); rewriting it") }
+    }
+    var at: u64 = 0
+    while at < found.length {
+        if !storeInCache(root, found[at]) { return false }
+        at += 1
+    }
+    if !same && !text.writeFile("kon.lock", wanted) {
+        print("cannot write kon.lock")
+        return false
+    }
+    if !fillDeps(root, found) { return false }
+    if !nativePresent(here, manifest.native, manifest.name) { return false }
+    if !writeCapabilities(found) { return false }
+    if !writeBindings(here, manifest.native, found) { return false }
+    while found.length > 0 {
+        let item = found.pop()
+        match take item {
+            some(value) => { packages.add(take value) }
+            none => { }
+        }
+    }
+    return true
+}
+
+func addNative(arguments: edit List<String>, base: view String, native: view Native) {
+    var at: u64 = 0
+    while at < native.sources.length {
+        arguments.add(paths.join(base, native.sources[at]))
+        at += 1
+    }
+    at = 0
+    while at < native.include.length {
+        var flag = text.of("-I")
+        let folder = paths.join(base, native.include[at])
+        flag.append(folder)
+        arguments.add(take flag)
+        at += 1
+    }
+    at = 0
+    while at < native.libs.length {
+        var flag = text.of("-l")
+        flag.append(native.libs[at])
+        arguments.add(take flag)
+        at += 1
+    }
+    at = 0
+    while at < native.bindings.length {
+        let parts = bindingParts(native.bindings[at])
+        if parts[2].byteLength > 0 {
+            var flag = text.of("-l")
+            flag.append(parts[2])
+            arguments.add(take flag)
+        }
+        at += 1
+    }
+}
+
+// Syncs as sync does, then returns the --link items for the C inputs of the project and its dependencies.
+pub func syncForBuild(offline: bool): Option<List<String>> {
+    var packages: List<Resolved> = list[]
+    if !syncInto(false, offline, edit packages) { return none }
+    var arguments: List<String> = list[]
+    let here = text.of(".")
+    let manifest = loadManifest(here)
+    let srcName = text.of("src")
+    addNative(edit arguments, srcName, manifest.native)
+    var at: u64 = 0
+    while at < packages.length {
+        var base = text.of("build/deps/")
+        base.append(packages[at].name)
+        addNative(edit arguments, base, packages[at].native)
+        at += 1
+    }
+    return some(take arguments)
+}
+
+func named(names: view List<String>, name: view String): bool {
+    for i in 0..names.length {
+        if text.equal(names[i], name) { return true }
+    }
+    return false
+}
+
+// A dependency keeps ffi and unsafe only when the root project approves them; the rest of its allowed effects stand.
+func approveEffects(approve: view List<String>, approveUnsafe: view List<String>, found: edit List<Resolved>) {
+    var at: u64 = 0
+    while at < found.length {
+        let ffi = named(approve, found[at].name)
+        let raw = named(approveUnsafe, found[at].name)
+        var kept: List<String> = list[]
+        var step: u64 = 0
+        while step < found[at].effects.length {
+            let dropped = (!ffi && text.isText(found[at].effects[step], "ffi")) ||
+                (!raw && text.isText(found[at].effects[step], "unsafe"))
+            if !dropped { kept.add(text.copy(found[at].effects[step])) }
+            step += 1
+        }
+        found[at].effects = take kept
+        at += 1
+    }
+}
+
+// build/capabilities.txt: name=effects for each dependency that declares [capabilities], read by the compiler.
+// No such dependency, no file.
+func writeCapabilities(packages: view List<Resolved>): bool {
+    let here = text.of(".")
+    return writeCapabilitiesAt(packages, here)
+}
+
+func writeCapabilitiesAt(packages: view List<Resolved>, base: view String): bool {
+    var content = text.empty()
+    var any = false
+    var at: u64 = 0
+    while at < packages.length {
+        if packages[at].declared {
+            any = true
+            content.append(packages[at].name)
+            content.append("=")
+            let comma = text.of(",")
+            let joined = text.join(packages[at].effects, comma)
+            content.append(joined)
+            content.append("\n")
+        }
+        at += 1
+    }
+    let fileName = text.of("build/capabilities.txt")
+    let file = paths.join(base, fileName)
+    let bytes = text.toBytes(file)
+    if !any {
+        return !sys.existsAt(bytes) || sys.removeFileAt(bytes) || stuck(file)
+    }
+    let buildName = text.of("build")
+    let build = paths.join(base, buildName)
+    if !makeFolders(build) { return stuck(build) }
+    return text.writeFileAt(file, content) || stuck(file)
+}
+
+// Whether the last sync left a capability list for the compiler.
+pub func hasCapabilities(): bool {
+    return sys.exists("build/capabilities.txt")
+}
+
+// Whether the current folder is a project.
+pub func isProject(): bool {
+    return sys.exists("kon.toml")
+}
+
+// Whether the project here builds with --safe-only.
+pub func safeOnly(): bool {
+    if !isProject() { return false }
+    let here = text.of(".")
+    let manifest = loadManifest(here)
+    return manifest.safeOnly
+}
+
+// The host programs of [platform], by name.
+pub func platforms(): List<String> {
+    let here = text.of(".")
+    let manifest = loadManifest(here)
+    return copyList(manifest.platforms)
+}
+// The source of one of them.
+pub func platformSource(name: view String): Option<String> {
+    let here = text.of(".")
+    let manifest = loadManifest(here)
+    for i in 0..manifest.platforms.length { if text.equal(manifest.platforms[i], name) { return some(text.copy(manifest.hosts[i])) } }
+    return none
+}
+
+// The name of the project here, for naming its program. Empty if it cannot be read.
+pub func projectName(): String {
+    let here = text.of(".")
+    let manifest = loadManifest(here)
+    return text.copy(manifest.name)
+}
+
+pub func ensureBuildFolder(): bool {
+    let build = text.of("build")
+    return makeFolders(build) || stuck(build)
+}
+
+// Says that this place could not be written, and gives false.
+func stuck(place: view String): bool {
+    print("cannot write {place}: see that no file has the name of the folder, that no program holds it open, and that you may write there")
+    return false
+}
+
+func argumentOr(index: i32): String {
+    let given = text.argument(index)
+    match take given {
+        some(value) => { return take value }
+        none => { return text.empty() }
+    }
+}
+
+func writeNew(folder: view String, name: str, content: view String): bool {
+    let leaf = text.of(name)
+    let file = paths.join(folder, leaf)
+    return text.writeFileAt(file, content)
+}
+
+// kon new name [--lib]: a program, or with --lib a library. The name is the first argument after new that is not a
+// flag. (kon new name --game2d and --game3d go to the compiler, which copies std/templates.)
+pub func newProject(library: bool): i32 {
+    var name = text.empty()
+    var index: i32 = 2
+    while true {
+        let given = text.argument(index)
+        if given.isNone() { break }
+        let value = (take given).unwrap()
+        if !schema.starts(value, "-") {
+            name = take value
+            break
+        }
+        index += 1
+    }
+    if !schema.isValidName(name) {
+        print("usage: kon new name [--lib], using letters, digits, - and _, and starting with a letter")
+        return 2
+    }
+    if text.isDirectoryAt(name) {
+        say("", name, " already exists")
+        return 1
+    }
+    let srcName = text.of("src")
+    let testsName = text.of("tests")
+    let source = paths.join(name, srcName)
+    let tests = paths.join(name, testsName)
+    if !makeFolders(source) || !makeFolders(tests) {
+        say("cannot create ", name, "")
+        return 1
+    }
+    var manifest = text.of("[package]\nname = \"")
+    manifest.append(name)
+    manifest.append("\"\nversion = \"0.1.0\"\n\n[dependencies]\n")
+    let ignore = text.of("build/\n")
+    let forAgents = agents.file(false)
+    var written = writeNew(name, "kon.toml", manifest) && writeNew(name, ".gitignore", ignore) && writeNew(name, "AGENTS.md", forAgents)
+    var next = "cd and use kon run"
+    if !library {
+        let program = text.of("func main(): i32 {{\n    print(\"xin chào\")\n    return 0\n}}\n")
+        let check = text.of("func add(a: i32, b: i32): i32 {{\n    return a + b\n}}\n\nfunc main(): i32 {{\n    if add(2, 2) != 4 {{ return 1 }}\n    return 0\n}}\n")
+        written = written && writeNew(source, "main.kon", program) && writeNew(tests, "main_test.kon", check)
+    } else {
+        written = written && writeTemplate(source, "lib.kon", templates.libSource()) && writeTemplate(tests, "lib_test.kon", templates.libTest())
+        next = "cd and use kon test"
+    }
+    if !written {
+        say("cannot write the files of ", name, "")
+        return 1
+    }
+    var done = text.of("created ")
+    done.append(name)
+    done.append("; go in with ")
+    let rest = text.of(next)
+    done.append(rest)
+    print(done)
+    return 0
+}
+
+// kon init [name]: makes the current folder a project, keeping what is in it.
+pub func initProject(index: i32): i32 {
+    if sys.exists("kon.toml") {
+        print("kon.toml is already here")
+        return 1
+    }
+    var name = argumentOr(index)
+    if name.byteLength == 0 {
+        // The folder's name, where the shell says where it is (PWD); otherwise it must be given.
+        var bytes: List<u8> = list[]
+        if sys.environment("PWD", edit bytes) {
+            let here = text.fromBytes(view bytes)
+            if here.isSome() { name = gitName((take here).unwrap()) }
+        }
+    }
+    if !schema.isValidName(name) {
+        say("", name, " is not a package name: use letters, digits, - and _, starting with a letter; or kon init NAME")
+        return 2
+    }
+    var manifest = text.of("[package]\nname = \"")
+    manifest.append(name)
+    manifest.append("\"\nversion = \"0.1.0\"\n\n[dependencies]\n")
+    let dot = text.of(".")
+    if !writeNew(dot, "kon.toml", manifest) {
+        print("cannot write kon.toml")
+        return 1
+    }
+    if !sys.exists(".gitignore") {
+        let ignore = text.of("build/\n")
+        let wrote = writeNew(dot, ".gitignore", ignore)
+    }
+    if !sys.exists("AGENTS.md") {
+        let forAgents = agents.file(false)
+        let told = writeNew(dot, "AGENTS.md", forAgents)
+    }
+    let srcName = text.of("src")
+    if !text.isDirectoryAt(srcName) {
+        let program = text.of("func main(): i32 {{\n    print(\"xin chào\")\n    return 0\n}}\n")
+        if !makeFolders(srcName) || !writeNew(srcName, "main.kon", program) {
+            print("cannot write src/main.kon")
+            return 1
+        }
+    }
+    say("made ", name, " a project here; kon install fetches its dependencies")
+    return 0
+}
+
+// A template's text, which a raw literal ends without a line break, as a file that ends with one.
+func writeTemplate(folder: view String, name: str, content: str): bool {
+    var full = text.of(content)
+    full.append("\n")
+    return writeNew(folder, name, full)
+}
+
+func rewriteManifest(content: view String): bool {
+    return text.writeFile("kon.toml", content)
+}
+
+// A git repository rather than a folder: a URL, scp-style git@host:path, or a path ending in .git.
+func isGitSource(value: view String): bool {
+    if schema.ends(value, ".git") || schema.starts(value, "git@") { return true }
+    var at: u64 = 0
+    while at + 2 < value.byteLength {
+        if value.byte(at) == 58 && value.byte(at + 1) == 47 && value.byte(at + 2) == 47 { return true }
+        at += 1
+    }
+    return false
+}
+
+// The package name a repository gives: its last path part without .git.
+func gitName(value: view String): String {
+    var end = value.byteLength
+    if schema.ends(value, ".git") { end -= 4 }
+    while end > 0 && (value.byte(end - 1) == 47 || value.byte(end - 1) == 92) { end -= 1 }
+    var start = end
+    while start > 0 && value.byte(start - 1) != 47 && value.byte(start - 1) != 92 && value.byte(start - 1) != 58 { start -= 1 }
+    return schema.piece(value, start, end)
+}
+
+// kon add ../folder, or kon add URL --tag T | --rev COMMIT [--name N]; index is where the source is among the arguments.
+pub func add(index: i32): i32 {
+    let given = argumentOr(index)
+    if given.byteLength == 0 {
+        print("usage: kon add path/to/project, or kon add GIT-URL --tag TAG | --rev COMMIT [--name NAME]")
+        return 2
+    }
+    let here = text.of(".")
+    let manifest = loadManifest(here)
+    if manifest.problem.byteLength > 0 {
+        say("kon.toml: ", manifest.problem, "")
+        return 1
+    }
+    var name = text.empty()
+    var entry = text.empty()
+    if isGitSource(given) {
+        var tag = text.empty()
+        var rev = text.empty()
+        name = gitName(given)
+        var option = index + 1
+        while true {
+            let word = text.argument(option)
+            if word.isNone() { break }
+            let flag = (take word).unwrap()
+            let value = argumentOr(option + 1)
+            if text.isText(flag, "--tag") { tag = text.copy(value) }
+            else if text.isText(flag, "--rev") { rev = text.copy(value) }
+            else if text.isText(flag, "--name") { name = text.copy(value) }
+            else {
+                print("usage: kon add GIT-URL --tag TAG | --rev COMMIT [--name NAME]")
+                return 2
+            }
+            option += 2
+        }
+        if (tag.byteLength > 0) == (rev.byteLength > 0) {
+            print("a git dependency needs exactly one of --tag TAG or --rev COMMIT (40 hexadecimal digits)")
+            return 2
+        }
+        if (tag.byteLength > 0 && !schema.isGitWord(tag)) || (rev.byteLength > 0 && !schema.isCommit(rev)) || schema.starts(given, "-") {
+            print("git needs a repository and a tag without spaces, or a full 40-digit commit")
+            return 2
+        }
+        if !schema.isValidName(name) {
+            say("", name, " is not a package name; give one with --name")
+            return 2
+        }
+        entry = text.copy(name)
+        entry.append(" = {{ git = \"")
+        entry.append(given)
+        if tag.byteLength > 0 {
+            entry.append("\", tag = \"")
+            entry.append(tag)
+        } else {
+            entry.append("\", rev = \"")
+            entry.append(rev)
+        }
+        entry.append("\" }}")
+    } else {
+        let location = schema.tidyPath(given)
+        let added = loadManifest(location)
+        if added.problem.byteLength > 0 {
+            var message = text.copy(location)
+            message.append("/kon.toml: ")
+            message.append(added.problem)
+            print(message)
+            return 1
+        }
+        name = text.copy(added.name)
+        entry = text.copy(added.name)
+        entry.append(" = {{ path = \"")
+        entry.append(location)
+        entry.append("\" }}")
+    }
+    if text.equal(name, manifest.name) {
+        print("a project cannot depend on itself")
+        return 1
+    }
+    var at: u64 = 0
+    while at < manifest.dependencies.length {
+        if text.equal(manifest.dependencies[at].name, name) {
+            say("", name, " is already a dependency")
+            return 1
+        }
+        at += 1
+    }
+    let original = text.readFile("kon.toml")
+    match take original {
+        some(source) => {
+            let rows = text.lines(source)
+            var written: List<String> = list[]
+            var placed = false
+            at = 0
+            while at < rows.length {
+                written.add(text.copy(rows[at]))
+                let trimmed = text.trim(rows[at])
+                if text.isText(trimmed, "[dependencies]") {
+                    written.add(text.copy(entry))
+                    placed = true
+                }
+                at += 1
+            }
+            if !placed {
+                written.add(text.of("[dependencies]"))
+                written.add(text.copy(entry))
+            }
+            let lineEnd = text.of("\n")
+            var content = text.join(written, lineEnd)
+            content.append("\n")
+            if !rewriteManifest(content) {
+                print("cannot write kon.toml")
+                return 1
+            }
+            // A dependency that cannot be used is not left behind.
+            if !sync(false, false) {
+                let restored = rewriteManifest(source)
+                return 1
+            }
+            var message = text.of("added ")
+            message.append(name)
+            message.append("; import it as \"deps/")
+            message.append(name)
+            message.append("\"")
+            print(message)
+            return 0
+        }
+        none => {
+            print("cannot read kon.toml")
+            return 1
+        }
+    }
+}
+
+// kon remove name; index is where the name is among the arguments.
+pub func remove(index: i32): i32 {
+    let name = argumentOr(index)
+    if name.byteLength == 0 {
+        print("usage: kon remove name")
+        return 2
+    }
+    let original = text.readFile("kon.toml")
+    match take original {
+        some(source) => {
+            let rows = text.lines(source)
+            var written: List<String> = list[]
+            var removed = false
+            var section: u8 = 0
+            var at: u64 = 0
+            while at < rows.length {
+                let trimmed = text.trim(rows[at])
+                if schema.starts(trimmed, "[") {
+                    section = 0
+                    if text.isText(trimmed, "[dependencies]") { section = 2 }
+                }
+                var drop_ = false
+                if section == 2 {
+                    let equals = text.of("=")
+                    let found = text.find(trimmed, equals)
+                    match found {
+                        some(position) => {
+                            let rawKey = schema.piece(trimmed, 0, position)
+                            let key = text.trim(rawKey)
+                            drop_ = text.equal(key, name)
+                        }
+                        none => { }
+                    }
+                }
+                if drop_ {
+                    removed = true
+                } else {
+                    written.add(text.copy(rows[at]))
+                }
+                at += 1
+            }
+            if !removed {
+                say("", name, " is not a direct dependency")
+                return 1
+            }
+            let lineEnd = text.of("\n")
+            var content = text.join(written, lineEnd)
+            content.append("\n")
+            if !rewriteManifest(content) {
+                print("cannot write kon.toml")
+                return 1
+            }
+            if !sync(false, false) { return 1 }
+            say("removed ", name, "")
+            return 0
+        }
+        none => {
+            print("cannot read kon.toml")
+            return 1
+        }
+    }
+}
+
+func showTree(directory: view String, depth: u32, seen: edit List<String>, found: view List<Resolved>) {
+    let manifest = loadManifest(directory)
+    var line = text.empty()
+    var step: u32 = 0
+    while step < depth {
+        line.append("  ")
+        step += 1
+    }
+    line.append(manifest.name)
+    line.append(" ")
+    line.append(manifest.version)
+    var shown = false
+    var at: u64 = 0
+    while at < seen.length {
+        if text.equal(seen[at], manifest.name) { shown = true }
+        at += 1
+    }
+    if shown { line.append(" (*)") }
+    print(line)
+    if !shown {
+        seen.add(text.copy(manifest.name))
+        at = 0
+        while at < manifest.dependencies.length {
+            var inner = text.empty()
+            if manifest.dependencies[at].git.byteLength == 0 {
+                let joined = paths.join(directory, manifest.dependencies[at].location)
+                inner = schema.tidyPath(joined)
+            } else {
+                var step: u64 = 0
+                while step < found.length {
+                    if text.equal(found[step].name, manifest.dependencies[at].name) { inner = text.copy(found[step].location) }
+                    step += 1
+                }
+            }
+            showTree(inner, depth + 1, edit seen, found)
+            at += 1
+        }
+    }
+}
+
+// kon deps: the dependency tree. A package already shown is marked (*).
+pub func deps(): i32 {
+    let here = text.of(".")
+    let manifest = loadManifest(here)
+    if manifest.problem.byteLength > 0 {
+        say("kon.toml: ", manifest.problem, "")
+        return 1
+    }
+    let found_root = cacheRoot()
+    var root = text.empty()
+    match take found_root {
+        some(value) => { root = take value }
+        none => {
+            print("cannot find the cache folder: set LOCALAPPDATA on Windows or HOME elsewhere")
+            return 1
+        }
+    }
+    let fetch = fetchContext(root)
+    var found: List<Resolved> = list[]
+    if !resolveAll(manifest, fetch, edit found) { return 1 }
+    var seen: List<String> = list[]
+    showTree(here, 0, edit seen, found)
+    return 0
+}
+
+// kon sync [--locked] [--offline]
+pub func syncCommand(locked: bool, offline: bool): i32 {
+    if sync(locked, offline) { return 0 }
+    return 1
+}
+
+// kon clean
+pub func clean(): i32 {
+    if !isProject() {
+        print("no kon.toml here")
+        return 1
+    }
+    let build = text.of("build")
+    if text.isDirectoryAt(build) && !removeTree(build) {
+        print("cannot remove build")
+        return 1
+    }
+    return 0
+}
+
+// ---------- package.proof (spec 26.67) ----------
+
+// `kon pkg prove` writes package.proof beside kon.toml: what the package's functions promise, each proved. It is the
+// author's claim and nothing here trusts it: kon sync only carries it, and `kon pkg verify` proves the package again on
+// this machine, from the cache alone, and compares the two texts.
+
+// The SHA-256 of the package.proof in a package's folder, or empty when it has none.
+func proofHash(directory: view String): String {
+    let leaf = text.of("package.proof")
+    let content = text.readFileAt(paths.join(directory, leaf))
+    match take content {
+        some(value) => { return hash.sha256(text.toBytes(value)) }
+        none => { }
+    }
+    return text.empty()
+}
+
+func proofEntry(root: view String, print_: view String): String {
+    var entry = text.copy(root)
+    entry.append("/proofs/")
+    entry.append(print_)
+    return take entry
+}
+
+// The package.proof stored under this hash, unless it is missing or damaged.
+func storedProof(root: view String, print_: view String): Option<String> {
+    let content = text.readFileAt(proofEntry(root, print_))
+    match take content {
+        some(value) => {
+            let bytes = text.toBytes(value)
+            // A checkout may have ended its lines with a carriage return, which says nothing.
+            if text.equal(hash.sha256(bytes), print_) { return some(text.replace(value, text.of("\r\n"), text.of("\n"))) }
+        }
+        none => { }
+    }
+    return none
+}
+
+func storeProof(root: view String, item: view Resolved): bool {
+    if item.proof.byteLength == 0 || storedProof(root, item.proof).isSome() { return true }
+    let leaf = text.of("package.proof")
+    let content = text.readFileAt(paths.join(item.location, leaf))
+    var shelf = text.copy(root)
+    shelf.append("/proofs")
+    let entry = proofEntry(root, item.proof)
+    match take content {
+        some(value) => {
+            if makeFolders(shelf) && text.writeFileAt(entry, value) && storedProof(root, item.proof).isSome() { return true }
+        }
+        none => { }
+    }
+    say("cannot store the package.proof of ", item.name, " in the cache")
+    return false
+}
+
+// One proving run: the file that imports the whole package, where the compiler writes what it proved, and the package.
+pub struct ProofRun {
+    pub driver: String
+    pub list_: String
+    pub name: String
+    version: String
+    fingerprint: String
+    // What the package claims, or empty when this run makes the claim.
+    claim: String
+}
+
+// The run for the package in base/build/deps/NAME. Everything others can import is in it: every .kon file but main.kon,
+// which is the package's own program. None after saying what is wrong.
+func proofRun(base: view String, name: view String, version: view String, print_: view String, claim: view String): Option<ProofRun> {
+    let build = paths.join(base, text.of("build"))
+    let folder = paths.join(paths.join(build, text.of("deps")), name)
+    var source = text.of("// Written by kon pkg: everything in the package, to be proved.\n")
+    var count: u64 = 0
+    let found = paths.walk(folder)
+    match take found {
+        some(files) => {
+            for i in 0..files.length {
+                let relative = schema.piece(files[i], folder.byteLength + 1, files[i].byteLength)
+                if !text.endsWith(relative, text.of(".kon")) || text.isText(relative, "main.kon") { continue }
+                source.append("import \"deps/")
+                source.append(name)
+                source.append("/")
+                let slashes = text.replace(relative, text.of("\\"), text.of("/"))
+                source.append(slashes)
+                source.append("\" as f")
+                let number = text.fromUint(count)
+                source.append(number)
+                source.append("\n")
+                count += 1
+            }
+        }
+        none => {
+            say("cannot read the files of ", name, "")
+            return none
+        }
+    }
+    if count == 0 {
+        say("", name, " has no file others can import, so there is nothing to prove")
+        return none
+    }
+    var stem = text.of("proof-")
+    stem.append(name)
+    var leaf = text.copy(stem)
+    leaf.append(".kon")
+    let driver = paths.join(build, leaf)
+    leaf = text.copy(stem)
+    leaf.append(".txt")
+    let list_ = paths.join(build, leaf)
+    if !text.writeFileAt(driver, source) {
+        say("cannot write ", driver, "")
+        return none
+    }
+    return some(ProofRun { driver: take driver, list_: take list_, name: text.copy(name), version: text.copy(version), fingerprint: text.copy(print_), claim: text.copy(claim) })
+}
+
+// The text of package.proof, from what the compiler proved: what the proofs were made of and with, then the lines about
+// this package's own files. The rest is about what it depends on, which had to be proved too, and which has a
+// package.proof of its own to say so.
+func proofText(run: view ProofRun, promises: edit u64): Option<String> {
+    let made = text.readFileAt(run.list_)
+    match take made {
+        some(content) => {
+            var own = text.of("deps/")
+            own.append(run.name)
+            own.append("/")
+            let anyDependency = text.of("deps/")
+            let anyLibrary = text.of("std/")
+            let rows = text.lines(content)
+            let tab = text.of("\t")
+            var compiler = text.empty()
+            var solver = text.empty()
+            var uses = text.empty()
+            var library = text.empty()
+            var claims = text.empty()
+            for i in 0..rows.length {
+                let parts = text.split(rows[i], tab)
+                if parts.length == 2 {
+                    if text.isText(parts[0], "compiler") { compiler = text.copy(parts[1]) }
+                    if text.isText(parts[0], "solver") { solver = text.copy(parts[1]) }
+                }
+                if parts.length == 3 && text.isText(parts[0], "file") && !text.startsWith(parts[1], own) {
+                    if text.startsWith(parts[1], anyDependency) {
+                        uses.append("uses ")
+                        let file = schema.piece(parts[1], 5, parts[1].byteLength)
+                        uses.append(file)
+                        uses.append(" ")
+                        uses.append(parts[2])
+                        uses.append("\n")
+                    } else if text.startsWith(parts[1], anyLibrary) {
+                        library.append(rows[i])
+                        library.append("\n")
+                    } else {
+                        say("a proof of the package would rest on ", parts[1], ", which is not in it, in what it depends on or in the library")
+                        return none
+                    }
+                }
+                if parts.length < 4 || !text.startsWith(parts[1], own) { continue }
+                claims.append("\n")
+                claims.append(parts[0])
+                claims.append(" ")
+                let file = schema.piece(parts[1], own.byteLength, parts[1].byteLength)
+                claims.append(file)
+                claims.append(" ")
+                claims.append(parts[2])
+                claims.append("\n    ")
+                let before = parts[0].byteLength + parts[1].byteLength + parts[2].byteLength + 3
+                let said = schema.piece(rows[i], before, rows[i].byteLength)
+                claims.append(said)
+                claims.append("\n")
+                if !text.isText(parts[0], "open") { promises += 1 }
+            }
+            var result = text.of("# Written by kon pkg prove; kon pkg verify proves it again and compares. Do not edit by hand.\n")
+            result.append("# proved: whatever it is given. instances: for the types this package uses it with, other types are proved where they\n")
+            result.append("# are used. open: a generic function this package never uses, so nothing is proved of it.\n")
+            result.append("package ")
+            result.append(run.name)
+            result.append(" ")
+            result.append(run.version)
+            result.append("\nsource ")
+            result.append(run.fingerprint)
+            result.append("\ncontracts ")
+            let written = hash.sha256(text.toBytes(claims))
+            result.append(written)
+            result.append("\ncompiler ")
+            result.append(compiler)
+            result.append("\nsolver ")
+            result.append(solver)
+            result.append("\n")
+            if library.byteLength > 0 {
+                result.append("library ")
+                let read = hash.sha256(text.toBytes(library))
+                result.append(read)
+                result.append("\n")
+            }
+            result.append(uses)
+            result.append(claims)
+            return some(take result)
+        }
+        none => { }
+    }
+    print("the compiler did not say what it proved")
+    return none
+}
+
+// The value of `word` in the head of a package.proof (`source`, `compiler` and the like), or empty.
+func proofField(content: view String, word: str): String {
+    let rows = text.lines(content)
+    var lead = text.of(word)
+    lead.append(" ")
+    for i in 0..rows.length {
+        if i > 2 && rows[i].byteLength == 0 { break }
+        if text.startsWith(rows[i], lead) { return schema.piece(rows[i], lead.byteLength, rows[i].byteLength) }
+    }
+    return text.empty()
+}
+// A line of a package.proof as it may be shown: its author wrote it, so nothing in it moves the cursor or fills the screen.
+func safeLine(line: view String): String {
+    var end = line.byteLength
+    if end > 300 { end = 300 }
+    var bytes: List<u8> = list[]
+    for i in 0..end {
+        let c = line.byte(i)
+        if c < 32 || c > 126 { bytes.add(63) } else { bytes.add(c) }
+    }
+    let made = text.fromBytes(bytes)
+    match take made {
+        some(value) => { return take value }
+        none => { }
+    }
+    return text.empty()
+}
+func partDiffers(name: view String, part: str, theirs: view String, ours: view String): bool {
+    if text.equal(theirs, ours) { return false }
+    var message = text.of("package.proof of ")
+    message.append(name)
+    message.append(": the ")
+    message.append(part)
+    if theirs.byteLength == 0 {
+        message.append(" is not named in it")
+    } else {
+        message.append(" differs: it was made for ")
+        let shown = safeLine(theirs)
+        message.append(shown)
+        message.append(", and here it is ")
+        message.append(ours)
+    }
+    print(message)
+    return true
+}
+// Whether a claim was made for this source, compiler and solver, and is whole. Each part that differs is said. `tools` is
+// the file `kon ai-prove --tools` wrote. This is asked before anything is proved, and decides only what is refused.
+pub func claimFits(run: view ProofRun, tools: view String): bool {
+    var compiler = text.empty()
+    var solver = text.empty()
+    let made = text.readFileAt(tools)
+    match take made {
+        some(content) => {
+            let rows = text.lines(content)
+            let tab = text.of("\t")
+            for i in 0..rows.length {
+                let parts = text.split(rows[i], tab)
+                if parts.length != 2 { continue }
+                if text.isText(parts[0], "compiler") { compiler = text.copy(parts[1]) }
+                if text.isText(parts[0], "solver") { solver = text.copy(parts[1]) }
+            }
+        }
+        none => { }
+    }
+    if compiler.byteLength == 0 || text.isText(compiler, "unknown") {
+        print("the compiler cannot say which one it is")
+        return false
+    }
+    if solver.byteLength == 0 || text.isText(solver, "none") {
+        print("z3 did not run, so nothing can be proved here; put it on the PATH or name it in KON_Z3")
+        return false
+    }
+    var named_ = text.copy(run.name)
+    named_.append(" ")
+    named_.append(run.version)
+    var differs = partDiffers(run.name, "package", proofField(run.claim, "package"), named_)
+    if partDiffers(run.name, "source", proofField(run.claim, "source"), run.fingerprint) { differs = true }
+    if partDiffers(run.name, "compiler", proofField(run.claim, "compiler"), compiler) { differs = true }
+    if partDiffers(run.name, "solver", proofField(run.claim, "solver"), solver) { differs = true }
+    // The promises start after the first empty line. Their hash shows a file that was edited or cut short; what it
+    // promises is compared with what is proved once that is known.
+    let rows = text.lines(run.claim)
+    var claims = text.empty()
+    var started = false
+    for i in 0..rows.length {
+        if rows[i].byteLength == 0 { started = true }
+        if started {
+            claims.append(rows[i])
+            claims.append("\n")
+        }
+    }
+    let written = hash.sha256(text.toBytes(claims))
+    if !text.equal(proofField(run.claim, "contracts"), written) {
+        say("package.proof of ", run.name, ": the contracts in it are not those it was written with; it was edited or cut short")
+        differs = true
+    }
+    if differs { say("so nothing it says of ", run.name, " counts as proved; kon check --prove proves what a program uses of it") }
+    return !differs
+}
+// The file for `kon ai-prove --tools`.
+pub func toolsFile(): String { return text.of("build/proof-tools.txt") }
+
+// Syncs, then lays the package out as those who depend on it see it, in build/proof. `kon pkg prove`.
+pub func proveSelf(locked: bool, offline: bool): Option<ProofRun> {
+    var packages: List<Resolved> = list[]
+    if !syncInto(locked, offline, edit packages) { return none }
+    let here = text.of(".")
+    let manifest = loadManifest(here)
+    let found_root = cacheRoot()
+    if found_root.isNone() { return none }
+    let root = (take found_root).unwrap()
+    let base = text.of("build/proof")
+    if !fillDepsAt(root, packages, base) { return none }
+    let source = text.of("src")
+    let target = paths.join(text.of("build/proof/build/deps"), manifest.name)
+    if !copyTree(source, target) {
+        print("cannot copy src into build/proof")
+        return none
+    }
+    let print_ = contentFingerprint(here)
+    match take print_ {
+        some(value) => { return proofRun(base, manifest.name, manifest.version, value, text.empty()) }
+        none => { }
+    }
+    print("cannot read the src folder")
+    return none
+}
+
+// Writes package.proof when the run proved everything. With locked, a difference from the one there is an error.
+pub func keepProof(run: view ProofRun, locked: bool): bool {
+    var promises: u64 = 0
+    let made = proofText(run, edit promises)
+    match take made {
+        some(content) => {
+            if promises == 0 {
+                say("nothing is proved of ", run.name, ", so there is no package.proof: say what a function promises with @ensures, and use a generic one with some type")
+                return false
+            }
+            let current = text.readFile("package.proof")
+            match take current {
+                some(old) => { if text.equal(text.replace(old, text.of("\r\n"), text.of("\n")), content) {
+                    say("package.proof of ", run.name, " is up to date")
+                    return true
+                } }
+                none => { }
+            }
+            if locked {
+                print("package.proof is not what is proved here; run kon pkg prove to write it")
+                return false
+            }
+            if !text.writeFile("package.proof", content) {
+                print("cannot write package.proof")
+                return false
+            }
+            let count = text.fromUint(promises)
+            say("package.proof written: what ", count, " functions promise is proved")
+            return true
+        }
+        none => { }
+    }
+    return false
+}
+
+// `kon pkg verify [NAME...]`: the packages kon.lock lists with a proof, from the cache alone. A package named here must
+// have one; without names those that claim nothing are only listed.
+pub func verifyRuns(names: view List<String>): Option<List<ProofRun>> {
+    var packages: List<Resolved> = list[]
+    if !syncInto(false, true, edit packages) { return none }
+    let found_root = cacheRoot()
+    if found_root.isNone() { return none }
+    let root = (take found_root).unwrap()
+    let base = text.of(".")
+    var runs: List<ProofRun> = list[]
+    for i in 0..names.length {
+        var known = false
+        for k in 0..packages.length { if text.equal(packages[k].name, names[i]) { known = true } }
+        if !known {
+            say("", names[i], " is not a package in kon.lock")
+            return none
+        }
+    }
+    if packages.length == 0 { print("this project depends on nothing") }
+    for i in 0..packages.length {
+        let item = view packages[i]
+        let asked = named(names, item.name)
+        if names.length > 0 && !asked { continue }
+        if item.proof.byteLength == 0 {
+            say("", item.name, " has no package.proof: it claims nothing")
+            if asked { return none }
+            continue
+        }
+        let claim = storedProof(root, item.proof)
+        match take claim {
+            some(content) => {
+                let run = proofRun(base, item.name, item.version, item.fingerprint, content)
+                match take run {
+                    some(value) => { runs.add(take value) }
+                    none => { return none }
+                }
+            }
+            none => {
+                say("the package.proof of ", item.name, " is not in the cache; run kon sync while its folder is available")
+                return none
+            }
+        }
+    }
+    return some(take runs)
+}
+
+// Whether what was proved here is what the package claims, word for word.
+pub func claimHolds(run: view ProofRun): bool {
+    var promises: u64 = 0
+    let made = proofText(run, edit promises)
+    match take made {
+        some(content) => {
+            if text.equal(content, run.claim) {
+                let count = text.fromUint(promises)
+                var message = text.copy(run.name)
+                message.append(": what ")
+                message.append(count)
+                message.append(" functions promise is proved again here")
+                print(message)
+                return true
+            }
+            say("the package.proof of ", run.name, " is not what is proved of it here")
+            let ours = text.lines(content)
+            let theirs = text.lines(run.claim)
+            var at: u64 = 0
+            // The hash of the contracts only says that some line below it differs; that line is what to show.
+            let sum = text.of("contracts ")
+            while at < ours.length && at < theirs.length && (text.equal(ours[at], theirs[at]) || text.startsWith(ours[at], sum) && text.startsWith(theirs[at], sum)) { at += 1 }
+            // Where one of them ends first, the other goes on with an empty line.
+            if at >= ours.length && at + 1 < theirs.length || at >= theirs.length && at + 1 < ours.length { at += 1 }
+            if at < theirs.length {
+                let shown = safeLine(theirs[at])
+                say("  it claims: ", shown, "")
+            }
+            if at < ours.length { say("  proved:    ", ours[at], "") }
+        }
+        none => { }
+    }
+    return false
+}

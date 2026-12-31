@@ -1,0 +1,261 @@
+// link: v2/runtime/scoped_thread.c
+// std/steal.kon: the Chase-Lev deque alone and under thieves, then the work-stealing pool on a spawn tree, on split
+// ranges, with tiny deques that overflow, with many roots, and cancelled half way. Every case checks that each job
+// ran exactly once, or was drained exactly once after a cancel.
+import "steal.kon" as steal
+import "sync.kon" as sync
+
+// --- The deque: one owner pushes and pops while three thieves steal.
+struct Race {
+    deque: steal.StealDeque
+    rounds: u64
+    taken: sync.AtomicU64
+    sum: sync.AtomicU64
+    ownerDone: sync.AtomicBool
+}
+
+struct Side {
+    index: u64
+}
+
+// Each round the owner pushes one to three jobs and then pops until empty, so the last job is often contested.
+func raceSide(side: edit Side, race: view Race) {
+    var sum: u64 = 0
+    var got: u64 = 0
+    if side.index == 0 {
+        var next: u64 = 1
+        for r in 0..race.rounds {
+            let many = r % 3 + 1
+            for k in 0..many {
+                while !race.deque.push(next) {}
+                next += 1
+            }
+            while true {
+                if some(v) = race.deque.pop() {
+                    sum += v
+                    got += 1
+                } else {
+                    break
+                }
+            }
+        }
+        race.ownerDone.store(true, MemoryOrder.SeqCst)
+    } else {
+        while !race.ownerDone.load(MemoryOrder.SeqCst) || race.deque.length() > 0 {
+            if some(v) = race.deque.steal() {
+                sum += v
+                got += 1
+            }
+        }
+    }
+    race.sum.fetchAdd(sum, MemoryOrder.SeqCst)
+    race.taken.fetchAdd(got, MemoryOrder.SeqCst)
+}
+
+func dequeRace(rounds: u64): bool {
+    var jobs: u64 = 0
+    for r in 0..rounds { jobs += r % 3 + 1 }
+    let race = Race {
+        deque: steal.stealDeque(8), rounds: rounds, taken: sync.atomicU64(0), sum: sync.atomicU64(0),
+        ownerDone: sync.atomicBool(false)
+    }
+    var sides: List<Side> = list[Side { index: 0 }, Side { index: 1 }, Side { index: 2 }, Side { index: 3 }]
+    parallelFor(edit sides, 4, raceSide, view race)
+    return race.taken.load(MemoryOrder.SeqCst) == jobs && race.sum.load(MemoryOrder.SeqCst) == jobs * (jobs + 1) / 2
+}
+
+// --- The pool: a Fibonacci spawn tree. Job n spawns n - 1 and n - 2; leaves add n.
+struct Tree {
+    limit: u64
+}
+
+struct Fib implements steal.Work<Tree> {
+    total: u64
+    jobs: u64
+    inline: u64
+
+    func run(edit self, job: u64, here: steal.Here, pool: view steal.Pool<Tree>) {
+        self.jobs += 1
+        if job < 2 {
+            self.total += job
+            return
+        }
+        if !pool.spawn(here, job - 1) {
+            // Both queues full: do it here, depth first.
+            self.inline += 1
+            self.walk(job - 1)
+        }
+        if !pool.spawn(here, job - 2) {
+            self.inline += 1
+            self.walk(job - 2)
+        }
+    }
+
+    func walk(edit self, n: u64) {
+        self.jobs += 1
+        if n < 2 {
+            self.total += n
+            return
+        }
+        self.walk(n - 1)
+        self.walk(n - 2)
+    }
+}
+
+func fibWork(worker: edit steal.Worker<Fib>, pool: view steal.Pool<Tree>) { steal.work(edit worker, view pool) }
+
+func fibJobs(n: u64): u64 {
+    if n < 2 { return 1 }
+    return 1 + fibJobs(n - 1) + fibJobs(n - 2)
+}
+
+func fibValue(n: u64): u64 {
+    var a: u64 = 0
+    var b: u64 = 1
+    for i in 0..n {
+        let c = a + b
+        a = b
+        b = c
+    }
+    return a
+}
+
+func fibPool(n: u64, workers: u64, capacity: u64, stolen: edit u64): bool {
+    var states: List<Fib> = list[]
+    for i in 0..workers { states.add(Fib { total: 0, jobs: 0, inline: 0 }) }
+    var ws = steal.workers(take states)
+    let pool = steal.pool(workers, capacity, Tree { limit: n })
+    if !pool.add(n) { return false }
+    parallelFor(edit ws, workers, fibWork, view pool)
+    let done = steal.states(take ws)
+    var total: u64 = 0
+    var jobs: u64 = 0
+    for i in 0..done.length {
+        total += done[i].total
+        jobs += done[i].jobs
+    }
+    stolen += pool.stolen()
+    return total == fibValue(n) && jobs == fibJobs(n) && pool.pending() == 0 && pool.dropped() == 0
+}
+
+// --- Split ranges: job = lo << 32 | hi over a shared list; ranges above 64 elements split in two.
+struct Input {
+    values: List<u64>
+}
+
+struct Sum implements steal.Work<Input> {
+    sum: u64
+
+    func run(edit self, job: u64, here: steal.Here, pool: view steal.Pool<Input>) {
+        let lo = job >> 32
+        let hi = job & 0xFFFFFFFF
+        if hi - lo > 64 {
+            let mid = lo + (hi - lo) / 2
+            if !pool.spawn(here, (lo << 32) | mid) { self.add(lo, mid, view pool) }
+            if !pool.spawn(here, (mid << 32) | hi) { self.add(mid, hi, view pool) }
+            return
+        }
+        self.add(lo, hi, view pool)
+    }
+
+    func add(edit self, lo: u64, hi: u64, pool: view steal.Pool<Input>) {
+        let input = pool.shared()
+        for i in lo..hi { self.sum += input.values[i] * input.values[i] }
+    }
+}
+
+func sumWork(worker: edit steal.Worker<Sum>, pool: view steal.Pool<Input>) { steal.work(edit worker, view pool) }
+
+func rangePool(count: u64, workers: u64): bool {
+    var values: List<u64> = list[]
+    var want: u64 = 0
+    for i in 0..count {
+        let v = i * 2654435761 % 1000003
+        values.add(v)
+        want += v * v
+    }
+    var states: List<Sum> = list[]
+    for i in 0..workers { states.add(Sum { sum: 0 }) }
+    var ws = steal.workers(take states)
+    let pool = steal.pool(workers, 1024, Input { values: take values })
+    if !pool.add(count) { return false }
+    parallelFor(edit ws, workers, sumWork, view pool)
+    let done = steal.states(take ws)
+    var got: u64 = 0
+    for i in 0..done.length { got += done[i].sum }
+    return got == want && pool.pending() == 0
+}
+
+// --- Many roots, and a cancel half way: job 5000 cancels; the rest are run or drained, never both, never lost.
+struct Plain {
+    stopAt: u64
+}
+
+struct Count implements steal.Work<Plain> {
+    ran: u64
+    sum: u64
+
+    func run(edit self, job: u64, here: steal.Here, pool: view steal.Pool<Plain>) {
+        self.ran += 1
+        self.sum += job
+        let input = pool.shared()
+        if job == input.stopAt { pool.cancel() }
+        // Each root makes one child, so drained jobs include spawned ones.
+        if job < 100000 && !pool.cancelled() {
+            let spawned = pool.spawn(here, job + 100000)
+        }
+    }
+}
+
+func countWork(worker: edit steal.Worker<Count>, pool: view steal.Pool<Plain>) { steal.work(edit worker, view pool) }
+
+func rootsPool(roots: u64, workers: u64, stopAt: u64): bool {
+    var states: List<Count> = list[]
+    for i in 0..workers { states.add(Count { ran: 0, sum: 0 }) }
+    var ws = steal.workers(take states)
+    let pool = steal.pool(workers, roots, Plain { stopAt: stopAt })
+    for r in 0..roots {
+        if !pool.add(r) { return false }
+    }
+    // The injector is exactly full now.
+    if pool.add(roots) { return false }
+    parallelFor(edit ws, workers, countWork, view pool)
+    let done = steal.states(take ws)
+    var ran: u64 = 0
+    for i in 0..done.length { ran += done[i].ran }
+    if ran != pool.ran() || pool.pending() != 0 { return false }
+    if stopAt >= roots {
+        // Never cancelled: every root and every child ran.
+        return ran == 2 * roots && pool.dropped() == 0
+    }
+    // Cancelled: the stopping job ran, some jobs were drained, nothing ran after being drained.
+    return pool.cancelled() && ran >= 1 && ran + pool.dropped() <= 2 * roots && pool.dropped() > 0
+}
+
+func main(): i32 {
+    // One thread: LIFO for the owner, FIFO for thieves, full and empty.
+    let d = steal.stealDeque(3)
+    if !d.push(1) || !d.push(2) || !d.push(3) || d.push(4) || d.length() != 3 { return 1 }
+    if d.pop().unwrap() != 3 || d.steal().unwrap() != 1 || d.pop().unwrap() != 2 { return 2 }
+    if d.pop().isSome() || d.steal().isSome() || d.length() != 0 { return 3 }
+    for i in 0..(10 as u64) {
+        if !d.push(i) { return 4 }
+        if d.steal().unwrap() != i { return 5 }
+    }
+    if steal.stealDeque(0).capacity() != 1 { return 6 }
+
+    var stolen: u64 = 0
+    for repeat in 0..5 {
+        if !dequeRace(20000) { return 10 }
+        if !fibPool(22, 8, 4096, edit stolen) { return 11 }
+        if !fibPool(18, 4, 2, edit stolen) { return 12 }
+        if !fibPool(20, 1, 64, edit stolen) { return 13 }
+        if !rangePool(200000, 8) { return 14 }
+        if !rootsPool(20000, 8, 1000000) { return 15 }
+        if !rootsPool(20000, 8, 5000) { return 16 }
+    }
+    // Workers that the system never started are fine: one worker alone does it all.
+    if !fibPool(16, 16, 4096, edit stolen) { return 17 }
+    print("steal: deque race 5 x 40,000 jobs; Fibonacci trees of 57,313 jobs on 8 workers (and 2-slot deques that overflow, and 1 worker); 200,000-element split sums; 20,000 roots with children, run whole and cancelled; each job ran exactly once or was drained; {stolen} jobs were stolen")
+    return 0
+}

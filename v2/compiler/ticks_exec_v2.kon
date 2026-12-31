@@ -1,0 +1,2430 @@
+// Every run of the first ticks of a simulation at once (spec 26.78, docs/v3/language/RULES_OVER_TIME.md): executes the
+// graphs the optimizer reads (ssa_v2.kon), from `main` of the harness ticks_v2.kon writes, with inputs nobody knows.
+//
+// A value is a term: a number, an input, or an operation on terms, each made once. Where ways through the program meet, a
+// value is `condition ? this : that`; memory is one, and a write on some ways only keeps the old value on the others. An
+// operation on a choice between numbers is worked out for each of them (ssa_eval_v2.kon says what operations give), so
+// what does not depend on an unknown input stays a number: addresses, lengths, the rounds of a loop, and the floats of
+// most games. What is left at the end of a tick is one condition for "something broke", which z3 is asked about.
+//
+// Where a trap stops the program, this goes on as if it had not: the trap itself is a break, and every question about a
+// later tick assumes that nothing broke before. The same for a run that breaks a `@requires` on its inputs, which counts from that
+// place on. What this cannot follow is never taken for good: it ends with a reason, and the ticks before it stay told.
+import "checks_v2.kon" as checks
+import "cli_host_v2.kon" as host
+import "fast_dev_v2.kon" as fd
+import "smt_v2.kon" as smt
+import "ssa_eval_v2.kon" as eval
+import "ssa_v2.kon" as s
+import "tv_v2.kon" as tv
+import "../lib/sys.kon" as sys
+import "../lib/text.kon" as text
+
+// Operations of a term beside those of ssa_v2.kon.
+const Input: u64 = 100      // the imm-th input, 64 bits
+const Free: u64 = 101       // what stands in memory nothing was written to
+const Byte: u64 = 102       // byte imm of a
+const Join: u64 = 103       // b above a
+const Not: u64 = 104
+const Fmod: u64 = 105
+const In: u64 = 106         // a is one of its numbers that have a bit in masks[imm]
+
+struct Term implements Copy {
+    op: u64
+    // Bits; 1 is true or false.
+    w: u64
+    a: u64
+    b: u64
+    c: u64
+    imm: u64
+    // A number, or one of the `sets[set - 1]`, whatever the inputs are.
+    flat: bool
+    set: u64
+    // How many choices stand one in another, more than `Tidy` for what is not made of choices between numbers.
+    deep: u64
+}
+struct Known implements Copy {
+    op: u64
+    w: u64
+    imm: u64
+    a: u64
+    b: u64
+    out: u64
+}
+struct Rule implements Copy {
+    text: u64
+    state: u64
+    // For how many ticks it has been false, a term.
+    run: u64
+}
+// What a tick may do: break, leave what this can follow, and what it takes for granted about its inputs.
+struct Tick implements Copy {
+    broken: u64
+    lost: u64
+    holds: u64
+    inputs: u64
+}
+struct World {
+    terms: List<Term>
+    table: List<u64>
+    known: List<Known>
+    known_table: List<u64>
+    // What a term can be at most, in order.
+    sets: List<List<u64>>
+    // Some of the numbers of a set, a bit for each; every one is here once, and `mask_table` finds it.
+    masks: List<List<u64>>
+    mask_table: List<u64>
+    // Splits of the operation being made.
+    spent: u64
+    // A byte of memory: 16 * term + which byte of it, 0 for nothing written.
+    heap: List<u64>
+    stack: List<u64>
+    // Where each piece of memory starts and how long it is, in order.
+    at: List<u64>
+    size: List<u64>
+    stack_at: List<u64>
+    stack_size: List<u64>
+    // By symbol: its address, or 0 for one not asked for yet.
+    symbols: List<u64>
+    names: List<String>
+    rules: List<Rule>
+    inputs: u64
+    frees: u64
+    now: Tick
+    done: List<Tick>
+    reasons: List<String>
+    why: String
+    // Of the function of the harness, 0 before it runs.
+    harness: u64
+    depth: u64
+    steps: u64
+    over: bool
+    bad: String
+    // Where an address may lead: how many, on which condition, and where.
+    place_when: List<u64>
+    place_at: List<u64>
+    mark: List<u64>
+    marks: u64
+    z3: String
+    file: String
+    work: u64
+    asked: u64
+    enough: bool
+    // KON_TICKS_KEEP=DIR: every text z3 gets, and a line for each tick, for who works on this.
+    keep: String
+    talks: bool
+}
+const NO: u64 = 1
+const YES: u64 = 2
+const HEAP: u64 = 65536
+const STACK: u64 = 1099511627776
+const Terms: u64 = 4000000
+const Steps: u64 = 100000000
+const Places: u64 = 512
+// How often a loop is followed whose end an input decides. One that numbers end has no limit but `Steps`.
+const Rounds: u64 = 256
+// How deep a choice may get before it is taken by its numbers, and further down how many pairs of two such are worked out.
+const Tidy: u64 = 5
+// How many numbers one value may be.
+const Many: u64 = 512
+const Pairs: u64 = 4096
+
+func put(out: edit String, piece: view String) { out.append(piece.sliceBytes(0, piece.byteLength)) }
+func give_up(e: edit World, why: str) {
+    if e.bad.byteLength == 0 { e.bad = String(why) }
+    e.over = true
+}
+
+// ---------- terms ----------
+
+@wraps
+func mixed(a: u64, b: u64): u64 {
+    let h = (a ^ b * 1099511628211) * 11400714819323198485
+    return h ^ h >> 29
+}
+func make(e: edit World, op: u64, w: u64, a: u64, b: u64, c: u64, imm: u64): u64 {
+    if e.terms.length * 2 >= e.table.length {
+        var size = e.table.length * 2
+        if size == 0 { size = 4096 }
+        var table: List<u64> = list[]
+        for i in 0..size { table.add(0) }
+        for i in 1..e.terms.length {
+            let t = e.terms[i]
+            var at = mixed(mixed(mixed(t.op * 256 + t.w, t.a), mixed(t.b, t.c)), t.imm) & (size - 1)
+            while table[at] != 0 { at = (at + 1) & (size - 1) }
+            table[at] = i
+        }
+        e.table = take table
+    }
+    let top = e.table.length - 1
+    var at = mixed(mixed(mixed(op * 256 + w, a), mixed(b, c)), imm) & top
+    while e.table[at] != 0 {
+        let t = e.terms[e.table[at]]
+        if t.op == op && t.w == w && t.a == a && t.b == b && t.c == c && t.imm == imm { return e.table[at] }
+        at = (at + 1) & top
+    }
+    if e.terms.length >= Terms { give_up(edit e, "it takes more values than fit") }
+    // How many choices stand one in another.
+    var deep: u64 = 0
+    if op == s.Select {
+        deep = e.terms[b].deep + 1
+        if e.terms[c].deep >= deep { deep = e.terms[c].deep + 1 }
+    }
+    var set: u64 = 0
+    var known_ = op == s.Number
+    if op == s.Select && w > 1 && e.terms[b].flat && e.terms[c].flat {
+        set = joined(edit e, b, c)
+        known_ = set != 0
+    }
+    e.terms.add(Term { op: op, w: w, a: a, b: b, c: c, imm: imm, flat: known_, set: set, deep: deep })
+    e.table[at] = e.terms.length - 1
+    return e.terms.length - 1
+}
+// What a flat term may be.
+func numbers(e: view World, t: u64): List<u64> {
+    let item = e.terms[t]
+    if item.op == s.Number { return list[item.imm] }
+    if item.set == 0 { return list[] }
+    return e.sets[item.set - 1].clone()
+}
+// The set of both; 0 when it is too large.
+func joined(e: edit World, a: u64, b: u64): u64 {
+    let x = e.terms[a]
+    let y = e.terms[b]
+    if x.set != 0 && x.set == y.set { return x.set }
+    let p = numbers(view e, a)
+    let q = numbers(view e, b)
+    var out: List<u64> = list[]
+    var i: u64 = 0
+    var j: u64 = 0
+    while i < p.length || j < q.length {
+        if j == q.length || i < p.length && p[i] <= q[j] {
+            if j < q.length && p[i] == q[j] { j += 1 }
+            out.add(p[i])
+            i += 1
+        } else {
+            out.add(q[j])
+            j += 1
+        }
+    }
+    if out.length > Many { return 0 }
+    if out.length == p.length && x.set != 0 { return x.set }
+    if out.length == q.length && y.set != 0 { return y.set }
+    e.sets.add(take out)
+    return e.sets.length
+}
+// `t` is one of `values`, which may stand in any order and more than once.
+func one_of(e: edit World, t: u64, values: edit List<u64>): u64 {
+    if e.terms[t].flat || values.length == 0 { return t }
+    in_order(edit values)
+    var out: List<u64> = list[]
+    for i in 0..values.length { if i == 0 || values[i] != values[i - 1] { out.add(values[i]) } }
+    if out.length == 1 { return number(edit e, e.terms[t].w, out[0]) }
+    if out.length > Many { return t }
+    e.sets.add(take out)
+    e.terms[t].set = e.sets.length
+    e.terms[t].flat = true
+    e.terms[t].deep = Tidy + 1
+    return t
+}
+func bits(w: u64): u64 {
+    if w >= 64 { return 18446744073709551615 }
+    var one: u64 = 1
+    return (one << w) - 1
+}
+func number(e: edit World, w: u64, value: u64): u64 { return make(edit e, s.Number, w, 0, 0, 0, value & bits(w)) }
+func is_number(e: view World, t: u64): bool { return e.terms[t].op == s.Number }
+
+// A mask of no number of `t`.
+func no_case(e: view World, t: u64): List<u64> {
+    var out: List<u64> = list[]
+    let words = (e.sets[e.terms[t].set - 1].length + 63) / 64
+    for i in 0..words { out.add(0) }
+    return take out
+}
+func mark(mask: edit List<u64>, i: u64) {
+    var one: u64 = 1
+    mask[i / 64] = mask[i / 64] | one << (i % 64)
+}
+func marked(mask: view List<u64>, i: u64): bool { return mask[i / 64] >> (i % 64) & 1 == 1 }
+func only(e: edit World, t: u64, i: u64): u64 {
+    var mask = no_case(view e, t)
+    mark(edit mask, i)
+    return cases(edit e, t, take mask)
+}
+// Whether the flat term `t` is one of its numbers that have a bit in `mask`.
+func cases(e: edit World, t: u64, given_: List<u64>): u64 {
+    var mask = take given_
+    let count = e.sets[e.terms[t].set - 1].length
+    var some_ = false
+    var all = true
+    var hash: u64 = 7
+    for i in 0..mask.length {
+        var full = bits(64)
+        if i + 1 == mask.length && count % 64 != 0 { full = bits(count % 64) }
+        mask[i] = mask[i] & full
+        if mask[i] != 0 { some_ = true }
+        if mask[i] != full { all = false }
+        hash = mixed(hash, mask[i])
+    }
+    if !some_ { return NO }
+    if all { return YES }
+    if e.masks.length * 2 >= e.mask_table.length {
+        var size = e.mask_table.length * 2
+        if size == 0 { size = 1024 }
+        var table: List<u64> = list[]
+        for i in 0..size { table.add(0) }
+        for i in 0..e.masks.length {
+            var h: u64 = 7
+            for k in 0..e.masks[i].length { h = mixed(h, e.masks[i][k]) }
+            var at = h & (size - 1)
+            while table[at] != 0 { at = (at + 1) & (size - 1) }
+            table[at] = i + 1
+        }
+        e.mask_table = take table
+    }
+    let top = e.mask_table.length - 1
+    var at = hash & top
+    while e.mask_table[at] != 0 {
+        let known_ = e.mask_table[at] - 1
+        var same = e.masks[known_].length == mask.length
+        for i in 0..mask.length { if same && e.masks[known_][i] != mask[i] { same = false } }
+        if same { return make(edit e, In, 1, t, 0, 0, known_) }
+        at = (at + 1) & top
+    }
+    e.masks.add(take mask)
+    let new = e.masks.length
+    e.mask_table[at] = new
+    return make(edit e, In, 1, t, 0, 0, new - 1)
+}
+// Of two conditions on the numbers of one value: both, or either.
+func cases_of_two(e: edit World, x: u64, y: u64, both: bool): u64 {
+    var out = e.masks[e.terms[x].imm].clone()
+    let k = e.terms[y].imm
+    for i in 0..out.length { if both { out[i] = out[i] & e.masks[k][i] } else { out[i] = out[i] | e.masks[k][i] } }
+    return cases(edit e, e.terms[x].a, take out)
+}
+func not_(e: edit World, a: u64): u64 {
+    if a == NO { return YES }
+    if a == YES { return NO }
+    let t = e.terms[a]
+    if t.op == In {
+        var out = e.masks[t.imm].clone()
+        for i in 0..out.length { out[i] = out[i] ^ bits(64) }
+        return cases(edit e, t.a, take out)
+    }
+    if t.op == Not { return t.a }
+    // The opposite of a condition of the processor is its number with the last bit turned.
+    if t.op == s.Compare || t.op == s.Fcompare { return make(edit e, t.op, 1, t.a, t.b, 0, t.imm ^ 1) }
+    return make(edit e, Not, 1, a, 0, 0, 0)
+}
+// Whether `a` is one of the terms `b` joins by `op`.
+func among(e: view World, op: u64, a: u64, b: u64): bool {
+    var at = b
+    for i in 0..(8 as u64) {
+        let t = e.terms[at]
+        if t.op != op { return false }
+        if t.a == a || t.b == a { return true }
+        at = t.a
+    }
+    return false
+}
+func and_(e: edit World, x: u64, y: u64): u64 {
+    if x == NO || y == NO { return NO }
+    if x == YES || x == y { return y }
+    if y == YES { return x }
+    if among(view e, s.And, x, y) { return y }
+    if among(view e, s.And, y, x) { return x }
+    if among(view e, s.Or, x, y) { return x }
+    if among(view e, s.Or, y, x) { return y }
+    let other = not_(edit e, y)
+    if other == x || among(view e, s.And, other, x) { return NO }
+    let turned = not_(edit e, x)
+    if among(view e, s.And, turned, y) { return NO }
+    // `x` and not both of `p` and `q`: where `x` says `p`, not `q`.
+    var short = less(edit e, x, y)
+    if short != 0 { return and_(edit e, x, short) }
+    short = less(edit e, y, x)
+    if short != 0 { return and_(edit e, y, short) }
+    // Which numbers one value is are sets.
+    let p = e.terms[x]
+    let q = e.terms[y]
+    if p.op == In && q.op == In && p.a == q.a { return cases_of_two(edit e, x, y, true) }
+    if p.op == s.And && q.op == In {
+        if same_group(view e, p.b, y) {
+            let both = and_(edit e, p.b, y)
+            return and_(edit e, p.a, both)
+        }
+        if same_group(view e, p.a, y) {
+            let both = and_(edit e, p.a, y)
+            return and_(edit e, both, p.b)
+        }
+    }
+    if q.op == s.And && p.op == In && (same_group(view e, q.a, x) || same_group(view e, q.b, x)) { return and_(edit e, y, x) }
+    // The longer one first, so that a way through the program is its last condition on top of the way before it.
+    if e.terms[y].op == s.And && e.terms[x].op != s.And { return make(edit e, s.And, 1, y, x, 0, 0) }
+    if e.terms[y].op != s.And && e.terms[x].op == s.And || x < y { return make(edit e, s.And, 1, x, y, 0, 0) }
+    return make(edit e, s.And, 1, y, x, 0, 0)
+}
+// What is left of `y`, a "not both", where `x` holds; 0 when that says nothing.
+func less(e: edit World, x: u64, y: u64): u64 {
+    let t = e.terms[y]
+    if t.op != Not || e.terms[t.a].op != s.And { return 0 }
+    let both = e.terms[t.a]
+    if x == both.a || among(view e, s.And, both.a, x) { return not_(edit e, both.b) }
+    if x == both.b || among(view e, s.And, both.b, x) { return not_(edit e, both.a) }
+    return 0
+}
+func same_group(e: view World, x: u64, y: u64): bool { return e.terms[x].op == In && e.terms[y].op == In && e.terms[x].a == e.terms[y].a }
+func or_(e: edit World, x: u64, y: u64): u64 {
+    if x == YES || y == YES { return YES }
+    if x == NO || x == y { return y }
+    if y == NO { return x }
+    if among(view e, s.Or, x, y) || among(view e, s.And, y, x) { return y }
+    if among(view e, s.Or, y, x) || among(view e, s.And, x, y) { return x }
+    let turned = not_(edit e, x)
+    if turned == y { return YES }
+    let p = e.terms[x]
+    let q = e.terms[y]
+    if p.op == s.And && q.op == s.And {
+        // Both ways of one condition: the way before it.
+        if p.a == q.a && not_(edit e, p.b) == q.b { return p.a }
+        if p.b == q.b && not_(edit e, p.a) == q.a { return p.b }
+        if p.a == q.a && same_group(view e, p.b, q.b) {
+            let either = or_(edit e, p.b, q.b)
+            return and_(edit e, p.a, either)
+        }
+        if p.b == q.b && same_group(view e, p.a, q.a) {
+            let either = or_(edit e, p.a, q.a)
+            return and_(edit e, either, p.b)
+        }
+    }
+    if p.op == In && q.op == In && p.a == q.a { return cases_of_two(edit e, x, y, false) }
+    if q.op == s.And && q.a == turned { return or_(edit e, x, q.b) }
+    if q.op == s.And && q.b == turned { return or_(edit e, x, q.a) }
+    let other = not_(edit e, y)
+    if p.op == s.And && p.a == other { return or_(edit e, y, p.b) }
+    if p.op == s.And && p.b == other { return or_(edit e, y, p.a) }
+    // The same for "either, or both of these": what one side says makes the other shorter.
+    if q.op == s.And {
+        let na = not_(edit e, q.a)
+        if among(view e, s.Or, na, x) { return or_(edit e, x, q.b) }
+        let nb = not_(edit e, q.b)
+        if among(view e, s.Or, nb, x) { return or_(edit e, x, q.a) }
+    }
+    if p.op == s.And {
+        let na = not_(edit e, p.a)
+        if among(view e, s.Or, na, y) { return or_(edit e, y, p.b) }
+        let nb = not_(edit e, p.b)
+        if among(view e, s.Or, nb, y) { return or_(edit e, y, p.a) }
+    }
+    if x < y { return make(edit e, s.Or, 1, x, y, 0, 0) }
+    return make(edit e, s.Or, 1, y, x, 0, 0)
+}
+func select(e: edit World, c: u64, x: u64, y: u64): u64 {
+    if c == YES || x == y { return x }
+    if c == NO { return y }
+    if x == 0 { return y }
+    if y == 0 { return x }
+    let t = e.terms[c]
+    if t.op == Not { return select(edit e, t.a, y, x) }
+    let p = e.terms[x]
+    let q = e.terms[y]
+    if p.w == 1 {
+        if x == YES { return or_(edit e, c, y) }
+        if y == NO { return and_(edit e, c, x) }
+        let turned = not_(edit e, c)
+        if x == NO { return and_(edit e, turned, y) }
+        if y == YES { return or_(edit e, turned, x) }
+    }
+    if p.op == s.Select && p.a == c { return select(edit e, c, p.b, y) }
+    if q.op == s.Select {
+        if q.a == c { return select(edit e, c, x, q.c) }
+        if q.b == x {
+            let either = or_(edit e, c, q.a)
+            return select(edit e, either, x, q.c)
+        }
+        if q.c == x {
+            let turned = not_(edit e, c)
+            let both = and_(edit e, turned, q.a)
+            return select(edit e, both, q.b, x)
+        }
+    }
+    return make(edit e, s.Select, p.w, c, x, y, 0)
+}
+func in_order(v: edit List<u64>) {
+    // Heap sort.
+    var end = v.length
+    var start = end / 2
+    while end > 1 {
+        if start > 0 { start -= 1 } else {
+            end -= 1
+            let last = v[end]
+            v[end] = v[0]
+            v[0] = last
+        }
+        var at = start
+        while at * 2 + 1 < end {
+            var child = at * 2 + 1
+            if child + 1 < end && v[child + 1] > v[child] { child += 1 }
+            if v[at] >= v[child] { break }
+            let up = v[child]
+            v[child] = v[at]
+            v[at] = up
+            at = child
+        }
+    }
+}
+func place_in(parts: view List<u64>, id: u64): u64 {
+    var low: u64 = 0
+    var high = parts.length
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        if parts[middle] <= id { low = middle } else { high = middle }
+    }
+    return low
+}
+// `t` where `g` is known to hold.
+func given(e: edit World, t: u64, g: u64): u64 {
+    if g == YES || t == NO || t == YES { return t }
+    if t == g { return YES }
+    let item = e.terms[t]
+    if item.op != s.And { return t }
+    if item.b == g { return item.a }
+    let x = given(edit e, item.a, g)
+    if x == item.a { return t }
+    return and_(edit e, x, item.b)
+}
+
+func commutes(op: u64): bool { return op == s.Add || op == s.Mul || op == s.And || op == s.Or || op == s.Xor }
+// What an operation gives without working anything out; 0 when nothing is that simple.
+@wraps
+func simple(e: edit World, op: u64, w: u64, imm: u64, a: u64, b: u64): u64 {
+    let x = e.terms[a]
+    let y = e.terms[b]
+    if op == s.Bits && x.w == w { return a }
+    if (op == s.Zext || op == s.Sext || op == s.Trunc) && x.w == w { return a }
+    if op == s.Swap {
+        // Byte k to byte w / 8 - 1 - k, in shifts, masks and ors.
+        let last = number(edit e, w, 255)
+        var total: u64 = 0
+        for k in 0..w / 8 {
+            let down = number(edit e, w, k * 8)
+            let up = number(edit e, w, w - 8 - k * 8)
+            var one = apply(edit e, s.Lshr, w, 0, a, down)
+            one = apply(edit e, s.And, w, 0, one, last)
+            one = apply(edit e, s.Shl, w, 0, one, up)
+            if k == 0 { total = one } else { total = apply(edit e, s.Or, w, 0, total, one) }
+        }
+        return total
+    }
+    if op == s.Offset {
+        let more = number(edit e, w, imm)
+        return apply(edit e, s.Add, w, 0, a, more)
+    }
+    if op == s.Index {
+        let each = number(edit e, w, imm)
+        let far = apply(edit e, s.Mul, w, 0, b, each)
+        return apply(edit e, s.Add, w, 0, a, far)
+    }
+    if op == s.Fneg {
+        var top: u64 = 1
+        let sign = number(edit e, w, top << (w - 1))
+        return apply(edit e, s.Xor, w, 0, a, sign)
+    }
+    if op == s.Fabs {
+        let rest = number(edit e, w, bits(w - 1))
+        return apply(edit e, s.And, w, 0, a, rest)
+    }
+    if x.w == 1 && (op == s.Zext || op == s.Sext) {
+        let one = number(edit e, w, 1)
+        let all = number(edit e, w, bits(w))
+        let none_ = number(edit e, w, 0)
+        if op == s.Zext { return select(edit e, a, one, none_) }
+        return select(edit e, a, all, none_)
+    }
+    if op == s.Compare && x.w == 1 {
+        let na = not_(edit e, a)
+        let nb = not_(edit e, b)
+        let more = and_(edit e, a, nb)
+        let less = and_(edit e, na, b)
+        let differ = or_(edit e, more, less)
+        if imm == 4 { return not_(edit e, differ) }
+        if imm == 5 { return differ }
+        // As a signed number of one bit, true is the smaller one.
+        if imm == 7 || imm == 12 { return more }
+        if imm == 2 || imm == 15 { return less }
+        if imm == 6 || imm == 13 { return not_(edit e, more) }
+        return not_(edit e, less)
+    }
+    if op == s.Compare && a == b {
+        if imm == 4 || imm == 3 || imm == 6 || imm == 13 || imm == 14 { return YES }
+        return NO
+    }
+    if w == 1 && op != s.Compare && op != s.Fcompare {
+        if op == s.And || op == s.Mul { return and_(edit e, a, b) }
+        if op == s.Or { return or_(edit e, a, b) }
+        if op == s.Xor || op == s.Add || op == s.Sub {
+            let na = not_(edit e, a)
+            let nb = not_(edit e, b)
+            let one = and_(edit e, a, nb)
+            let two = and_(edit e, na, b)
+            return or_(edit e, one, two)
+        }
+    }
+    if op == Byte {
+        if x.op == Join {
+            let low = e.terms[x.a].w
+            if imm * 8 < low {
+                if low == 8 { return x.a }
+                return apply(edit e, Byte, 8, imm, x.a, 0)
+            }
+            if e.terms[x.b].w == 8 { return x.b }
+            return apply(edit e, Byte, 8, imm - low / 8, x.b, 0)
+        }
+        if x.op == s.Zext {
+            let from_ = e.terms[x.a].w
+            if imm * 8 >= from_ { return number(edit e, 8, 0) }
+            if from_ == 8 { return x.a }
+            return apply(edit e, Byte, 8, imm, x.a, 0)
+        }
+        return 0
+    }
+    if op == s.Trunc && x.op == s.Zext {
+        let from_ = e.terms[x.a].w
+        if from_ == w { return x.a }
+        if from_ > w { return apply(edit e, s.Trunc, w, 0, x.a, 0) }
+    }
+    if b == 0 { return 0 }
+    if y.op != s.Number {
+        if x.op == s.Number && (commutes(op) || op == s.Over && imm % 3 != 1) { return apply(edit e, op, w, imm, b, a) }
+        if a == b && (op == s.Sub || op == s.Xor) { return number(edit e, w, 0) }
+        if a == b && (op == s.And || op == s.Or) { return a }
+        return 0
+    }
+    let k = y.imm
+    if op == s.Sub { let less = number(edit e, w, 0 - k)
+        return apply(edit e, s.Add, w, 0, a, less) }
+    if k == 0 && (op == s.Add || op == s.Or || op == s.Xor || op == s.Shl || op == s.Lshr || op == s.Ashr) { return a }
+    if k == 0 && (op == s.And || op == s.Mul) { return b }
+    // Nothing more, nothing less, or nothing times it always fits.
+    if k == 0 && op == s.Over { return NO }
+    if k == 1 && (op == s.Mul || op == s.Udiv || op == s.Sdiv) { return a }
+    if k == bits(w) && op == s.And { return a }
+    if op == s.Add && x.op == s.Add && is_number(view e, x.b) {
+        let sum = e.terms[x.b].imm + k
+        let both = number(edit e, w, sum)
+        return apply(edit e, s.Add, w, 0, x.a, both)
+    }
+    return 0
+}
+// Works an operation out on numbers.
+func worked(e: edit World, op: u64, w: u64, imm: u64, a: u64, b: u64): u64 {
+    let x = e.terms[a]
+    let y = e.terms[b]
+    if op == Byte { return number(edit e, 8, x.imm >> (imm * 8)) }
+    if op == Join { return number(edit e, w, x.imm | y.imm << x.w) }
+    if op == Fmod {
+        if w == 32 {
+            let left = f32.fromBits(x.imm as u32)
+            let right = f32.fromBits(y.imm as u32)
+            let rest = left % right
+            return number(edit e, w, rest.bits() as u64)
+        }
+        let left = f64.fromBits(x.imm)
+        let right = f64.fromBits(y.imm)
+        let rest = left % right
+        return number(edit e, w, rest.bits())
+    }
+    if op == s.Over { return number(edit e, 1, checks.wraps(imm, x.imm, y.imm, whole_type(x.w)) as u64) }
+    let made = eval.result_of(op, w, x.w, imm, x.imm, y.imm)
+    if made.isNone() {
+        give_up(edit e, "it does what the checker does not know")
+        return number(edit e, w, 0)
+    }
+    return number(edit e, w, made.unwrap())
+}
+func apply(e: edit World, op: u64, w: u64, imm: u64, a: u64, b: u64): u64 {
+    if a == 0 {
+        // Of a way that is never taken.
+        return number(edit e, w, 0)
+    }
+    if is_number(view e, a) && (b == 0 || is_number(view e, b)) && op != s.Offset && op != s.Index && op != s.Fneg && op != s.Fabs { return worked(edit e, op, w, imm, a, b) }
+    let plain = simple(edit e, op, w, imm, a, b)
+    if plain != 0 { return plain }
+    let x = e.terms[a]
+    let y = e.terms[b]
+    if x.flat && (b == 0 || y.flat) {
+        let found = known(view e, op, w, imm, a, b)
+        if found != 0 { return found }
+        if x.deep > Tidy || b != 0 && y.deep > Tidy {
+            let out = widely(edit e, op, w, imm, a, b)
+            learn(edit e, Known { op: op, w: w, imm: imm, a: a, b: b, out: out })
+            return out
+        }
+        if e.spent < 30000 {
+            e.spent += 1
+            // The later condition first, as everywhere, so that equal values come out as one.
+            var c: u64 = 0
+            if x.op == s.Select { c = x.a }
+            if b != 0 && y.op == s.Select && y.a > c { c = y.a }
+            var a1 = a
+            var a2 = a
+            var b1 = b
+            var b2 = b
+            if x.op == s.Select && x.a == c {
+                a1 = x.b
+                a2 = x.c
+            }
+            if b != 0 && y.op == s.Select && y.a == c {
+                b1 = y.b
+                b2 = y.c
+            }
+            let one = apply(edit e, op, w, imm, a1, b1)
+            let two = apply(edit e, op, w, imm, a2, b2)
+            let out = select(edit e, c, one, two)
+            learn(edit e, Known { op: op, w: w, imm: imm, a: a, b: b, out: out })
+            return out
+        }
+    }
+    return make(edit e, op, w, a, b, 0, imm)
+}
+// Those z3 is slow at, or has no word for.
+func floating(op: u64): bool { return op >= s.Fadd && op <= s.Fdiv || op == s.Fsqrt || op == s.Fcompare || op >= s.Fpext && op <= s.Fptoui || op == Fmod }
+// An operation on values that may be many numbers. Whole numbers stay as they are, and only what they can be is worked
+// out; floats, and comparisons with a number, are worked out for each.
+func widely(e: edit World, op: u64, w: u64, imm: u64, a: u64, b: u64): u64 {
+    let left = numbers(view e, a)
+    var right: List<u64> = list[0]
+    if b != 0 { right = numbers(view e, b) }
+    if w == 1 || floating(op) {
+        // Both may follow from one value.
+        var base = base_of(view e, a)
+        var other: u64 = 0
+        if b != 0 { other = base_of(view e, b) }
+        if base == 0 { base = other }
+        if other != 0 && other != base { base = 0 }
+        if base != 0 {
+            let out = follow(edit e, op, w, imm, a, b, base)
+            if out != 0 { return out }
+        }
+        if (floating(op) || left.length == 1 || right.length == 1) && left.length * right.length <= Pairs { return pairs(edit e, op, w, imm, a, b, view left, view right) }
+        return make(edit e, op, w, a, b, 0, imm)
+    }
+    let out = make(edit e, op, w, a, b, 0, imm)
+    if left.length * right.length > Pairs * 4 { return out }
+    var made: List<u64> = list[]
+    for i in 0..left.length {
+        for j in 0..right.length {
+            let one = plainly(edit e, op, w, imm, a, b, left[i], right[j])
+            made.add(e.terms[one].imm)
+        }
+    }
+    return one_of(edit e, out, edit made)
+}
+func plainly(e: edit World, op: u64, w: u64, imm: u64, a: u64, b: u64, x: u64, y: u64): u64 {
+    let one = number(edit e, e.terms[a].w, x)
+    var two: u64 = 0
+    if b != 0 { two = number(edit e, e.terms[b].w, y) }
+    return worked(edit e, op, w, imm, one, two)
+}
+// The value a flat term follows from, 0 for a number.
+func base_of(e: view World, t: u64): u64 {
+    var at = t
+    for i in 0..(16 as u64) {
+        let item = e.terms[at]
+        if item.op == s.Number { return 0 }
+        if item.op == s.Select && e.terms[item.a].op == In { return e.terms[item.a].a }
+        if item.op == s.Select || item.b != 0 && e.terms[item.b].op != s.Number || item.a == 0 || !e.terms[item.a].flat { return at }
+        at = item.a
+    }
+    return at
+}
+// The number `t` is where `base` is its `i`-th number, a term; 0 when it does not follow from that.
+func at_case(e: edit World, t: u64, base: u64, i: u64): u64 {
+    if t == base {
+        let value = e.sets[e.terms[base].set - 1][i]
+        return number(edit e, e.terms[t].w, value)
+    }
+    var at = t
+    while true {
+        let item = e.terms[at]
+        if item.op == s.Number { return at }
+        if at == base { return at_case(edit e, at, base, i) }
+        if item.op == s.Select {
+            let c = e.terms[item.a]
+            if c.op != In || c.a != base { return 0 }
+            if marked(view e.masks[c.imm], i) { at = item.b } else { at = item.c }
+            continue
+        }
+        if !item.flat || item.a == 0 || item.b != 0 && e.terms[item.b].op != s.Number { return 0 }
+        let from_ = at_case(edit e, item.a, base, i)
+        if from_ == 0 { return 0 }
+        return worked(edit e, item.op, item.w, item.imm, from_, item.b)
+    }
+    return 0
+}
+// An operation on what follows from `base`, which gives something that does too. 0 when it does not.
+func follow(e: edit World, op: u64, w: u64, imm: u64, a: u64, b: u64, base: u64): u64 {
+    let count = numbers(view e, base).length
+    var values: List<u64> = list[]
+    var masks: List<List<u64>> = list[]
+    for i in 0..count {
+        let x = at_case(edit e, a, base, i)
+        var y: u64 = 0
+        if b != 0 { y = at_case(edit e, b, base, i) }
+        if x == 0 || b != 0 && y == 0 { return 0 }
+        let made = worked(edit e, op, w, imm, x, y)
+        var at = values.length
+        for k in 0..values.length { if values[k] == made { at = k } }
+        if at == values.length {
+            values.add(made)
+            masks.add(no_case(view e, base))
+        }
+        mark(edit masks[at], i)
+    }
+    if w == 1 {
+        for k in 0..values.length { if values[k] == YES { return cases(edit e, base, masks[k].clone()) } }
+        return NO
+    }
+    var out = values[0]
+    for k in 1..values.length {
+        let on = cases(edit e, base, masks[k].clone())
+        out = make(edit e, s.Select, w, on, values[k], out, 0)
+    }
+    return out
+}
+// The same for every pair of numbers `a` and `b` may be.
+func pairs(e: edit World, op: u64, w: u64, imm: u64, a: u64, b: u64, left: view List<u64>, right: view List<u64>): u64 {
+    var values: List<u64> = list[]
+    var whens: List<u64> = list[]
+    for i in 0..left.length {
+        var here = YES
+        if left.length > 1 { here = only(edit e, a, i) }
+        // By what comes out: where `b` is so.
+        var mine: List<u64> = list[]
+        var masks: List<List<u64>> = list[]
+        for j in 0..right.length {
+            let made = plainly(edit e, op, w, imm, a, b, left[i], right[j])
+            var at = mine.length
+            for k in 0..mine.length { if mine[k] == made { at = k } }
+            if at == mine.length {
+                mine.add(made)
+                if right.length > 1 { masks.add(no_case(view e, b)) } else { masks.add(list[0]) }
+            }
+            mark(edit masks[at], j)
+        }
+        for k in 0..mine.length {
+            var there = YES
+            if right.length > 1 { there = cases(edit e, b, masks[k].clone()) }
+            let both = and_(edit e, here, there)
+            var at = values.length
+            for q in 0..values.length { if values[q] == mine[k] { at = q } }
+            if at == values.length {
+                values.add(mine[k])
+                whens.add(NO)
+            }
+            whens[at] = or_(edit e, whens[at], both)
+        }
+    }
+    if w == 1 {
+        for k in 0..values.length { if values[k] == YES { return whens[k] } }
+        return NO
+    }
+    var out = values[0]
+    for k in 1..values.length { out = make(edit e, s.Select, w, whens[k], values[k], out, 0) }
+    return out
+}
+func known(e: view World, op: u64, w: u64, imm: u64, a: u64, b: u64): u64 {
+    if e.known_table.length == 0 { return 0 }
+    let top = e.known_table.length - 1
+    var at = mixed(mixed(op * 256 + w, imm), mixed(a, b)) & top
+    while e.known_table[at] != 0 {
+        let k = e.known[e.known_table[at] - 1]
+        if k.op == op && k.w == w && k.imm == imm && k.a == a && k.b == b { return k.out }
+        at = (at + 1) & top
+    }
+    return 0
+}
+func learn(e: edit World, item: Known) {
+    if e.known.length * 2 >= e.known_table.length {
+        var size = e.known_table.length * 2
+        if size == 0 { size = 4096 }
+        var table: List<u64> = list[]
+        for i in 0..size { table.add(0) }
+        for i in 0..e.known.length {
+            let k = e.known[i]
+            var at = mixed(mixed(k.op * 256 + k.w, k.imm), mixed(k.a, k.b)) & (size - 1)
+            while table[at] != 0 { at = (at + 1) & (size - 1) }
+            table[at] = i + 1
+        }
+        e.known_table = take table
+    }
+    if e.known.length >= Terms * 2 { give_up(edit e, "it takes more values than fit") }
+    let top = e.known_table.length - 1
+    var at = mixed(mixed(item.op * 256 + item.w, item.imm), mixed(item.a, item.b)) & top
+    while e.known_table[at] != 0 { at = (at + 1) & top }
+    e.known.add(item)
+    e.known_table[at] = e.known.length
+}
+func calc(e: edit World, op: u64, w: u64, imm: u64, a: u64, b: u64): u64 {
+    e.spent = 0
+    return apply(edit e, op, w, imm, a, b)
+}
+func equal_to(e: edit World, a: u64, value: u64): u64 {
+    let k = number(edit e, e.terms[a].w, value)
+    return calc(edit e, s.Compare, 1, 4, a, k)
+}
+
+// ---------- what a tick may do ----------
+
+func breaks(e: edit World, on: u64) {
+    let counted = and_(edit e, on, e.now.holds)
+    e.now.broken = or_(edit e, e.now.broken, counted)
+}
+func takes(e: edit World, holds: u64) { e.now.holds = and_(edit e, e.now.holds, holds) }
+// On the runs `when`, this does not follow the program any more.
+func loses(e: edit World, on: u64, why: str) {
+    if on == NO { return }
+    let fine = not_(edit e, e.now.broken)
+    let counted = and_(edit e, on, e.now.holds)
+    let still = and_(edit e, counted, fine)
+    if still == NO { return }
+    if e.now.lost == NO { e.why = String(why) }
+    e.now.lost = or_(edit e, e.now.lost, still)
+}
+func close_tick(e: edit World) {
+    var tick = e.now
+    tick.inputs = e.inputs
+    e.done.add(tick)
+    e.reasons.add(e.why.clone())
+    e.why = String("")
+    e.now = Tick { broken: NO, lost: NO, holds: YES, inputs: 0 }
+}
+
+// ---------- memory ----------
+
+func piece(e: edit World, size: u64, on_stack: bool): u64 {
+    if size > 268435456 || e.heap.length > 134217728 || e.stack.length > 67108864 {
+        give_up(edit e, "it takes more memory than the checker has")
+        return HEAP
+    }
+    if on_stack {
+        while e.stack.length % 16 != 0 { e.stack.add(0) }
+        let at = STACK + e.stack.length
+        for i in 0..size + 16 { e.stack.add(0) }
+        e.stack_at.add(at)
+        e.stack_size.add(size)
+        return at
+    }
+    while e.heap.length % 16 != 0 { e.heap.add(0) }
+    let at = HEAP + e.heap.length
+    for i in 0..size + 16 { e.heap.add(0) }
+    e.at.add(at)
+    e.size.add(size)
+    return at
+}
+// The piece of memory an address is in, its number plus one; 0 for none.
+func piece_of(at: u64, starts: view List<u64>, sizes: view List<u64>): u64 {
+    var low: u64 = 0
+    var high = starts.length
+    while low < high {
+        let middle = (low + high) / 2
+        if starts[middle] <= at { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 || at - starts[low - 1] > sizes[low - 1] { return 0 }
+    return low
+}
+struct Room implements Copy {
+    start: u64
+    size: u64
+}
+func room(e: view World, at: u64): Option<Room> {
+    if at >= STACK {
+        let k = piece_of(at, view e.stack_at, view e.stack_size)
+        if k == 0 { return none }
+        return some(Room { start: e.stack_at[k - 1], size: e.stack_size[k - 1] })
+    }
+    let k = piece_of(at, view e.at, view e.size)
+    if k == 0 { return none }
+    return some(Room { start: e.at[k - 1], size: e.size[k - 1] })
+}
+func fits(e: view World, at: u64, n: u64): bool {
+    let found = room(view e, at)
+    if found.isNone() { return false }
+    let r = found.unwrap()
+    return at - r.start + n <= r.size
+}
+func get(e: view World, at: u64): u64 {
+    if at >= STACK { return e.stack[at - STACK] }
+    return e.heap[at - HEAP]
+}
+func set(e: edit World, at: u64, code: u64) {
+    if at >= STACK { e.stack[at - STACK] = code } else { e.heap[at - HEAP] = code }
+}
+func unwritten(e: edit World, at: u64, n: u64): u64 {
+    e.frees += 1
+    let t = make(edit e, Free, n * 8, 0, 0, 0, e.frees)
+    for i in 0..n { set(edit e, at + i, t * 16 + i) }
+    return t
+}
+func byte_at(e: edit World, at: u64): u64 {
+    let code = get(view e, at)
+    if code == 0 { return unwritten(edit e, at, 1) }
+    let t = code / 16
+    if e.terms[t].w == 8 { return t }
+    return calc(edit e, Byte, 8, code % 16, t, 0)
+}
+// Whether the `n` bytes at `at` are the first of one term.
+func whole(e: view World, at: u64, n: u64): bool {
+    let code = get(view e, at)
+    if code == 0 || code % 16 != 0 || e.terms[code / 16].w < n * 8 { return false }
+    for i in 1..n { if get(view e, at + i) != code + i { return false } }
+    return true
+}
+func load(e: edit World, at: u64, n: u64): u64 {
+    if whole(view e, at, n) {
+        let t = get(view e, at) / 16
+        if e.terms[t].w == n * 8 { return t }
+        return calc(edit e, s.Trunc, n * 8, 0, t, 0)
+    }
+    var nothing = true
+    for i in 0..n { if get(view e, at + i) != 0 { nothing = false } }
+    if nothing { return unwritten(edit e, at, n) }
+    var out = byte_at(edit e, at)
+    for i in 1..n {
+        let next = byte_at(edit e, at + i)
+        out = calc(edit e, Join, i * 8 + 8, 0, out, next)
+    }
+    return out
+}
+func store(e: edit World, at: u64, n: u64, value: u64, on: u64) {
+    if on == NO { return }
+    var t = value
+    // A program never reads what nothing was written to: what stood there before a first write needs no word.
+    var first = true
+    for i in 0..n { if get(view e, at + i) != 0 { first = false } }
+    if on != YES && !first {
+        let old = load(edit e, at, n)
+        t = select(edit e, on, value, old)
+    }
+    for i in 0..n { set(edit e, at + i, t * 16 + i) }
+}
+// `n` bytes on every run.
+func copy(e: edit World, to: u64, from_: u64, n: u64) {
+    var held: List<u64> = list[]
+    for i in 0..n { held.add(get(view e, from_ + i)) }
+    for i in 0..n { set(edit e, to + i, held[i]) }
+}
+struct Write implements Copy {
+    at: u64
+    size: u64
+    value: u64
+    on: u64
+}
+// A sum: a number, and terms each some times.
+struct Sum {
+    more: u64
+    terms: List<u64>
+    times: List<u64>
+}
+@wraps
+func add_up(e: view World, t: u64, times: u64, out: edit Sum, depth: u64) {
+    let item = e.terms[t]
+    if item.op == s.Number {
+        out.more += item.imm * times
+        return
+    }
+    if depth < 12 {
+        if item.op == s.Add {
+            add_up(e, item.a, times, edit out, depth + 1)
+            add_up(e, item.b, times, edit out, depth + 1)
+            return
+        }
+        if item.op == s.Mul && is_number(e, item.b) {
+            add_up(e, item.a, times * e.terms[item.b].imm, edit out, depth + 1)
+            return
+        }
+        if item.op == s.Shl && is_number(e, item.b) && e.terms[item.b].imm < 64 {
+            add_up(e, item.a, times << e.terms[item.b].imm, edit out, depth + 1)
+            return
+        }
+    }
+    out.terms.add(t)
+    out.times.add(times)
+}
+// The numbers a flat term may be, at most `Places`.
+func common(a: u64, b: u64): u64 {
+    var x = a
+    var y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    return x
+}
+// Where `n` bytes at address `t` may be on the runs `when`: into `place_when` and `place_at`.
+func places(e: edit World, t: u64, n: u64, on: u64) {
+    e.place_when.clear()
+    e.place_at.clear()
+    find_places(edit e, t, n, on, YES, 0)
+}
+func find_places(e: edit World, t: u64, n: u64, on: u64, sofar: u64, depth: u64) {
+    let item = e.terms[t]
+    if item.op == s.Number {
+        if fits(view e, item.imm, n) {
+            e.place_when.add(sofar)
+            e.place_at.add(item.imm)
+        } else {
+            let there = and_(edit e, on, sofar)
+            loses(edit e, there, "it uses memory the checker cannot place")
+        }
+        return
+    }
+    if item.flat {
+        let all = numbers(view e, t)
+        if all.length > Places {
+            loses(edit e, on, "one place in memory may be too many")
+            return
+        }
+        for i in 0..all.length {
+            let here = equal_to(edit e, t, all[i])
+            let both = and_(edit e, sofar, here)
+            let known_ = number(edit e, 64, all[i])
+            if both != NO { find_places(edit e, known_, n, on, both, depth) }
+        }
+        return
+    }
+    if item.op == s.Select && depth < 64 {
+        let one = and_(edit e, sofar, item.a)
+        let turned = not_(edit e, item.a)
+        let two = and_(edit e, sofar, turned)
+        if one != NO { find_places(edit e, item.b, n, on, one, depth + 1) }
+        if two != NO { find_places(edit e, item.c, n, on, two, depth + 1) }
+        return
+    }
+    // One element of many: a base that is known, and steps from it.
+    var sum = Sum { more: 0, terms: list[], times: list[] }
+    add_up(view e, t, 1, edit sum, 0)
+    var step: u64 = 0
+    var base: u64 = 0
+    var bases: List<u64> = list[0]
+    for i in 0..sum.terms.length {
+        if base == 0 && sum.times[i] == 1 && e.terms[sum.terms[i]].flat {
+            let all = numbers(view e, sum.terms[i])
+            var pointers = all.length > 0 && all.length <= Places
+            for k in 0..all.length { if all[k] != 0 && !fits(view e, all[k], 0) { pointers = false } }
+            if pointers {
+                base = sum.terms[i]
+                bases = all.clone()
+                continue
+            }
+        }
+        step = common(sum.times[i], step)
+    }
+    if step == 0 { step = 1 }
+    let both_ = and_(edit e, on, sofar)
+    for i in 0..bases.length {
+        var here = YES
+        var anchor = sum.more
+        if base != 0 {
+            here = equal_to(edit e, base, bases[i])
+            anchor = bases[i]
+        }
+        let there = and_(edit e, both_, here)
+        if there == NO { continue }
+        let found = room(view e, anchor)
+        if found.isNone() {
+            loses(edit e, there, "it uses memory the checker cannot place")
+            continue
+        }
+        let r = found.unwrap()
+        var from_ = sum.more
+        if base != 0 { from_ += bases[i] }
+        // The first place not before the piece that is whole steps away.
+        var first = from_
+        if from_ >= r.start { first = from_ - (from_ - r.start) / step * step } else { first = from_ + (r.start - from_ + step - 1) / step * step }
+        if first + n > r.start + r.size || (r.start + r.size - n - first) / step >= Places {
+            loses(edit e, there, "one place in memory may be too many")
+            continue
+        }
+        var any = NO
+        var at = first
+        while at + n <= r.start + r.size {
+            let hit = equal_to(edit e, t, at)
+            any = or_(edit e, any, hit)
+            let one = and_(edit e, sofar, here)
+            let both = and_(edit e, one, hit)
+            if both != NO {
+                e.place_when.add(both)
+                e.place_at.add(at)
+            }
+            at += step
+        }
+        let out_ = not_(edit e, any)
+        let beside = and_(edit e, there, out_)
+        loses(edit e, beside, "an index may lead outside its list")
+    }
+}
+func load_from(e: edit World, t: u64, n: u64, on: u64): u64 {
+    places(edit e, t, n, on)
+    if e.place_at.length == 0 { return number(edit e, n * 8, 0) }
+    let whens = e.place_when.clone()
+    let ats = e.place_at.clone()
+    var k = ats.length - 1
+    var out = load(edit e, ats[k], n)
+    while k > 0 {
+        k -= 1
+        let one = load(edit e, ats[k], n)
+        out = select(edit e, whens[k], one, out)
+    }
+    return out
+}
+func store_to(e: edit World, t: u64, n: u64, value: u64, on: u64) {
+    places(edit e, t, n, on)
+    let whens = e.place_when.clone()
+    let ats = e.place_at.clone()
+    for k in 0..ats.length {
+        let both = and_(edit e, on, whens[k])
+        store(edit e, ats[k], n, value, both)
+    }
+}
+// `n` bytes, a term.
+func copy_from(e: edit World, to: u64, from_: u64, n: u64, on: u64) {
+    if !e.terms[n].flat {
+        loses(edit e, on, "it copies as much as an input says")
+        return
+    }
+    let sizes = numbers(view e, n)
+    if sizes.length > Places {
+        loses(edit e, on, "a copy may have too many lengths")
+        return
+    }
+    // All of it is read before any of it is written: where one of them goes, another may come from.
+    var writes: List<Write> = list[]
+    for i in 0..sizes.length {
+        if sizes[i] == 0 { continue }
+        let here = equal_to(edit e, n, sizes[i])
+        let both = and_(edit e, on, here)
+        if both == NO { continue }
+        places(edit e, from_, sizes[i], both)
+        let from_when = e.place_when.clone()
+        let from_at = e.place_at.clone()
+        places(edit e, to, sizes[i], both)
+        let to_when = e.place_when.clone()
+        let to_at = e.place_at.clone()
+        if from_at.length == 1 && to_at.length == 1 && both == YES && from_when[0] == YES && to_when[0] == YES {
+            copy(edit e, to_at[0], from_at[0], sizes[i])
+            return
+        }
+        for k in 0..from_at.length {
+            let one = and_(edit e, both, from_when[k])
+            for j in 0..to_at.length {
+                let two = and_(edit e, one, to_when[j])
+                if two == NO || from_at[k] == to_at[j] { continue }
+                if writes.length > 65536 {
+                    loses(edit e, both, "a copy may have too many places")
+                    return
+                }
+                var at: u64 = 0
+                while at < sizes[i] {
+                    let source = from_at[k] + at
+                    var size: u64 = 8
+                    while size > 1 && (at + size > sizes[i] || !whole(view e, source, size) || e.terms[get(view e, source) / 16].w != size * 8) { size = size / 2 }
+                    var empty = true
+                    for b in 0..size { if get(view e, source + b) != 0 { empty = false } }
+                    if !empty {
+                        let value = load(edit e, source, size)
+                        writes.add(Write { at: to_at[j] + at, size: size, value: value, on: two })
+                    }
+                    at += size
+                }
+            }
+        }
+    }
+    for i in 0..writes.length {
+        let one = writes[i]
+        store(edit e, one.at, one.size, one.value, one.on)
+    }
+}
+
+// ---------- the shape of a function ----------
+
+// How the blocks of a function are run: each once, in order, and those of a loop together, round after round.
+pub struct Shape {
+    fine: bool
+    // By block: the head of the innermost loop it is in; for a head, that of the loop around it.
+    loop_: List<u64>
+    around: List<u64>
+    // By head, and last for the function: what runs, block by block, a loop inside as its head.
+    parts: List<List<u64>>
+    // By head: every block of the loop, and what is made in it and used after it.
+    all: List<List<u64>>
+    leaving: List<List<u64>>
+    // A block every run of which comes to this one, unless something stops it: this one runs when that one did.
+    same: List<u64>
+}
+func inside(shape: view Shape, b: u64, head: u64): bool {
+    var at = shape.loop_[b]
+    while at != s.none_() {
+        if at == head { return true }
+        at = shape.around[at]
+    }
+    return false
+}
+func nothing(count: u64): List<u64> {
+    var out: List<u64> = list[]
+    for i in 0..count { out.add(s.none_()) }
+    return take out
+}
+func shape_of(g: view s.Graph): Shape {
+    let count = g.blocks.length
+    var shape = Shape { fine: true, loop_: nothing(count), around: nothing(count), parts: list[], all: list[], leaving: list[], same: nothing(count) }
+    for b in 0..count + 1 {
+        shape.parts.add(list[])
+        shape.all.add(list[])
+        shape.leaving.add(list[])
+    }
+    var seen: List<u64> = list[]
+    for b in 0..count { seen.add(0) }
+    for i in 0..g.order.length {
+        let head = g.order[i]
+        let body = s.loop_blocks(g, head, edit seen, i + 1)
+        if body.length == 0 { continue }
+        shape.around[head] = shape.loop_[head]
+        for k in 0..body.length { shape.loop_[body[k]] = head }
+        shape.all[head] = body.clone()
+    }
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        let ways: List<u64> = list[g.blocks[b].yes, g.blocks[b].no]
+        for k in 0..ways.length {
+            // Only a loop's head may be gone back to.
+            if ways[k] != s.none_() && g.blocks[ways[k]].place <= g.blocks[b].place && !s.over(g, ways[k], b) { shape.fine = false }
+        }
+        if shape.all[b].length > 0 { shape.parts[b].add(b) }
+        var into = shape.loop_[b]
+        if shape.all[b].length > 0 { into = shape.around[b] }
+        if into == s.none_() { into = count }
+        shape.parts[into].add(b)
+    }
+    var left: List<List<u64>> = list[]
+    for i in 0..g.ins.length { left.add(list[]) }
+    for i in 0..g.order.length {
+        let b = g.order[i]
+        for k in 0..g.blocks[b].items.length {
+            let item = g.ins[g.blocks[b].items[k]]
+            var used: List<u64> = list[]
+            if item.op == s.Phi { for j in 0..item.count / 2 { used.add(g.args[item.first + j * 2 + 1]) } }
+            else { for j in 0..item.count { used.add(g.args[item.first + j]) } }
+            if item.op != s.Phi && item.op != s.Result && item.op != s.Stop && item.op != s.Jump && item.op != s.Return && (item.op != s.Call || item.imm == s.none_()) { used.add(item.a) }
+            if item.op != s.Phi && item.op != s.Result && item.op < s.Call && item.op != s.Load { used.add(item.b) }
+            if item.op == s.Select { used.add(item.c) }
+            for j in 0..used.length {
+                let id = used[j]
+                if id == 0 || id >= g.ins.length || !s.has_value(g.ins[id].op) { continue }
+                var at = shape.loop_[g.ins[id].block]
+                while at != s.none_() && !inside(view shape, b, at) {
+                    var known_ = false
+                    for q in 0..left[id].length { if left[id][q] == at { known_ = true } }
+                    if !known_ {
+                        left[id].add(at)
+                        shape.leaving[at].add(id)
+                    }
+                    at = shape.around[at]
+                }
+            }
+        }
+    }
+    for i in 0..count { seen[i] = 0 }
+    for i in 1..g.order.length { shape.same[g.order[i]] = always_from(g, view shape, g.order[i], edit seen, i) }
+    return take shape
+}
+// The block that runs exactly when `b` does (or one before it that something stops the program after), else none.
+func always_from(g: view s.Graph, shape: view Shape, b: u64, seen: edit List<u64>, mark: u64): u64 {
+    var from_ = g.blocks[b].parent
+    var at = shape.loop_[from_]
+    while at != s.none_() && !inside(shape, b, at) {
+        from_ = at
+        at = shape.around[at]
+    }
+    let again = shape.all[from_].length > 0 && !inside(shape, b, from_)
+    var stack: List<u64> = list[from_]
+    var count: u64 = 0
+    while stack.length > 0 {
+        let u = stack.pop().unwrap()
+        count += 1
+        if count > 600 { return s.none_() }
+        let items = view g.blocks[u].items
+        if items.length == 0 || g.ins[items[items.length - 1]].op == s.Return { return s.none_() }
+        let ways: List<u64> = list[g.blocks[u].yes, g.blocks[u].no]
+        for k in 0..ways.length {
+            let v = ways[k]
+            if v == s.none_() || v == b { continue }
+            if v == from_ {
+                if !again { return s.none_() }
+                continue
+            }
+            if !s.over(g, from_, v) { return s.none_() }
+            if seen[v] == mark { continue }
+            seen[v] = mark
+            stack.add(v)
+        }
+    }
+    return from_
+}
+
+// ---------- running ----------
+
+pub struct Program {
+    graphs: List<s.Graph>
+    ready: List<bool>
+    // By symbol: its function plus one, or 0.
+    function: List<u64>
+    shapes: List<Shape>
+}
+struct Frame {
+    f: u64
+    v: List<u64>
+    // By block: when it runs in the round being made, and when each way out of it is taken.
+    runs: List<u64>
+    yes: List<u64>
+    no: List<u64>
+    // For a head: when its loop is entered.
+    enters: List<u64>
+    back: List<u64>
+    given: bool
+}
+func way(g: view s.Graph, fr: view Frame, e: edit World, from_: u64, to: u64): u64 {
+    var out = NO
+    if g.blocks[from_].yes == to { out = fr.yes[from_] }
+    if g.blocks[from_].no == to {
+        let other = fr.no[from_]
+        out = or_(edit e, out, other)
+    }
+    return out
+}
+// When block `b` is come to from outside its own loop (`back` false) or from inside it.
+func entered(e: edit World, p: view Program, fr: edit Frame, b: u64, back: bool): u64 {
+    let g = view p.graphs[fr.f]
+    let shape = view p.shapes[fr.f]
+    var out = NO
+    let head = shape.all[b].length > 0
+    for k in 0..g.blocks[b].before.length {
+        let from_ = g.blocks[b].before[k]
+        if head && inside(shape, from_, b) != back { continue }
+        let one = way(g, view fr, edit e, from_, b)
+        out = or_(edit e, out, one)
+    }
+    if back || out == NO { return out }
+    let first = shape.same[b]
+    if first == s.none_() { return out }
+    if shape.all[first].length > 0 && !inside(shape, b, first) { return fr.enters[first] }
+    return fr.runs[first]
+}
+// The values of the phis of `b`, from the ways in that `entered` counts.
+func meet(e: edit World, p: view Program, fr: edit Frame, b: u64, back: bool, on: u64): List<u64> {
+    let g = view p.graphs[fr.f]
+    let shape = view p.shapes[fr.f]
+    let head = shape.all[b].length > 0
+    var out: List<u64> = list[]
+    for k in 0..g.blocks[b].items.length {
+        let item = g.ins[g.blocks[b].items[k]]
+        if item.op != s.Phi { break }
+        var value: u64 = 0
+        for j in 0..item.count / 2 {
+            let from_ = g.args[item.first + j * 2]
+            if head && inside(shape, from_, b) != back { continue }
+            let one = way(g, view fr, edit e, from_, b)
+            if one == NO { continue }
+            let this = fr.v[g.args[item.first + j * 2 + 1]]
+            if value == 0 {
+                value = this
+                continue
+            }
+            let short = given(edit e, one, on)
+            value = select(edit e, short, this, value)
+        }
+        if value == 0 { value = number(edit e, width(item.ty), 0) }
+        out.add(value)
+    }
+    return take out
+}
+func whole_type(w: u64): u64 {
+    if w == 8 { return 2 }
+    if w == 16 { return 3 }
+    if w == 32 { return 4 }
+    return 5
+}
+func width(ty: u64): u64 {
+    if ty == 1 { return 1 }
+    if ty == 2 { return 8 }
+    if ty == 3 { return 16 }
+    if ty == 4 || ty == 7 { return 32 }
+    return 64
+}
+func run_part(e: edit World, p: view Program, fr: edit Frame, part: u64) {
+    let shape = view p.shapes[fr.f]
+    let g = view p.graphs[fr.f]
+    for i in 0..shape.parts[part].length {
+        if e.over { return }
+        let b = shape.parts[part][i]
+        if b == part { run_block(edit e, p, edit fr, b)
+            continue }
+        if shape.all[b].length > 0 {
+            run_loop(edit e, p, edit fr, b)
+            continue
+        }
+        var on = YES
+        if b != 0 { on = entered(edit e, p, edit fr, b, false) } else { on = fr.runs[0] }
+        fr.runs[b] = on
+        fr.yes[b] = NO
+        fr.no[b] = NO
+        if on == NO { continue }
+        let values = meet(edit e, p, edit fr, b, false, on)
+        for k in 0..values.length { fr.v[g.blocks[b].items[k]] = values[k] }
+        run_block(edit e, p, edit fr, b)
+    }
+}
+func run_loop(e: edit World, p: view Program, fr: edit Frame, head: u64) {
+    let shape = view p.shapes[fr.f]
+    let g = view p.graphs[fr.f]
+    let blocks = view shape.all[head]
+    let leaving = view shape.leaving[head]
+    var on = fr.runs[0]
+    if head != 0 { on = entered(edit e, p, edit fr, head, false) }
+    fr.enters[head] = on
+    var values = meet(edit e, p, edit fr, head, false, on)
+    var out_yes: List<u64> = list[]
+    var out_no: List<u64> = list[]
+    for k in 0..blocks.length {
+        out_yes.add(NO)
+        out_no.add(NO)
+        fr.yes[blocks[k]] = NO
+        fr.no[blocks[k]] = NO
+    }
+    var kept: List<u64> = list[]
+    for k in 0..leaving.length { kept.add(0) }
+    var round: u64 = 0
+    while on != NO && !e.over {
+        // Numbers settle nearly every loop. Where they do not, z3 is asked now and then whether a round more is possible.
+        if on != YES && round >= 8 && round & (round - 1) == 0 {
+            let still = possible(edit e, on)
+            if still == smt.Unsat { break }
+            if still != smt.Sat || round >= Rounds {
+                loses(edit e, on, "a loop whose end an input decides may go on for more than 256 rounds")
+                e.enough = true
+                break
+            }
+        }
+        for k in 0..blocks.length {
+            fr.yes[blocks[k]] = NO
+            fr.no[blocks[k]] = NO
+            fr.runs[blocks[k]] = NO
+        }
+        fr.runs[head] = on
+        for k in 0..values.length { fr.v[g.blocks[head].items[k]] = values[k] }
+        run_part(edit e, p, edit fr, head)
+        if e.over { return }
+        var leaves = NO
+        for k in 0..blocks.length {
+            let b = blocks[k]
+            if g.blocks[b].yes != s.none_() && !inside(shape, g.blocks[b].yes, head) {
+                out_yes[k] = or_(edit e, out_yes[k], fr.yes[b])
+                leaves = or_(edit e, leaves, fr.yes[b])
+            }
+            if g.blocks[b].no != s.none_() && !inside(shape, g.blocks[b].no, head) {
+                out_no[k] = or_(edit e, out_no[k], fr.no[b])
+                leaves = or_(edit e, leaves, fr.no[b])
+            }
+        }
+        if leaves != NO {
+            let short = given(edit e, leaves, fr.enters[head])
+            for k in 0..leaving.length {
+                let now_ = fr.v[leaving[k]]
+                if now_ != 0 { kept[k] = select(edit e, short, now_, kept[k]) }
+            }
+        }
+        let next = entered(edit e, p, edit fr, head, true)
+        values = meet(edit e, p, edit fr, head, true, next)
+        on = next
+        round += 1
+    }
+    for k in 0..blocks.length {
+        fr.yes[blocks[k]] = out_yes[k]
+        fr.no[blocks[k]] = out_no[k]
+    }
+    for k in 0..leaving.length { fr.v[leaving[k]] = kept[k] }
+}
+func call(e: edit World, p: view Program, f: u64, args: view List<u64>, on: u64): List<u64> {
+    var none_: List<u64> = list[]
+    if !p.ready[f] {
+        give_up(edit e, "a function in it is made by clang, which the checker does not read")
+        return take none_
+    }
+    if !p.shapes[f].fine || e.depth > 400 {
+        give_up(edit e, "a function in it is too tangled, or calls itself too deep")
+        return take none_
+    }
+    let g = view p.graphs[f]
+    let under = e.stack.length
+    let pieces = e.stack_at.length
+    e.depth += 1
+    var fr = Frame { f: f, v: list[], runs: list[], yes: list[], no: list[], enters: list[], back: list[], given: false }
+    fr.v.reserve(g.ins.length)
+    for i in 0..g.ins.length {
+        let item = g.ins[i]
+        var value: u64 = 0
+        if item.op == s.Number {
+            if item.ty >= 11 { give_up(edit e, "it uses vectors") } else { value = number(edit e, width(item.ty), item.imm) }
+        }
+        if item.op == s.Symbol { value = symbol(edit e, item.imm) }
+        if item.op == s.Param {
+            if item.imm < args.length { value = args[item.imm] }
+            if value != 0 && e.terms[value].w != width(item.ty) { value = calc(edit e, s.Trunc, width(item.ty), 0, value, 0) }
+        }
+        if item.op == s.Slot {
+            let at = piece(edit e, item.imm, true)
+            value = number(edit e, 64, at)
+        }
+        fr.v.add(value)
+    }
+    for b in 0..g.blocks.length {
+        fr.runs.add(NO)
+        fr.yes.add(NO)
+        fr.no.add(NO)
+        fr.enters.add(NO)
+    }
+    fr.runs[0] = on
+    if !e.over { run_part(edit e, p, edit fr, g.blocks.length) }
+    e.depth -= 1
+    if e.over { return take none_ }
+    // The frame is gone.
+    while e.stack.length > under { let gone = e.stack.pop() }
+    while e.stack_at.length > pieces {
+        let gone = e.stack_at.pop()
+        let size = e.stack_size.pop()
+    }
+    return take fr.back
+}
+// Whether `b` is where a `@requires` of the tick function itself is looked at: a run it stops is none of the game's.
+func assumed(e: view World, g: view s.Graph, b: u64): bool {
+    if e.harness == 0 || e.depth != e.harness + 1 { return false }
+    for k in 0..g.marks.length { if g.marks[k] == g.blocks[b].yes { return true } }
+    return false
+}
+func run_block(e: edit World, p: view Program, fr: edit Frame, b: u64) {
+    let g = view p.graphs[fr.f]
+    let items = view g.blocks[b].items
+    let on = fr.runs[b]
+    var last: u64 = 0
+    for k in 0..items.length {
+        if e.over { return }
+        let id = items[k]
+        let item = g.ins[id]
+        let op = item.op
+        e.steps += 1
+        if e.steps > Steps {
+            give_up(edit e, "it takes more steps than the checker makes")
+            return
+        }
+        if op == s.Phi || op == s.Nothing { continue }
+        if op == s.Result {
+            if g.ins[item.a].op == s.Call && fr.v[item.a] != 0 { continue }
+            continue
+        }
+        if op == s.Jump {
+            fr.yes[b] = on
+            return
+        }
+        if op == s.Branch {
+            let c = fr.v[item.a]
+            let other = not_(edit e, c)
+            if c != YES && assumed(view e, g, b) {
+                let before = not_(edit e, on)
+                let holds = or_(edit e, before, c)
+                takes(edit e, holds)
+                fr.yes[b] = on
+                return
+            }
+            fr.yes[b] = and_(edit e, on, c)
+            fr.no[b] = and_(edit e, on, other)
+            return
+        }
+        if op == s.Return {
+            for j in 0..item.count {
+                let value = fr.v[g.args[item.first + j]]
+                if !fr.given { fr.back.add(value) } else { fr.back[j] = select(edit e, on, value, fr.back[j]) }
+            }
+            fr.given = true
+            return
+        }
+        if op == s.Stop {
+            if e.harness != 0 && e.depth <= e.harness {
+                let holds = not_(edit e, on)
+                takes(edit e, holds)
+            } else { breaks(edit e, on) }
+            return
+        }
+        if op == s.Load {
+            let at = address(edit e, fr.v[item.a], item.imm)
+            let n = s.size_of(item.ty)
+            if item.ty >= 11 {
+                give_up(edit e, "it uses vectors")
+                return
+            }
+            var value = load_from(edit e, at, n, on)
+            if item.ty == 1 { value = calc(edit e, s.Trunc, 1, 0, value, 0) }
+            fr.v[id] = value
+            continue
+        }
+        if op == s.Store {
+            let at = address(edit e, fr.v[item.a], item.imm)
+            var value = fr.v[item.b]
+            let ty = g.ins[item.b].ty
+            if ty >= 11 {
+                give_up(edit e, "it uses vectors")
+                return
+            }
+            if ty == 1 { value = calc(edit e, s.Zext, 8, 0, value, 0) }
+            store_to(edit e, at, s.size_of(ty), value, on)
+            continue
+        }
+        if op == s.Copy {
+            let n = number(edit e, 64, item.imm)
+            copy_from(edit e, fr.v[item.a], fr.v[item.b], n, on)
+            continue
+        }
+        if op == s.Call {
+            var args: List<u64> = list[]
+            for j in 0..item.count { args.add(fr.v[g.args[item.first + j]]) }
+            var callee = item.imm
+            if callee == s.none_() {
+                let to = e.terms[fr.v[item.a]]
+                if to.op == s.Number { callee = symbol_at(view e, to.imm) }
+                if callee == s.none_() {
+                    give_up(edit e, "it calls a function value that depends on an input")
+                    return
+                }
+            }
+            var back: List<u64> = list[]
+            if callee < p.function.length && p.function[callee] != 0 { back = call(edit e, p, p.function[callee] - 1, view args, on) }
+            else { back = outside(edit e, callee, view args, on) }
+            if e.over { return }
+            // Its results stand right behind it.
+            for j in k + 1..items.length {
+                let r = g.ins[items[j]]
+                if r.op != s.Result { break }
+                if r.a == id && r.imm < back.length { fr.v[items[j]] = back[r.imm] }
+                if fr.v[items[j]] == 0 { fr.v[items[j]] = number(edit e, width(r.ty), 0) }
+                let have = e.terms[fr.v[items[j]]].w
+                if have > width(r.ty) { fr.v[items[j]] = calc(edit e, s.Trunc, width(r.ty), 0, fr.v[items[j]], 0) }
+            }
+            continue
+        }
+        if op == s.Lanes || op == s.Atomic || op == s.Keep || item.ty >= 11 {
+            give_up(edit e, "it uses vectors or atomics")
+            return
+        }
+        let a = fr.v[item.a]
+        let w = width(item.ty)
+        if op == s.Select {
+            fr.v[id] = select(edit e, a, fr.v[item.b], fr.v[item.c])
+            continue
+        }
+        var bb: u64 = 0
+        if two(op) { bb = fr.v[item.b] }
+        if s.divides(op) {
+            let zero = equal_to(edit e, bb, 0)
+            var bad = zero
+            if op == s.Sdiv || op == s.Srem {
+                var top: u64 = 1
+                let lowest = equal_to(edit e, a, top << (w - 1))
+                let minus = equal_to(edit e, bb, bits(w))
+                let both = and_(edit e, lowest, minus)
+                bad = or_(edit e, bad, both)
+            }
+            let stops_ = and_(edit e, on, bad)
+            breaks(edit e, stops_)
+            if bad == YES {
+                fr.v[id] = number(edit e, w, 0)
+                continue
+            }
+        }
+        if op == s.Mulh && !(e.terms[a].flat && e.terms[bb].flat) {
+            // Only checks of a multiplication ask for it; z3 gets it as it is.
+            fr.v[id] = make(edit e, op, w, a, bb, 0, item.imm)
+            continue
+        }
+        fr.v[id] = calc(edit e, op, w, item.imm, a, bb)
+    }
+}
+func two(op: u64): bool { return op == s.Index || op == s.Over || op >= s.Add && op <= s.Fcompare || op >= s.Fadd && op <= s.Fdiv }
+func address(e: edit World, a: u64, more: u64): u64 {
+    if more == 0 { return a }
+    return calc(edit e, s.Offset, 64, more, a, 0)
+}
+
+// ---------- what the program calls ----------
+
+func symbol(e: edit World, k: u64): u64 {
+    if k >= e.symbols.length { return 0 }
+    return number(edit e, 64, e.symbols[k])
+}
+func symbol_at(e: view World, at: u64): u64 {
+    if at < 4096 || at >= HEAP { return s.none_() }
+    let k = (at - 4096) / 16
+    if k < e.symbols.length && e.symbols[k] == at { return k }
+    return s.none_()
+}
+func begins(e: view World, k: u64, word: str): bool {
+    if k >= e.names.length || e.names[k].byteLength < word.byteLength { return false }
+    for i in 0..word.byteLength { if e.names[k].byte(i) != word.byte(i) { return false } }
+    return true
+}
+func named(e: view World, k: u64, word: str): bool { return begins(e, k, word) && e.names[k].byteLength == word.byteLength }
+func prints(e: view World, k: u64): bool {
+    return begins(e, k, "kon_v2_print_") || named(e, k, "fflush") || named(e, k, "_flushall") || named(e, k, "putchar") || named(e, k, "kon_rule_quiet") ||
+        named(e, k, "kon_v2_free")
+}
+func outside(e: edit World, k: u64, a: view List<u64>, on: u64): List<u64> {
+    var back: List<u64> = list[]
+    let n = a.length
+    if named(view e, k, "kon_ticks_next") {
+        if e.talks {
+            let ms = sys.monotonicMillis()
+            let line = "tick {e.done.length} terms {e.terms.length} sets {e.sets.length} steps {e.steps} ms {ms}\n"
+            let _ = host.error_text(line.sliceBytes(0, line.byteLength))
+        }
+        // The harness calls it through a function of its own.
+        if e.harness == 0 { e.harness = e.depth - 1 } else { close_tick(edit e) }
+        // Nothing can be said of the ticks after one that some run leaves the checker in.
+        if e.enough { give_up(edit e, "a loop whose end an input decides may go on for more than 256 rounds") }
+        if n == 1 && !is_number(view e, a[0]) { give_up(edit e, "the harness is not the one that was written") }
+        if n == 1 && e.terms[a[0]].imm == 0 { e.over = true }
+        return take back
+    }
+    if named(view e, k, "kon_ticks_bits") {
+        back.add(make(edit e, Input, 64, 0, 0, 0, e.inputs))
+        e.inputs += 1
+        return take back
+    }
+    // What the program does before the harness begins is the runtime's own.
+    if e.harness == 0 { return take back }
+    if named(view e, k, "kon_rule_held") && n == 6 {
+        rule_held(edit e, a, on)
+        back.add(number(edit e, 32, 1))
+        return take back
+    }
+    if prints(view e, k) { return take back }
+    if k <= 1 && n == 3 {
+        copy_from(edit e, a[0], a[1], a[2], on)
+        back.add(a[0])
+        return take back
+    }
+    if k == 2 && n == 3 && is_number(view e, a[2]) {
+        let count = e.terms[a[2]].imm
+        let byte_ = calc(edit e, s.Trunc, 8, 0, a[1], 0)
+        if count > 16777216 { give_up(edit e, "it takes more memory than the checker has") }
+        if count > 0 && !e.over {
+            places(edit e, a[0], count, on)
+            let whens = e.place_when.clone()
+            let ats = e.place_at.clone()
+            for q in 0..ats.length {
+                let both = and_(edit e, on, whens[q])
+                for i in 0..count { store(edit e, ats[q] + i, 1, byte_, both) }
+            }
+        }
+        back.add(a[0])
+        return take back
+    }
+    if (k == 6 || k == 7) && n == 2 && e.terms[a[0]].flat && e.terms[a[1]].flat {
+        var w: u64 = 64
+        if k == 7 { w = 32 }
+        back.add(calc(edit e, Fmod, w, 0, a[0], a[1]))
+        return take back
+    }
+    if (named(view e, k, "kon_v2_alloc") && n == 1) || (named(view e, k, "kon_v2_realloc") && n == 2) {
+        let wanted = a[n - 1]
+        if !e.terms[wanted].flat {
+            give_up(edit e, "it asks for as much memory as an input says")
+            return take back
+        }
+        let sizes = numbers(view e, wanted)
+        var most: u64 = 0
+        if sizes.length > Places { give_up(edit e, "it asks for too many different amounts of memory") }
+        for i in 0..sizes.length { if sizes[i] > most && sizes[i] < 268435456 { most = sizes[i] } }
+        let at = piece(edit e, most, false)
+        if n == 2 && !e.over {
+            // The old elements, from wherever the list was.
+            let olds = numbers(view e, a[0])
+            if !e.terms[a[0]].flat || olds.length > Places {
+                give_up(edit e, "a list may be in too many places")
+                return take back
+            }
+            for i in 0..olds.length {
+                if olds[i] == 0 { continue }
+                let found = room(view e, olds[i])
+                let here = equal_to(edit e, a[0], olds[i])
+                let both = and_(edit e, on, here)
+                if found.isNone() {
+                    loses(edit e, both, "it uses memory the checker cannot place")
+                    continue
+                }
+                var size = found.unwrap().size
+                if size > most { size = most }
+                // The new piece is nobody's yet: when only one list grows here, it is copied as it stands.
+                if olds.length == 1 { copy(edit e, at, olds[i], size) } else {
+                    let to = number(edit e, 64, at)
+                    let from_ = number(edit e, 64, olds[i])
+                    let bytes = number(edit e, 64, size)
+                    copy_from(edit e, to, from_, bytes, both)
+                }
+            }
+        }
+        back.add(number(edit e, 64, at))
+        return take back
+    }
+    if named(view e, k, "kon_v2_text_equal") && n == 4 && is_number(view e, a[1]) && is_number(view e, a[3]) {
+        var same = YES
+        let count = e.terms[a[1]].imm
+        if count != e.terms[a[3]].imm { same = NO } else if count > 4096 { give_up(edit e, "it compares a long text") } else {
+            for i in 0..count {
+                if same == NO || e.over { break }
+                let p = address(edit e, a[0], i)
+                let q = address(edit e, a[2], i)
+                let x = load_from(edit e, p, 1, on)
+                let y = load_from(edit e, q, 1, on)
+                let one = calc(edit e, s.Compare, 1, 4, x, y)
+                same = and_(edit e, same, one)
+            }
+        }
+        let yes = number(edit e, 32, 1)
+        let no = number(edit e, 32, 0)
+        back.add(select(edit e, same, yes, no))
+        return take back
+    }
+    var name = String("a function outside the program")
+    if k < e.names.length && e.names[k].byteLength > 0 { name = e.names[k].clone() }
+    if e.bad.byteLength == 0 { e.bad = "it calls {name}, which the checker does not know" }
+    e.over = true
+    return take back
+}
+// The same count as the runtime's (trace_failure.kon); the ticks of the harness follow one another.
+func rule_held(e: edit World, a: view List<u64>, on: u64) {
+    if !is_number(view e, a[0]) || !is_number(view e, a[4]) || !is_number(view e, a[2]) {
+        give_up(edit e, "a rule stands on a state the checker cannot place")
+        return
+    }
+    let text_ = e.terms[a[0]].imm
+    let state = e.terms[a[4]].imm
+    let limit = e.terms[a[2]].imm
+    let broken = equal_to(edit e, a[5], 0)
+    if limit == 0 {
+        let both = and_(edit e, on, broken)
+        breaks(edit e, both)
+        return
+    }
+    var at = e.rules.length
+    for i in 0..e.rules.length { if e.rules[i].text == text_ && e.rules[i].state == state { at = i } }
+    if at == e.rules.length {
+        let start = number(edit e, 64, 0)
+        e.rules.add(Rule { text: text_, state: state, run: start })
+    }
+    let one = number(edit e, 64, 1)
+    let none_ = number(edit e, 64, 0)
+    let more = calc(edit e, s.Add, 64, 0, e.rules[at].run, one)
+    let next = select(edit e, broken, more, none_)
+    let run = select(edit e, on, next, e.rules[at].run)
+    e.rules[at] = Rule { text: text_, state: state, run: run }
+    let most = number(edit e, 64, limit)
+    let long = calc(edit e, s.Compare, 1, 7, run, most)
+    let both = and_(edit e, on, long)
+    breaks(edit e, both)
+}
+
+// ---------- asking z3 ----------
+
+func name_of(e: view World, t: u64): String {
+    let item = e.terms[t]
+    if t == NO { return String("false") }
+    if t == YES { return String("true") }
+    if item.op == s.Number { return "(_ bv{item.imm} {item.w})" }
+    return "t{t}"
+}
+// Whether a + b, a - b or a * b leaves its type, true or false: `checks_v2.wraps` for z3, which gets the products as
+// tv_v2.kon writes them.
+func over(kind: u64, w: u64, a: view String, b: view String): String {
+    let last = w - 1
+    if kind == 0 { return "(bvult (bvadd {a} {b}) {a})" }
+    if kind == 1 { return "(bvult {a} {b})" }
+    if kind == 3 { return "(= ((_ extract {last} {last}) (bvand (bvxor {a} (bvadd {a} {b})) (bvxor {b} (bvadd {a} {b})))) #b1)" }
+    if kind == 4 { return "(= ((_ extract {last} {last}) (bvand (bvxor {a} {b}) (bvxor {a} (bvsub {a} {b})))) #b1)" }
+    // Two numbers of half the bits always fit, which is said first: a product of twice the bits, and a division, are hard for z3.
+    let half = w / 2
+    let least = (1 as u64) << (half - 1)
+    if kind == 2 {
+        let large = "(distinct ((_ extract {last} {half}) (bvor {a} {b})) (_ bv0 {half}))"
+        if w == 64 { return "(and {large} (bvugt {a} (bvudiv (_ bv18446744073709551615 64) {b})))" }
+        return "(and {large} (distinct ((_ extract {w * 2 - 1} {w}) (bvmul ((_ zero_extend {w}) {a}) ((_ zero_extend {w}) {b}))) (_ bv0 {w})))"
+    }
+    let large = "(distinct ((_ extract {last} {half}) (bvor (bvadd {a} (_ bv{least} {w})) (bvadd {b} (_ bv{least} {w})))) (_ bv0 {half}))"
+    return "(and {large} (let ((whole (bvmul ((_ sign_extend {w}) {a}) ((_ sign_extend {w}) {b})))) (distinct whole ((_ sign_extend {w}) ((_ extract {last} 0) whole)))))"
+}
+// The same of a product with a number, not 0: past the numbers whose product just fits.
+@wraps
+func past(signed: bool, w: u64, a: view String, by: u64): String {
+    let all = bits(w)
+    if !signed { return "(bvugt {a} (_ bv{all / by} {w}))" }
+    // How far the type goes below 0, and above.
+    let below = (1 as u64) << (w - 1)
+    let above = below - 1
+    var high = above / by
+    var low = (0 - below / by) & all
+    if by & below != 0 {
+        let size = (0 - by) & all
+        if size == 1 { return "(= {a} (_ bv{below} {w}))" }
+        high = below / size
+        low = (0 - above / size) & all
+    }
+    return "(or (bvsgt {a} (_ bv{high} {w})) (bvslt {a} (_ bv{low} {w})))"
+}
+// As a vector of bits, also when it is true or false.
+func bits_of(e: view World, t: u64): String {
+    let name = name_of(e, t)
+    if e.terms[t].w == 1 { return "(ite {name} #b1 #b0)" }
+    return name
+}
+func meaning(e: view World, t: u64): String {
+    let item = e.terms[t]
+    let op = item.op
+    let w = item.w
+    if op == In {
+        // The fewer ones: these, or none of the others.
+        let set = view e.sets[e.terms[item.a].set - 1]
+        let name = name_of(e, item.a)
+        var count: u64 = 0
+        for i in 0..set.length { if marked(view e.masks[item.imm], i) { count += 1 } }
+        let turned = count * 2 > set.length
+        var out = String("(or false")
+        if turned { out = String("(not (or false") }
+        for i in 0..set.length {
+            if marked(view e.masks[item.imm], i) == turned { continue }
+            let one = " (= {name} (_ bv{set[i]} {e.terms[item.a].w}))"
+            put(edit out, view one)
+        }
+        if turned { out.append(")") }
+        out.append(")")
+        return take out
+    }
+    let a = name_of(e, item.a)
+    let b = name_of(e, item.b)
+    let wa = e.terms[item.a].w
+    if op == Not { return "(not {a})" }
+    if op == s.And && w == 1 { return "(and {a} {b})" }
+    if op == s.Or && w == 1 { return "(or {a} {b})" }
+    if op == s.Select {
+        let c = name_of(e, item.c)
+        return "(ite {a} {b} {c})"
+    }
+    if op == Byte { return "((_ extract {item.imm * 8 + 7} {item.imm * 8}) {a})" }
+    if op == Join { return "(concat {b} {a})" }
+    if op == s.Trunc {
+        if w == 1 { return "(= ((_ extract 0 0) {a}) #b1)" }
+        return "((_ extract {w - 1} 0) {a})"
+    }
+    if op == s.Zext { return "((_ zero_extend {w - wa}) {a})" }
+    if op == s.Sext { return "((_ sign_extend {w - wa}) {a})" }
+    let words: List<str> = list["bvadd", "bvsub", "bvmul", "bvand", "bvor", "bvxor"]
+    if op >= s.Add && op <= s.Xor { return "({words[op - s.Add]} {a} {b})" }
+    if op == s.Shl || op == s.Lshr || op == s.Ashr {
+        // The processor takes the last 5 bits of the count, 6 for 64 bits.
+        var most: u64 = 31
+        if w == 64 { most = 63 }
+        var how = String("bvshl")
+        if op == s.Lshr { how = String("bvlshr") }
+        if op == s.Ashr { how = String("bvashr") }
+        return "({how} {a} (bvand {b} (_ bv{most} {w})))"
+    }
+    if s.divides(op) {
+        // 0 where the program stops, as in ssa_eval_v2.kon: what is known of a value has to hold there too.
+        let divisions: List<str> = list["bvudiv", "bvsdiv", "bvurem", "bvsrem"]
+        var which: u64 = 0
+        if op == s.Sdiv { which = 1 } else if op == s.Urem { which = 2 } else if op == s.Srem { which = 3 }
+        if is_number(e, item.b) && e.terms[item.b].imm != 0 && e.terms[item.b].imm != bits(w) { return "({divisions[which]} {a} {b})" }
+        var stops_ = "(= {b} (_ bv0 {w}))"
+        if op == s.Sdiv || op == s.Srem {
+            var top: u64 = 1
+            top = top << (w - 1)
+            let all = bits(w)
+            stops_ = "(or {stops_} (and (= {a} (_ bv{top} {w})) (= {b} (_ bv{all} {w}))))"
+        }
+        return "(ite {stops_} (_ bv0 {w}) ({divisions[which]} {a} {b}))"
+    }
+    if op == s.Mulh && item.imm == 1 { return "((_ extract 127 64) (bvmul ((_ sign_extend 64) {a}) ((_ sign_extend 64) {b})))" }
+    if op == s.Mulh { return "((_ extract 127 64) (bvmul ((_ zero_extend 64) {a}) ((_ zero_extend 64) {b})))" }
+    if op == s.Compare {
+        let codes: List<str> = list["", "", "bvult", "bvuge", "=", "distinct", "bvule", "bvugt", "", "", "", "", "bvslt", "bvsge", "bvsle", "bvsgt"]
+        return "({codes[item.imm]} {a} {b})"
+    }
+    if op == s.Over {
+        if item.imm % 3 == 2 && is_number(e, item.b) { return past(item.imm == 5, wa, view a, e.terms[item.b].imm) }
+        return over(item.imm, wa, view a, view b)
+    }
+    if op == s.Fcompare { return "(fcmp{wa}_{item.imm} {a} {b})" }
+    let floats: List<str> = list["fadd", "fsub", "fmul", "fdiv"]
+    if op >= s.Fadd && op <= s.Fdiv { return "({floats[op - s.Fadd]}{w} {a} {b})" }
+    if op == s.Fsqrt { return "(fsqrt{w} {a})" }
+    if op == s.Fpext { return "(ext {a})" }
+    if op == s.Fptrunc { return "(trn {a})" }
+    let from_ = bits_of(e, item.a)
+    if op == s.Sitofp { return "(itofs{wa}_{w} {from_})" }
+    if op == s.Uitofp { return "(itofu{wa}_{w} {from_})" }
+    if op == s.Fptosi { return "(ftoi{wa}s{w} {a})" }
+    if op == s.Fptoui { return "(ftoi{wa}u{w} {a})" }
+    return String("")
+}
+struct Text {
+    out: String
+    said: List<bool>
+}
+// Writes every term `root` is made of that is not written yet, each after what it needs.
+func explain(e: edit World, t: edit Text, root: u64) {
+    while t.said.length < e.terms.length { t.said.add(false) }
+    var stack: List<u64> = list[root]
+    while stack.length > 0 {
+        let id = stack[stack.length - 1]
+        let item = e.terms[id]
+        if t.said[id] || item.op == s.Number {
+            let gone = stack.pop()
+            continue
+        }
+        let before = stack.length
+        let parts: List<u64> = list[item.a, item.b, item.c]
+        for i in 0..parts.length { if parts[i] != 0 && e.terms[parts[i]].op != s.Number && !t.said[parts[i]] { stack.add(parts[i]) } }
+        if stack.length > before { continue }
+        t.said[id] = true
+        let gone = stack.pop()
+        var sort = "(_ BitVec {item.w})"
+        if item.w == 1 { sort = String("Bool") }
+        if item.op == Input || item.op == Free {
+            let line = "(declare-const t{id} {sort})\n"
+            put(edit t.out, view line)
+            continue
+        }
+        let made = meaning(view e, id)
+        if made.byteLength == 0 { give_up(edit e, "it does what z3 has no word for") }
+        let line = "(define-fun t{id} () {sort} {made})\n"
+        put(edit t.out, view line)
+        if item.set != 0 {
+            // True on every run, and quicker said than found.
+            let set = view e.sets[item.set - 1]
+            let bounds = "(assert (bvule t{id} (_ bv{set[set.length - 1]} {item.w})))\n"
+            put(edit t.out, view bounds)
+        }
+    }
+}
+func asserts(e: edit World, t: edit Text, claim: u64) {
+    if claim == YES { return }
+    explain(edit e, edit t, claim)
+    let name = name_of(view e, claim)
+    let line = "(assert {name})\n"
+    put(edit t.out, view line)
+}
+func begin_text(): Text { return Text { out: tv.prelude(false), said: list[] } }
+// Whether some run makes `claim` true, with the values it has then of what `names` lists (each one of the terms).
+struct Said {
+    answer: u64
+    model: String
+}
+func ask(e: edit World, t: edit Text, claim: u64, names: view List<u64>): Said {
+    asserts(edit e, edit t, claim)
+    for i in 0..names.length { explain(edit e, edit t, names[i]) }
+    // One question at a time, by the way of z3 for bits and floats: it settles in seconds what its usual way does not.
+    t.out.append("(echo \"Q0\")\n(check-sat-using qffpbv)\n")
+    if names.length > 0 {
+        t.out.append("(get-value (")
+        for i in 0..names.length {
+            let name = " t{names[i]}"
+            put(edit t.out, view name)
+        }
+        t.out.append("))\n")
+    }
+    e.asked += 1
+    if e.talks {
+        let path = "{e.keep}/q{e.asked}.smt2"
+        host.keep_text(path.sliceBytes(0, path.byteLength), t.out.sliceBytes(0, t.out.byteLength))
+    }
+    let ran = smt.run_within(view e.z3, view e.file, view t.out, e.work, e.work / smt.Second * 2 + 10)
+    if !ran.started {
+        give_up(edit e, "z3 did not start; put it on the PATH or name it in KON_Z3")
+        return Said { answer: smt.Missing, model: String("") }
+    }
+    let said = smt.answers(view ran.output, 1)
+    return Said { answer: said[0], model: smt.model_text(view ran.output) }
+}
+// Whether some run comes here, given that nothing broke so far.
+func possible(e: edit World, on: u64): u64 {
+    var t = begin_text()
+    for k in 0..e.done.length + 1 {
+        var tick = e.now
+        if k < e.done.length { tick = e.done[k] }
+        asserts(edit e, edit t, tick.holds)
+        let fine = not_(edit e, tick.broken)
+        asserts(edit e, edit t, fine)
+    }
+    let none_: List<u64> = list[]
+    let said = ask(edit e, edit t, on, view none_)
+    return said.answer
+}
+
+/// Follows `main` for as many ticks as its harness makes, asks z3 tick by tick whether something breaks, and writes to
+/// the file `out`, a line for each thing found:
+///   held N            nothing breaks in the first N ticks
+///   broken T          something breaks in tick T, on these inputs:
+///   input VALUE       one line for each, in the order the program asks for them
+///   start             the start of the simulation itself stops
+///   unknown REASON    why it does not go further
+///   nothing           no run keeps the `@requires` of the inputs that long, so nothing was shown
+pub func check(t: view str, x: view fd.State, p: view Program, out: view str, seconds: u64) {
+    var e = World { terms: list[], table: list[], known: list[], known_table: list[], sets: list[], masks: list[], mask_table: list[], spent: 0, heap: list[], stack: list[], at: list[], size: list[], stack_at: list[], stack_size: list[],
+        symbols: list[], names: list[], rules: list[], inputs: 0, frees: 0, now: Tick { broken: NO, lost: NO, holds: YES, inputs: 0 }, done: list[], reasons: list[], why: String(""), harness: 0,
+        depth: 0, steps: 0, over: false, bad: String(""), place_when: list[], place_at: list[], mark: list[], marks: 0, z3: smt.z3_path(), file: smt.fresh_file("kon-ticks"), work: seconds * smt.Second,
+        asked: 0, enough: false, keep: setting("KON_TICKS_KEEP"), talks: false }
+    e.talks = e.keep.byteLength > 0
+    e.terms.add(Term { op: 0, w: 0, a: 0, b: 0, c: 0, imm: 0, flat: false, set: 0, deep: 0 })
+    let no = make(edit e, s.Number, 1, 0, 0, 0, 0)
+    let yes = make(edit e, s.Number, 1, 0, 0, 0, 1)
+    var main_ = s.none_()
+    for k in 0..x.symbols.length {
+        e.names.add(eval.symbol_name(t, x, k))
+        e.symbols.add(4096 + k * 16)
+        if k < p.function.length && p.function[k] != 0 && named(view e, k, "main") { main_ = p.function[k] - 1 }
+    }
+    if HEAP < 4096 + x.symbols.length * 16 { give_up(edit e, "it has too many functions") }
+    globals(edit e, t, p)
+    var answer = String("")
+    if main_ == s.none_() { answer = String("unknown it has no main the checker reads\n") } else if !e.over {
+        let args: List<u64> = list[]
+        let back = call(edit e, p, main_, view args, YES)
+        answer = settle(edit e)
+    } else { answer = "unknown {e.bad}\n" }
+    let _ = host.write_text_view(out, answer.sliceBytes(0, answer.byteLength))
+}
+// Every constant of the program, at an address of its own.
+func globals(e: edit World, t: view str, p: view Program) {
+    var at: u64 = 0
+    while at < t.byteLength {
+        var end = at
+        while end < t.byteLength && t.byte(end) != 10 { end += 1 }
+        if t.byte(at) == 64 {
+            var bytes: List<u8> = list[]
+            let line = t.sliceBytes(at, end)
+            if eval.parse_initializer(line, edit bytes) {
+                var stop: u64 = 1
+                while stop < line.byteLength && line.byte(stop) != 32 { stop += 1 }
+                let name = String(line.sliceBytes(1, stop))
+                for k in 0..e.names.length {
+                    if e.names[k].byteLength != name.byteLength || k < p.function.length && p.function[k] != 0 || e.names[k] != name { continue }
+                    let place = piece(edit e, bytes.length, false)
+                    e.symbols[k] = place
+                    for i in 0..bytes.length {
+                        let one = number(edit e, 8, bytes[i] as u64)
+                        set(edit e, place + i, one * 16)
+                    }
+                    break
+                }
+            }
+        }
+        at = end + 1
+    }
+}
+func settle(e: edit World): String {
+    // `done[0]` is the start, before the first tick.
+    let count = e.done.length
+    let stopped_ = e.bad.clone()
+    e.bad = String("")
+    e.over = false
+    if count == 0 {
+        if stopped_.byteLength > 0 { return "held 0\nunknown the start of the simulation cannot be followed: {stopped_}\n" }
+        return String("held 0\nunknown the harness did not run\n")
+    }
+    if e.done[0].broken == YES { return String("start\n") }
+    if e.done[0].broken != NO || e.done[0].lost != NO { return "held 0\nunknown the start of the simulation: {e.reasons[0]}\n" }
+    // What each tick may do on the runs that kept every `@requires` before it. What is asked for a later tick says nothing
+    // about this one.
+    var breaks_: List<u64> = list[NO]
+    var loses_: List<u64> = list[NO]
+    var holds = e.done[0].holds
+    for k in 1..count {
+        let one = and_(edit e, holds, e.done[k].broken)
+        let two = and_(edit e, holds, e.done[k].lost)
+        breaks_.add(one)
+        loses_.add(two)
+        holds = and_(edit e, holds, e.done[k].holds)
+    }
+    var from_: u64 = 1
+    var many: u64 = 8
+    while from_ < count {
+        var to = from_ + many
+        if to > count { to = count }
+        // The first tick found in which something may happen, and the inputs then.
+        var first: u64 = 0
+        var breaks_there = false
+        var model = String("")
+        var end = to
+        var known_ = true
+        while true {
+            let said = any_of(edit e, view breaks_, view loses_, from_, from_, end)
+            if e.bad.byteLength > 0 { return "held {from_ - 1}\nunknown {e.bad}\n" }
+            if said.answer == smt.Unsat { break }
+            if said.answer != smt.Sat {
+                known_ = false
+                break
+            }
+            // Earlier than that?
+            var k = from_
+            while k < end && !true_in(view said.model, breaks_[k]) && !true_in(view said.model, loses_[k]) { k += 1 }
+            if k == end { return "held {from_ - 1}\nunknown z3 found a break and does not say where\n" }
+            first = k
+            breaks_there = true_in(view said.model, breaks_[k])
+            model = said.model.clone()
+            if k == from_ { break }
+            end = k
+        }
+        if !known_ {
+            // Fewer at once are easier.
+            if many < 8 { return "held {from_ - 1}\nunknown z3 found neither a break nor that there is none, within the work it may do\n" }
+            many = many / 4
+            continue
+        }
+        if first != 0 && !breaks_there {
+            // A break of the same tick says more than what cannot be followed.
+            var none_: List<u64> = list[]
+            for k in 0..count { none_.add(NO) }
+            let said = any_of(edit e, view breaks_, view none_, from_, first, first + 1)
+            if said.answer != smt.Sat { return "held {first - 1}\nunknown {e.reasons[first]}\n" }
+            model = said.model.clone()
+        }
+        if first != 0 { return shown(edit e, first, view model) }
+        from_ = to
+        many = many * 2
+    }
+    // Rules that no run was measured by say nothing.
+    var free = true
+    for k in 0..count { if e.done[k].holds != YES { free = false } }
+    if !free {
+        var t = begin_text()
+        for k in 1..count {
+            let fine = not_(edit e, breaks_[k])
+            asserts(edit e, edit t, fine)
+        }
+        let none_: List<u64> = list[]
+        let said = ask(edit e, edit t, holds, view none_)
+        if said.answer == smt.Unsat { return "nothing\n" }
+        if said.answer != smt.Sat { return "held 0\nunknown z3 did not find out whether any run keeps the `@requires` of its inputs\n" }
+    }
+    if stopped_.byteLength > 0 { return "held {count - 1}\nunknown {stopped_}\n" }
+    return "held {count - 1}\n"
+}
+// Whether something happens in the ticks from `start` to before `end`, where nothing does before `proven`.
+func any_of(e: edit World, breaks_: view List<u64>, loses_: view List<u64>, proven: u64, start: u64, end: u64): Said {
+    var t = begin_text()
+    for k in 1..proven {
+        let one = not_(edit e, breaks_[k])
+        asserts(edit e, edit t, one)
+        let two = not_(edit e, loses_[k])
+        asserts(edit e, edit t, two)
+    }
+    var any = NO
+    var names: List<u64> = list[]
+    for k in start..end {
+        any = or_(edit e, any, breaks_[k])
+        any = or_(edit e, any, loses_[k])
+        if breaks_[k] > YES { names.add(breaks_[k]) }
+        if loses_[k] > YES { names.add(loses_[k]) }
+    }
+    if any == NO { return Said { answer: smt.Unsat, model: String("") } }
+    for i in 0..e.done[end - 1].inputs {
+        let id = make(edit e, Input, 64, 0, 0, 0, i)
+        names.add(id)
+    }
+    return ask(edit e, edit t, any, view names)
+}
+func true_in(model: view String, id: u64): bool {
+    if id <= YES { return id == YES }
+    let word = "(t{id} true)"
+    var at: u64 = 0
+    while at + word.byteLength <= model.byteLength {
+        var here = true
+        for i in 0..word.byteLength { if here && model.byte(at + i) != word.byte(i) { here = false } }
+        if here { return true }
+        at += 1
+    }
+    return false
+}
+// The inputs that break tick `k`.
+func shown(e: edit World, k: u64, model: view String): String {
+    var out = "held {k - 1}\nbroken {k - 1}\n"
+    for i in 0..e.done[k].inputs {
+        let id = make(edit e, Input, 64, 0, 0, 0, i)
+        let value = value_in(model, id)
+        let line = "input {value}\n"
+        put(edit out, view line)
+    }
+    return take out
+}
+// The value of `tN` in `((t5 #x0000000000000001) (t9 ...))`, 0 for one z3 did not need.
+func value_in(model: view String, id: u64): u64 {
+    let word = "(t{id} #"
+    var at: u64 = 0
+    while at + word.byteLength < model.byteLength {
+        var here = model.byte(at) == 40
+        for i in 1..word.byteLength { if here && model.byte(at + i) != word.byte(i) { here = false } }
+        if here {
+            var i = at + word.byteLength
+            let two_ = model.byte(i) == 98
+            i += 1
+            var out: u64 = 0
+            while i < model.byteLength && model.byte(i) != 41 {
+                let c = model.byte(i)
+                var digit: u64 = 0
+                if c >= 48 && c <= 57 { digit = (c - 48) as u64 } else if c >= 97 && c <= 102 { digit = (c - 87) as u64 }
+                if two_ { out = out << 1 | digit } else { out = out << 4 | digit }
+                i += 1
+            }
+            return out
+        }
+        at += 1
+    }
+    return 0
+}
+func setting(key: str): String {
+    let found = host.env_var(key)
+    if found.isErr() { return String("") }
+    let option = (take found).unwrap()
+    if option.isNone() { return String("") }
+    return (take option).unwrap()
+}
+/// The work for one question, in seconds as a person says it (smt_v2.kon).
+pub func seconds(): u64 {
+    let word = setting("KON_TICKS_SECONDS")
+    let n = text.parseUint(view word)
+    if n.isNone() || n.unwrap() == 0 { return 60 }
+    return n.unwrap()
+}
+/// The graphs as the optimizer reads them, ready to run.
+pub func program(graphs: view List<s.Graph>, ready: view List<bool>, function: view List<u64>): Program {
+    var p = Program { graphs: list[], ready: ready.clone(), function: function.clone(), shapes: list[] }
+    for f in 0..graphs.length {
+        var g = tv.copy_graph(view graphs[f])
+        if ready[f] {
+            s.resolve(edit g)
+            s.arrange(edit g)
+            p.shapes.add(shape_of(view g))
+        } else { p.shapes.add(Shape { fine: false, loop_: list[], around: list[], parts: list[], all: list[], leaving: list[], same: list[] }) }
+        p.graphs.add(take g)
+    }
+    return take p
+}

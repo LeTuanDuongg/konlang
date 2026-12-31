@@ -1,0 +1,606 @@
+// X1.6 `@parallel_pure` (docs/v3/roadmap/EXTRA_ROADMAP.md, from Bend): a function whose body is one loop over the
+// elements of a list it edits runs that loop fork-join on parallelFor's workers (spec 26.35), with nothing to write
+// by hand. It is a source expansion run after the fieldsOf unrolling, as async_lower_v2.kon rewrites async functions:
+//
+//     @parallel_pure                                  @pure
+//     func advance(bodies: edit List<Body>,           func advance__element(b: edit Body, world: view World) {
+//                  world: view World) {        ->         b.pos = b.pos.add(world.wind.scale(world.dt))
+//         for edit b in bodies {                      }
+//             b.pos = b.pos.add(...)                  func advance(bodies: edit List<Body>, world: view World) {
+//         }                                               parallelFor(edit bodies, 64, advance__element, view world)
+//     }                                               }
+//
+// `for i in 0..items.length { ... items[i] ... }` is the same loop: each `items[i]` becomes the element, the element
+// function takes `i` as well when the body needs it, and `items.length` becomes a number read before the loop. So is a
+// loop over a typed range (std/index.kon), `for k in move ix.every<S, N>() { ... points[k] ... }` with
+// `points: edit ix.Table<S, N, T>`; there `k` is made again from the element's number.
+//
+// Nothing is assumed: the element function is checked as any other, so the loop runs in parallel only when the compiler
+// proves it pure. `@pure` refuses I/O, files, network, clocks, processes, C calls, unsafe code, atomics, locks and calls
+// it cannot see (contracts_v2.kon, K2-EFFECT); parallelFor's worker rules and the borrow checker refuse a shared value
+// that is written; Kon has no global mutable state. The only thing an iteration can write is the `edit` element it is
+// given: that holds whatever this file does. What this file refuses (K2-PARALLEL-001, `reason` below) are the loops whose
+// result would not be the serial loop's: any other use of the list, and a second thing with the index's name.
+// Parameters after the list are views and values. A single `view` is handed on; more than one thing travels in a
+// generated struct that every call reads: `struct advance__Shared` with one field each. The order elements are done in is
+// not defined; results are the serial loop's, since no iteration sees another's element.
+import "parser.kon" as parser
+import "syntax.kon" as syn
+import "tokens.kon" as tok
+import "derive_v2.kon" as derive
+
+pub struct Expansion {
+    bytes:List<u8>
+    origins:List<derive.Origin>
+    removed:List<u64>
+    // The refused node (0 when none) and why:
+    // 1 the body is not exactly one `for` loop over the list; 2 the first parameter is not `edit List<T>`;
+    // 3 the list is used other than as the loop's own element; 4 something else in the loop has the index's name;
+    // 5 `break` or `return` inside the loop (iterations would depend on each other); 6 the function is generic,
+    // async, returns a value or takes a context; 7 a parameter after the list is an `edit` (only the element may be
+    // written), a context or has a default.
+    rejected:u64
+    reason:u64
+    // For 3, 4 and 5, the offending token's bytes.
+    start:u64
+    end:u64
+}
+
+func ast(tree:view syn.Output, id:u64):syn.Node { return tree.nodes[id-1] }
+
+func add_text(out:edit List<u8>, value:str) {
+    out.addAll(value)
+}
+
+func add_bytes(out:edit List<u8>, source:ViewSlice<u8>, start:u64, end:u64) {
+    var i:u64=start
+    while i<end {
+        out.add(source[i])
+        i=i+1
+    }
+}
+
+func token_is(tree:view syn.Output, source:ViewSlice<u8>, token:u64, word:view str):bool {
+    let value=tree.tokens[token-1]
+    if value.end-value.start!=word.byteLength { return false }
+    for i in 0..word.byteLength { if source[value.start+i]!=word.byte(i) { return false } }
+    return true
+}
+
+func same_token(tree:view syn.Output, source:ViewSlice<u8>, left:u64, right:u64):bool {
+    let a=tree.tokens[left-1]
+    let b=tree.tokens[right-1]
+    if a.end-a.start!=b.end-b.start { return false }
+    for i in 0..a.end-a.start { if source[a.start+i]!=source[b.start+i] { return false } }
+    return true
+}
+
+// `break NAME` or `continue NAME` at `token`, with the name of the parallel loop itself.
+func names(tree:view syn.Output, source:ViewSlice<u8>, token:u64, name:u64):bool { return name!=0 && tree.tokens[token].kind==tok.Kind.Ident && same_token(tree,source,token+1,name) }
+func is_name(tree:view syn.Output, token:u64):bool { return tree.tokens[token-1].kind==tok.Kind.Ident }
+
+// The `@parallel_pure` attribute node, with no arguments.
+func marks(tree:view syn.Output, source:ViewSlice<u8>, node:u64):bool {
+    return bare(tree,source,node,"parallel_pure")
+}
+
+// An attribute `@word` with no arguments.
+func bare(tree:view syn.Output, source:ViewSlice<u8>, node:u64, word:view str):bool {
+    let value=ast(view tree,node)
+    return value.kind==syn.Kind.Attribute && value.a!=0 && value.b==0 && value.count==0 && token_is(view tree,source,value.a,word)
+}
+
+// The parameters of a function, in order.
+func parameters(tree:view syn.Output, function:syn.Node):List<u64> {
+    var out:List<u64> =list[]
+    var next=function.head
+    while next!=0 {
+        let entry=tree.edges[next-1]
+        out.add(entry.value)
+        next=entry.next
+    }
+    return take out
+}
+
+// The text of a type node.
+func text_of(source:ViewSlice<u8>, node:syn.Node):List<u8> {
+    var out:List<u8> =list[]
+    add_bytes(edit out,source,node.start,node.end)
+    return take out
+}
+
+func starts(text:view List<u8>, at:u64, word:str):bool {
+    if text.length<at+word.byteLength { return false }
+    for i in 0..word.byteLength { if text[at+i]!=word.byte(i) { return false } }
+    return true
+}
+
+func blank(c:u8):bool { return c==32 || c==9 || c==10 || c==13 }
+
+// For `edit List<T>`, the text of T; empty otherwise.
+func element_type(text:view List<u8>):List<u8> {
+    var out:List<u8> =list[]
+    if !starts(view text,0,"edit") { return take out }
+    var at:u64=4
+    if at>=text.length || !blank(text[at]) { return take out }
+    while at<text.length && blank(text[at]) { at=at+1 }
+    if !starts(view text,at,"List<") { return take out }
+    at=at+5
+    var end=text.length
+    while end>at && blank(text[end-1]) { end=end-1 }
+    if end==at || text[end-1]!=62 { return take out }
+    for i in at..end-1 { out.add(text[i]) }
+    return take out
+}
+
+// A typed table of std/index.kon: `edit ix.Table<S, N, T>`. The text before `Table` (`ix.`, or nothing), of `S, N` and
+// of T; no T when the type is another one.
+struct TableType {
+    library:List<u8>
+    set:List<u8>
+    element:List<u8>
+}
+func table_type(text:view List<u8>):TableType {
+    var out=TableType{library:list[],set:list[],element:list[]}
+    if !starts(view text,0,"edit") || text.length<6 || !blank(text[4]) { return take out }
+    var at:u64=4
+    while at<text.length && blank(text[at]) { at=at+1 }
+    while at<text.length && !starts(view text,at,"Table<") {
+        // Only a name and its dot may stand before.
+        if text[at]==60 || text[at]==44 { return take out }
+        out.library.add(text[at])
+        at=at+1
+    }
+    if at>=text.length || out.library.length>0 && out.library[out.library.length-1]!=46 { return take out }
+    at=at+6
+    var end=text.length
+    while end>at && blank(text[end-1]) { end=end-1 }
+    if end==at || text[end-1]!=62 { return take out }
+    end=end-1
+    // The last comma outside inner `<...>`.
+    var depth:u64=0
+    var comma:u64=0
+    var commas:u64=0
+    for i in at..end {
+        if text[i]==60 || text[i]==40 || text[i]==91 { depth=depth+1 }
+        if (text[i]==62 || text[i]==41 || text[i]==93) && depth>0 { depth=depth-1 }
+        if text[i]==44 && depth==0 {
+            comma=i
+            commas=commas+1
+        }
+    }
+    if commas!=2 { return take out }
+    for i in at..comma { out.set.add(text[i]) }
+    for i in comma+1..end { out.element.add(text[i]) }
+    return take out
+}
+
+// Whether the loop's collection is `move ix.every<S, N>()` for that table: the same text, spaces aside.
+func every_index(tree:view syn.Output, source:ViewSlice<u8>, first:u64, last:u64, table:view TableType):bool {
+    if table.element.length==0 || last<first || tree.tokens[first-1].kind!=tok.Kind.Move { return false }
+    var wanted:List<u8> =list[]
+    for i in 0..table.library.length { wanted.add(table.library[i]) }
+    add_text(edit wanted,"every<")
+    for i in 0..table.set.length { wanted.add(table.set[i]) }
+    add_text(edit wanted,">()")
+    var at:u64=0
+    for i in tree.tokens[first-1].end..tree.tokens[last-1].end {
+        if blank(source[i]) { continue }
+        while at<wanted.length && blank(wanted[at]) { at=at+1 }
+        if at==wanted.length || wanted[at]!=source[i] { return false }
+        at=at+1
+    }
+    return at==wanted.length
+}
+
+// The parameter's borrow: 1 view, 2 edit, 0 a value.
+func borrow_of(text:view List<u8>):u64 {
+    if starts(view text,0,"view") && text.length>4 && blank(text[4]) { return 1 }
+    if starts(view text,0,"edit") && text.length>4 && blank(text[4]) { return 2 }
+    return 0
+}
+
+// The statements of a block.
+func statements(tree:view syn.Output, block:syn.Node):List<u64> {
+    var out:List<u64> =list[]
+    var next=block.head
+    while next!=0 {
+        let entry=tree.edges[next-1]
+        out.add(entry.value)
+        next=entry.next
+    }
+    return take out
+}
+
+// Whether the loop's collection is `0..ITEMS.length`, ITEMS the list parameter's name token.
+// `first`..`last` are the collection's tokens, between `in` and the body's `{`.
+func counted(tree:view syn.Output, source:ViewSlice<u8>, first:u64, last:u64, items:u64):bool {
+    if last<first || last-first!=4 { return false }
+    let f=first
+    if tree.tokens[f-1].kind!=tok.Kind.Integer || !token_is(view tree,source,f,"0") { return false }
+    if tree.tokens[f].kind!=tok.Kind.Range { return false }
+    if !same_token(view tree,source,f+2,items) || tree.tokens[f+1].kind!=tok.Kind.Ident { return false }
+    if tree.tokens[f+2].kind!=tok.Kind.Dot { return false }
+    return token_is(view tree,source,f+4,"length")
+}
+
+// A name token that is a use of a variable, not a field or method after `.`, nor a named argument or field label.
+func used(tree:view syn.Output, k:u64):bool {
+    if k>1 && tree.tokens[k-2].kind==tok.Kind.Dot { return false }
+    return true
+}
+
+// `items.length` at the token `k`, and not a method called so.
+func length_use(tree:view syn.Output, source:ViewSlice<u8>, k:u64, last:u64):bool {
+    return k+2<last && tree.tokens[k].kind==tok.Kind.Dot && token_is(view tree,source,k+2,"length") && tree.tokens[k+2].kind!=tok.Kind.LParen
+}
+
+pub func prepare(source:ViewSlice<u8>, tree:view syn.Output, ranges:edit List<parser.SourceRange>):Expansion {
+    var expansion=Expansion{bytes:list[],origins:list[],removed:list[],rejected:0,reason:0,start:0,end:0}
+    let root=ast(view tree,tree.root)
+    // A program without the attribute pays only for this walk over its top-level items.
+    var any=false
+    var scan=root.head
+    while scan!=0 {
+        let entry=tree.edges[scan-1]
+        scan=entry.next
+        if marks(view tree,source,entry.value) { any=true }
+    }
+    if !any { return take expansion }
+    var next=root.head
+    // The attributes directly before the current item; they go with the function's copy (as introspect_v2 does).
+    var leads:List<u64> =list[]
+    var marked=false
+    while next!=0 {
+        let entry=tree.edges[next-1]
+        next=entry.next
+        let function=ast(view tree,entry.value)
+        if function.kind==syn.Kind.Attribute {
+            leads.add(entry.value)
+            if marks(view tree,source,entry.value) { marked=true }
+            continue
+        }
+        var held:List<u64> =list[]
+        while leads.length>0 { held.add(leads.pop().unwrap()) }
+        let this_marked=marked
+        marked=false
+        if !this_marked { continue }
+        if function.kind!=syn.Kind.Function { continue }
+        if function.c==0 { continue }
+        let body=ast(view tree,function.c)
+        // A body this compile does not read (a unit built before) or an empty one keeps the function as it is.
+        if body.head==0 { continue }
+        let signature=ast(view tree,function.d)
+        if (function.flags&(syn.AsyncFunctionFlag|syn.SequenceFunctionFlag))!=0 || signature.count!=0 {
+            expansion.rejected=entry.value
+            expansion.reason=6
+            return take expansion
+        }
+        if function.b!=0 {
+            let result=ast(view tree,function.b)
+            let result_text=text_of(source,result)
+            if !(result_text.length==0 || result_text.length==4 && starts(view result_text,0,"unit")) && result.end>result.start {
+                expansion.rejected=function.b
+                expansion.reason=6
+                return take expansion
+            }
+        }
+        let params=parameters(view tree,function)
+        if params.length==0 {
+            expansion.rejected=entry.value
+            expansion.reason=2
+            return take expansion
+        }
+        let list_param=ast(view tree,params[0])
+        let list_text=text_of(source,ast(view tree,list_param.b))
+        var element=element_type(view list_text)
+        let table=table_type(view list_text)
+        for i in 0..table.element.length { element.add(table.element[i]) }
+        if element.length==0 || (list_param.flags&2)!=0 || list_param.c!=0 {
+            expansion.rejected=params[0]
+            expansion.reason=2
+            return take expansion
+        }
+        let items=list_param.a
+        // The rest: views and values (no edit, no context, no default).
+        var views:u64=0
+        var values:u64=0
+        for p in 1..params.length {
+            let parameter=ast(view tree,params[p])
+            let parameter_text=text_of(source,ast(view tree,parameter.b))
+            let borrow=borrow_of(view parameter_text)
+            if borrow==2 || (parameter.flags&2)!=0 || parameter.c!=0 {
+                expansion.rejected=params[p]
+                expansion.reason=7
+                return take expansion
+            }
+            if borrow==1 { views=views+1 } else { values=values+1 }
+        }
+        let body_statements=statements(view tree,body)
+        if body_statements.length!=1 || ast(view tree,body_statements[0]).kind!=syn.Kind.For || ast(view tree,body_statements[0]).count!=0 {
+            expansion.rejected=function.c
+            expansion.reason=1
+            return take expansion
+        }
+        let loop=ast(view tree,body_statements[0])
+        let each=loop.op==tok.Kind.Edit
+        // The collection's tokens: after the binding and `in`, up to the body's `{`.
+        let first_token=loop.a+2
+        let last_token=ast(view tree,loop.c).first-1
+        let typed=table.element.length>0
+        if typed {
+            if each || !every_index(view tree,source,first_token,last_token,view table) {
+                expansion.rejected=loop.b
+                expansion.reason=1
+                return take expansion
+            }
+        } else if each {
+            // `for edit b in items`.
+            if first_token!=last_token || !same_token(view tree,source,first_token,items) {
+                expansion.rejected=loop.b
+                expansion.reason=1
+                return take expansion
+            }
+        } else if loop.op!=tok.Kind.Invalid || !counted(view tree,source,first_token,last_token,items) {
+            expansion.rejected=loop.b
+            expansion.reason=1
+            return take expansion
+        }
+        let index=loop.a
+        let inner=ast(view tree,loop.c)
+        // Which tokens of the loop are the use of a name, as the parser read them. A name that a `let`, a pattern, an
+        // inner loop or a closure's parameter gives to something new is not one.
+        var uses:List<bool> =list[]
+        if !each {
+            for i in inner.first..inner.last+1 { uses.add(false) }
+            for i in 0..tree.nodes.length {
+                let node=tree.nodes[i]
+                if node.kind==syn.Kind.Name && node.first==node.last && node.first>=inner.first && node.first<=inner.last { uses.set(node.first-inner.first,true) }
+            }
+        }
+        var takes_index=false
+        var takes_length=false
+        // Walk the loop body's tokens: the list only as `items[i]` or `items.length` (counted forms), no other thing with
+        // the index's name, no `break` or `return`, and `continue` outside nested loops becomes `return`.
+        var k=inner.first+1
+        var loops:List<u64> =list[]
+        var depth:u64=0
+        while k<inner.last {
+            let token=tree.tokens[k-1]
+            if token.kind==tok.Kind.LBrace { depth=depth+1 }
+            if token.kind==tok.Kind.RBrace {
+                if loops.length>0 && loops[loops.length-1]==depth { loops.pop() }
+                if depth>0 { depth=depth-1 }
+            }
+            if token.kind==tok.Kind.For || token.kind==tok.Kind.While { loops.add(depth+1) }
+            if token.kind==tok.Kind.Return || token.kind==tok.Kind.Break && (loops.length==0 || names(view tree,source,k,loop.d)) {
+                expansion.rejected=function.c
+                expansion.reason=5
+                expansion.start=token.start
+                expansion.end=token.end
+                return take expansion
+            }
+            if token.kind==tok.Kind.Ident && used(view tree,k) {
+                if same_token(view tree,source,k,items) {
+                    if length_use(view tree,source,k,inner.last) && !each && !typed {
+                        takes_length=true
+                        k=k+3
+                        continue
+                    }
+                    let element_use=!each && k+3<=inner.last && tree.tokens[k].kind==tok.Kind.LBracket &&
+                        same_token(view tree,source,k+2,index) && tree.tokens[k+2].kind==tok.Kind.RBracket
+                    if !element_use || !uses[k+2-inner.first] {
+                        expansion.rejected=function.c
+                        expansion.reason=3
+                        expansion.start=token.start
+                        expansion.end=token.end
+                        return take expansion
+                    }
+                    k=k+4
+                    continue
+                }
+                if !each && same_token(view tree,source,k,index) {
+                    if !uses[k-inner.first] {
+                        expansion.rejected=function.c
+                        expansion.reason=4
+                        expansion.start=token.start
+                        expansion.end=token.end
+                        return take expansion
+                    }
+                    takes_index=true
+                }
+            }
+            k=k+1
+        }
+        // One view goes as it is. Anything more goes in a struct.
+        let bundled=values>0 || views>1 || takes_length
+        // Emit: the element function, the shared struct when there is one, then the function with one call.
+        if expansion.bytes.length==0 { add_bytes(edit expansion.bytes,source,0,source.length) }
+        let begin=expansion.bytes.length
+        var name:List<u8> =list[]
+        let name_token=tree.tokens[function.a-1]
+        add_bytes(edit name,source,name_token.start,name_token.end)
+        var element_name:List<u8> =list[]
+        for i in 0..name.length { element_name.add(name[i]) }
+        add_text(edit element_name,"__element")
+        if bundled {
+            let shared_start=expansion.bytes.length
+            add_text(edit expansion.bytes,"struct ")
+            for i in 0..name.length { expansion.bytes.add(name[i]) }
+            add_text(edit expansion.bytes,"__Shared {{\n")
+            for p in 1..params.length {
+                let parameter=ast(view tree,params[p])
+                let field=tree.tokens[parameter.a-1]
+                add_bytes(edit expansion.bytes,source,field.start,field.end)
+                add_text(edit expansion.bytes,": ")
+                let ty=ast(view tree,parameter.b)
+                add_bytes(edit expansion.bytes,source,ty.start,ty.end)
+                expansion.bytes.add(10)
+            }
+            if takes_length { add_text(edit expansion.bytes,"length__: u64\n") }
+            add_text(edit expansion.bytes,"}}\n")
+            expansion.origins.add(derive.Origin{first:shared_start,last:expansion.bytes.length,start:function.start,end:tree.tokens[body.first-1].start,linear:false,made:0})
+        }
+        // The element function: written as the loop, so its diagnostics point at the loop.
+        let element_start=expansion.bytes.length
+        // The loop's arithmetic is in it now, so `@wraps` goes with it (spec 1.4).
+        for i in 0..held.length { if bare(view tree,source,held[i],"wraps") { add_text(edit expansion.bytes,"@wraps\n") } }
+        add_text(edit expansion.bytes,"@pure\nfunc ")
+        for i in 0..element_name.length { expansion.bytes.add(element_name[i]) }
+        expansion.bytes.add(40)
+        if each {
+            let binding=tree.tokens[index-1]
+            add_bytes(edit expansion.bytes,source,binding.start,binding.end)
+        } else { add_text(edit expansion.bytes,"element__") }
+        add_text(edit expansion.bytes,": edit ")
+        for i in 0..element.length { expansion.bytes.add(element[i]) }
+        if takes_index {
+            add_text(edit expansion.bytes,", ")
+            if typed { add_text(edit expansion.bytes,"number__") } else { add_bytes(edit expansion.bytes,source,tree.tokens[index-1].start,tree.tokens[index-1].end) }
+            add_text(edit expansion.bytes,": u64")
+        }
+        if views==1 && !bundled {
+            add_text(edit expansion.bytes,", ")
+            let shared=ast(view tree,params[1])
+            add_bytes(edit expansion.bytes,source,shared.start,shared.end)
+        } else if bundled {
+            add_text(edit expansion.bytes,", shared__: view ")
+            for i in 0..name.length { expansion.bytes.add(name[i]) }
+            add_text(edit expansion.bytes,"__Shared")
+        }
+        add_text(edit expansion.bytes,") {{\n")
+        if takes_index && typed {
+            add_text(edit expansion.bytes,"let ")
+            add_bytes(edit expansion.bytes,source,tree.tokens[index-1].start,tree.tokens[index-1].end)
+            add_text(edit expansion.bytes," = ")
+            for i in 0..table.library.length { expansion.bytes.add(table.library[i]) }
+            add_text(edit expansion.bytes,"at<")
+            for i in 0..table.set.length { expansion.bytes.add(table.set[i]) }
+            add_text(edit expansion.bytes,">(number__)\n")
+        }
+        if bundled {
+            for p in 1..params.length {
+                let parameter=ast(view tree,params[p])
+                let field=tree.tokens[parameter.a-1]
+                add_text(edit expansion.bytes,"let ")
+                add_bytes(edit expansion.bytes,source,field.start,field.end)
+                add_text(edit expansion.bytes," = shared__.")
+                add_bytes(edit expansion.bytes,source,field.start,field.end)
+                expansion.bytes.add(10)
+            }
+        }
+        expansion.origins.add(derive.Origin{first:element_start,last:expansion.bytes.length,start:loop.start,end:inner.start,linear:false,made:0})
+        // The loop body's text, `items[i]` -> `element__` and `continue` -> `return` outside nested loops.
+        var at=tree.tokens[inner.first-1].end
+        k=inner.first+1
+        loops=list[]
+        depth=0
+        while k<inner.last {
+            let token=tree.tokens[k-1]
+            var replaced=false
+            var replacement:str=""
+            var span_end=token.end
+            var skip:u64=1
+            if token.kind==tok.Kind.LBrace { depth=depth+1 }
+            if token.kind==tok.Kind.RBrace {
+                if loops.length>0 && loops[loops.length-1]==depth { loops.pop() }
+                if depth>0 { depth=depth-1 }
+            }
+            if token.kind==tok.Kind.For || token.kind==tok.Kind.While { loops.add(depth+1) }
+            let named=names(view tree,source,k,loop.d)
+            if token.kind==tok.Kind.Continue && (loops.length==0 || named) {
+                replaced=true
+                replacement="return"
+                if named {
+                    span_end=tree.tokens[k].end
+                    skip=2
+                }
+            }
+            if !each && token.kind==tok.Kind.Ident && used(view tree,k) && same_token(view tree,source,k,items) && length_use(view tree,source,k,inner.last) {
+                replaced=true
+                replacement="shared__.length__"
+                span_end=tree.tokens[k+1].end
+                skip=3
+            } else if !each && token.kind==tok.Kind.Ident && used(view tree,k) && same_token(view tree,source,k,items) {
+                replaced=true
+                replacement="element__"
+                span_end=tree.tokens[k+2].end
+                skip=4
+            }
+            if replaced {
+                if at<token.start {
+                    expansion.origins.add(derive.Origin{first:expansion.bytes.length,last:expansion.bytes.length+token.start-at,start:at,end:token.start,linear:true,made:0})
+                    add_bytes(edit expansion.bytes,source,at,token.start)
+                }
+                let from=expansion.bytes.length
+                add_text(edit expansion.bytes,replacement)
+                expansion.origins.add(derive.Origin{first:from,last:expansion.bytes.length,start:token.start,end:span_end,linear:false,made:0})
+                at=span_end
+            }
+            k=k+skip
+        }
+        let close=tree.tokens[inner.last-1].start
+        if at<close {
+            expansion.origins.add(derive.Origin{first:expansion.bytes.length,last:expansion.bytes.length+close-at,start:at,end:close,linear:true,made:0})
+            add_bytes(edit expansion.bytes,source,at,close)
+        }
+        add_text(edit expansion.bytes,"\n}}\n")
+        // The function itself: its own signature, the call in place of the loop.
+        // Its other attributes go with it; `@parallel_pure` is spent.
+        var h=held.length
+        while h>0 {
+            h=h-1
+            let attribute=ast(view tree,held[h])
+            expansion.removed.add(attribute.start)
+            if marks(view tree,source,held[h]) { continue }
+            expansion.origins.add(derive.Origin{first:expansion.bytes.length,last:expansion.bytes.length+attribute.end-attribute.start,start:attribute.start,end:attribute.end,linear:true,made:0})
+            add_bytes(edit expansion.bytes,source,attribute.start,attribute.end)
+            expansion.bytes.add(10)
+        }
+        let open=tree.tokens[body.first-1].end
+        expansion.origins.add(derive.Origin{first:expansion.bytes.length,last:expansion.bytes.length+open-function.start,start:function.start,end:open,linear:true,made:0})
+        add_bytes(edit expansion.bytes,source,function.start,open)
+        let call_start=expansion.bytes.length
+        add_text(edit expansion.bytes,"\n")
+        let list_name=tree.tokens[items-1]
+        if bundled {
+            add_text(edit expansion.bytes,"let shared__ = ")
+            for i in 0..name.length { expansion.bytes.add(name[i]) }
+            add_text(edit expansion.bytes,"__Shared {{ ")
+            for p in 1..params.length {
+                let parameter=ast(view tree,params[p])
+                let field=tree.tokens[parameter.a-1]
+                if p>1 { add_text(edit expansion.bytes,", ") }
+                add_bytes(edit expansion.bytes,source,field.start,field.end)
+                add_text(edit expansion.bytes,": ")
+                add_bytes(edit expansion.bytes,source,field.start,field.end)
+            }
+            if takes_length {
+                if params.length>1 { add_text(edit expansion.bytes,", ") }
+                add_text(edit expansion.bytes,"length__: ")
+                add_bytes(edit expansion.bytes,source,list_name.start,list_name.end)
+                add_text(edit expansion.bytes,".length")
+            }
+            add_text(edit expansion.bytes," }}\n")
+        }
+        if typed {
+            add_text(edit expansion.bytes,"let places__ = ")
+            add_bytes(edit expansion.bytes,source,list_name.start,list_name.end)
+            add_text(edit expansion.bytes,".places()\n")
+        }
+        add_text(edit expansion.bytes,"parallelFor(edit ")
+        if typed { add_text(edit expansion.bytes,"places__") } else { add_bytes(edit expansion.bytes,source,list_name.start,list_name.end) }
+        add_text(edit expansion.bytes,", 64, ")
+        for i in 0..element_name.length { expansion.bytes.add(element_name[i]) }
+        if views==1 && !bundled {
+            add_text(edit expansion.bytes,", view ")
+            let shared_name=tree.tokens[ast(view tree,params[1]).a-1]
+            add_bytes(edit expansion.bytes,source,shared_name.start,shared_name.end)
+        } else if bundled { add_text(edit expansion.bytes,", view shared__") }
+        add_text(edit expansion.bytes,")\n}}\n")
+        expansion.origins.add(derive.Origin{first:call_start,last:expansion.bytes.length,start:loop.start,end:loop.end,linear:false,made:0})
+        ranges.add(parser.SourceRange{start:begin,end:expansion.bytes.length})
+        expansion.removed.add(function.start)
+    }
+    return take expansion
+}

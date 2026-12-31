@@ -1,0 +1,1987 @@
+// kon ai-prove and proof sidecars (docs/v3/research/TRANSLATION_VALIDATION.md, Kon 4 Track 1).
+//
+// `kon ai-prove FILE [FUNCTION] [--spec SPEC.json] [--write] [--timeout SECONDS]` proves, with z3, that a function's
+// @ensures checks never trap when its @requires checks pass, and which of its other checks (bounds, division,
+// overflow) can never trap. It works on the function as the optimizer reads it: typed SSA after the ownership check.
+// A sidecar in .kon/proofs/FUNCTION.json beside the source adds loop invariants, termination measures and further
+// ensures; it is bound to the hashes of the function's source, of its IR, of what it calls, and of the compiler, and
+// carries a certificate over all of them. Nothing about proofs is written in .kon files.
+//
+// A `--kon-opt` build that finds sidecars leaves out a check only when the sidecar is current and untouched AND z3
+// proves again, in that build, that the check never traps. Anything else keeps the check.
+import "../ir/model_v2.kon" as ir
+import "attributes_v2.kon" as decl_attrs
+import "../lib/crypto.kon" as crypto
+import "../lib/json.kon" as json
+import "../lib/sys.kon" as sys
+import "../lib/text.kon" as text
+import "cli_host_v2.kon" as host
+import "fast_dev_v2.kon" as fd
+import "lexer.kon" as lexer
+import "tokens.kon" as tok
+import "opt_v2.kon" as opt
+import "placed_v2.kon" as placed
+import "overflow_words_v2.kon" as overflow_words
+import "loose_v2.kon" as loose
+import "proved_list_v2.kon" as proved_list
+import "../prover/prover.kon" as own
+import "smt_both_v2.kon" as both
+import "smt_v2.kon" as smt
+import "law_try_v2.kon" as attempts
+import "ssa_read_v2.kon" as reader
+import "ssa_v2.kon" as s
+import "tv_v2.kon" as tv
+
+func setting(key: str): String {
+    let found = host.env_var(key)
+    if found.isErr() { return String("") }
+    let option = (take found).unwrap()
+    if option.isNone() { return String("") }
+    return (take option).unwrap()
+}
+func say(line: view String) { let _ = host.print_text(line.sliceBytes(0, line.byteLength)) }
+func read_text(path: view String): Option<String> {
+    var bytes: List<u8> = list[]
+    let where_ = path.sliceBytes(0, path.byteLength)
+    if !sys.readFile(where_, edit bytes) { return none }
+    return String.fromBytes(take bytes)
+}
+func write_text(path: view String, value: view String): bool {
+    let where_ = path.sliceBytes(0, path.byteLength)
+    let bytes = text.toBytes(value)
+    return sys.writeFile(where_, view bytes)
+}
+func sha(value: view String): String {
+    let bytes = text.toBytes(value)
+    let digest = crypto.sha256(view bytes)
+    return crypto.hexEncode(view digest)
+}
+func json_text(value: view String): String {
+    var out = String("\"")
+    for i in 0..value.byteLength {
+        let c = value.byte(i)
+        if c == 34 || c == 92 { out.append("\\") }
+        if c == 10 { out.append("\\n") } else if c < 32 { out.append(" ") } else { out.append(value.sliceBytes(i, i + 1)) }
+    }
+    out.append("\"")
+    return take out
+}
+
+// ---------- the names of functions, from the front end ----------
+
+// One line per declaration: its number (the `@fN` of the IR), its name, its source file, and where it starts and ends
+// there, and 1 when it checks a promise as it returns (`@ensures`, or its struct's `@invariant`), else 0. Written by
+// cli_v2.kon for builds that prove or read sidecars. A generic function with `@ensures` that the program never makes an
+// instance of has a line too, with the number 0 (source_ir_v2.kon's `$unused_ensures`).
+// Then 1 for a function `--prove=decoder` proves never to stop, when this build is that proof, and 1 for a lemma (spec
+// 26.76).
+pub func names_table(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, root: view String): String {
+    var out = String("")
+    let wanted_ = decoders()
+    let promised = promising(m)
+    for d in 1..m.declarations.length + 1 {
+        let declaration = m.declarations[d - 1]
+        if declaration.kind != ir.DeclKind.Function && declaration.kind != ir.DeclKind.Method { continue }
+        let symbol = declaration.symbol
+        if symbol == 0 || symbol > m.symbols.length { continue }
+        let found = m.symbols[symbol - 1]
+        var name = String("")
+        if found.name != 0 && found.name <= m.names.length {
+            let range = m.names[found.name - 1]
+            var bytes_: List<u8> = list[]
+            for q in 0..range.count { bytes_.add(m.bytes[range.start + q]) }
+            let named = text.fromBytes(view bytes_)
+            if named.isSome() { name = (take named).unwrap() }
+        }
+        if name.byteLength == 0 { continue }
+        var source = String("")
+        var start: u64 = 0
+        var end: u64 = 0
+        if declaration.span != 0 && declaration.span <= m.spans.length {
+            let span = m.spans[declaration.span - 1]
+            start = span.start
+            end = span.end
+            if span.source != 0 && span.source <= m.sources.length {
+                let uri = m.sources[span.source - 1].uri
+                if uri != 0 && uri <= m.names.length {
+                    let range = m.names[uri - 1]
+                    var bytes_: List<u8> = list[]
+                    for q in 0..range.count { bytes_.add(m.bytes[range.start + q]) }
+                    let path = text.fromBytes(view bytes_)
+                    if path.isSome() { source = (take path).unwrap() }
+                }
+            }
+        }
+        let flag = promised[d - 1]
+        let body = if decl_attrs.integer_of(attributes, d, "$cached") != 0 { ".plain" } else { "" }
+        let line = "{d}{body}\t{name}\t{source}\t{start}\t{end}\t{flag}\n"
+        var decoder: u64 = 0
+        if wanted_.byteLength > 0 && same_path(view source, root) && chosen(m, declaration, view wanted_, view name, view source, start, end) { decoder = 1 }
+        var lemma: u64 = 0
+        if m.signatures[declaration.signature - 1].result == 1 {
+            for i in 0..attributes.length { if attributes[i].declaration == d && decl_attrs.named(view attributes[i].name, "ghost") { lemma = 1 } }
+        }
+        // A law of a type (laws_v2.kon): its type, interface, words, why no value can be made, and "free".
+        var law = String("")
+        for i in 0..attributes.length {
+            if attributes[i].declaration != d || !decl_attrs.named(view attributes[i].name, "law") { continue }
+            for k in 0..attributes[i].texts.length {
+                let said = text.fromBytes(view attributes[i].texts[k])
+                if k > 0 { law.append("\r") }
+                if said.isSome() {
+                    let part = (take said).unwrap()
+                    law.append(part.sliceBytes(0, part.byteLength))
+                }
+            }
+        }
+        var asks_ = flag
+        if law.byteLength > 0 { asks_ = 0 }
+        let line = "{d}\t{name}\t{source}\t{start}\t{end}\t{asks_}\t{decoder}\t{lemma}\t{law}\n"
+        out.append(line.sliceBytes(0, line.byteLength))
+    }
+    for i in 0..attributes.length {
+        let named = text.fromBytes(view attributes[i].name)
+        if named.isNone() || (take named).unwrap() != String("$unused_ensures") { continue }
+        let file = attributes[i].integers[0]
+        let from_ = attributes[i].integers[1]
+        let called = text.fromBytes(view attributes[i].texts[0])
+        if called.isNone() || file == 0 || file > m.sources.length { continue }
+        let name = (take called).unwrap()
+        let source = text_of(m, m.sources[file - 1].uri)
+        let line = "0\t{name}\t{source}\t{from_}\t{from_}\t1\t0\t0\t\n"
+        out.append(line.sliceBytes(0, line.byteLength))
+    }
+    return take out
+}
+func text_of(m: view ir.Module, name: u64): String {
+    if name == 0 || name > m.names.length { return String("") }
+    let range = m.names[name - 1]
+    var bytes_: List<u8> = list[]
+    for q in 0..range.count { bytes_.add(m.bytes[range.start + q]) }
+    var made = text.fromBytes(view bytes_)
+    if made.isNone() { return String("") }
+    return (take made).unwrap()
+}
+// The functions `--prove=decoder` proves in this build: their names joined by commas, `*` for every public function of
+// the file that is given bytes, or empty in every other build. KON_PROVE_DECODER is set by `before_build` alone, and
+// counts only in the build that proves the whole program and makes no image.
+pub func decoders(): String {
+    if !whole_program() { return String("") }
+    return setting("KON_PROVE_DECODER")
+}
+func chosen(m: view ir.Module, d: ir.Declaration, wanted_: view String, name: view String, source: view String, start: u64, end: u64): bool {
+    if wanted_ != String("*") { return in_list(wanted_, name) }
+    if d.kind != ir.DeclKind.Function || d.signature == 0 { return false }
+    let src = source_of(source, start, end)
+    let open = String("pub ")
+    if src.byteLength < 4 || String(src.sliceBytes(0, 4)) != open { return false }
+    let given = m.signatures[d.signature - 1].parameters
+    for i in 0..given.count {
+        var ty = m.parameters[given.start + i].ty
+        if ty != 0 && m.types[ty - 1].kind == ir.TypeKind.View { ty = m.types[ty - 1].element }
+        if ty == 0 { continue }
+        let kind = m.types[ty - 1].kind
+        let element = m.types[ty - 1].element
+        if kind != ir.TypeKind.List && kind != ir.TypeKind.ViewSlice || element == 0 { continue }
+        if m.types[element - 1].kind == ir.TypeKind.Integer && m.types[element - 1].bits == 8 { return true }
+    }
+    return false
+}
+// For each declaration, 1 when its body checks a promise as it returns.
+func promising(m: view ir.Module): List<u64> {
+    var out: List<u64> = list[]
+    for d in 0..m.declarations.length { out.add(0) }
+    for i in 0..m.nodes.length {
+        let n = m.nodes[i]
+        if n.kind != ir.NodeKind.Call || n.call_target != ir.CallTargetKind.Declaration || n.a == 0 || n.a > m.declarations.length { continue }
+        let callee = m.declarations[n.a - 1]
+        if callee.kind != ir.DeclKind.Builtin || callee.symbol == 0 { continue }
+        // A function with a ghost computation promises that it ends, which its callers' proofs lean on (spec 26.50).
+        let called = text_of(m, m.symbols[callee.symbol - 1].name)
+        if called != String("$postcondition") && called != String("$ghost") && called != String("$decreases") { continue }
+        if n.scope == 0 || n.scope > m.scopes.length { continue }
+        let function = m.scopes[n.scope - 1].function
+        if function == 0 || function > m.functions.length { continue }
+        let owner = m.functions[function - 1].declaration
+        // 2: a ghost computation and no other promise.
+        if owner == 0 || owner > out.length { continue }
+        if called != String("$ghost") { out[owner - 1] = 1 } else if out[owner - 1] == 0 { out[owner - 1] = 2 }
+    }
+    return take out
+}
+struct Named {
+    number: u64
+    name: String
+    source: String
+    start: u64
+    end: u64
+    promised: bool
+    ghost_only: bool
+    decoder: bool
+    lemma: bool
+    // The parts of a law, or none.
+    law: List<String>
+}
+// A law that was asked of a type: what z3 said, by the function's place in `names`.
+struct Asked {
+    at: u64
+    status: String
+    reason: String
+}
+func parse_table(table: view String): List<Named> {
+    var out: List<Named> = list[]
+    var at: u64 = 0
+    while at < table.byteLength {
+        var end = at
+        while end < table.byteLength && table.byte(end) != 10 { end += 1 }
+        var fields: List<String> = list[]
+        var from_ = at
+        for k in at..end + 1 {
+            if k == end || table.byte(k) == 9 {
+                fields.add(String(table.sliceBytes(from_, k)))
+                from_ = k + 1
+            }
+        }
+        if fields.length == 9 {
+            out.add(Named { number: number_of(view fields[0]), name: fields[1].clone(), source: fields[2].clone(), start: number_of(view fields[3]), end: number_of(view fields[4]), promised: number_of(view fields[5]) != 0, ghost_only: number_of(view fields[5]) == 2, decoder: number_of(view fields[6]) == 1, lemma: number_of(view fields[7]) == 1, law: parts_of(view fields[8]) })
+        }
+        at = end + 1
+    }
+    return take out
+}
+// What `\r` divides.
+func parts_of(value: view String): List<String> {
+    var out: List<String> = list[]
+    if value.byteLength == 0 { return take out }
+    var from_: u64 = 0
+    for k in 0..value.byteLength + 1 {
+        if k < value.byteLength && value.byte(k) != 13 { continue }
+        out.add(String(value.sliceBytes(from_, k)))
+        from_ = k + 1
+    }
+    return take out
+}
+func number_of(value: view String): u64 {
+    var n: u64 = 0
+    for i in 0..value.byteLength {
+        let c = value.byte(i)
+        if c >= 48 && c <= 57 { n = n * 10 + ((c - 48) as u64) }
+        // `12.plain` is the body of a `@cached` function (cached_v2.kon); 12 only looks its results up.
+        if c == 112 && i > 0 && value.byte(i - 1) == 46 { n = n + 1099511627776 }
+    }
+    return n
+}
+
+// ---------- hashes ----------
+
+// The function's source without comments and with spaces made one, from its declaration to its closing brace.
+func source_of(path: view String, start: u64, end: u64): String {
+    // Under the edit gate of kon mcp the edited text, not yet written, stands in for the file.
+    var file = path.clone()
+    let replaced = host.overlay_of(path.sliceBytes(0, path.byteLength))
+    if replaced.isSome() { file = (take replaced).unwrap() }
+    let read = read_text(view file)
+    if read.isNone() { return String("") }
+    let all = (take read).unwrap()
+    if start >= all.byteLength { return String("") }
+    // The declaration's span, and on to the brace that closes its body.
+    var stop = end
+    if stop > all.byteLength { stop = all.byteLength }
+    var at = start
+    var depth: u64 = 0
+    var opened = false
+    var in_text = false
+    while at < all.byteLength {
+        let c = all.byte(at)
+        if in_text {
+            if c == 92 { at += 1 } else if c == 34 { in_text = false }
+        } else if c == 34 { in_text = true }
+        else if c == 47 && at + 1 < all.byteLength && all.byte(at + 1) == 47 {
+            while at < all.byteLength && all.byte(at) != 10 { at += 1 }
+            continue
+        } else if c == 123 {
+            depth += 1
+            opened = true
+        } else if c == 125 && depth > 0 {
+            depth -= 1
+            if depth == 0 && opened {
+                at += 1
+                break
+            }
+        }
+        at += 1
+    }
+    if at > stop { stop = at }
+    var out = String("")
+    var space = false
+    var k = start
+    in_text = false
+    while k < stop {
+        let c = all.byte(k)
+        if !in_text && c == 47 && k + 1 < stop && all.byte(k + 1) == 47 {
+            while k < stop && all.byte(k) != 10 { k += 1 }
+            continue
+        }
+        if c == 34 && (k == 0 || all.byte(k - 1) != 92) { in_text = !in_text }
+        let blank = !in_text && (c == 32 || c == 9 || c == 10 || c == 13)
+        if blank { space = true } else {
+            if space && out.byteLength > 0 { out.append(" ") }
+            space = false
+            out.append(all.sliceBytes(k, k + 1))
+        }
+        k += 1
+    }
+    return take out
+}
+// The IR text of function `f`, and of the functions and declarations it names.
+func ir_text(t: view str, x: view fd.State, f: u64): String {
+    let fun_ = x.functions[f]
+    return String(t.sliceBytes(fun_.start, fun_.end))
+}
+func symbol_text(t: view str, x: view fd.State, f: u64): String {
+    let fun_ = x.functions[f]
+    let line_end = fd.end_of_line(t, fun_.start)
+    var at = fun_.start
+    while at < line_end && t.byte(at) != 64 { at += 1 }
+    if at == line_end { return String("") }
+    let stop = fd.name_end(t, at)
+    return String(t.sliceBytes(at + 1, stop))
+}
+func deps_text(t: view str, x: view fd.State, f: u64): String {
+    let fun_ = x.functions[f]
+    var out = String("")
+    var names: List<String> = list[]
+    let own = symbol_text(t, x, f)
+    // A lemma it names, and all that lemma leans on, is part of what its proof is bound to (spec 26.76).
+    let leaned = names_lemmas(t, x, f)
+    var texts: List<String> = list[]
+    for i in 0..leaned.length { add_texts(edit texts, t, x, "f{leaned[i]}") }
+    for i in 0..texts.length {
+        for g in 0..x.functions.length {
+            if symbol_text(t, x, g) != texts[i] { continue }
+            let piece = ir_text(t, x, g)
+            out.append(piece.sliceBytes(0, piece.byteLength))
+        }
+    }
+    var at = fd.end_of_line(t, fun_.start)
+    while at < fun_.end {
+        if t.byte(at) != 64 {
+            at += 1
+            continue
+        }
+        let stop = fd.name_end(t, at)
+        let named = String(t.sliceBytes(at + 1, stop))
+        at = stop
+        if named == own { continue }
+        var seen = false
+        for k in 0..names.length { if names[k] == named { seen = true } }
+        if seen { continue }
+        // Its definition or declaration in the module.
+        for g in 0..x.functions.length {
+            let other = symbol_text(t, x, g)
+            if other == named {
+                let piece = ir_text(t, x, g)
+                out.append(piece.sliceBytes(0, piece.byteLength))
+            }
+        }
+        names.add(take named)
+    }
+    return take out
+}
+// Adds `symbol`, and every function it calls or names, through others too.
+func add_texts(texts: edit List<String>, t: view str, x: view fd.State, symbol: String) {
+    for i in 0..texts.length { if texts[i] == symbol { return } }
+    texts.add(symbol.clone())
+    for g in 0..x.functions.length {
+        if symbol_text(t, x, g) != symbol { continue }
+        let leaned = names_lemmas(t, x, g)
+        for i in 0..leaned.length { add_texts(edit texts, t, x, "f{leaned[i]}") }
+        var at = fd.end_of_line(t, x.functions[g].start)
+        while at < x.functions[g].end {
+            if t.byte(at) != 64 {
+                at += 1
+                continue
+            }
+            let stop = fd.name_end(t, at)
+            add_texts(edit texts, t, x, String(t.sliceBytes(at + 1, stop)))
+            at = stop
+        }
+    }
+}
+pub func compiler_hash(): String {
+    let me = host.executable()
+    if me.isErr() { return String("unknown") }
+    let path = (take me).unwrap()
+    var bytes: List<u8> = list[]
+    let where_ = path.sliceBytes(0, path.byteLength)
+    if !sys.readFile(where_, edit bytes) { return String("unknown") }
+    let digest = crypto.sha256(view bytes)
+    return crypto.hexEncode(view digest)
+}
+pub func z3_version(z3: view String): String {
+    let program = text.toBytes(z3)
+    let word = String("-version")
+    let flag = text.toBytes(view word)
+    sys.commandBegin()
+    sys.commandArgument(view program)
+    sys.commandArgument(view flag)
+    var output: List<u8> = list[]
+    if !sys.runCommand(true, edit output) { return if smt.by_ourselves() { String(own.NAME) } else { String("none") } }
+    var said = text.fromBytes(view output)
+    if said.isNone() { return String("none") }
+    let line = (take said).unwrap()
+    var end: u64 = 0
+    while end < line.byteLength && line.byte(end) != 10 && line.byte(end) != 13 { end += 1 }
+    // Kon's own is asked where z3 gives up, or has to say so too (smt_v2.kon).
+    return if both.wanted() == 2 { String(line.sliceBytes(0, end)) } else { "{line.sliceBytes(0, end)}; {own.NAME}" }
+}
+
+// ---------- sidecars ----------
+
+struct Binding {
+    ast: String
+    ir: String
+    deps: String
+    compiler: String
+    z3: String
+}
+struct Sidecar {
+    // 0 none, 1 read, 2 not valid JSON or fields of the wrong kind
+    state: u64
+    problem: String
+    spec: tv.Spec
+    elide: bool
+    ast: String
+    ir: String
+    deps: String
+    compiler: String
+    z3: String
+    certificate: String
+    path: String
+    // SHA-256 of the bytes parsed: what the trust report names, never a second read of the file.
+    digest: String
+}
+// The folders .kon and .kon/proofs beside the source, and the sidecar in them, written with the source's own separator
+// (a \\?\ path takes only backslashes).
+func proofs_dir(source: view String, inner: bool): String {
+    var cut = source.byteLength
+    while cut > 0 && source.byte(cut - 1) != 47 && source.byte(cut - 1) != 92 { cut -= 1 }
+    let dir = source.sliceBytes(0, cut)
+    var sep = String("/")
+    if cut > 0 && source.byte(cut - 1) == 92 { sep = String("\\") }
+    if inner { return "{dir}.kon{sep}proofs" }
+    return "{dir}.kon"
+}
+func sidecar_path(source: view String, function: view String): String {
+    let dir = proofs_dir(source, true)
+    var sep = String("/")
+    if dir.byteLength > 7 && dir.byte(dir.byteLength - 7) == 92 { sep = String("\\") }
+    return "{dir}{sep}{function}.json"
+}
+// The spec's own text, the same however the file was spaced: what the certificate covers besides the hashes.
+func payload_text(spec: view tv.Spec, elide: bool): String {
+    var out = String("v1")
+    for i in 0..spec.invariants.length {
+        let line = "\ninvariant {spec.invariant_loops[i]} {spec.invariants[i]}"
+        out.append(line.sliceBytes(0, line.byteLength))
+    }
+    for i in 0..spec.measures.length {
+        let line = "\nmeasure {spec.measure_loops[i]} {spec.measures[i]}"
+        out.append(line.sliceBytes(0, line.byteLength))
+    }
+    for i in 0..spec.ensures.length {
+        let line = "\nensures {spec.ensures[i]}"
+        out.append(line.sliceBytes(0, line.byteLength))
+    }
+    if elide { out.append("\nelide") }
+    return take out
+}
+func certificate_of(b: view Binding, spec: view tv.Spec, elide: bool): String {
+    let payload = payload_text(spec, elide)
+    let all = "kon-proof-certificate v1\nast {b.ast}\nir {b.ir}\ndeps {b.deps}\ncompiler {b.compiler}\nz3 {b.z3}\n{payload}\nproved\n"
+    return sha(view all)
+}
+// Reads the spec fields of a JSON object (a sidecar or a --spec file).
+func read_spec(doc: view json.Document, root: u64, out: edit tv.Spec, problem: edit String): bool {
+    let invariants = doc.get(root, "loop_invariants")
+    if doc.exists(invariants) {
+        if !doc.isArray(invariants) {
+            problem.append("loop_invariants is not a list")
+            return false
+        }
+        for i in 0..doc.count(invariants) {
+            let item = doc.item(invariants, i)
+            let loop_ = doc.get(item, "loop")
+            let expr = doc.get(item, "smt")
+            if !doc.isNumber(loop_) || !doc.isText(expr) || doc.intOr(loop_, -1) < 0 {
+                problem.append("a loop invariant needs a loop number and smt text")
+                return false
+            }
+            out.invariant_loops.add(doc.intOr(loop_, 0) as u64)
+            out.invariants.add(doc.textOr(expr, ""))
+        }
+    }
+    let measures = doc.get(root, "measures")
+    if doc.exists(measures) {
+        if !doc.isArray(measures) {
+            problem.append("measures is not a list")
+            return false
+        }
+        for i in 0..doc.count(measures) {
+            let item = doc.item(measures, i)
+            let loop_ = doc.get(item, "loop")
+            let expr = doc.get(item, "smt")
+            if !doc.isNumber(loop_) || !doc.isText(expr) || doc.intOr(loop_, -1) < 0 {
+                problem.append("a measure needs a loop number and smt text")
+                return false
+            }
+            out.measure_loops.add(doc.intOr(loop_, 0) as u64)
+            out.measures.add(doc.textOr(expr, ""))
+        }
+    }
+    let ensures = doc.get(root, "ensures")
+    if doc.exists(ensures) {
+        if !doc.isArray(ensures) {
+            problem.append("ensures is not a list")
+            return false
+        }
+        for i in 0..doc.count(ensures) {
+            let item = doc.item(ensures, i)
+            if !doc.isText(item) {
+                problem.append("an ensures entry is not text")
+                return false
+            }
+            out.ensures.add(doc.textOr(item, ""))
+        }
+    }
+    // The SMT text may only use names, numbers, brackets and spaces: nothing that could end the query early.
+    for i in 0..out.invariants.length {
+        if !plain_smt(view out.invariants[i]) {
+            problem.append("smt text with unbalanced brackets or a character that is not allowed")
+            return false
+        }
+    }
+    for i in 0..out.measures.length {
+        if !plain_smt(view out.measures[i]) {
+            problem.append("smt text with unbalanced brackets or a character that is not allowed")
+            return false
+        }
+    }
+    for i in 0..out.ensures.length {
+        if !plain_smt(view out.ensures[i]) {
+            problem.append("smt text with unbalanced brackets or a character that is not allowed")
+            return false
+        }
+    }
+    return true
+}
+func plain_smt(value: view String): bool {
+    if value.byteLength == 0 { return false }
+    var depth: i64 = 0
+    for i in 0..value.byteLength {
+        let c = value.byte(i)
+        let fine = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 32 || c == 40 || c == 41 || c == 35 || c == 46 || c == 45 || c == 61 || c == 60 || c == 62 || c == 43 || c == 42
+        if !fine { return false }
+        if c == 40 { depth += 1 }
+        if c == 41 { depth -= 1 }
+        if depth < 0 { return false }
+    }
+    if depth != 0 { return false }
+    // One term, never a command: those would change the question.
+    let words: List<str> = list["assert", "check-sat", "push", "pop", "declare", "define", "set-", "get-", "echo", "exit", "reset"]
+    for i in 0..words.length {
+        let w = words[i]
+        for k in 0..value.byteLength {
+            if k + w.byteLength > value.byteLength { break }
+            var same = true
+            for q in 0..w.byteLength { if value.byte(k + q) != w.byte(q) { same = false } }
+            if same { return false }
+        }
+    }
+    return true
+}
+func load_sidecar(path: view String): Sidecar {
+    var out = Sidecar { state: 0, problem: String(""), spec: tv.empty_spec(), elide: false, ast: String(""), ir: String(""), deps: String(""), compiler: String(""), z3: String(""), certificate: String(""), path: path.clone(), digest: String("") }
+    let read = read_text(path)
+    if read.isNone() { return take out }
+    let body = (take read).unwrap()
+    out.digest = sha(view body)
+    out.state = 2
+    let doc = json.parse(view body)
+    if !doc.isValid() {
+        out.problem = String("the sidecar is not valid JSON")
+        return take out
+    }
+    let root = doc.root()
+    if !doc.isObject(root) || doc.intOr(doc.get(root, "kon_proof"), 0) != 1 {
+        out.problem = String("the sidecar is not a kon_proof 1 object")
+        return take out
+    }
+    let words: List<str> = list["ast_hash", "ir_hash", "deps_hash", "compiler", "z3", "certificate"]
+    for i in 0..words.length {
+        let field = doc.get(root, words[i])
+        if !doc.isText(field) {
+            out.problem = "the sidecar has no text field {words[i]}"
+            return take out
+        }
+    }
+    out.ast = doc.textOr(doc.get(root, "ast_hash"), "")
+    out.ir = doc.textOr(doc.get(root, "ir_hash"), "")
+    out.deps = doc.textOr(doc.get(root, "deps_hash"), "")
+    out.compiler = doc.textOr(doc.get(root, "compiler"), "")
+    out.z3 = doc.textOr(doc.get(root, "z3"), "")
+    out.certificate = doc.textOr(doc.get(root, "certificate"), "")
+    let elide = doc.get(root, "elide")
+    if doc.exists(elide) && !doc.isBool(elide) {
+        out.problem = String("elide is not true or false")
+        return take out
+    }
+    out.elide = doc.boolOr(elide, false)
+    var problem = String("")
+    if !read_spec(view doc, root, edit out.spec, edit problem) {
+        out.problem = take problem
+        return take out
+    }
+    out.state = 1
+    return take out
+}
+func sidecar_json(function: view String, b: view Binding, spec: view tv.Spec, elide: bool, certificate: view String): String {
+    let i1 = json_text(function)
+    let i2 = json_text(view b.z3)
+    var out = "{{\n  \"kon_proof\": 1,\n  \"function\": {i1},\n  \"ast_hash\": \"{b.ast}\",\n  \"ir_hash\": \"{b.ir}\",\n  \"deps_hash\": \"{b.deps}\",\n  \"compiler\": \"{b.compiler}\",\n  \"z3\": {i2},\n"
+    out.append("  \"loop_invariants\": [")
+    for i in 0..spec.invariants.length {
+        if i > 0 { out.append(", ") }
+        let i3 = json_text(view spec.invariants[i])
+        let piece = "{{\"loop\": {spec.invariant_loops[i]}, \"smt\": {i3}}}"
+        out.append(piece.sliceBytes(0, piece.byteLength))
+    }
+    out.append("],\n  \"measures\": [")
+    for i in 0..spec.measures.length {
+        if i > 0 { out.append(", ") }
+        let i4 = json_text(view spec.measures[i])
+        let piece = "{{\"loop\": {spec.measure_loops[i]}, \"smt\": {i4}}}"
+        out.append(piece.sliceBytes(0, piece.byteLength))
+    }
+    out.append("],\n  \"ensures\": [")
+    for i in 0..spec.ensures.length {
+        if i > 0 { out.append(", ") }
+        let piece = json_text(view spec.ensures[i])
+        out.append(piece.sliceBytes(0, piece.byteLength))
+    }
+    var flag = String("false")
+    if elide { flag = String("true") }
+    let tail = "],\n  \"elide\": {flag},\n  \"certificate\": \"{certificate}\"\n}}\n"
+    out.append(tail.sliceBytes(0, tail.byteLength))
+    return take out
+}
+
+// The names of a function's parameters, from its source text.
+func parameter_names(src: view String): List<String> {
+    var out: List<String> = list[]
+    var at: u64 = 0
+    while at < src.byteLength && src.byte(at) != 40 { at += 1 }
+    if at == src.byteLength { return take out }
+    at += 1
+    var depth: u64 = 0
+    var start = at
+    while at < src.byteLength {
+        let c = src.byte(at)
+        if c == 40 || c == 60 || c == 91 { depth += 1 }
+        if (c == 41 || c == 62 || c == 93) && depth > 0 { depth -= 1 }
+        else if c == 41 && depth == 0 || c == 44 && depth == 0 {
+            // `name: type`, the name being the first word.
+            var k = start
+            while k < at && src.byte(k) == 32 { k += 1 }
+            var end = k
+            while end < at && src.byte(end) != 58 && src.byte(end) != 32 { end += 1 }
+            if end > k { out.add(String(src.sliceBytes(k, end))) }
+            start = at + 1
+            if c == 41 { break }
+        }
+        at += 1
+    }
+    return take out
+}
+func hex_value(text_: view String, from_: u64, to: u64): u64 {
+    var v: u64 = 0
+    for i in from_..to {
+        let c = text_.byte(i)
+        var d: u64 = 0
+        if c >= 48 && c <= 57 { d = (c - 48) as u64 }
+        else if c >= 97 && c <= 102 { d = (c - 87) as u64 }
+        else if c >= 65 && c <= 70 { d = (c - 55) as u64 }
+        v = v * 16 + d
+    }
+    return v
+}
+// The number whose two's complement is this one's negative.
+@wraps
+func minus(value: u64): u64 { return 0 - value }
+// z3's ((p0 #x0000000000000001) (p1 #b1)) as JSON: each argument by its source name when the parameters are plain
+// scalars, with its bits and its value read without and with a sign.
+// With `plain`, as text for a person: `lo = 3, hi = 1`.
+func inputs_json(model: view String, names: view List<String>, hidden: bool, scalars: u64, plain: bool): String {
+    var out = String("{{")
+    if plain { out = String("") }
+    var at: u64 = 0
+    var first = true
+    while at < model.byteLength {
+        if model.byte(at) != 112 || at == 0 || model.byte(at - 1) != 40 {
+            at += 1
+            continue
+        }
+        var end = at + 1
+        while end < model.byteLength && model.byte(end) >= 48 && model.byte(end) <= 57 { end += 1 }
+        let digits_text = String(model.sliceBytes(at + 1, end))
+        let index = number_of(view digits_text)
+        var v = end
+        while v < model.byteLength && model.byte(v) != 35 { v += 1 }
+        if v + 2 >= model.byteLength { break }
+        let kind = model.byte(v + 1)
+        var stop = v + 2
+        while stop < model.byteLength && model.byte(stop) != 41 && model.byte(stop) != 32 { stop += 1 }
+        var bits: u64 = 0
+        var value: u64 = 0
+        if kind == 120 {
+            bits = (stop - v - 2) * 4
+            value = hex_value(model, v + 2, stop)
+        } else {
+            bits = stop - v - 2
+            for i in v + 2..stop { value = value * 2 + ((model.byte(i) - 48) as u64) }
+        }
+        var label = "p{index}"
+        var shift: u64 = 0
+        if hidden { shift = 1 }
+        if names.length + shift == scalars && index >= shift { label = names[index - shift].clone() }
+        if hidden && index == 0 { label = String("result_place") }
+        var signed_text = host.format_u64(value)
+        if bits > 0 && bits <= 64 {
+            var top: u64 = 1
+            top = top << (bits - 1)
+            if value & top != 0 {
+                var magnitude: u64 = minus(value)
+                if bits < 64 { magnitude = magnitude & ((top << 1) - 1) }
+                let digits = host.format_u64(magnitude)
+                signed_text = "-{digits}"
+            }
+        }
+        let unsigned_text = host.format_u64(value)
+        let raw = String(model.sliceBytes(v, stop))
+        if !first { out.append(",") }
+        var piece = "\"{label}\":{{\"bits\":\"{raw}\",\"unsigned\":\"{unsigned_text}\",\"signed\":\"{signed_text}\"}}"
+        if plain {
+            if !first { out.append(" ") }
+            piece = "{label} = {unsigned_text}"
+            if signed_text != unsigned_text { piece = "{label} = {signed_text} ({unsigned_text} unsigned)" }
+        }
+        first = false
+        out.append(piece.sliceBytes(0, piece.byteLength))
+        at = stop
+    }
+    if !plain { out.append("}}") }
+    return take out
+}
+
+// ---------- inside a build ----------
+
+// What a --kon-opt build does with proofs: answer `kon ai-prove`, and leave out checks that current sidecars prove.
+pub struct Proofs {
+    on: bool
+    names: List<Named>
+    // The `kon ai-prove` request, when there is one.
+    out: String
+    function: String
+    source: String
+    spec_path: String
+    write: bool
+    results: String
+    count: u64
+    proved: u64
+    ctx: tv.Context
+    compiler: String
+    z3_version: String
+    removed: u64
+    kept: u64
+    // One line per function whose checks this build left out, for kon build --trust-report (KON_TRUST_PROOFS).
+    trust: String
+    // KON_AI_PROVE_GATE=1, the edit gate of kon mcp: report every function with a sidecar, `current` without z3 when
+    // its binding is unchanged, else proved again with the sidecar's spec; and prove the functions in `function`
+    // (names joined by commas) of `source`, which the edit touched.
+    gate: bool
+    // The functions read so far, as they were read, by number: the optimizer reads a function after those it calls, so
+    // a proof can use the bodies of its callees. `by_symbol` gives a symbol's number plus one.
+    graphs: List<s.Graph>
+    ready: List<bool>
+    // Which of `graphs` are the promoted ones (`readied`).
+    readied: List<bool>
+    by_symbol: List<u64>
+    // KON_AI_PROVE_ALL=1, `kon build --prove` (spec 26.49): prove every function of the program that promises something
+    // as it returns, say which are not proved, and make no image. `answered` is parallel to `names`.
+    all: bool
+    // Not empty in the second build of `--prove=decoder`, which proves those functions never to stop (`decoders`).
+    decoders: String
+    answered: List<bool>
+    lines: String
+    // The laws asked, and for those that z3 does not prove the whole graphs of what tries them, by function.
+    laws: List<Asked>
+    tries: List<bool>
+    // The functions that come to a `todo` (spec 26.118), themselves or in what they call.
+    unwritten: List<bool>
+    whole: List<s.Graph>
+    whole_ready: List<bool>
+    // What became of the laws: how many failed, and the lines for the build and for --trust-report.
+    unlawful: u64
+    law_lines: String
+    law_trust: String
+    // The lemmas a proof of this build leans on, by number (spec 26.76), and those z3 has shown not to be proved.
+    leaned: List<u64>
+    unproved: List<u64>
+}
+// The lemmas function `f` names: the numbers of its `factNxM` labels, each once.
+func names_lemmas(t: view str, x: view fd.State, f: u64): List<u64> {
+    var out: List<u64> = list[]
+    let stop = x.functions[f].end
+    var at = x.functions[f].start
+    while at < stop {
+        if fd.begins(t, at, "fact") && at + 4 < stop && fd.digit(t.byte(at + 4)) {
+            var lemma: u64 = 0
+            var k = at + 4
+            while k < stop && fd.digit(t.byte(k)) {
+                lemma = lemma * 10 + ((t.byte(k) - 48) as u64)
+                k += 1
+            }
+            if !tv.contains(view out, lemma) { out.add(lemma) }
+        }
+        at = fd.end_of_line(t, at) + 1
+    }
+    return take out
+}
+// Naming a lemma counts as a call for the order the functions are read in, so a lemma, and what it calls, is read and
+// proved before every function that names it. Also notes which lemmas the proofs asked for lean on, and theirs.
+pub func lean(p: edit Proofs, t: view str, x: view fd.State, callees: edit List<List<u64>>) {
+    if !p.on { return }
+    var some_ = false
+    for i in 0..p.names.length { if p.names[i].lemma { some_ = true } }
+    if !some_ { return }
+    // By number, the place of a function plus one, and the lemmas it names.
+    var place: List<u64> = list[]
+    var named: List<List<u64>> = list[]
+    for f in 0..x.functions.length {
+        let number = own_number(t, x, f)
+        while place.length <= number { place.add(0) }
+        if number != 0 { place[number] = f + 1 }
+        named.add(names_lemmas(t, x, f))
+    }
+    for f in 0..named.length {
+        for k in 0..named[f].length { if named[f][k] < place.length && place[named[f][k]] != 0 { callees[f].add(place[named[f][k]] - 1) } }
+    }
+    for i in 0..p.names.length {
+        let number = p.names[i].number
+        if !may_ask(p, i) || number >= place.length || place[number] == 0 { continue }
+        for k in 0..named[place[number] - 1].length { if !tv.contains(view p.leaned, named[place[number] - 1][k]) { p.leaned.add(named[place[number] - 1][k]) } }
+    }
+    var at: u64 = 0
+    while at < p.leaned.length {
+        let lemma = p.leaned[at]
+        at += 1
+        if lemma >= place.length || place[lemma] == 0 { continue }
+        let from_ = place[lemma] - 1
+        for k in 0..named[from_].length { if !tv.contains(view p.leaned, named[from_][k]) { p.leaned.add(named[from_][k]) } }
+    }
+}
+// A `todo` never comes back, so every promise would hold where one is reached: nothing about such a function is proved.
+func note_unwritten(p: edit Proofs, t: view str, x: view fd.State, callees: view List<List<u64>>) {
+    var called_by: List<List<u64>> = list[]
+    for f in 0..x.functions.length {
+        p.unwritten.add(false)
+        called_by.add(list[])
+    }
+    for f in 0..callees.length { for k in 0..callees[f].length { called_by[callees[f][k]].add(f) } }
+    var next: List<u64> = list[]
+    for f in 0..x.functions.length {
+        var at = x.functions[f].start
+        while at < x.functions[f].end {
+            if fd.begins(t, at, "  call void @kon.assert.todo(") {
+                next.add(f)
+                break
+            }
+            at = fd.end_of_line(t, at) + 1
+        }
+    }
+    while next.length > 0 {
+        let f = next.pop().unwrap()
+        if p.unwritten[f] { continue }
+        p.unwritten[f] = true
+        for k in 0..called_by[f].length { next.add(called_by[f][k]) }
+    }
+}
+// The functions that trying a law may run: what the `kon_try` functions call, and what that calls.
+pub func laws_run(p: edit Proofs, t: view str, x: view fd.State, callees: view List<List<u64>>) {
+    if !p.on { return }
+    note_unwritten(edit p, t, x, callees)
+    if !p.all { return }
+    var next: List<u64> = list[]
+    for f in 0..x.functions.length {
+        p.tries.add(false)
+        let number = own_number(t, x, f)
+        if number == 0 { continue }
+        for i in 0..p.names.length { if p.names[i].number == number && begins(view p.names[i].name, "kon_try_") { next.add(f) } }
+    }
+    while next.length > 0 {
+        let f = next.pop().unwrap()
+        if p.tries[f] { continue }
+        p.tries[f] = true
+        for k in 0..callees[f].length { if !p.tries[callees[f][k]] { next.add(callees[f][k]) } }
+    }
+}
+func begins(value: view String, word: str): bool {
+    if value.byteLength < word.byteLength { return false }
+    for i in 0..word.byteLength { if value.byte(i) != word.byte(i) { return false } }
+    return true
+}
+// Locals become values, so that loops have phis to state invariants about. Each step is kept only when z3 proves it changes
+// nothing (tv_v2.validate).
+func promoted(ctx: edit tv.Context, work: edit s.Graph, name: view String, steps: edit String, unprepared: edit String, stuck: edit bool) {
+    let no_graphs: List<s.Graph> = list[]
+    let no_numbers: List<u64> = list[]
+    let no_flags: List<bool> = list[]
+    // Only promote: it keeps every block and branch where it was, and z3 shows each contract check taken in exactly the same runs
+    // before and after, so what is proved of the checks after holds of the function.
+    ctx.edges = tv.contract_edges(view work)
+    for round in 0..(3 as u64) {
+        var before = tv.copy_graph(view work)
+        var names: List<u64> = list[]
+        opt.split_copies(edit work, false)
+        let more = opt.promote(edit work, 0, edit names)
+        // What promote left as other names and as nothing leaves the blocks; no block or branch changes.
+        s.resolve(edit work)
+        s.arrange(edit work)
+        ctx.name = "{name}-prepare"
+        let said = tv.validate(edit before, edit work, ctx, view no_graphs, view no_numbers, view no_flags)
+        if said.hung { stuck = true }
+        if said.status != tv.Proved {
+            tv.restore(edit work, view before)
+            steps.append(" not-proved")
+            let word = tv.status_text(said.status)
+            unprepared = "{word}: {said.why}"
+            break
+        }
+        steps.append(" proved")
+        if !more { break }
+    }
+    ctx.edges.clear()
+}
+// The body of function `f` as a law gets it: its own locals are values already, which is asked of z3 for each function alone.
+func readied(ctx: edit tv.Context, graphs: edit List<s.Graph>, done: edit List<bool>, f: u64) {
+    while done.length <= f { done.add(false) }
+    if done[f] { return }
+    done[f] = true
+    var work = tv.copy_graph(view graphs[f])
+    var steps = String("")
+    var unprepared = String("")
+    var stuck = false
+    let name = "law_body_{f}"
+    promoted(edit ctx, edit work, view name, edit steps, edit unprepared, edit stuck)
+    graphs[f] = take work
+}
+// The functions a law calls, put where it calls them: what they hand over in memory, such as a struct of two numbers, is then a
+// value like any other, and z3 has numbers to compare in place of stores at addresses it knows nothing of. placed_v2.kon reads both
+// graphs side by side; what it does not find to be the same is not kept. A body with a loop stays outside.
+func bodies_put(ctx: edit tv.Context, graphs: edit List<s.Graph>, done: edit List<bool>, by_symbol: view List<u64>, ready: view List<bool>, work: edit s.Graph): String {
+    var said = String("")
+    for round in 0..(6 as u64) {
+        var calls: List<u64> = list[]
+        var size = opt.size(view work)
+        for b in work.order {
+            for id in work.blocks[b].items {
+                let call = work.ins[id]
+                if call.op != s.Call || call.imm >= by_symbol.length || by_symbol[call.imm] == 0 { continue }
+                let f = by_symbol[call.imm] - 1
+                if f >= graphs.length || !ready[f] || tv.has_loop(view graphs[f]) || graphs[f].params.length != call.count { continue }
+                size += opt.size(view graphs[f])
+                if size <= 3000 { calls.add(id) }
+            }
+        }
+        if calls.length == 0 { break }
+        for id in calls {
+            let f = by_symbol[work.ins[id].imm] - 1
+            readied(edit ctx, edit graphs, edit done, f)
+        }
+        var before = tv.copy_graph(view work)
+        for id in calls {
+            let f = by_symbol[work.ins[id].imm] - 1
+            opt.inline_call(edit work, id, view graphs[f])
+        }
+        s.resolve(edit work)
+        s.arrange(edit work)
+        s.arrange(edit before)
+        var why = tv.ill_formed(view before, view work)
+        if why.byteLength == 0 { why = placed.wrong(view before, view work, view graphs, by_symbol, ready, view ctx.quiet) }
+        if why.byteLength > 0 {
+            tv.restore(edit work, view before)
+            break
+        }
+        said.append(" bodies")
+    }
+    return take said
+}
+// What becomes of each law, once every function is read: proved, false for values that are shown, tried, or not decided.
+// Only the first and the third let the build go on, and the third is said.
+pub func judge_laws(p: edit Proofs, t: view str, x: view fd.State, function: view List<u64>) {
+    if !p.on || !p.all || p.decoders.byteLength > 0 { return }
+    for i in 0..p.names.length { if p.names[i].law.length > 0 && !p.answered[i] { p.laws.add(Asked { at: i, status: String("unsupported"), reason: String("the prover cannot read this function") }) } }
+    while p.whole.length < x.functions.length {
+        p.whole.add(s.graph())
+        p.whole_ready.add(false)
+    }
+    let no_z3 = p.z3_version.byteLength == 0 || p.z3_version == String("none")
+    var proved: u64 = 0
+    var tried: u64 = 0
+    for i in 0..p.laws.length {
+        let named = view p.names[p.laws[i].at]
+        let owner = named.law[0].clone()
+        let of = named.law[1].clone()
+        let said = named.law[2].clone()
+        let place = place_of(view named.source, named.start)
+        if p.laws[i].status == String("proved") {
+            proved += 1
+            p.law_trust = "{p.law_trust}  {owner}: {of}: {said}: proved\n"
+            continue
+        }
+        var why = p.laws[i].status.clone()
+        if p.laws[i].reason.byteLength > 0 { why = "{why}: {p.laws[i].reason}" }
+        if p.laws[i].status == String("counterexample") { why = String("z3 names a case, but it may be one that no value of this type is in") }
+        var found = attempts.Tried { held: 0, stopped: 0, example: String(""), why: named.law[3].clone() }
+        let runs = runs_of(p, t, x, p.laws[i].at)
+        if runs < x.functions.length { found = attempts.tried(t, x, view p.whole, view p.whole_ready, function, runs) }
+        if found.example.byteLength > 0 {
+            p.unlawful += 1
+            p.law_lines = "{p.law_lines}K2-LAW-002: {owner} at {place} breaks a law of {of}: {said} is false for {found.example}\n"
+            continue
+        }
+        if p.laws[i].status == String("counterexample") && named.law[4].byteLength > 0 {
+            p.unlawful += 1
+            p.law_lines = "{p.law_lines}K2-LAW-002: {owner} at {place} breaks a law of {of}: z3 found numbers for which {said} is false, though it held for the {found.held} sets of values tried\n"
+            continue
+        }
+        if no_z3 || found.held == 0 {
+            p.unlawful += 1
+            var other = found.why.clone()
+            if no_z3 { other = String("z3 did not run; put it on the PATH or name it in KON_Z3") }
+            p.law_lines = "{p.law_lines}K2-LAW-003: a law of {of} is neither proved nor tried for {owner} at {place}: {said} ({why}; {other})\n"
+            continue
+        }
+        tried += 1
+        var more = String("")
+        if found.stopped > 0 { more = ", and for {found.stopped} more a method stopped" }
+        p.law_lines = "{p.law_lines}K2-LAW: tried, not proved: {owner} at {place}, a law of {of}: {said} held for {found.held} sets of generated values{more} ({why})\n"
+        p.law_trust = "{p.law_trust}  {owner}: {of}: {said}: tried with {found.held} sets of generated values{more}, not proved ({why})\n"
+    }
+    let notes = setting("KON_LAW_NOTES")
+    p.law_lines.append(notes.sliceBytes(0, notes.byteLength))
+    for i in 0..notes.byteLength { if i == 0 || notes.byte(i - 1) == 10 { p.law_trust.append("  ") }
+        p.law_trust.append(notes.sliceBytes(i, i + 1)) }
+    p.law_trust = "{proved} proved, {tried} tried, not proved\n{p.law_trust}"
+    if p.laws.length > 0 { p.law_lines = "{p.law_lines}K2-LAW: {proved} of {p.laws.length} laws proved, {tried} tried with generated values\n" }
+}
+// The function that tries the law at `at`: the `kon_try` with its number, of the same type. Without one, how many there are.
+func runs_of(p: view Proofs, t: view str, x: view fd.State, at: u64): u64 {
+    let law = view p.names[at]
+    let number = String(law.name.sliceBytes(8, law.name.byteLength))
+    let name = "kon_try_{number}"
+    for i in 0..p.names.length {
+        let one = view p.names[i]
+        if one.start != law.start || one.end != law.end || one.name != name || one.source != law.source { continue }
+        for f in 0..x.functions.length { if own_number(t, x, f) == one.number { return f } }
+    }
+    return x.functions.length
+}
+// The number of function `f` in the names table, or 0.
+func own_number(t: view str, x: view fd.State, f: u64): u64 {
+    let symbol = symbol_text(t, x, f)
+    if symbol.byteLength < 2 || symbol.byte(0) != 102 { return 0 }
+    let digits = String(symbol.sliceBytes(1, symbol.byteLength))
+    return number_of(view digits)
+}
+// Whether this build may prove `names[at]` for its own sake.
+func may_ask(p: view Proofs, at: u64): bool {
+    let named = view p.names[at]
+    if p.all { return named.promised && p.decoders.byteLength == 0 || named.decoder }
+    if p.out.byteLength == 0 { return false }
+    if p.gate { return true }
+    return same_path(view named.source, view p.source) && (p.function.byteLength == 0 || p.function == named.name)
+}
+// Whether `name` is one of the comma-separated names in `list`.
+func in_list(list: view String, name: view String): bool {
+    var start: u64 = 0
+    for k in 0..list.byteLength + 1 {
+        if k == list.byteLength || list.byte(k) == 44 {
+            if k - start == name.byteLength {
+                var same = true
+                for q in 0..name.byteLength { if list.byte(start + q) != name.byte(q) { same = false } }
+                if same { return true }
+            }
+            start = k + 1
+        }
+    }
+    return false
+}
+pub func start(): Proofs {
+    var p = Proofs { on: false, names: list[], out: setting("KON_AI_PROVE_OUT"), function: setting("KON_AI_PROVE_FUNCTION"), source: setting("KON_AI_PROVE_SOURCE"), spec_path: setting("KON_AI_PROVE_SPEC"), write: false, results: String(""), count: 0, proved: 0, ctx: tv.Context { z3: String(""), file: String(""), seconds: 60, quiet: list[], name: String("prove"), keep: setting("KON_AI_PROVE_KEEP"), budget: 60000, heap: s.Heap { get: s.none_(), grow: s.none_(), free: s.none_() }, edges: list[], kept: list[], returned: list[], stored: list[], written: list[], apart: false, sure: list[], tagged: list[], lemmas: list[], facts: list[] }, compiler: String(""), z3_version: String(""), removed: 0, kept: 0, trust: String(""), gate: false, graphs: list[], ready: list[], readied: list[], by_symbol: list[], all: whole_program(), decoders: decoders(), answered: list[], lines: String(""), leaned: list[], unproved: list[], laws: list[], tries: list[], unwritten: list[], whole: list[], whole_ready: list[], unlawful: 0, law_lines: String(""), law_trust: String("") }
+    let write = setting("KON_AI_PROVE_WRITE")
+    p.write = write.byteLength == 1 && write.byte(0) == 49
+    let gate = setting("KON_AI_PROVE_GATE")
+    p.gate = gate.byteLength == 1 && gate.byte(0) == 49
+    let table_path = setting("KON_PROOF_NAMES")
+    if table_path.byteLength == 0 { return take p }
+    let table = read_text(view table_path)
+    if table.isNone() { return take p }
+    let body = (take table).unwrap()
+    p.names = parse_table(view body)
+    for i in 0..p.names.length { p.answered.add(false) }
+    p.on = true
+    p.ctx.z3 = tv.z3_path()
+    var file = setting("TEMP")
+    if file.byteLength == 0 { file = setting("TMPDIR") }
+    if file.byteLength == 0 { file = String(".") }
+    file.append("/kon-prove-")
+    let me = host.format_u64(host.process_id())
+    file.append(me.sliceBytes(0, me.byteLength))
+    file.append(".smt2")
+    p.ctx.file = take file
+    let seconds = setting("KON_AI_PROVE_TIMEOUT")
+    if seconds.byteLength > 0 { p.ctx.seconds = number_of(view seconds) }
+    if p.ctx.seconds == 0 { p.ctx.seconds = 1 }
+    return take p
+}
+// Whether path `a` (as the front end wrote it) names file `b` (as given), comparing from the end.
+func same_path(a: view String, b: view String): bool {
+    var skip: u64 = 0
+    // What follows the last `../`: the front end has written the path out.
+    for i in 2..b.byteLength { if (b.byte(i) == 47 || b.byte(i) == 92) && b.byte(i - 1) == 46 && b.byte(i - 2) == 46 { skip = i + 1 } }
+    while skip + 1 < b.byteLength && b.byte(skip) == 46 && (b.byte(skip + 1) == 47 || b.byte(skip + 1) == 92) { skip += 2 }
+    let n = b.byteLength - skip
+    if n == 0 || a.byteLength < n { return false }
+    if a.byteLength > n {
+        let before = a.byte(a.byteLength - n - 1)
+        if before != 47 && before != 92 { return false }
+    }
+    for i in 0..n {
+        var x = a.byte(a.byteLength - n + i)
+        var y = b.byte(skip + i)
+        if x == 92 { x = 47 }
+        if y == 92 { y = 47 }
+        if x >= 65 && x <= 90 { x += 32 }
+        if y >= 65 && y <= 90 { y += 32 }
+        if x != y { return false }
+    }
+    return true
+}
+func status_word(status: u64): String {
+    if status == tv.Proved { return String("proved") }
+    if status == tv.Refuted { return String("counterexample") }
+    if status == tv.Timeout { return String("timeout") }
+    if status == tv.Unsupported { return String("unsupported") }
+    if status == tv.Vacuous { return String("vacuous") }
+    return String("unknown")
+}
+// Keeps a function's graph as it was read, for the proofs of its callers.
+pub func remember(p: edit Proofs, t: view str, x: view fd.State, f: u64, g: view s.Graph) {
+    if !p.on { return }
+    while p.graphs.length <= f {
+        p.graphs.add(s.graph())
+        p.ready.add(false)
+    }
+    let symbol = x.functions[f].symbol
+    while p.by_symbol.length <= symbol { p.by_symbol.add(0) }
+    p.by_symbol[symbol] = f + 1
+    if f < p.tries.length && p.tries[f] {
+        while p.whole.length <= f {
+            p.whole.add(s.graph())
+            p.whole_ready.add(false)
+        }
+        p.whole[f] = tv.copy_graph(g)
+        p.whole_ready[f] = true
+    }
+    // What writes the report of an `assert` is as good as unknown: the program stops after it, whatever it does.
+    if g.ins.length > 2000 || tv.has_loop(g) || fd.begins(t, x.symbols[symbol].start, "@kon.assert.") { return }
+    p.graphs[f] = tv.copy_graph(g)
+    p.ready[f] = true
+}
+// A function that returns a large value is two here: `f4.sret` is what was written, and `f4` only calls it. Asking both
+// would count one function twice, and take the answer of the call for that of the body.
+func way_in(t: view str, x: view fd.State, f: u64, symbol: view String): bool {
+    let call = "@{symbol}.sret("
+    let fun_ = x.functions[f]
+    var at = fun_.start
+    while at + call.byteLength <= fun_.end {
+        var k: u64 = 0
+        while k < call.byteLength && t.byte(at + k) == call.byte(k) { k += 1 }
+        if k == call.byteLength { return true }
+        at += 1
+    }
+    return false
+}
+// Called for each function the optimizer read, before it changes anything.
+pub func check_function(p: edit Proofs, t: view str, x: view fd.State, f: u64, g: edit s.Graph) {
+    if !p.on { return }
+    let symbol = symbol_text(t, x, f)
+    if symbol.byteLength < 2 || symbol.byte(0) != 102 { return }
+    let digits = String(symbol.sliceBytes(1, symbol.byteLength))
+    let number = number_of(view digits)
+    var at = p.names.length
+    for i in 0..p.names.length { if p.names[i].number == number { at = i } }
+    if at == p.names.length || way_in(t, x, f, view symbol) { return }
+    let named = view p.names[at]
+    var asked = p.out.byteLength > 0 && same_path(view named.source, view p.source) && (p.function.byteLength == 0 || p.function == named.name)
+    let side_path = sidecar_path(view named.source, view named.name)
+    var side = load_sidecar(view side_path)
+    let side_digest = side.digest.clone()
+    let side_certificate = side.certificate.clone()
+    var touched = false
+    let decoder = p.decoders.byteLength > 0
+    if p.all {
+        asked = (named.promised || named.law.length > 0) && !decoder || named.decoder
+        if !asked && !(named.lemma && tv.contains(view p.leaned, number)) { return }
+        p.answered[at] = true
+    }
+    if p.gate {
+        touched = p.out.byteLength > 0 && same_path(view named.source, view p.source) && in_list(view p.function, view named.name)
+        if !(named.lemma && tv.contains(view p.leaned, number)) && side.state == 0 && (!touched || (g.marks.length == 0 && g.posts.length == 0 && g.ghosts.length == 0)) { return }
+        asked = p.out.byteLength > 0
+    }
+    // A lemma somebody leans on is proved here, before them, whoever asked for what.
+    let leaned = named.lemma && tv.contains(view p.leaned, number)
+    if !asked && !leaned && (side.state != 1 || !side.elide) { return }
+    if !asked && p.function.byteLength == 0 && side.state == 0 && g.marks.length == 0 && g.posts.length == 0 { return }
+    if asked && !decoder && p.function.byteLength == 0 && side.state == 0 && g.marks.length == 0 && g.posts.length == 0 && g.ghosts.length == 0 { return }
+    // What the proof is bound to.
+    if p.compiler.byteLength == 0 {
+        p.compiler = compiler_hash()
+        p.z3_version = z3_version(view p.ctx.z3)
+        // A proof by two provers is bound to both of them.
+        if both.wanted() > 1 {
+            let second = both.version()
+            p.z3_version = if second.byteLength == 0 { String("none") } else { "{p.z3_version}; cvc5 {second}" }
+        }
+    }
+    let src = source_of(view named.source, named.start, named.end)
+    let ir_ = ir_text(t, x, f)
+    let deps = deps_text(t, x, f)
+    let binding = Binding { ast: sha(view src), ir: sha(view ir_), deps: sha(view deps), compiler: p.compiler.clone(), z3: p.z3_version.clone() }
+    // Whether the function's own source changed since its sidecar: only then does the gate renew the sidecar. Its IR
+    // also differs in a build from another root file, where the proof is made again but the sidecar is left as it is.
+    var changed_word = String("false")
+    if side.state == 1 && side.ast != binding.ast { changed_word = String("true") }
+    var status = String("")
+    var reason = String("")
+    var spec = tv.empty_spec()
+    var elide = false
+    let unproven = unproved_lemma(p, t, x, f)
+    if f < p.unwritten.length && p.unwritten[f] {
+        status = String("unsupported")
+        reason = String("it comes to a `todo`, which is not written yet")
+    } else if unproven != p.names.length {
+        // Its proof would stand on nothing.
+        status = String("unproved_lemma")
+        reason = "it names the lemma {p.names[unproven].name}, which is not proved"
+    } else if side.state == 2 {
+        status = String("invalid_spec")
+        reason = side.problem.clone()
+    } else if side.state == 1 {
+        let unchanged = side.ast == binding.ast && side.ir == binding.ir && side.deps == binding.deps && side.compiler == binding.compiler && side.z3 == binding.z3
+        if p.gate && unchanged && certificate_of(view binding, view side.spec, side.elide) == side.certificate {
+            // Nothing the proof is bound to changed: it still holds, and z3 is not asked again.
+            status = String("current")
+        } else if p.gate && !unchanged {
+            // The edit changed what the proof is bound to: prove the same spec again.
+            spec = take side.spec
+            elide = side.elide
+        } else if p.all {
+            // A sidecar only suggests: its invariants are proved here with the rest, whoever wrote them and for what.
+            spec = take side.spec
+        } else if !unchanged {
+            status = String("stale")
+            reason = String("the sidecar was made for another source, IR, callee, compiler or z3")
+        } else if certificate_of(view binding, view side.spec, side.elide) != side.certificate {
+            status = String("tampered")
+            reason = String("the certificate does not match the sidecar")
+        } else {
+            spec = take side.spec
+            elide = side.elide
+        }
+    }
+    if asked && p.spec_path.byteLength > 0 && status.byteLength == 0 {
+        // A spec given on the command line, instead of the sidecar's.
+        let read = read_text(view p.spec_path)
+        if read.isNone() {
+            status = String("invalid_spec")
+            reason = String("the spec file cannot be read")
+        } else {
+            let body = (take read).unwrap()
+            let doc = json.parse(view body)
+            var given = tv.empty_spec()
+            var problem = String("")
+            if !doc.isValid() || !doc.isObject(doc.root()) {
+                status = String("invalid_spec")
+                reason = String("the spec is not a JSON object")
+            } else if !read_spec(view doc, doc.root(), edit given, edit problem) {
+                status = String("invalid_spec")
+                reason = take problem
+            } else {
+                spec = take given
+                elide = doc.boolOr(doc.get(doc.root(), "elide"), true)
+            }
+        }
+    }
+    var outcome = tv.Outcome { status: tv.Unknown, why: String(""), obligations: list[], loops: String("[]"), safe: list[], kept: list[], millis: 0, halts: list[], halts_said: list[], read: list[], tagged: false, needs: 0 }
+    var work = tv.copy_graph(view g)
+    var steps = String("")
+    var unprepared = String("")
+    var stuck = false
+    if status.byteLength == 0 {
+        if named.law.length > 0 { steps.append(bodies_put(edit p.ctx, edit p.graphs, edit p.readied, view p.by_symbol, view p.ready, edit work)) }
+        promoted(edit p.ctx, edit work, view named.name, edit steps, edit unprepared, edit stuck)
+        // KON_AI_PROVE_GRAPH=FILE writes the graph proved, as tv_v2.graph_text writes it.
+        let shown_path = setting("KON_AI_PROVE_GRAPH")
+        if shown_path.byteLength > 0 {
+            let shown = tv.graph_text(view work, view named.name)
+            let written = write_text(view shown_path, view shown)
+        }
+        var copy = tv.copy_graph(view work)
+        p.ctx.name = "{named.name}"
+        // A lemma is run by nobody, so it has to be shown that its `@ensures` are got to and hold for all its `@requires`
+        // allow: no check, call or loop of it may stop or go on for ever. It may lean on itself for something smaller, which
+        // the checks before the `$fact` mark show (`Error.Ghost` in source_ir_v2.kon).
+        spec.never_stops = decoder || named.lemma
+        if named.lemma { p.ctx.lemmas.add(number) }
+        if spec.never_stops && p.ctx.sure.length == 0 { note_sure(edit p.ctx, t, x) }
+        if stuck {
+            outcome.status = tv.Timeout
+            outcome.why = String("not tried")
+        } else { outcome = tv.prove_graph(edit copy, f + 1, view spec, view p.ctx, view p.graphs, view p.by_symbol, view p.ready) }
+        status = status_word(outcome.status)
+        reason = outcome.why.clone()
+        if outcome.needs != 0 {
+            for i in 0..p.names.length { if p.names[i].number == outcome.needs { reason = "what the lemma {p.names[i].name} needs is not shown where it is named" } }
+        }
+        if outcome.status != tv.Proved && unprepared.byteLength > 0 {
+            reason = "{reason}; the function could not be prepared, so its loops may lack values ({unprepared})"
+        }
+        // Only a proof made here and now removes checks: never a label in a file.
+        if !asked && elide && outcome.status == tv.Proved {
+            for i in 0..outcome.safe.length { tv.drop_check(edit work, outcome.safe[i]) }
+            if outcome.safe.length > 0 {
+                tv.restore(edit g, view work)
+                // The sidecar's bytes as this build read them, and the certificate it carries.
+                let line = "  {named.name} ({named.source}): {outcome.safe.length} checks left out, {outcome.kept.length} kept; sidecar {side_path} sha256 {side_digest}; certificate {side_certificate}\n"
+                p.trust.append(line.sliceBytes(0, line.byteLength))
+            }
+            p.removed += outcome.safe.length
+            p.kept += outcome.kept.length
+        } else if !asked { p.kept += outcome.safe.length + outcome.kept.length }
+    }
+    if named.lemma {
+        if status == String("proved") {
+            var promises: u64 = 0
+            for i in 0..outcome.obligations.length { if outcome.obligations[i].kind == String("ensures") && outcome.obligations[i].status == tv.Proved { promises += 1 } }
+            if promises == 0 {
+                status = String("vacuous")
+                reason = String("it shows nothing")
+            }
+        }
+        if outcome.halts.length > 0 && status != String("proved") {
+            let halt = view outcome.halts[0]
+            var called = p.names.length
+            if halt.kind == 10 && halt.symbol != 0 { called = named_at(p, t, x, halt.symbol - 1) }
+            if called < p.names.length { reason = "it is not shown that {p.names[called].name} ends here; a lemma that names itself for something smaller shows that of a function that calls itself" }
+            else if outcome.needs == 0 {
+                let why = halt_text(p, t, x, halt, outcome.halts_said[0], view named.source)
+                reason = "it may stop: {why}"
+            }
+        }
+        if status != String("proved") && status != String("current") {
+            var held: List<u64> = list[]
+            for i in 0..p.ctx.lemmas.length { if p.ctx.lemmas[i] != number { held.add(p.ctx.lemmas[i]) } }
+            p.ctx.lemmas = take held
+            p.unproved.add(number)
+        } else if !tv.contains(view p.ctx.lemmas, number) { p.ctx.lemmas.add(number) }
+    }
+    if !asked { return }
+    if decoder && !named.lemma {
+        if status == String("proved") {
+            var trusted = trusts(p, t, x, view named.source, named.start, named.end)
+            if trusted { trusted_word(edit reason, view named.name) }
+            for i in 0..outcome.read.length {
+                if trusted { break }
+                let known = named_at(p, t, x, outcome.read[i])
+                if known == p.names.length { continue }
+                let other = view p.names[known]
+                trusted = trusts(p, t, x, view other.source, other.start, other.end)
+                if trusted { trusted_word(edit reason, view other.name) }
+            }
+            if trusted { status = String("unsupported") }
+            // A caller proved later may lean on this: it holds whatever the function is given.
+            else if g.marks.length == 0 {
+                p.ctx.sure.add(x.functions[f].symbol)
+                if outcome.tagged { p.ctx.tagged.add(x.functions[f].symbol) }
+            }
+        }
+    } else if p.all && !named.lemma && status == String("proved") {
+        // A proof with no promise in it is not a proof of the promise.
+        var promises: u64 = 0
+        var wanted = "ensures"
+        if named.ghost_only { wanted = "ghost" }
+        for i in 0..outcome.obligations.length { if outcome.obligations[i].kind == String(wanted) && outcome.obligations[i].status == tv.Proved { promises += 1 } }
+        if promises == 0 {
+            status = String("vacuous")
+            reason = String("no run of the function gets to a return that checks it")
+        }
+    }
+    if named.law.length > 0 {
+        p.laws.add(Asked { at: at, status: take status, reason: take reason })
+        return
+    }
+    // The answer for kon ai-prove.
+    p.count += 1
+    if status == String("proved") { p.proved += 1 }
+    else if decoder {
+        let place = place_of(view named.source, named.start)
+        if outcome.halts.length == 0 {
+            let line = "K2-PROVE-002: {named.name} is not proved never to stop ({status}: {reason}) at {place}\n"
+            p.lines.append(line.sliceBytes(0, line.byteLength))
+        }
+        for i in 0..outcome.halts.length {
+            let why = halt_text(p, t, x, view outcome.halts[i], outcome.halts_said[i], view named.source)
+            let line = "K2-PROVE-002: {named.name} may stop: {why}\n"
+            p.lines.append(line.sliceBytes(0, line.byteLength))
+        }
+    } else if p.all {
+        var why = status.clone()
+        if reason.byteLength > 0 { why = "{status}: {reason}" }
+        if status == String("unknown") && outcome.status == tv.Unknown { why = "{why}; z3 found no proof and no counterexample, so a loop may need an invariant in .kon/proofs/{named.name}.json" }
+        for i in 0..outcome.obligations.length {
+            let o = view outcome.obligations[i]
+            if o.status != tv.Refuted { continue }
+            let given = parameter_names(view src)
+            let inputs = inputs_json(view o.model, view given, g.hidden, g.params.length, true)
+            var what = String("")
+            for k in 0..p.names.length { if outcome.needs != 0 && p.names[k].number == outcome.needs { what = "what the lemma {p.names[k].name} needs is " } }
+            why = "{what}false for {inputs}"
+            if inputs.byteLength == 0 { why = "{what}false" }
+            break
+        }
+        let place = place_of(view named.source, named.start)
+        if status == String("unproved_lemma") { why = reason.clone() }
+        var said = "what {named.name} promises"
+        if named.lemma { said = "the lemma {named.name}" }
+        let line = "K2-PROVE-001: {said} is not proved ({why}) at {place}\n"
+        p.lines.append(line.sliceBytes(0, line.byteLength))
+    }
+    var certificate = String("")
+    if status == String("proved") { certificate = certificate_of(view binding, view spec, elide) }
+    var touched_word = String("false")
+    if touched { touched_word = String("true") }
+    var refresh = String("null")
+    if p.gate && side.state == 1 && status == String("proved") {
+        let body = sidecar_json(view named.name, view binding, view spec, elide, view certificate)
+        refresh = json_text(view body)
+    }
+    var written = String("")
+    if p.write && status == String("proved") {
+        let body = sidecar_json(view named.name, view binding, view spec, elide, view certificate)
+        let kon_dir = proofs_dir(view named.source, false)
+        let inner_dir = proofs_dir(view named.source, true)
+        let _ = host.create_dir_view(kon_dir.sliceBytes(0, kon_dir.byteLength))
+        let _ = host.create_dir_view(inner_dir.sliceBytes(0, inner_dir.byteLength))
+        if write_text(view side_path, view body) { written = side_path.clone() }
+    }
+    var obligations = String("[")
+    for i in 0..outcome.obligations.length {
+        let o = view outcome.obligations[i]
+        if i > 0 { obligations.append(",") }
+        let word = status_word(o.status)
+        let i5 = json_text(view o.kind)
+        let piece = "{{\"kind\":{i5},\"block\":{o.block},\"status\":\"{word}\"}}"
+        obligations.append(piece.sliceBytes(0, piece.byteLength))
+    }
+    obligations.append("]")
+    var example = String("null")
+    for i in 0..outcome.obligations.length {
+        let o = view outcome.obligations[i]
+        if o.status == tv.Refuted && example == String("null") {
+            let i6 = json_text(view o.kind)
+            let names = parameter_names(view src)
+            let i7 = inputs_json(view o.model, view names, g.hidden, g.params.length, false)
+            example = "{{\"obligation\":{i6},\"block\":{o.block},\"inputs\":{i7}}}"
+        }
+    }
+    let total = outcome.safe.length + outcome.kept.length
+    if p.results.byteLength > 0 { p.results.append(",\n") }
+    let i8 = json_text(view named.name)
+    let i9 = json_text(view reason)
+    let i10 = json_text(view binding.z3)
+    let i11 = json_text(view side_path)
+    let i12 = json_text(view written)
+    let piece = "{{\"function\":{i8},\"symbol\":\"{symbol}\",\"status\":\"{status}\",\"reason\":{i9},\"obligations\":{obligations},\"counterexample\":{example},\"loops\":{outcome.loops},\"prepared\":\"{steps}\",\"checks\":{{\"total\":{total},\"never_trap\":{outcome.safe.length}}},\"binding\":{{\"ast_hash\":\"{binding.ast}\",\"ir_hash\":\"{binding.ir}\",\"deps_hash\":\"{binding.deps}\",\"compiler\":\"{binding.compiler}\",\"z3\":{i10}}},\"certificate\":\"{certificate}\",\"sidecar\":{i11},\"written\":{i12},\"sidecar_state\":{side.state},\"touched\":{touched_word},\"ast_changed\":{changed_word},\"refresh\":{refresh},\"ms\":{outcome.millis}}}"
+    p.results.append(piece.sliceBytes(0, piece.byteLength))
+}
+// The first lemma function `f` names that is not proved, as a place in `names`, or how many names there are.
+func unproved_lemma(p: view Proofs, t: view str, x: view fd.State, f: u64): u64 {
+    let leaned = names_lemmas(t, x, f)
+    let own = own_number(t, x, f)
+    for i in 0..leaned.length {
+        if leaned[i] == own || tv.contains(view p.ctx.lemmas, leaned[i]) { continue }
+        for k in 0..p.names.length { if p.names[k].number == leaned[i] { return k } }
+    }
+    return p.names.length
+}
+// What stands in the way of a proof about every input: code the compiler does not check.
+func trusts(p: view Proofs, t: view str, x: view fd.State, source: view String, start: u64, end: u64): bool {
+    let src = source_of(source, start, end)
+    let bytes_ = text.toBytes(view src)
+    let out = lexer.lex(view bytes_)
+    for i in 0..out.tokens.length { if out.tokens[i].kind == tok.Kind.Unsafe { return true } }
+    return false
+}
+func trusted_word(reason: edit String, name: view String) { reason = "{name} has an `unsafe` block, and what it does with memory is not checked" }
+// The place in `names` of the function a symbol of the module names, or how many names there are.
+func named_at(p: view Proofs, t: view str, x: view fd.State, symbol: u64): u64 {
+    let word = symbol_word(t, x, symbol)
+    if word.byteLength < 2 || word.byte(0) != 102 { return p.names.length }
+    let digits = String(word.sliceBytes(1, word.byteLength))
+    let number = number_of(view digits)
+    if number == 0 { return p.names.length }
+    for i in 0..p.names.length { if p.names[i].number == number { return i } }
+    return p.names.length
+}
+func symbol_word(t: view str, x: view fd.State, symbol: u64): String {
+    if symbol >= x.symbols.length || x.symbols[symbol].end <= x.symbols[symbol].start { return String("") }
+    var start = x.symbols[symbol].start
+    if t.byte(start) == 64 { start += 1 }
+    return String(t.sliceBytes(start, x.symbols[symbol].end))
+}
+// The allocator of the runtime: it gives null when there is no memory, and never stops the program itself. Nor does what writes the
+// report of an `assert`: the check after it does. Nor `List.filled` (`@listfilledN`), a loop that writes into room made once: like `reserve`
+// it stops only without memory.
+func note_sure(ctx: edit tv.Context, t: view str, x: view fd.State) {
+    for i in 0..x.symbols.length {
+        let word = symbol_word(t, x, i)
+        if word == String("kon_v2_alloc") || word == String("kon_v2_realloc") || word == String("kon_v2_free") || fd.begins(word.sliceBytes(0, word.byteLength), 0, "kon.assert.") || filled_list(view word) { ctx.sure.add(i) }
+    }
+}
+func filled_list(word: view String): bool {
+    let head = "listfilled"
+    if word.byteLength <= head.byteLength || !fd.begins(word.sliceBytes(0, word.byteLength), 0, head) { return false }
+    for i in head.byteLength..word.byteLength { if word.byte(i) < 48 || word.byte(i) > 57 { return false } }
+    return true
+}
+// A symbol as it is said to people: `"\6B\6F"`, how a name from C is written in the module, is `ko`.
+func spelled(word: String): String {
+    if word.byteLength < 2 || word.byte(0) != 34 { return take word }
+    var bytes: List<u8> = list[]
+    var at: u64 = 1
+    while at + 1 < word.byteLength {
+        if word.byte(at) == 92 && at + 3 < word.byteLength {
+            var code = digit(word.byte(at + 1)) * 16 + digit(word.byte(at + 2))
+            if code < 32 || code > 126 { code = 63 }
+            bytes.add(code as u8)
+            at += 3
+        } else {
+            bytes.add(word.byte(at))
+            at += 1
+        }
+    }
+    let made = text.fromBytes(view bytes)
+    if made.isNone() { return String("?") }
+    return (take made).unwrap()
+}
+func digit(c: u8): u64 {
+    if c >= 48 && c <= 57 { return (c - 48) as u64 }
+    if c >= 65 && c <= 70 { return (c - 55) as u64 }
+    if c >= 97 && c <= 102 { return (c - 87) as u64 }
+    return 0
+}
+func halt_text(p: view Proofs, t: view str, x: view fd.State, halt: view tv.Halt, said: u64, source: view String): String {
+    var what = String("a check may fail")
+    if halt.kind == 1 { what = String("an index or a slice may be out of range") }
+    if halt.kind == 2 { what = String("arithmetic may wrap") }
+    if halt.kind == 3 { what = String("a division by zero") }
+    if halt.kind == 5 { what = String("a contract may be broken") }
+    if halt.kind == 6 { what = String("an unwrap of nothing") }
+    if halt.kind == 7 { what = String("a text may be cut inside a character") }
+    if halt.kind == 9 { what = String("memory that is not there may be read or written") }
+    var place = String("")
+    if halt.kind == 10 {
+        var name = String("a function value")
+        if halt.symbol != 0 {
+            name = spelled(symbol_word(t, x, halt.symbol - 1))
+            let known = named_at(p, t, x, halt.symbol - 1)
+            if known < p.names.length { name = p.names[known].name.clone() }
+        }
+        return "it calls {name}, whose body is not read here (a loop, recursion or code from elsewhere); name it as a decoder too if it is one"
+    }
+    if halt.symbol != 0 {
+        // `kon.j2.fn.N`, the descriptor of function N.
+        let word = symbol_word(t, x, halt.symbol - 1)
+        var at = word.byteLength
+        while at > 0 && word.byte(at - 1) != 46 { at -= 1 }
+        let digits = String(word.sliceBytes(at, word.byteLength))
+        let number = number_of(view digits)
+        for i in 0..p.names.length { if number != 0 && p.names[i].number == number { place = " at {p.names[i].source}:{halt.line}" } }
+    }
+    if place.byteLength == 0 { place = " in a function called from {source}" }
+    if said == smt.Missing { place.append(" (z3 ran out of work before it could tell)") }
+    return "{what}{place}"
+}
+// Writes the answer of kon ai-prove, and says what the build left out.
+pub func finish(p: view Proofs) {
+    let trust_path = setting("KON_TRUST_PROOFS")
+    if trust_path.byteLength > 0 && p.trust.byteLength > 0 { let written = write_text(view trust_path, view p.trust) }
+    if !p.on { return }
+    if p.all {
+        finish_all(p)
+        return
+    }
+    if p.out.byteLength > 0 {
+        var status = String("proved")
+        if p.count == 0 { status = String("not_found") } else if p.proved != p.count { status = String("not_proved") }
+        let all = "{{\"tool\":\"kon ai-prove\",\"status\":\"{status}\",\"functions\":{p.count},\"proved\":{p.proved},\"provers\":{json_text(p.z3_version)},\"results\":[\n{p.results}\n]}}\n"
+        let written = write_text(view p.out, view all)
+    } else if p.removed > 0 || p.kept > 0 {
+        let line = "K2-PROOF: {p.removed} checks left out by current proofs, {p.kept} kept\n"
+        say(view line)
+    }
+}
+
+// FILE:LINE of byte `at` of a source file.
+func place_of(source: view String, at: u64): String {
+    var line: u64 = 1
+    let read = read_text(source)
+    if read.isSome() {
+        let body = (take read).unwrap()
+        for i in 0..at { if i < body.byteLength && body.byte(i) == 10 { line += 1 } }
+    }
+    return "{source}:{line}"
+}
+// The end of a `--prove` build's proofs: what was not proved, function by function, and the count. A function that
+// promises something and was not even read is not proved either.
+func finish_all(p: view Proofs) {
+    if p.decoders.byteLength > 0 {
+        finish_decoders(p)
+        return
+    }
+    var said = p.lines.clone()
+    var total = p.count
+    var notes = String("")
+    for i in 0..p.names.length {
+        let named = view p.names[i]
+        if !named.promised || p.answered[i] { continue }
+        let place = place_of(view named.source, named.start)
+        if named.number == 0 {
+            // Its instances are what is proved, and this program has none: no image can hold it unproved.
+            let line = "K2-PROVE: the generic function {named.name} at {place} is not proved: the program makes no instance of it\n"
+            notes.append(line.sliceBytes(0, line.byteLength))
+            continue
+        }
+        total += 1
+        let line = "K2-PROVE-001: what {named.name} promises is not proved (unsupported: the prover cannot read this function) at {place}\n"
+        said.append(line.sliceBytes(0, line.byteLength))
+    }
+    if p.count > 0 && p.count != p.proved && (p.z3_version.byteLength == 0 || p.z3_version == String("none")) { said.append("K2-PROVE: z3 did not run; put it on the PATH or name it in KON_Z3\n") }
+    var status = String("proved")
+    if total != p.proved || p.unlawful > 0 { status = String("not_proved") }
+    let count = "K2-PROVE: {p.proved} of {total} functions that promise something proved\n"
+    say(view said)
+    say(view p.law_lines)
+    say(view notes)
+    say(view count)
+    let laws_path = setting("KON_LAWS_OUT")
+    if laws_path.byteLength > 0 { let told = write_text(view laws_path, view p.law_trust) }
+    let all = "{{\"tool\":\"kon ai-prove\",\"status\":\"{status}\",\"functions\":{total},\"proved\":{p.proved},\"provers\":{json_text(p.z3_version)},\"results\":[\n{p.results}\n]}}\n"
+    let written = write_text(view p.out, view all)
+}
+// The same for the functions of `--prove=decoder`. Choosing none is an error: nothing would have been proved.
+func finish_decoders(p: view Proofs) {
+    var said = p.lines.clone()
+    // Every answer counts, so that none can stand for another function's.
+    var total = p.count
+    for i in 0..p.names.length {
+        let named = view p.names[i]
+        if !named.decoder || p.answered[i] { continue }
+        total += 1
+        let place = place_of(view named.source, named.start)
+        let line = "K2-PROVE-002: {named.name} is not proved never to stop (unsupported: the prover cannot read this function) at {place}\n"
+        said.append(line.sliceBytes(0, line.byteLength))
+    }
+    var missing: u64 = 0
+    if p.decoders == String("*") {
+        if total == 0 {
+            missing = 1
+            said.append("K2-PROVE-002: no public function of the file is given bytes (`view List<u8>` or a slice of them); name the decoders: --prove=decoder:NAME,NAME\n")
+        }
+    } else {
+        var start: u64 = 0
+        for k in 0..p.decoders.byteLength + 1 {
+            if k < p.decoders.byteLength && p.decoders.byte(k) != 44 { continue }
+            let name = String(p.decoders.sliceBytes(start, k))
+            start = k + 1
+            var found = false
+            for i in 0..p.names.length { if p.names[i].decoder && p.names[i].name == name { found = true } }
+            if found { continue }
+            missing += 1
+            let line = "K2-PROVE-002: the file has no function named `{name}` to prove\n"
+            said.append(line.sliceBytes(0, line.byteLength))
+        }
+    }
+    if p.count > 0 && p.count != p.proved && (p.z3_version.byteLength == 0 || p.z3_version == String("none")) { said.append("K2-PROVE: z3 did not run; put it on the PATH or name it in KON_Z3\n") }
+    var status = String("proved")
+    if total != p.proved || missing > 0 { status = String("not_proved") }
+    let count = "K2-PROVE: {p.proved} of {total} decoders proved never to stop, whatever they are given\n"
+    say(view said)
+    say(view count)
+    let all = "{{\"tool\":\"kon ai-prove\",\"status\":\"{status}\",\"functions\":{total},\"proved\":{p.proved},\"provers\":{json_text(p.z3_version)},\"results\":[\n{p.results}\n]}}\n"
+    let written = write_text(view p.out, view all)
+}
+// Whether this build only proves the whole program (`kon build --prove` runs one first) and makes no image.
+pub func whole_program(): bool {
+    let word = setting("KON_AI_PROVE_ALL")
+    return word.byteLength == 1 && word.byte(0) == 49
+}
+// Whether this build ends with an answer and makes no image: such a proof, or `kon check --ticks` (ticks_v2.kon).
+pub func only_answers(): bool { return whole_program() || setting("KON_TICKS_OUT").byteLength > 0 }
+// `kon build --prove`: proves the program `source` in a build of its own and gives 0 when everything it promises is
+// proved, else the code to stop with. `flag` is --json, --causal or empty: how that build says what does not compile.
+// `profile` is what follows `--prove=`: with `decoder` or `decoder:NAME,NAME` a second build proves that those functions
+// never stop (spec 26.70). Its arithmetic has checks the image does not have, so it proves nothing else.
+pub func before_build(source: view str, flag: view str, profile: view str): i32 {
+    let laws = laws_path()
+    let set = host.set_env("KON_LAWS_OUT", laws.sliceBytes(0, laws.byteLength))
+    let first = proving_build(source, flag, "")
+    let clear = host.set_env("KON_LAWS_OUT", "")
+    if first != 0 || profile.byteLength == 0 { return first }
+    var names = String("*")
+    if profile.byteLength > 8 { names = String(profile.sliceBytes(8, profile.byteLength)) }
+    return proving_build(source, flag, names.sliceBytes(0, names.byteLength))
+}
+// Where the proofs before this build say what became of each law, for `--trust-report`.
+pub func laws_path(): String {
+    var temp = setting("TEMP")
+    if temp.byteLength == 0 { temp = String(".") }
+    let pid = host.format_u64(host.process_id())
+    return "{temp}/kon-prove-{pid}.laws"
+}
+// Whether what follows `--prove=` is a profile there is.
+pub func known_profile(profile: view str): bool {
+    let word = "decoder"
+    if profile.byteLength < 7 { return false }
+    for i in 0..word.byteLength { if profile.byte(i) != word.byte(i) { return false } }
+    return profile.byteLength == 7 || profile.byteLength > 8 && profile.byte(7) == 58
+}
+func proving_build(source: view str, flag: view str, names: view str): i32 {
+    let me = host.executable()
+    if me.isErr() { return 2 }
+    let kon = (take me).unwrap()
+    var temp = setting("TEMP")
+    if temp.byteLength == 0 { temp = String(".") }
+    let pid = host.format_u64(host.process_id())
+    let out_path = "{temp}/kon-prove-{pid}.json"
+    let file = String(source)
+    let library = !has_main(view file)
+    var image = "{temp}/kon-prove-{pid}.exe"
+    if library { image = "{temp}/kon-prove-{pid}.o" }
+    // Nothing a caller's environment names may narrow the proof.
+    let others: List<str> = list["KON_AI_PROVE_FUNCTION", "KON_AI_PROVE_SOURCE", "KON_AI_PROVE_SPEC", "KON_AI_PROVE_WRITE", "KON_AI_PROVE_GATE", "KON_OPT_SKIP"]
+    for i in 0..others.length { let cleared = host.set_env(others[i], "") }
+    let _ = host.remove_file_view(out_path.sliceBytes(0, out_path.byteLength))
+    let set_a = host.set_env("KON_AI_PROVE_OUT", out_path.sliceBytes(0, out_path.byteLength))
+    let set_b = host.set_env("KON_AI_PROVE_ALL", "1")
+    let set_c = host.set_env("KON_PROVE_DECODER", names)
+    // A call worked out while compiling would hide what its arithmetic does.
+    let fold = setting("KON_CTFE_CALL_FOLD")
+    if names.byteLength > 0 { let set_d = host.set_env("KON_CTFE_CALL_FOLD", "0") }
+    var build: List<String> = list[String("build"), take file, String("-o"), take image, String("--kon-opt")]
+    if library { build.add(String("--shared")) }
+    // An object has no trap reports of its own accord, and they say which check it is.
+    if library && names.byteLength > 0 { build.add(String("--debug-traps")) }
+    if flag.byteLength > 0 { build.add(String(flag)) }
+    // What holds because a sum stops where it does not fit is not proved for a build in which it goes on.
+    overflow_words.hand_on(edit build)
+    var code: i32 = 2
+    let ran = host.run_process(kon.sliceBytes(0, kon.byteLength), take build)
+    if ran.isOk() { code = (take ran).unwrap().code }
+    // The build that follows is an ordinary one.
+    let end_a = host.set_env("KON_AI_PROVE_OUT", "")
+    let end_b = host.set_env("KON_AI_PROVE_ALL", "")
+    let end_c = host.set_env("KON_PROVE_DECODER", "")
+    if names.byteLength > 0 { let end_d = host.set_env("KON_CTFE_CALL_FOLD", fold.sliceBytes(0, fold.byteLength)) }
+    let answer = read_text(view out_path)
+    if answer.isNone() {
+        // It did not compile, and said why.
+        if code == 0 { return 2 }
+        return code
+    }
+    let _ = host.remove_file_view(out_path.sliceBytes(0, out_path.byteLength))
+    let body = (take answer).unwrap()
+    let good = String("\"status\":\"proved\",\"functions\"")
+    if code == 0 && text.contains(view body, view good) { return 0 }
+    return 4
+}
+
+// Whether this build answers for proofs: `kon ai-prove` and the edit gate of `kon mcp` (they set KON_AI_PROVE_OUT and
+// KON_AI_PROVE_GATE). It must see every function a proof may name, a function nothing calls included, so the dead-code
+// pass that makes images smaller (dce_v2.kon) stays off for it. A build that only uses saved proofs is an image build:
+// a function it leaves out has no check for a proof to leave out.
+pub func wanted(): bool {
+    return setting("KON_AI_PROVE_OUT").byteLength > 0 || setting("KON_AI_PROVE_GATE").byteLength > 0
+}
+
+// Whether proofs are saved beside this source. They are bound to the functions' text as it is with every field.
+pub func has_saved(source: view str): bool {
+    let given = String(source)
+    let proofs = proofs_dir(view given, true)
+    return host.metadata_view(proofs.sliceBytes(0, proofs.byteLength)).isOk()
+}
+
+// Before a --kon-opt build: the names of functions, when this build answers kon ai-prove or a .kon/proofs folder is
+// beside the source. Otherwise nothing, and the build is as it always was.
+pub func prepare(m: view ir.Module, attributes: view List<decl_attrs.Attribute>, source: view str, dir: view str) {
+    let asked = setting("KON_AI_PROVE_OUT")
+    let given = String(source)
+    let proofs = proofs_dir(view given, true)
+    let found = host.metadata_view(proofs.sliceBytes(0, proofs.byteLength))
+    if asked.byteLength == 0 && found.isErr() {
+        let cleared = host.set_env("KON_PROOF_NAMES", "")
+        return
+    }
+    let table = names_table(m, attributes, view given)
+    let path = "{dir}/proof-names.txt"
+    if write_text(view path, view table) { let set = host.set_env("KON_PROOF_NAMES", path.sliceBytes(0, path.byteLength)) }
+}
+
+// ---------- kon ai-prove ----------
+
+func flag_value(args: view List<String>, name: str): String {
+    for i in 0..args.length {
+        if args[i] == String(name) && i + 1 < args.length { return args[i + 1].clone() }
+    }
+    return String("")
+}
+// kon ai-prove FILE [FUNCTION] [--spec SPEC.json] [--write] [--timeout SECONDS] [--keep DIR]: prints JSON.
+// SECONDS is work, not time (smt_v2.kon): a busy machine takes longer and gives the same answer.
+pub func run(): i32 {
+    var args: List<String> = list[]
+    var i: u64 = 2
+    while true {
+        let found = host.argument(i)
+        if found.isErr() { break }
+        let option = (take found).unwrap()
+        if option.isNone() { break }
+        args.add((take option).unwrap())
+        i += 1
+    }
+    var file = String("")
+    var function_ = String("")
+    var write = false
+    var faults = false
+    var listed = false
+    var k: u64 = 0
+    while k < args.length {
+        let a = view args[k]
+        if a == String("--write") { write = true }
+        else if a == String("--faults") { faults = true }
+        else if a == String("--list") { listed = true }
+        else if overflow_words.word(a.sliceBytes(0, a.byteLength)) != 0 { }
+        else if a == String("--spec") || a == String("--provers") || a == String("--timeout") || a == String("--keep") { k += 1 }
+        else if file.byteLength == 0 { file = a.clone() }
+        else if function_.byteLength == 0 { function_ = a.clone() }
+        k += 1
+    }
+    if file.byteLength == 0 {
+        let usage = String("usage: kon ai-prove FILE [FUNCTION] [--spec SPEC.json] [--write] [--timeout SECONDS] [--provers 1|2|3] [--faults | --list] [--[no-]check-overflow]\n")
+        say(view usage)
+        return 2
+    }
+    let me = host.executable()
+    if me.isErr() { return 2 }
+    let kon = (take me).unwrap()
+    var temp = setting("TEMP")
+    if temp.byteLength == 0 { temp = String(".") }
+    let pid = host.format_u64(host.process_id())
+    let out_path = "{temp}/kon-ai-prove-{pid}.json"
+    // A file with no main (a game library) is built as a library object: a program build needs main.
+    var exe_path = "{temp}/kon-ai-prove-{pid}.exe"
+    let library = !has_main(view file)
+    if library { exe_path = "{temp}/kon-ai-prove-{pid}.o" }
+    let absolute = absolute_path(view file)
+    let set_a = host.set_env("KON_AI_PROVE_OUT", out_path.sliceBytes(0, out_path.byteLength))
+    let set_b = host.set_env("KON_AI_PROVE_FUNCTION", function_.sliceBytes(0, function_.byteLength))
+    let set_c = host.set_env("KON_AI_PROVE_SOURCE", absolute.sliceBytes(0, absolute.byteLength))
+    let spec = flag_value(view args, "--spec")
+    let spec_abs = absolute_path(view spec)
+    if spec.byteLength > 0 { let set_d = host.set_env("KON_AI_PROVE_SPEC", spec_abs.sliceBytes(0, spec_abs.byteLength)) }
+    if write { let set_e = host.set_env("KON_AI_PROVE_WRITE", "1") }
+    let seconds = flag_value(view args, "--timeout")
+    if seconds.byteLength > 0 { let set_f = host.set_env("KON_AI_PROVE_TIMEOUT", seconds.sliceBytes(0, seconds.byteLength)) }
+    let provers = flag_value(args, "--provers")
+    if provers.byteLength > 0 {
+        if provers != "1" && provers != "2" && provers != "3" {
+            let _ = host.error_text("K2-CLI: `--provers` takes 1, which is z3, 2 with cvc5 beside it, or 3 with Kon's own prover too, not `{provers}`\n")
+            return 2
+        }
+        let _ = host.set_env("KON_PROVERS", provers.sliceBytes(0, provers.byteLength))
+    }
+    if both.wanted() > 1 && both.version().byteLength == 0 {
+        let _ = host.error_text("K2-CLI: `--provers {provers}` needs cvc5, which was not found; put it on the PATH or name it in KON_CVC5\n")
+        return 2
+    }
+    if listed {
+        var more: List<String> = list[]
+        if provers.byteLength > 0 { more.addAll(list[String("--provers"), provers.clone()]) }
+        if seconds.byteLength > 0 { more.addAll(list[String("--timeout"), seconds.clone()]) }
+        return proved_list.run(file, more)
+    }
+    if faults { return loose.run(file, function_, provers, flag_value(args, "--timeout")) }
+    let keep = flag_value(view args, "--keep")
+    if keep.byteLength > 0 { let set_g = host.set_env("KON_AI_PROVE_KEEP", keep.sliceBytes(0, keep.byteLength)) }
+    let _ = host.remove_file_view(out_path.sliceBytes(0, out_path.byteLength))
+    var build: List<String> = list[String("build"), absolute.clone(), String("-o"), exe_path.clone(), String("--kon-opt")]
+    if library { build.add(String("--shared")) }
+    overflow_words.hand_on(edit build)
+    let _ = host.run_process(kon.sliceBytes(0, kon.byteLength), take build)
+    let _ = host.remove_file_view(exe_path.sliceBytes(0, exe_path.byteLength))
+    let answer = read_text(view out_path)
+    if answer.isNone() {
+        let line = String("{{\"tool\":\"kon ai-prove\",\"status\":\"error\",\"reason\":\"the build did not get to the optimizer; see its messages above\"}}\n")
+        say(view line)
+        return 1
+    }
+    let body = (take answer).unwrap()
+    say(view body)
+    let _ = host.remove_file_view(out_path.sliceBytes(0, out_path.byteLength))
+    let good = String("\"status\":\"proved\",\"functions\"")
+    if text.contains(view body, view good) { return 0 }
+    return 1
+}
+// Whether a source file declares `func main(` (a program), as text: a game library has none.
+pub func has_main(path: view String): bool {
+    let read = read_text(path)
+    if read.isNone() { return false }
+    let body = (take read).unwrap()
+    // At the start of a line: an example in a comment is no `main`.
+    let word = "func main("
+    var line: u64 = 0
+    while line + word.byteLength <= body.byteLength {
+        var at = line
+        if at + 4 <= body.byteLength && body.byte(at) == 112 && body.byte(at + 1) == 117 && body.byte(at + 2) == 98 && body.byte(at + 3) == 32 { at += 4 }
+        var same: u64 = 0
+        while same < word.byteLength && at + same < body.byteLength && body.byte(at + same) == word.byte(same) { same += 1 }
+        if same == word.byteLength { return true }
+        while line < body.byteLength && body.byte(line) != 10 { line += 1 }
+        line += 1
+    }
+    return false
+}
+// The path as given: the build runs in the same folder.
+func absolute_path(path: view String): String { return path.clone() }

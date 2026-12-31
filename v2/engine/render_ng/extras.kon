@@ -1,0 +1,556 @@
+// KonRender fidelity, phase 5: building scenes with less code.
+//
+// Shapes added to a mesh.kon Mesh (six floats per vertex, counter-clockwise front faces, closed):
+//   lathe_mesh           a profile turned about the y axis: vases, columns, lenses
+//   tube_catmull_rom     a round tube along a smooth curve through points: cables, pipes, neon script
+//   extrude_poly_bevel   a flat outline, concave ones too, given depth and bevelled rims: prisms, plates, letters
+// Many copies of one shape: instanced_scatter (one mesh range and one acceleration structure, many items).
+// A camera: OrbitCamera, turned, zoomed and moved by goals it glides to, the same at any frame rate.
+// The mouse: screen_ray and pick_item, the scene item under a pixel.
+// Per frame, the camera and the picker allocate nothing.
+import "../../gpu/shader.kon" as s
+import "math.kon" as mt
+import "mesh.kon" as mh
+import "meshlets.kon" as clusters
+import "renderer.kon" as rn
+import "pbr.kon" as p
+import "../../lib/earcut.kon" as ec
+
+// Generate a coarse level with the same quadric simplifier as streaming.
+pub func meshlets(mesh: view mh.Mesh, center: s.Vec3, switch_distance: f32): clusters.Batch {
+    return clusters.build(view mesh, center, switch_distance)
+}
+
+func zero3(): s.Vec3 { return s.vec3(0.0 as f32, 0.0 as f32, 0.0 as f32) }
+
+func put(m: edit mh.Mesh, at: s.Vec3, n: s.Vec3) {
+    m.vertices.add(at.x)
+    m.vertices.add(at.y)
+    m.vertices.add(at.z)
+    m.vertices.add(n.x)
+    m.vertices.add(n.y)
+    m.vertices.add(n.z)
+}
+
+func triangle(m: edit mh.Mesh, a: u32, b: u32, c: u32) {
+    m.indices.add(a)
+    m.indices.add(b)
+    m.indices.add(c)
+}
+
+// ---------- shapes ----------
+
+// The outline `profile` (radius, height pairs from the bottom up) turned about the vertical axis through `base`, in
+// `segments` steps. Start and end at radius 0 for a closed shape. Neighbouring pieces of the outline that turn by less
+// than about 40 degrees share smooth normals; sharper corners stay sharp. False (nothing added) for fewer than two
+// points or three segments.
+pub func lathe_mesh(m: edit mh.Mesh, base: s.Vec3, profile: view List<f32>, segments: u32): bool {
+    let points = profile.length / 2
+    if points < 2 || segments < 3 { return false }
+    let zero = 0.0 as f32
+    for k in 0..(points - 1) {
+        let r0 = profile[k * 2]
+        let y0 = profile[k * 2 + 1]
+        let r1 = profile[k * 2 + 2]
+        let y1 = profile[k * 2 + 3]
+        let here = outward(r0, y0, r1, y1)
+        if here.x == zero && here.y == zero { continue }
+        // The normals at the piece's ends, shared with a neighbour that turns little.
+        var low = here
+        var high = here
+        if k > 0 { low = shared(here, outward(profile[k * 2 - 2], profile[k * 2 - 1], r0, y0)) }
+        if k + 2 < points { high = shared(here, outward(r1, y1, profile[k * 2 + 4], profile[k * 2 + 5])) }
+        let first = mh.vertex_count(view m)
+        for j in 0..((segments + 1) as u64) {
+            let a = (j as f32) / (segments as f32) * (6.2831853 as f32)
+            let ca = mt.cos(a)
+            let sa = mt.sin(a)
+            put(edit m, s.add3(base, s.vec3(r0 * ca, y0, r0 * sa)), s.vec3(low.x * ca, low.y, low.x * sa))
+            put(edit m, s.add3(base, s.vec3(r1 * ca, y1, r1 * sa)), s.vec3(high.x * ca, high.y, high.x * sa))
+        }
+        for j in 0..(segments as u64) {
+            let a = first + (j as u32) * 2
+            // No triangle where a ring has shrunk to a point.
+            if r0 > zero { triangle(edit m, a, a + 1, a + 2) }
+            if r1 > zero { triangle(edit m, a + 2, a + 1, a + 3) }
+        }
+    }
+    return true
+}
+
+// The outward normal (radius, height) of an outline piece going up; zero for a piece of no length.
+func outward(r0: f32, y0: f32, r1: f32, y1: f32): s.Vec2 {
+    let dr = r1 - r0
+    let dy = y1 - y0
+    let l = s.sqrt(dr * dr + dy * dy)
+    if l < (0.0000001 as f32) { return s.vec2(0.0 as f32, 0.0 as f32) }
+    return s.vec2(dy / l, (0.0 as f32) - dr / l)
+}
+
+func shared(a: s.Vec2, b: s.Vec2): s.Vec2 {
+    if a.x * b.x + a.y * b.y < (0.77 as f32) { return a }
+    let x = a.x + b.x
+    let y = a.y + b.y
+    let l = s.sqrt(x * x + y * y)
+    return s.vec2(x / l, y / l)
+}
+
+// Point i of xyz triples, wrapped when `closed`, else clamped to the ends.
+func control(points: view List<f32>, i: i64, closed: bool): s.Vec3 {
+    let n = (points.length / 3) as i64
+    var k = i
+    if closed { k = (k + n) % n } else {
+        if k < 0 { k = 0 }
+        if k >= n { k = n - 1 }
+    }
+    let b = (k as u64) * 3
+    return s.vec3(points[b], points[b + 1], points[b + 2])
+}
+
+// The Catmull-Rom curve between b and c (its neighbours a and d) at t in 0..1.
+pub func catmull_rom(a: s.Vec3, b: s.Vec3, c: s.Vec3, d: s.Vec3, t: f32): s.Vec3 {
+    let t2 = t * t
+    let t3 = t2 * t
+    let half = 0.5 as f32
+    let wa = half * ((0.0 as f32) - t3 + (2.0 as f32) * t2 - t)
+    let wb = half * ((3.0 as f32) * t3 - (5.0 as f32) * t2 + (2.0 as f32))
+    let wc = half * ((0.0 as f32) - (3.0 as f32) * t3 + (4.0 as f32) * t2 + t)
+    let wd = half * (t3 - t2)
+    return s.add3(s.add3(s.scale3(a, wa), s.scale3(b, wb)), s.add3(s.scale3(c, wc), s.scale3(d, wd)))
+}
+
+// A tube of `radius` along the smooth curve through `points` (xyz triples, each passed through), `steps` rings per span
+// and `sides` around; `closed` joins the end to the start, else the ends get flat caps. The rings are carried along
+// the curve without twisting about it. False for fewer than two points (three when closed), steps 0 or sides under 3.
+pub func tube_catmull_rom(m: edit mh.Mesh, points: view List<f32>, radius: f32, steps: u32, sides: u32, closed: bool): bool {
+    let count = points.length / 3
+    if count < 2 || (closed && count < 3) || steps == 0 || sides < 3 { return false }
+    var spans = count - 1
+    if closed { spans = count }
+    let rings = spans * (steps as u64) + 1
+    var centres: List<s.Vec3> = list[]
+    for k in 0..rings {
+        let span = (k / (steps as u64)) as i64
+        let t = ((k % (steps as u64)) as f32) / (steps as f32)
+        centres.add(catmull_rom(control(points, span - 1, closed), control(points, span, closed), control(points, span + 1, closed), control(points, span + 2, closed), t))
+    }
+    // The direction of the curve at each ring, from the rings about it.
+    var along: List<s.Vec3> = list[]
+    for k in 0..rings {
+        var before = k
+        var after = k
+        if k > 0 { before = k - 1 } else if closed { before = rings - 2 }
+        if k + 1 < rings { after = k + 1 } else if closed { after = 1 }
+        along.add(unit(s.sub3(centres[after], centres[before]), s.vec3(0.0 as f32, 1.0 as f32, 0.0 as f32)))
+    }
+    // A side vector per ring: the last one, less what points along the curve now.
+    var side: List<s.Vec3> = list[]
+    var d = along[0]
+    var start = s.vec3(0.0 as f32, 1.0 as f32, 0.0 as f32)
+    if s.abs(d.y) > (0.9 as f32) { start = s.vec3(1.0 as f32, 0.0 as f32, 0.0 as f32) }
+    side.add(unit(p.cross3(start, d), start))
+    for k in 1..rings {
+        let last = side[k - 1]
+        side.add(unit(s.sub3(last, s.scale3(along[k], s.dot3(last, along[k]))), last))
+    }
+    // Joining a closed curve leaves an angle between the last side and the first: spread it over the rings.
+    var twist = 0.0 as f32
+    if closed {
+        let last = side[rings - 1]
+        let cross = p.cross3(last, side[0])
+        twist = mt.atan2(s.dot3(cross, along[0]), s.dot3(last, side[0]))
+    }
+    let first = mh.vertex_count(view m)
+    for k in 0..rings {
+        let other = p.cross3(along[k], side[k])
+        let turn = twist * (k as f32) / ((rings - 1) as f32)
+        for j in 0..((sides + 1) as u64) {
+            let a = (j as f32) / (sides as f32) * (6.2831853 as f32) + turn
+            let n = s.add3(s.scale3(side[k], mt.cos(a)), s.scale3(other, mt.sin(a)))
+            put(edit m, s.add3(centres[k], s.scale3(n, radius)), n)
+        }
+    }
+    let row = sides + 1
+    for k in 0..(rings - 1) {
+        for j in 0..(sides as u64) {
+            let a = first + (k as u32) * row + (j as u32)
+            triangle(edit m, a, a + 1, a + row)
+            triangle(edit m, a + 1, a + row + 1, a + row)
+        }
+    }
+    if closed { return true }
+    for end in 0..(2 as u64) {
+        var k: u64 = 0
+        var n = s.scale3(along[0], (0.0 as f32) - (1.0 as f32))
+        if end == 1 {
+            k = rings - 1
+            n = along[k]
+        }
+        let other = p.cross3(along[k], side[k])
+        let middle = mh.vertex_count(view m)
+        put(edit m, centres[k], n)
+        for j in 0..((sides + 1) as u64) {
+            let a = (j as f32) / (sides as f32) * (6.2831853 as f32)
+            put(edit m, s.add3(centres[k], s.scale3(s.add3(s.scale3(side[k], mt.cos(a)), s.scale3(other, mt.sin(a))), radius)), n)
+        }
+        for j in 0..(sides as u64) {
+            let a = middle + 1 + (j as u32)
+            if end == 0 { triangle(edit m, middle, a + 1, a) } else { triangle(edit m, middle, a, a + 1) }
+        }
+    }
+    return true
+}
+
+func unit(v: s.Vec3, fallback: s.Vec3): s.Vec3 {
+    let l = s.length3(v)
+    if l < (0.0000001 as f32) { return fallback }
+    return s.scale3(v, (1.0 as f32) / l)
+}
+
+// The flat outline `outline` (x, y pairs, counter-clockwise, not crossing itself; concave is fine) extruded from z 0 to
+// `depth`, its front and back rims bevelled by `bevel` (0: sharp), then placed by `place`. False, and nothing added, for
+// an outline of fewer than three points, one wound clockwise or crossing itself, or a bevel it has no room for.
+pub func extrude_poly_bevel(m: edit mh.Mesh, outline: view List<f32>, depth: f32, bevel: f32, place: s.Mat4): bool {
+    let n = outline.length / 2
+    let zero = 0.0 as f32
+    if n < 3 || depth <= zero || bevel < zero || bevel * (2.0 as f32) >= depth || area2(outline) <= zero { return false }
+    // The rims, moved inwards by the bevel along both edges that meet at each corner.
+    var rim: List<f32> = list[]
+    for i in 0..n {
+        let before = edge_normal(outline, (i + n - 1) % n)
+        let after = edge_normal(outline, i)
+        let k = (1.0 as f32) + before.x * after.x + before.y * after.y
+        if k < (0.05 as f32) { return false }
+        rim.add(outline[i * 2] - (before.x + after.x) * bevel / k)
+        rim.add(outline[i * 2 + 1] - (before.y + after.y) * bevel / k)
+    }
+    for i in 0..n {
+        // An edge turned round means the bevel ate it.
+        let j = (i + 1) % n
+        let dx = outline[j * 2] - outline[i * 2]
+        let dy = outline[j * 2 + 1] - outline[i * 2 + 1]
+        if (rim[j * 2] - rim[i * 2]) * dx + (rim[j * 2 + 1] - rim[i * 2 + 1]) * dy <= zero { return false }
+    }
+    var cap: List<u32> = list[]
+    if !ear_clip(view rim, edit cap) { return false }
+    let slope = 0.70710678 as f32
+    for i in 0..n {
+        let j = (i + 1) % n
+        let e = edge_normal(outline, i)
+        let ax = outline[i * 2]
+        let ay = outline[i * 2 + 1]
+        let bx = outline[j * 2]
+        let by = outline[j * 2 + 1]
+        side_quad(edit m, place, s.vec3(ax, ay, bevel), s.vec3(bx, by, bevel), s.vec3(bx, by, depth - bevel), s.vec3(ax, ay, depth - bevel), s.vec3(e.x, e.y, zero))
+        if bevel > zero {
+            side_quad(edit m, place, s.vec3(ax, ay, depth - bevel), s.vec3(bx, by, depth - bevel), s.vec3(rim[j * 2], rim[j * 2 + 1], depth),
+                s.vec3(rim[i * 2], rim[i * 2 + 1], depth), s.vec3(e.x * slope, e.y * slope, slope))
+            side_quad(edit m, place, s.vec3(rim[i * 2], rim[i * 2 + 1], zero), s.vec3(rim[j * 2], rim[j * 2 + 1], zero), s.vec3(bx, by, bevel), s.vec3(ax, ay, bevel),
+                s.vec3(e.x * slope, e.y * slope, zero - slope))
+        }
+    }
+    for face in 0..(2 as u64) {
+        let first = mh.vertex_count(view m)
+        var z = depth
+        var normal = s.vec3(zero, zero, 1.0 as f32)
+        if face == 1 {
+            z = zero
+            normal.z = zero - (1.0 as f32)
+        }
+        for i in 0..n { put_at(edit m, place, s.vec3(rim[i * 2], rim[i * 2 + 1], z), normal) }
+        var k: u64 = 0
+        while k < cap.length {
+            if face == 0 { triangle(edit m, first + cap[k], first + cap[k + 1], first + cap[k + 2]) } else { triangle(edit m, first + cap[k], first + cap[k + 2], first + cap[k + 1]) }
+            k += 3
+        }
+    }
+    return true
+}
+
+func put_at(m: edit mh.Mesh, place: s.Mat4, at: s.Vec3, n: s.Vec3) {
+    let w = s.transform(place, s.extend(at, 1.0 as f32))
+    let d = s.transform(place, s.extend(n, 0.0 as f32))
+    put(edit m, s.xyz(w), s.normalize3(s.xyz(d)))
+}
+
+func side_quad(m: edit mh.Mesh, place: s.Mat4, a: s.Vec3, b: s.Vec3, c: s.Vec3, d: s.Vec3, n: s.Vec3) {
+    let first = mh.vertex_count(view m)
+    put_at(edit m, place, a, n)
+    put_at(edit m, place, b, n)
+    put_at(edit m, place, c, n)
+    put_at(edit m, place, d, n)
+    triangle(edit m, first, first + 1, first + 2)
+    triangle(edit m, first, first + 2, first + 3)
+}
+
+// Twice the outline's signed area: positive when counter-clockwise.
+func area2(o: view List<f32>): f32 {
+    let n = o.length / 2
+    var sum = 0.0 as f32
+    for i in 0..n {
+        let j = (i + 1) % n
+        sum = sum + o[i * 2] * o[j * 2 + 1] - o[j * 2] * o[i * 2 + 1]
+    }
+    return sum
+}
+
+// The outward normal of edge i.
+func edge_normal(o: view List<f32>, i: u64): s.Vec2 {
+    let j = (i + 1) % (o.length / 2)
+    let dx = o[j * 2] - o[i * 2]
+    let dy = o[j * 2 + 1] - o[i * 2 + 1]
+    let l = s.max(s.sqrt(dx * dx + dy * dy), 0.0000001 as f32)
+    return s.vec2(dy / l, (0.0 as f32) - dx / l)
+}
+
+// The outline cut into triangles (corner numbers), counter-clockwise; false when they do not cover it exactly, as when
+// the outline crosses itself.
+func ear_clip(o: view List<f32>, out: edit List<u32>): bool {
+    var points: List<f64> = list[]
+    for i in 0..o.length { points.add(o[i] as f64) }
+    let holes: List<u32> = list[]
+    match ec.earcut(view points, view holes) {
+        ok(corners) => {
+            var sum = 0.0
+            var k: u64 = 0
+            while k < corners.length {
+                let a = corners[k] as u64 * 2
+                let b = corners[k + 1] as u64 * 2
+                let c = corners[k + 2] as u64 * 2
+                sum += (points[b] - points[a]) * (points[c + 1] - points[a + 1]) - (points[b + 1] - points[a + 1]) * (points[c] - points[a])
+                k += 3
+            }
+            for i in 0..corners.length { out.add(corners[i]) }
+            let whole = area2(o) as f64
+            return corners.length != 0 && sum - whole < whole * 0.0001 && whole - sum < whole * 0.0001
+        }
+        err(_) => { return false }
+    }
+}
+
+// ---------- many copies ----------
+
+// Up to `count` copies of item `source` (its mesh range and material) standing at random places of the rectangle
+// lo.xz .. hi.xz at height lo.y, no two closer than `apart`, each turned about y and scaled between `small` and
+// `large`. They share the source's triangles and its acceleration structure. Item ids are set. Returns how many fit;
+// the same seed gives the same places.
+pub func instanced_scatter(sc: edit rn.Scene, source: u64, count: u64, lo: s.Vec3, hi: s.Vec3, apart: f32, small: f32, large: f32, seed: u32): u64 {
+    var places: List<f32> = list[]
+    var tries: u32 = 0
+    let limit = (count as u32) * 32
+    while (places.length / 2) < count && tries < limit {
+        let x = s.mix(lo.x, hi.x, p.hash01(seed, tries * 4))
+        let z = s.mix(lo.z, hi.z, p.hash01(seed, tries * 4 + 1))
+        let angle = p.hash01(seed, tries * 4 + 2) * (6.2831853 as f32)
+        let size = s.mix(small, large, p.hash01(seed, tries * 4 + 3))
+        tries += 1
+        var free = true
+        for k in 0..(places.length / 2) {
+            let dx = places[k * 2] - x
+            let dz = places[k * 2 + 1] - z
+            if dx * dx + dz * dz < apart * apart { free = false }
+        }
+        if !free { continue }
+        places.add(x)
+        places.add(z)
+        var copy = sc.items[source]
+        copy.draw.model = mt.mul(mt.translate(s.vec3(x, lo.y, z)), mt.mul(mt.rotate_y(angle), mt.scale(s.vec3(size, size, size))))
+        copy.draw.prev_model = copy.draw.model
+        copy.draw.params.w = (sc.items.length + 1) as f32
+        sc.items.add(copy)
+    }
+    return places.length / 2
+}
+
+// ---------- the camera ----------
+
+// A camera circling `target`: the goals are what input changes, the values glide to them. `speed` is how fast: the
+// distance left halves every 1 / speed seconds, at any frame rate.
+pub struct OrbitCamera implements Copy {
+    pub target: s.Vec3
+    pub yaw: f32
+    pub pitch: f32
+    pub distance: f32
+    pub goal_target: s.Vec3
+    pub goal_yaw: f32
+    pub goal_pitch: f32
+    pub goal_distance: f32
+    pub speed: f32
+    pub nearest: f32
+    pub farthest: f32
+}
+
+pub func orbit_camera(target: s.Vec3, yaw: f32, pitch: f32, distance: f32): OrbitCamera {
+    return OrbitCamera { target: target, yaw: yaw, pitch: pitch, distance: distance, goal_target: target, goal_yaw: yaw, goal_pitch: pitch, goal_distance: distance,
+        speed: 8.0 as f32, nearest: 0.5 as f32, farthest: 200.0 as f32 }
+}
+
+// Turns by angles in radians (a mouse drag); the pitch stops short of straight up and down.
+pub func orbit_turn(c: edit OrbitCamera, dyaw: f32, dpitch: f32) {
+    c.goal_yaw = c.goal_yaw + dyaw
+    c.goal_pitch = s.clamp(c.goal_pitch + dpitch, -1.5 as f32, 1.5 as f32)
+}
+
+// Moves closer (notches > 0) or away, by a tenth of the distance each.
+pub func orbit_zoom(c: edit OrbitCamera, notches: f32) {
+    c.goal_distance = s.clamp(c.goal_distance * s.exp2((0.0 as f32) - notches * (0.15 as f32)), c.nearest, c.farthest)
+}
+
+// Slides the target across the view, right and up, by fractions of the distance.
+pub func orbit_pan(c: edit OrbitCamera, right: f32, up: f32) {
+    let fw = s.scale3(orbit_offset(c.goal_yaw, c.goal_pitch), (0.0 as f32) - (1.0 as f32))
+    let side = s.normalize3(p.cross3(fw, s.vec3(0.0 as f32, 1.0 as f32, 0.0 as f32)))
+    let top = p.cross3(side, fw)
+    c.goal_target = s.add3(c.goal_target, s.scale3(s.add3(s.scale3(side, right), s.scale3(top, up)), c.goal_distance))
+}
+
+// The unit vector from the target to the camera.
+func orbit_offset(yaw: f32, pitch: f32): s.Vec3 {
+    let flat = mt.cos(pitch)
+    return s.vec3(mt.sin(yaw) * flat, mt.sin(pitch), mt.cos(yaw) * flat)
+}
+
+// Glides `dt` seconds towards the goals; true while it still moves. Arrived, it stands exactly on them (so the path
+// tracer sees a still camera).
+pub func orbit_update(c: edit OrbitCamera, dt: f32): bool {
+    let k = (1.0 as f32) - s.exp2((0.0 as f32) - dt * c.speed)
+    let away = s.sub3(c.goal_target, c.target)
+    let left = s.abs(c.goal_yaw - c.yaw) + s.abs(c.goal_pitch - c.pitch) + s.abs(c.goal_distance - c.distance) / c.goal_distance + s.length3(away) / c.goal_distance
+    if left < (0.0005 as f32) {
+        let moved = left > (0.0 as f32)
+        c.target = c.goal_target
+        c.yaw = c.goal_yaw
+        c.pitch = c.goal_pitch
+        c.distance = c.goal_distance
+        return moved
+    }
+    c.target = s.add3(c.target, s.scale3(away, k))
+    c.yaw = c.yaw + (c.goal_yaw - c.yaw) * k
+    c.pitch = c.pitch + (c.goal_pitch - c.pitch) * k
+    c.distance = c.distance + (c.goal_distance - c.distance) * k
+    return true
+}
+
+pub func orbit_eye(c: OrbitCamera): s.Vec3 { return s.add3(c.target, s.scale3(orbit_offset(c.yaw, c.pitch), c.distance)) }
+
+// Points the renderer's camera (and the focus of its depth of field) at the orbit camera's target.
+pub func orbit_apply(c: OrbitCamera, r: edit rn.Renderer) {
+    r.free_cam = true
+    r.cam_eye = orbit_eye(c)
+    r.cam_target = c.target
+    r.focus = c.distance
+}
+
+// ---------- picking ----------
+
+pub struct Ray implements Copy {
+    pub origin: s.Vec3
+    pub dir: s.Vec3
+}
+
+pub struct Pick implements Copy {
+    pub found: bool
+    pub item: u64
+    pub t: f32
+    pub pos: s.Vec3
+    // The triangle's face normal, towards the ray.
+    pub n: s.Vec3
+}
+
+// The ray through pixel (x, y) of the output (0, 0 the top left corner) of the last frame's camera.
+pub func screen_ray(r: view rn.Renderer, x: f32, y: f32): Ray {
+    let cam = r.camera[0]
+    let one = 1.0 as f32
+    let u = x / (r.out_width as f32) * (2.0 as f32) - one
+    let v = y / (r.out_height as f32) * (2.0 as f32) - one
+    // inv_view_proj takes this frame's jitter out of points that carry it.
+    let h = s.transform(cam.inv_view_proj, s.vec4(u + cam.jitter.x, v + cam.jitter.y, 0.5 as f32, one))
+    let eye = s.xyz(cam.eye)
+    return Ray { origin: eye, dir: s.normalize3(s.sub3(s.vec3(h.x / h.w, h.y / h.w, h.z / h.w), eye)) }
+}
+
+// Where the ray first meets the renderer's scene.
+pub func pick_item(r: view rn.Renderer, ray: Ray): Pick { return pick_scene(view r.scene, view r.aabbs, ray) }
+
+// The same for a scene and its items' object-space boxes (rn.item_boxes): each item's box, then its triangles, in the
+// item's own space.
+pub func pick_scene(sc: view rn.Scene, boxes: view List<f32>, ray: Ray): Pick { return pick_beside(sc, boxes, ray, list[]) }
+/// The same, through the items `skipped` as if they were not there.
+pub func pick_beside(sc: view rn.Scene, boxes: view List<f32>, ray: Ray, skipped: view List<u64>): Pick {
+    let zero = 0.0 as f32
+    let one = 1.0 as f32
+    var best = Pick { found: false, item: 0, t: 1000000.0 as f32, pos: zero3(), n: zero3() }
+    for i in 0..sc.items.length {
+        if skipped.length > 0 && i in skipped { continue }
+        let it = sc.items[i]
+        let m = it.draw.model
+        // The inverse of the upper 3 x 3 by cofactors: rows are crosses of the columns over the determinant.
+        let a = s.xyz(m.c0)
+        let b = s.xyz(m.c1)
+        let c = s.xyz(m.c2)
+        let bc = p.cross3(b, c)
+        let ca = p.cross3(c, a)
+        let ab = p.cross3(a, b)
+        let det = s.dot3(a, bc)
+        if s.abs(det) < (0.000000000001 as f32) { continue }
+        let inv = one / det
+        let from_item = s.sub3(ray.origin, s.xyz(m.c3))
+        let o = s.vec3(s.dot3(bc, from_item) * inv, s.dot3(ca, from_item) * inv, s.dot3(ab, from_item) * inv)
+        // Not normalised: t stays the world's.
+        let d = s.vec3(s.dot3(bc, ray.dir) * inv, s.dot3(ca, ray.dir) * inv, s.dot3(ab, ray.dir) * inv)
+        let k = i * 6
+        if !meets_box(o, d, s.vec3(boxes[k], boxes[k + 1], boxes[k + 2]), s.vec3(boxes[k + 3], boxes[k + 4], boxes[k + 5]), best.t) { continue }
+        var at = it.first as u64
+        let end = at + (it.count as u64)
+        while at + 2 < end {
+            let v0 = vertex(sc, at)
+            let e1 = s.sub3(vertex(sc, at + 1), v0)
+            let e2 = s.sub3(vertex(sc, at + 2), v0)
+            at += 3
+            let q = p.cross3(d, e2)
+            let dt = s.dot3(e1, q)
+            if s.abs(dt) < (0.000000000001 as f32) { continue }
+            let f = one / dt
+            let w = s.sub3(o, v0)
+            let u = s.dot3(w, q) * f
+            if u < zero || u > one { continue }
+            let r2 = p.cross3(w, e1)
+            let v = s.dot3(d, r2) * f
+            if v < zero || u + v > one { continue }
+            let t = s.dot3(e2, r2) * f
+            if t <= (0.0001 as f32) || t >= best.t { continue }
+            let w1 = s.xyz(s.transform(m, s.extend(e1, zero)))
+            let w2 = s.xyz(s.transform(m, s.extend(e2, zero)))
+            var n = unit(p.cross3(w1, w2), s.vec3(zero, one, zero))
+            if s.dot3(n, ray.dir) > zero { n = s.scale3(n, zero - one) }
+            best = Pick { found: true, item: i, t: t, pos: s.add3(ray.origin, s.scale3(ray.dir, t)), n: n }
+        }
+    }
+    return best
+}
+
+func vertex(sc: view rn.Scene, index: u64): s.Vec3 {
+    let v = (sc.mesh.indices[index] as u64) * 6
+    return s.vec3(sc.mesh.vertices[v], sc.mesh.vertices[v + 1], sc.mesh.vertices[v + 2])
+}
+
+func meets_box(o: s.Vec3, d: s.Vec3, lo: s.Vec3, hi: s.Vec3, far: f32): bool {
+    var t0 = 0.0 as f32
+    var t1 = far
+    let x = slab(o.x, d.x, lo.x, hi.x, t0, t1)
+    let y = slab(o.y, d.y, lo.y, hi.y, x.x, x.y)
+    let z = slab(o.z, d.z, lo.z, hi.z, y.x, y.y)
+    return z.x <= z.y
+}
+
+// The part of t0..t1 in which o + t d lies between lo and hi (a hair wider); empty (x > y) when none.
+func slab(o: f32, d: f32, lo: f32, hi: f32, t0: f32, t1: f32): s.Vec2 {
+    let pad = 0.0001 as f32
+    if s.abs(d) < (0.000000001 as f32) {
+        if o < lo - pad || o > hi + pad { return s.vec2(1.0 as f32, 0.0 as f32) }
+        return s.vec2(t0, t1)
+    }
+    let a = (lo - pad - o) / d
+    let b = (hi + pad - o) / d
+    return s.vec2(s.max(t0, s.min(a, b)), s.min(t1, s.max(a, b)))
+}
