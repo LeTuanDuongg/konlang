@@ -9,10 +9,10 @@ const { spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '../../..');
 const lib = path.join(root, 'v2/lib');
 
-// K3 promotes modules explicitly. Drafts and unreviewed crypto stay out: `crypto` and `jwt` call themselves experimental.
+// K3 promotes modules explicitly. Drafts stay out, and `jwt`; `crypto` calls itself experimental, but https (fetch, tls13) stands on it.
 const standard = [
     'aosoa', 'args', 'binary', 'deque', 'fixed', 'future', 'grid', 'hash', 'heap', 'hot_image', 'hot_reload', 'hw',
-    'interfaces', 'iter', 'json', 'live_guard', 'map', 'math', 'net', 'httpd', 'rooms', 'hpack', 'h2', 'aes', 'p256', 'p384', 'x509', 'tls13', 'safe', 'quic', 'qpack', 'h3', 'path', 'pool',
+    'interfaces', 'iter', 'json', 'live_guard', 'map', 'math', 'net', 'httpd', 'rooms', 'hpack', 'h2', 'chacha', 'field25519', 'scalar25519', 'edwards25519', 'crypto', 'sha512', 'ed25519', 'x25519', 'aes', 'p256', 'p384', 'x509', 'tls13', 'safe', 'quic', 'qpack', 'h3', 'path', 'pool',
     'pcg', 'process', 'profiler', 'shell', 'random', 'repeat', 'replay', 'result', 'select', 'simd', 'snapshot',
     'refs', 'snapshot_wav', 'soa', 'sort', 'sync', 'sys', 'text', 'units', 'vec',
     'ai', 'archive', 'bc', 'bc7', 'breaks', 'breaks_tables', 'steps', 'cbor', 'codec', 'compress', 'crc', 'date', 'deflate', 'delaunay', 'ecs', 'elementary', 'fbx', 'fbx_tree', 'gamepad', 'http', 'image', 'math3d', 'mca', 'mesh', 'mesh_order', 'mesh_simplify', 'nbt',

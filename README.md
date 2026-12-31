@@ -1,7 +1,14 @@
 # Kon
 
+<img src="docs/brand/koni-standard.webp" alt="Koni, Kon's mascot, a round green plush" width="140" align="right">
+
 A native programming language without a garbage collector and without lifetime annotations. Who owns a value stands in
 plain words: `view` reads it, `edit` changes it in place, `take` gives it away.
+
+**[Download for Windows](https://github.com/kon-lang/konlang/releases)** ·
+**[Website](https://konlang.pages.dev)** ·
+**[Learn Kon](v2/guide/pages)** ·
+**[Specification](docs/KON_V2_SPEC.md)**
 
 ```kon
 struct Player {
@@ -23,6 +30,25 @@ func main() {
     describe(hero)
 }
 ```
+
+## Try it
+
+1. Download `kon-windows-x64.exe` from the [releases](https://github.com/kon-lang/konlang/releases) and rename it to
+   `kon.exe`. It is one file; nothing else has to be installed.
+2. Windows warns about it, since it is not signed: "More info", then "Run anyway". Its SHA-256 stands beside it.
+3. In a terminal, in the folder it is in:
+
+```text
+.\kon.exe new hello
+cd hello
+..\kon.exe run
+..\kon.exe guide
+```
+
+`new` makes a small project, `run` builds and starts it, and `guide` holds the whole language, page by page. There is no
+download for Linux or macOS yet.
+
+## How it is made
 
 The compiler is written in Kon and builds itself. It makes native programs, and its own back end (`--kon-opt`) needs no
 other compiler on Windows.
@@ -74,14 +100,14 @@ behind, so a few comments name files that are not here.
 
 ## Building the compiler
 
-Kon is needed to build Kon. With an earlier `kon` program, its `kon-runtime.a` beside it, Node.js and Clang:
+Kon is needed to build Kon. The download unpacks to `%LOCALAPPDATA%\Kon\toolchain`; `bin/kon.exe` there is the compiler,
+with its `kon-runtime.a` beside it. With that, Node.js and Clang:
 
 ```text
 node v2/compiler/self_host.js PATH_TO_KON PATH_TO_CLANG --bootstrap-only
 ```
 
-It builds the compiler three times and compares the last ones byte for byte. A ready-made `kon` is not attached to this
-repository yet.
+It builds the compiler three times and compares the last ones byte for byte.
 
 ## License
 

@@ -1,7 +1,7 @@
-# A Kon that can be given out without its source
+# What is in the kon.exe that people download
 
-People may download Kon and use it; its source stays private (decision,
-[LICENSE](../../LICENSE)). This page says what is in the `kon.exe` that `v2/dist/build.js` makes, what is not, and what that cannot
+The package holds the standard library as one compiled file. That was made while Kon's source was private; it stays, since the file
+is small and a damaged or changed one is refused. This page says what is in the `kon.exe` that `v2/dist/build.js` makes, what is not, and what that cannot
 prevent. Making a package publishes nothing.
 
 ## What is in it
