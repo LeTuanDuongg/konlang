@@ -2,7 +2,7 @@
 
 A level is a text file. The level editor works on it, a game opens the same file, and an AI writes it like any other text.
 
-Open it from Kon Hub, the card "Dựng cảnh", or from the top of the repository:
+Open it from the top of the repository:
 
 ```powershell
 target\konengine\KonLive.exe v2/games/level_editor
@@ -36,27 +36,27 @@ With nothing chosen, the right side has the sun, the weather, the season and the
 ## Models and figures
 
 Drop a `.glb` file on the picture and the model stands there. The editor keeps a copy in the folder `models` beside the level, so that the level can be carried elsewhere with it, and shows
-all models of that folder on the shelf below, under "Mô hình", each with its picture. A file that is put into the folder by anybody else is on the shelf a second later.
+all models of that folder on the shelf below, under "Model", each with its picture. A file that is put into the folder by anybody else is on the shelf a second later.
 
 - A model is as large as its file says. One that would be smaller than 30 centimetres or larger than 100 metres is made 1.5 metres, for many programs do not say what one of their lengths is;
-  "Về cỡ gốc của tệp" gives back the file's own size.
+  "Back to the file's own size" gives back the file's own size.
 - One bumps into its real shape: through a gate one can go, on a table one can stand. What is to fall is taken as some boxes that fill it. A figure with movements is a post as wide as a body.
-- A figure goes through the movement that is chosen under "Cử động"; a script changes it with `me.clip = act.clip("run")`.
+- A figure goes through the movement that is chosen under "Motion"; a script changes it with `me.clip = act.clip("run")`.
 - Very heavy models (millions of triangles) are welcome: the first time takes some seconds, then the card draws only what the picture needs.
 - Other kinds (`.fbx`, `.obj`, `.blend`) are saved as `.glb` first; in Blender: File, Export, glTF 2.0.
 
 ## Scenes
 
-The name at the top left opens the list of the folder's scenes. A press opens one, "Cảnh mới" makes one, "Nhân đôi cảnh này" makes the same once more with scripts of its own, and the name in
-the field above can be typed anew. The bin moves a scene with its scripts into the folder `bo` beside them; nothing is deleted, and moved back out it is in the list again.
+The name at the top left opens the list of the folder's scenes. A press opens one, "New scene" makes one, "Double this scene" makes the same once more with scripts of its own, and the name in
+the field above can be typed anew. The bin moves a scene with its scripts into the folder `put_away` beside them; nothing is deleted, and moved back out it is in the list again.
 All scenes of a folder share its models.
 
 ## Scripts: what things do
 
-Choose a thing and press a pattern under "Mã" at the right: turning, a door that opens, a lift, something to pick up, a pad that throws one up, a light that
+Choose a thing and press a pattern under "Code" at the right: turning, a door that opens, a lift, something to pick up, a pad that throws one up, a light that
 blinks, or an empty one. The thing now lives by a script, and the pane beside the picture has it open. Press play and it runs.
 
-A script is a Kon file beside the level: `canh.level` has its scripts in the folder `canh`. It has one function, called for each thing that lives by it, many times a second:
+A script is a Kon file beside the level: `scene.level` has its scripts in the folder `scene`. It has one function, called for each thing that lives by it, many times a second:
 
 ```kon
 import "../../../v2/engine/level/act.kon" as act

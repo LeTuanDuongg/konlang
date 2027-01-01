@@ -1,5 +1,5 @@
 'use strict';
-// Konpiler coverage (docs/v3/research/FAST_DEV_BACKEND.md, "Traps, libraries and debug information"): what --fast-dev
+// Konpiler coverage: what --fast-dev
 // and --kon-opt make with no clang and no ld.lld.
 //  1. A trap prints its kind, file and line, then each Kon frame found by walking the machine stack with the unwind
 //     tables (RtlLookupFunctionEntry, RtlVirtualUnwind), also 200 calls deep.

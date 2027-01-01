@@ -1,6 +1,6 @@
 'use strict';
 // `import "level.json" as level` and `import "items.csv" as items`: types taken from the project's data files while
-// compiling (X6.17, docs/v3/language/DATA_FILES.md; data_v2.kon, std/table.kon).
+// compiling (X6.17, data_v2.kon, std/table.kon).
 //  1. The struct has the file's fields and types, `read` gives the file's own values back, checked against JSON.parse.
 //  2. A field that is not there is an error at its use, with the line of the file; so is one the file gives no type for.
 //  3. A text of another shape is an `err` while the program runs, never a trap or a wrong value.

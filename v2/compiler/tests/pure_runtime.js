@@ -1,5 +1,5 @@
 'use strict';
-// Roadmap item 15: Kon builds without clang (docs/v3/research/PURE_KON_RUNTIME.md).
+// : Kon builds without clang.
 //  1. @static_bytes and @thread_bytes give the same program with clang, --fast-dev and --kon-opt; a block with a
 //     parameter, or on a Kon function, is refused.
 //  2. `--kon-opt --shared -o NAME.o` makes a library object, and a program links it, with a toolchain that has no

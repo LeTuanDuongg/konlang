@@ -3,7 +3,7 @@
 // KON_CC must name Clang. Results go to <work-dir>/results.json; failing programs stay in <work-dir>/fail.
 //
 // Without --prod3 this is the original gate campaign: no extra features, `--release` and the default
-// O0 build against C. --prod3 (roadmap Prod-3) adds:
+// O0 build against C. --prod3 adds:
 //   - every feature in gen.js FEATURES, each first probed and turned off if the compiler rejects it;
 //   - three builds, O0 (`-g` when the compiler accepts it), `--release` and `--max-perf`, whose exit
 //     codes and stdout must agree with each other, and whose stdout must equal C's;

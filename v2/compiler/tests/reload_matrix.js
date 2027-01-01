@@ -1,7 +1,7 @@
 'use strict';
 // What a reload keeps, what starts afresh and what is refused (spec 26.66): one change of the source after another, each on a
 // state that was played. No value is ever cut or left outside its type, and what was not kept is said. The hot host in C and
-// the one in Kon say the same. The comparison with Dart is docs/v3/research/HOT_RELOAD_DART.md.
+// the one in Kon say the same.
 //   node v2/compiler/tests/reload_matrix.js KON CLANG
 // spec: 26.66/the-same-state, 26.66/another-state, 26.96/reloads-and-images
 // spec: 26.66/it-is-said, 26.66/start-again

@@ -1,5 +1,5 @@
 'use strict';
-// X3.9, `kon test --explore N` (docs/v3/language/EXPLORE.md), on the programs in fixtures/explore/. In O0, --fast-dev,
+// X3.9, `kon test --explore N`, on the programs in fixtures/explore/. In O0, --fast-dev,
 // --kon-opt and --release: a planted race is found, saved, and fails again from the saved order; one that traps too; the
 // same program without the race holds in every order. The saved order is the same text in each mode. A saved order also
 // drives a --trace-failure build, whose trace `kon replay` steps through.
@@ -77,7 +77,7 @@ for (const mode of modes) {
         assert.ok(!fs.existsSync(order), 'the order of an earlier failure is still there');
     }]);
 }
-// std/cown.kon (docs/v3/language/COWNS.md): asked for together, the forks of three philosophers never lead to a deadlock;
+// std/cown.kon: asked for together, the forks of three philosophers never lead to a deadlock;
 // asked for one by one, under two names, they do, and the order is found.
 checks.push(['forks together', async () => {
     const result = await run(kon, ['test', '--explore', '1000', '--fast-dev', copy('forks', '')]);
@@ -93,7 +93,7 @@ checks.push(['forks one by one', async () => {
     assert.equal(result.status, 1, result.text);
     assert.match(result.text, /the order fails again/);
 }]);
-// std/crew.kon (docs/v3/language/CREW.md): two tasks that take two forks in opposite order can both wait for ever.
+// std/crew.kon: two tasks that take two forks in opposite order can both wait for ever.
 checks.push(['tasks that take forks in one order', async () => {
     const result = await run(kon, ['test', '--explore', '1000', '--fast-dev', copy('tasks-in-order', '')]);
     assert.equal(result.status, 0, result.text);

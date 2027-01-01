@@ -172,7 +172,7 @@ void kon_failure_finish(int status) {
     if (fclose(out)) fputs("cannot finish failure trace\n", stderr);
 }
 
-/* ---- Time travel: the KTR1 trace (docs/v3/language/REPLAY.md, read by v2/lib/replay.kon) ----------------------------
+/* ---- Time travel: the KTR1 trace (read by v2/lib/replay.kon) ----------------------------
  * A run writes what it could not compute again: what each boundary call returned, and after each tick the hash of the
  * state. `kon replay` runs the same program with KON_REPLAY set: boundary calls return what was recorded, every hash
  * is compared, and at the chosen place the stack is written out and the process ends. Nothing here allocates while
@@ -311,7 +311,7 @@ static void stop(const char *reason, int status) {
     _Exit(0);
 }
 
-/* ---- Rules over time (docs/v3/language/RULES_OVER_TIME.md) ----
+/* ---- Rules over time ----
  * What a check calls is no event of the program: a build without the checks made the same recording. */
 void kon_rule_quiet(int on) { own.quiet = on; }
 static Rule *rule_of(const char *text, uint64_t size, const void *state) {

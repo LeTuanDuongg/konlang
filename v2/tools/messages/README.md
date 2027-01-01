@@ -1,6 +1,6 @@
 # How good the messages are
 
-The owner's bar, "messages are where Kon puts its weight"): somebody who sees a message mends the program with the first try, more often than with Rust. That cannot be told by reading the messages. It is measured,
+The bar: somebody who sees a message mends the program with the first try, more often than with Rust. That cannot be told by reading the messages. It is measured,
 and what is measured once is held by the gate.
 
 ## The sets

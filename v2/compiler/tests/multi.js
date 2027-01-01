@@ -1,6 +1,6 @@
 'use strict';
 
-// X5.4 `@multi` (spec 26.59, docs/v3/language/MULTI.md): one loop with a scalar, an 8-lane and a GPU body.
+// X5.4 `@multi` (spec 26.59): one loop with a scalar, an 8-lane and a GPU body.
 //  1. The compiler proves the bodies of the six functions of fixtures/multi/cases.kon equal. A driver runs every body
 //     on the same random inputs of nine sizes (seed 10540): the same integers, floats the same on the CPU and within
 //     1e-4 on the GPU; left alone, a Choice tries all bodies and settles. Without a Vulkan device the GPU body reports a skip.

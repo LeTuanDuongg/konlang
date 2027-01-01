@@ -1,4 +1,4 @@
-/* I6 frame and allocation profiler (docs/v3/roadmap/TRACK_I_ERGONOMICS.md, I6 design note).
+/* I6 frame and allocation profiler.
    Linked into every program through the runtime archive, but only `--profile` builds call it: their
    functions call kon_v2_prof_enter/exit and their Kon allocations go through the counting wrappers.
    At exit the events are written as Chrome Trace JSON. Event storage uses malloc, so the profiler

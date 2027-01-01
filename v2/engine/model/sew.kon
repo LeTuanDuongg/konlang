@@ -1,0 +1,901 @@
+// From a shape to a closed mesh. Space is cut into cells; where the surface passes through one, a corner of the mesh is put
+// into it, and four corners round every crossed edge of the grid make two triangles. So no hole can be left.
+//
+// The corner lies where the flat pieces of surface in the cell meet (dual contouring, Ju and others 2002), which keeps edges
+// and tips sharp. A cell through which two sheets of surface pass gets a corner for each (Schaefer and others 2007), so that
+// thin walls do not stick together. Blocks of 8 x 8 x 8 cells far from the surface are never looked into.
+import "../../gpu/shader.kon" as s
+import "../../lib/simd.kon" as simd
+import "shape.kon" as shape
+import "field.kon" as field
+
+type V = simd.F32x8
+
+pub struct Sewn {
+    /// x, y, z of every corner.
+    pub places: List<f32>
+    /// Three corners each, against the clock seen from outside.
+    pub triangles: List<u32>
+    /// The part of every triangle, a place in `names`.
+    pub parts: List<u32>
+    pub names: List<shape.Part>
+    /// Which way the surface looks at a corner: where the flat pieces of a corner on an edge begin in `sides`, one more at the end.
+    pub first: List<u32>
+    /// x, y, z of the directions; several for a corner on an edge, one for the others.
+    pub sides: List<f32>
+    pub cell: f32
+    /// Loose crumbs smaller than a cell that thin() left out, as at a tip finer than the grid.
+    pub lost: u64
+    /// What was wrong with the shape, or nothing.
+    pub fault: String
+}
+
+/// How the corner of a cell is placed; Sharp is what sew() takes, the others are for comparing.
+pub enum Way derive(Copy, Show, Equal) {
+    Sharp
+    Middle
+}
+
+/// A closed mesh of `from_` out of cells `cell` metres wide.
+pub func sew(from_: view shape.Shape, cell: f32): Sewn { return sewWith(from_, cell, Way.Sharp, CORES) }
+
+const CORES: u64 = 16
+const BLOCK: i32 = 8
+/// Jobs are cubes of this many cells.
+const JOB: i32 = 32
+/// Places of the grid in a block: 9 x 9 x 9, and that in eights.
+const GRID: u64 = 729
+const EIGHTS: u64 = 92
+const NONE: u32 = 4294967295
+/// The most cells to a side.
+const MOST: i32 = 4096
+
+struct Cell implements Copy {
+    /// Which of the eight corners are inside.
+    inside: u32
+    /// Its first corner of the mesh, counted from the job's.
+    corner: u32
+    /// The parts at the three edges that begin at its lowest corner.
+    parts: [u32; 3]
+}
+
+struct Block implements Copy {
+    x: i32
+    y: i32
+    z: i32
+    /// For every row of cells along x: which have surface, and the number of the first of those.
+    has: [u32; 64]
+    from_: [u32; 64]
+}
+
+struct Job {
+    x: i32
+    y: i32
+    z: i32
+    size: i32
+    row: field.Row
+    blocks: List<Block>
+    cells: List<Cell>
+    places: List<f32>
+    first: List<u32>
+    sides: List<f32>
+}
+
+/// What all jobs read.
+struct Plan {
+    field: field.Field
+    origin: s.Vec3
+    cell: f32
+    way: Way
+    /// For every pattern of corners inside and every edge of a cell: which sheet of surface the edge belongs to.
+    sheets: List<u8>
+    many: List<u8>
+}
+
+struct Net {
+    plan: Plan
+    jobs: List<Job>
+    /// Number of the first corner of each job in the whole.
+    before: List<u32>
+    /// Blocks along x, y, z, and for each its job and its place there, 0 for none.
+    wide: i32
+    high: i32
+    deep: i32
+    map: List<u32>
+}
+
+struct Seam {
+    job: u32
+    triangles: List<u32>
+    parts: List<u32>
+}
+
+pub func sewWith(from_: view shape.Shape, cell: f32, way: Way, cores: u64): Sewn {
+    let plan = Plan { field: field.field(from_), origin: s.vec3(0.0, 0.0, 0.0), cell: cell, way: way, sheets: list[], many: list[] }
+    var out = Sewn { places: list[], triangles: list[], parts: list[], names: list[], first: list[0], sides: list[], cell: cell, lost: 0, fault: String("") }
+    var p = take plan
+    for part in p.field.parts { out.names.add(shape.Part { name: part.name.clone(), paint: part.paint }) }
+    out.fault = p.field.fault.clone()
+    if out.fault.byteLength > 0 { return take out }
+    let box = p.field.bounds
+    // Nothing is left of it, as of two balls that have nothing in common.
+    if box.low.x >= box.high.x || box.low.y >= box.high.y || box.low.z >= box.high.z { return take out }
+    let size = s.sub3(box.high, box.low)
+    let most = s.max(size.x, s.max(size.y, size.z))
+    if !(cell > 0.0) || most/cell > (MOST-8) as f32 {
+        out.fault = "cells of {cell} m: they have to be above 0 and no more than 4000 to a side; the shape is {most} m wide"
+        return take out
+    }
+    // The grid begins at an odd place beside the shape, so that flat sides seldom lie in it.
+    p.origin = s.sub3(box.low, s.vec3(cell*1.37, cell*1.41, cell*1.33))
+    let wide = blocks(size.x/cell)
+    let high = blocks(size.y/cell)
+    let deep = blocks(size.z/cell)
+    tables(edit p)
+
+    var jobs = cutUp(p, highest(wide, highest(high, deep)))
+    parallelFor(edit jobs, cores, fill, view p)
+
+    // One number for every corner, and where each block lies.
+    var net = Net { plan: take p, jobs: take jobs, before: list[], wide: wide, high: high, deep: deep, map: List<u32>.filled((wide*high*deep) as u64, 0) }
+    var seams: List<Seam> = list[]
+    var corners: u32 = 0
+    for i, job in net.jobs {
+        net.before.add(corners)
+        corners += (job.places.length/3) as u32
+        for k, b in job.blocks {
+            if b.x >= wide || b.y >= high || b.z >= deep { continue }
+            net.map[((b.z*high+b.y)*wide+b.x) as u64] = (i as u32)*64+(k as u32)+1
+        }
+        seams.add(Seam { job: i as u32, triangles: list[], parts: list[] })
+    }
+    parallelFor(edit seams, cores, join, view net)
+
+    out.first.clear()
+    for job in net.jobs {
+        let sides = (out.sides.length/3) as u32
+        out.places.addAll(job.places.slice(0, job.places.length))
+        for f in job.first { out.first.add(f+sides) }
+        out.sides.addAll(job.sides.slice(0, job.sides.length))
+    }
+    out.first.add((out.sides.length/3) as u32)
+    for seam in seams {
+        out.triangles.addAll(seam.triangles.slice(0, seam.triangles.length))
+        out.parts.addAll(seam.parts.slice(0, seam.parts.length))
+    }
+    return take out
+}
+
+func blocks(cells: f32): i32 { return (cells+3.0) as i32/BLOCK+1 }
+func highest(a: i32, b: i32): i32 { return if a > b { a } else { b } }
+
+// ---------- which edges belong together ----------
+//
+// Corner c of a cell lies at x = c & 1, y = c >> 1 & 1, z = c >> 2. Edge e runs along axis d = e/4; across it are the next
+// two axes, at e & 1 and e >> 1 & 1.
+
+pub func cornerOf(d: u32, u: u32, v: u32, along: u32): u32 { return along << d | u << (d+1)%3 | v << (d+2)%3 }
+
+func tables(p: edit Plan) {
+    p.sheets = List<u8>.filled(256*12, 255)
+    p.many = List<u8>.filled(256, 0)
+    for inside in 0..(256 as u32) {
+        var with: [u32; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        // On each of the six sides of the cell the surface draws a line from crossed edge to crossed edge. With two lines on a
+        // side each cuts one inner corner off. Both cells at that side see it the same way, so the sheets fit together.
+        for d in 0..(3 as u32) {
+            for side in 0..(2 as u32) {
+                let first = crossed(inside, d, side, 0)
+                var count: u32 = 0
+                for e in first { if e < 12 { count += 1 } }
+                if count == 2 {
+                    var a: u32 = 12
+                    for e in first { if e < 12 { if a == 12 { a = e } else { same(edit with, a, e) } } }
+                }
+                if count == 4 {
+                    // first: the edges at u = 0, u = 1, v = 0, v = 1 of this side.
+                    for k in 0..(4 as u32) {
+                        let u = k & 1
+                        let v = k >> 1
+                        if inside >> cornerOf(d, u, v, side) & 1 == 1 { same(edit with, first[u], first[v+2]) }
+                    }
+                }
+            }
+        }
+        var count: u8 = 0
+        for e in 0..(12 as u32) {
+            if !isCrossed(inside, e) { continue }
+            var root: u32 = 0
+            while with[root] != with[e] || !isCrossed(inside, root) { root += 1 }
+            if root == e {
+                p.sheets[(inside*12+e) as u64] = count
+                count += 1
+            } else { p.sheets[(inside*12+e) as u64] = p.sheets[(inside*12+root) as u64] }
+        }
+        p.many[inside] = count
+    }
+}
+
+func same(with: edit [u32; 12], a: u32, b: u32) {
+    let old = with[b]
+    let new = with[a]
+    for edit w in with { if w == old { w = new } }
+}
+
+pub func isCrossed(inside: u32, e: u32): bool {
+    let a = cornerOf(e/4, e & 1, e >> 1 & 1, 0)
+    let b = cornerOf(e/4, e & 1, e >> 1 & 1, 1)
+    return (inside >> a ^ inside >> b) & 1 == 1
+}
+
+/// The four edges round the side of a cell across axis d, 12 for one that is not crossed.
+pub func crossed(inside: u32, d: u32, side: u32, unused: u32): [u32; 4] {
+    var out: [u32; 4] = [12, 12, 12, 12]
+    let du = (d+1)%3
+    let dv = (d+2)%3
+    for k in 0..(2 as u32) {
+        // Along v at u = k: across it lie d and u, in the order the edge along v has them.
+        let e = dv*4+side+2*k
+        if isCrossed(inside, e) { out[k] = e }
+        // Along u at v = k: across it lie v and d.
+        let g = du*4+k+2*side
+        if isCrossed(inside, g) { out[k+2] = g }
+    }
+    return out
+}
+
+// ---------- finding the surface ----------
+
+/// The cubes of JOB cells that may hold surface.
+func cutUp(p: view Plan, blocks: i32): List<Job> {
+    var size = JOB
+    while size < blocks*BLOCK { size = size*2 }
+    var now: List<Job> = list[job(0, 0, 0, size, field.whole(p.field))]
+    var d = field.desk(p.field)
+    // The first cube is looked at too: a shape may be nowhere.
+    while size > JOB {
+        var next: List<Job> = list[]
+        for one in now { eighths(p, one.x, one.y, one.z, one.size, one.row, edit d, edit next) }
+        now = take next
+        size = size/2
+    }
+    return take now
+}
+
+func job(x: i32, y: i32, z: i32, size: i32, row: field.Row): Job {
+    return Job { x: x, y: y, z: z, size: size, row: take row, blocks: list[], cells: list[], places: list[], first: list[], sides: list[] }
+}
+
+/// Those of the eight halves of a cube that surface may pass through.
+func eighths(p: view Plan, x: i32, y: i32, z: i32, size: i32, row: view field.Row, d: edit field.Desk, out: edit List<Job>) {
+    let half = size/2
+    let quarter = (half as f32)*0.5
+    let step = half as f32
+    let h = p.cell
+    let cx = line((x as f32)+quarter, [0.0, step, 0.0, step, 0.0, step, 0.0, step], p.origin.x, h)
+    let cy = line((y as f32)+quarter, [0.0, 0.0, step, step, 0.0, 0.0, step, step], p.origin.y, h)
+    let cz = line((z as f32)+quarter, [0.0, 0.0, 0.0, 0.0, step, step, step, step], p.origin.z, h)
+    let far = field.distance(p.field, row, edit d, cx, cy, cz)
+    // From the middle of a half to its corners, and a little for what numbers lose.
+    let reach = quarter*h*1.7330
+    for k in 0..(8 as u64) {
+        let there = far.v[k]
+        if s.abs(there) > reach+0.00001*(s.abs(there)+s.abs(cx.v[k])+s.abs(cy.v[k])+s.abs(cz.v[k])) { continue }
+        let i = k as i32
+        out.add(job(x+(i & 1)*half, y+(i >> 1 & 1)*half, z+(i >> 2)*half, half, field.nearby(row, edit d, k, reach)))
+    }
+}
+
+/// Places along one axis. Cells are counted first and then measured, so that every block finds the same place for the same corner.
+func line(from_: f32, steps: [f32; 8], origin: f32, h: f32): V { return (eight(from_)+simd.F32x8 { v: steps })*eight(h)+eight(origin) }
+func eight(a: f32): V { return simd.f32x8Of(a) }
+
+/// What one job works with.
+struct Bench {
+    desk: field.Desk
+    /// The places of a block's grid, counted from its corner.
+    gx: List<V>
+    gy: List<V>
+    gz: List<V>
+    far: List<f32>
+    /// Which places are inside, nine in a row along x.
+    rows: List<u32>
+    /// The crossing on the edge from each place along each axis.
+    at: List<u32>
+    crossings: List<Crossing>
+    /// The corners of the block, and the directions of each one after another.
+    found: List<Found>
+    sides: List<s.Vec3>
+}
+
+struct Found implements Copy {
+    place: s.Vec3
+    /// The middle of the crossings it stands for.
+    middle: s.Vec3
+    /// How many of the directions are its own, and one more that was seen only at its place.
+    sides: u32
+    more: bool
+    side: s.Vec3
+}
+
+struct Crossing implements Copy {
+    /// Where the edge begins, counted from the block's corner, and its axis.
+    x: f32
+    y: f32
+    z: f32
+    axis: u32
+    /// How far along it the surface is: between `low` and `high`, whose distances are `atLow` and `atHigh`.
+    t: f32
+    low: f32
+    high: f32
+    atLow: f32
+    atHigh: f32
+    /// Which end moved last: 1 the lower, 2 the upper, 0 none yet.
+    moved: u32
+    normal: s.Vec3
+    part: u32
+}
+
+func fill(j: edit Job, p: view Plan) {
+    var b = Bench { desk: field.desk(p.field), gx: list[], gy: list[], gz: list[], far: List<f32>.filled(EIGHTS*8, 0.0), rows: List<u32>.filled(81, 0), at: List<u32>.filled(GRID*3, NONE), crossings: list[], found: list[], sides: list[] }
+    for i in 0..EIGHTS {
+        var x: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        var y = x
+        var z = x
+        for k in 0..(8 as u64) {
+            let n = i*8+k
+            x[k] = (n%9) as f32
+            y[k] = (n/9%9) as f32
+            z[k] = (n/81) as f32
+        }
+        b.gx.add(simd.F32x8 { v: x })
+        b.gy.add(simd.F32x8 { v: y })
+        b.gz.add(simd.F32x8 { v: z })
+    }
+    let row = field.Row { steps: list[] }
+    var mine = take row
+    mine.steps.addAll(j.row.steps.slice(0, j.row.steps.length))
+    descend(edit j, p, edit b, j.x, j.y, j.z, j.size, mine)
+}
+
+func descend(j: edit Job, p: view Plan, b: edit Bench, x: i32, y: i32, z: i32, size: i32, row: view field.Row) {
+    if size == BLOCK {
+        block(edit j, p, edit b, x, y, z, row)
+        return
+    }
+    var halves: List<Job> = list[]
+    eighths(p, x, y, z, size, row, edit b.desk, edit halves)
+    for half in halves { descend(edit j, p, edit b, half.x, half.y, half.z, half.size, half.row) }
+}
+
+/// Everything about one block that needs no other block.
+func block(j: edit Job, p: view Plan, b: edit Bench, x: i32, y: i32, z: i32, row: view field.Row) {
+    let h = p.cell
+    var all: u32 = 511
+    var any: u32 = 0
+    for i in 0..EIGHTS {
+        let px = (b.gx[i]+eight(x as f32))*eight(h)+eight(p.origin.x)
+        let py = (b.gy[i]+eight(y as f32))*eight(h)+eight(p.origin.y)
+        let pz = (b.gz[i]+eight(z as f32))*eight(h)+eight(p.origin.z)
+        let far = field.distance(p.field, row, edit b.desk, px, py, pz)
+        for k in 0..(8 as u64) { b.far[i*8+k] = far.v[k] }
+    }
+    for r in 0..(81 as u64) {
+        var bits: u32 = 0
+        for k in 0..(9 as u64) { if b.far[r*9+k] < 0.0 { bits |= 1 << (k as u32) } }
+        b.rows[r] = bits
+        all &= bits
+        any |= bits
+    }
+    if any == 0 || all == 511 { return }
+
+    cross(edit b)
+    measure(p, edit b, x, y, z, row)
+
+    var out = Block { x: x/BLOCK, y: y/BLOCK, z: z/BLOCK, has: [0; 64], from_: [0; 64] }
+    var found = false
+    b.found.clear()
+    b.sides.clear()
+    let before = (j.places.length/3) as u32
+    for r in 0..(64 as u64) {
+        let g = r%8+r/8*9
+        let one = b.rows[g]
+        let two = b.rows[g+1]
+        let three = b.rows[g+9]
+        let four = b.rows[g+10]
+        out.from_[r] = j.cells.length as u32
+        if (one | two | three | four) == 0 || (one & two & three & four) == 511 { continue }
+        for c in 0..(8 as u32) {
+            let inside = one >> c & 3 | (two >> c & 3) << 2 | (three >> c & 3) << 4 | (four >> c & 3) << 6
+            if inside == 0 || inside == 255 { continue }
+            out.has[r] |= 1 << c
+            found = true
+            let place = g*9+(c as u64)
+            var cell = Cell { inside: inside, corner: before+(b.found.length as u32), parts: [0, 0, 0] }
+            for d in 0..(3 as u64) {
+                let edge = b.at[place*3+d]
+                if edge != NONE { cell.parts[d] = b.crossings[edge].part }
+            }
+            j.cells.add(cell)
+            corners(p, edit b, row, inside, place, x, y, z)
+        }
+    }
+    if !found { return }
+    j.blocks.add(out)
+    if p.way == Way.Sharp { settle(p, edit b, row) }
+    var next: u64 = 0
+    for c in b.found {
+        j.places.add(c.place.x)
+        j.places.add(c.place.y)
+        j.places.add(c.place.z)
+        j.first.add((j.sides.length/3) as u32)
+        for k in 0..c.sides as u64 { direction(edit j, b.sides[next+k]) }
+        if c.more { direction(edit j, c.side) }
+        next += c.sides as u64
+    }
+}
+
+const LAST: u32 = 3
+/// Asks the shape at every corner whether it lies on the surface. Near a tip a cell may see two of the three sides that meet, and
+/// then its corner stands past the third; it goes back to it along the edge of the two.
+func settle(p: view Plan, b: edit Bench, row: view field.Row) {
+    let count = b.found.length
+    let near = p.cell*0.002
+    var i: u64 = 0
+    while i < count {
+        for look in 0..LAST+1 {
+            var x: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            var y = x
+            var z = x
+            for k in 0..(8 as u64) {
+                let c = b.found[if i+k < count { i+k } else { count-1 }]
+                x[k] = c.place.x
+                y[k] = c.place.y
+                z[k] = c.place.z
+            }
+            let there = field.distance(p.field, row, edit b.desk, simd.F32x8 { v: x }, simd.F32x8 { v: y }, simd.F32x8 { v: z })
+            var off: f32 = 0.0
+            for k in 0..(8 as u64) { off = s.max(off, s.abs(there.v[k])) }
+            if off < near { break }
+            if look == LAST {
+                // Not found: on something smaller than a cell the flat pieces say nothing, and the middle of the crossings is good enough.
+                for k in 0..(8 as u64) { if i+k < count && s.abs(there.v[k]) > p.cell*0.1 { b.found[i+k].place = b.found[i+k].middle } }
+                break
+            }
+            field.slope(p.field, row, edit b.desk)
+            let gx = b.desk.gx[0]
+            let gy = b.desk.gy[0]
+            let gz = b.desk.gz[0]
+            var first: u64 = 0
+            if look == 0 { first = firstSide(b, i) }
+            for k in 0..(8 as u64) {
+                if i+k >= count { break }
+                let mine = b.found[i+k].sides as u64
+                if s.abs(there.v[k]) >= near {
+                    let g = s.vec3(gx.v[k], gy.v[k], gz.v[k])
+                    let long = s.length3(g)
+                    if long > 0.1 { back(edit b, i+k, first, s.scale3(g, 1.0/long), s.clamp(there.v[k]/long, -p.cell, p.cell), look == 0, p.cell*1.5) }
+                }
+                first += mine
+            }
+        }
+        i += 8
+    }
+}
+
+/// Where the directions of corner `i` of the block begin.
+func firstSide(b: view Bench, i: u64): u64 {
+    var out: u64 = 0
+    for k in 0..i { out += b.found[k].sides as u64 }
+    return out
+}
+
+func back(b: edit Bench, i: u64, first: u64, n: s.Vec3, off: f32, seen: bool, most: f32) {
+    let c = b.found[i]
+    // Along the edge of the sides it knows: what the new direction has in common with them is taken out of the way back.
+    var way = n
+    if seen && c.sides > 1 {
+        let one = b.sides[first]
+        var other = one
+        for k in 1..c.sides as u64 { if s.dot3(one, b.sides[first+k]) < s.dot3(one, other) { other = b.sides[first+k] } }
+        let edge = s.vec3(one.y*other.z-one.z*other.y, one.z*other.x-one.x*other.z, one.x*other.y-one.y*other.x)
+        let long = s.dot3(edge, edge)
+        if long > 0.05 {
+            let along = s.scale3(edge, s.dot3(edge, n)/long)
+            // Only if the edge runs well enough towards the third side.
+            let toward = s.dot3(along, n)
+            if toward > 0.3 {
+                way = s.scale3(along, 1.0/toward)
+                b.found[i].more = true
+                b.found[i].side = n
+            }
+        }
+    }
+    // Far from the crossings it would come to another place of the surface.
+    let to = s.sub3(c.place, s.scale3(way, off))
+    if s.length3(s.sub3(to, c.middle)) <= most { b.found[i].place = to }
+}
+
+/// Lists every edge of the block's grid that has one end inside and one outside.
+func cross(b: edit Bench) {
+    b.crossings.clear()
+    for r in 0..(81 as u64) {
+        let y = r%9
+        let z = r/9
+        let here = b.rows[r]
+        let alongX = (here ^ here >> 1) & 255
+        let alongY = if y < 8 { here ^ b.rows[r+1] } else { 0 as u32 }
+        let alongZ = if z < 8 { here ^ b.rows[r+9] } else { 0 as u32 }
+        for x in 0..(9 as u64) {
+            let place = r*9+x
+            let bit = x as u32
+            b.at[place*3] = if alongX >> bit & 1 == 1 { edge(edit b, x, y, z, place, 0, place+1) } else { NONE }
+            b.at[place*3+1] = if alongY >> bit & 1 == 1 { edge(edit b, x, y, z, place, 1, place+9) } else { NONE }
+            b.at[place*3+2] = if alongZ >> bit & 1 == 1 { edge(edit b, x, y, z, place, 2, place+81) } else { NONE }
+        }
+    }
+}
+
+func edge(b: edit Bench, x: u64, y: u64, z: u64, from_: u64, axis: u32, to: u64): u32 {
+    let one = b.far[from_]
+    let two = b.far[to]
+    b.crossings.add(Crossing { x: x as f32, y: y as f32, z: z as f32, axis: axis, t: one/(one-two), low: 0.0, high: 1.0, atLow: one, atHigh: two, moved: 0, normal: s.vec3(0.0, 0.0, 0.0), part: 0 })
+    return (b.crossings.length-1) as u32
+}
+
+const LOOKS: u32 = 6
+
+/// Finds the place of every crossing, which way the surface looks there and what part it is.
+func measure(p: view Plan, b: edit Bench, x: i32, y: i32, z: i32, row: view field.Row) {
+    let h = p.cell
+    let count = b.crossings.length
+    var i: u64 = 0
+    while i < count {
+        var px: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        var py = px
+        var pz = px
+        for look in 0..LOOKS {
+            for k in 0..(8 as u64) {
+                let c = b.crossings[if i+k < count { i+k } else { count-1 }]
+                px[k] = ((x as f32)+c.x+(if c.axis == 0 { c.t } else { 0.0 }))*h+p.origin.x
+                py[k] = ((y as f32)+c.y+(if c.axis == 1 { c.t } else { 0.0 }))*h+p.origin.y
+                pz[k] = ((z as f32)+c.z+(if c.axis == 2 { c.t } else { 0.0 }))*h+p.origin.z
+            }
+            let there = field.distance(p.field, row, edit b.desk, simd.F32x8 { v: px }, simd.F32x8 { v: py }, simd.F32x8 { v: pz })
+            var off: f32 = 0.0
+            for k in 0..(8 as u64) { off = s.max(off, s.abs(there.v[k])) }
+            if look+1 == LOOKS || off < h*0.00002 {
+                for k in 0..(8 as u64) { if i+k < count { b.crossings[i+k].part = field.partAt(row, b.desk, k) } }
+                break
+            }
+            for k in 0..(8 as u64) { if i+k < count { closer(edit b.crossings[i+k], there.v[k]) } }
+        }
+        field.slope(p.field, row, edit b.desk)
+        let gx = b.desk.gx[0]
+        let gy = b.desk.gy[0]
+        let gz = b.desk.gz[0]
+        let long = (gx*gx+gy*gy+gz*gz).sqrt().max(eight(1.0e-30))
+        for k in 0..(8 as u64) { if i+k < count { b.crossings[i+k].normal = s.vec3(gx.v[k]/long.v[k], gy.v[k]/long.v[k], gz.v[k]/long.v[k]) } }
+        i += 8
+    }
+}
+
+/// Moves a crossing nearer to where the distance is 0.
+func closer(c: edit Crossing, there: f32) {
+    if (there < 0.0) == (c.atLow < 0.0) {
+        c.low = c.t
+        c.atLow = there
+        // An end that stays twice counts for half (the way of Illinois), or it would stay for ever.
+        if c.moved == 1 { c.atHigh = c.atHigh*0.5 }
+        c.moved = 1
+    } else {
+        c.high = c.t
+        c.atHigh = there
+        if c.moved == 2 { c.atLow = c.atLow*0.5 }
+        c.moved = 2
+    }
+    let apart = c.atLow-c.atHigh
+    if apart != 0.0 { c.t = s.clamp(c.low+(c.high-c.low)*c.atLow/apart, c.low, c.high) }
+}
+
+// ---------- corners ----------
+
+/// One corner of the mesh for every sheet of surface in a cell.
+func corners(p: view Plan, b: edit Bench, row: view field.Row, inside: u32, place: u64, x: i32, y: i32, z: i32) {
+    let cx = (place%9) as f32
+    let cy = (place/9%9) as f32
+    let cz = (place/81) as f32
+    for sheet in 0..p.many[inside] {
+        var middle = s.vec3(0.0, 0.0, 0.0)
+        var way = s.vec3(0.0, 0.0, 0.0)
+        var count: u64 = 0
+        var mine: [u32; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for e in 0..(12 as u32) {
+            if p.sheets[(inside*12+e) as u64] != sheet { continue }
+            let from_ = cornerOf(e/4, e & 1, e >> 1 & 1, 0)
+            let start = place+((from_ & 1)+(from_ >> 1 & 1)*9+(from_ >> 2)*81) as u64
+            let which = b.at[start*3+(e/4) as u64]
+            mine[count] = which
+            count += 1
+            middle = s.add3(middle, placeOf(b.crossings[which]))
+            way = s.add3(way, b.crossings[which].normal)
+        }
+        middle = s.scale3(middle, 1.0/(count as f32))
+        let long = s.length3(way)
+        let mean = if long > 0.0001 { s.scale3(way, 1.0/long) } else { b.crossings[mine[0]].normal }
+        // How much the directions differ, and where the flat pieces through the crossings meet, seen from the middle.
+        var least: f32 = 1.0
+        for k in 0..count { least = s.min(least, s.dot3(b.crossings[mine[k]].normal, mean)) }
+        var spot = middle
+        let sharp = least < EDGE
+        if p.way == Way.Sharp {
+            let found = meet(b, mine, count, middle, mean, least)
+            spot = s.add3(middle, found.to)
+            // Two colours on one smooth surface: the corner goes to the line between them. On an edge it is there already.
+            if found.bends < 2 && mixed(b, mine, count) { spot = border(p, edit b, row, mine, count, s.vec3(x as f32, y as f32, z as f32), spot, mean) }
+            // An edge may pass just beside a cell whose crossings all lie on its two sides. Further out than that nothing is to be found.
+            spot = s.vec3(s.clamp(spot.x, cx-OUT, cx+1.0+OUT), s.clamp(spot.y, cy-OUT, cy+1.0+OUT), s.clamp(spot.z, cz-OUT, cz+1.0+OUT))
+        }
+        b.found.add(Found { place: inWorld(p, spot, x, y, z), middle: inWorld(p, middle, x, y, z), sides: if sharp { count as u32 } else { 1 }, more: false, side: mean })
+        if sharp { for k in 0..count { b.sides.add(b.crossings[mine[k]].normal) } } else { b.sides.add(mean) }
+    }
+}
+func inWorld(p: view Plan, at: s.Vec3, x: i32, y: i32, z: i32): s.Vec3 {
+    return s.vec3((at.x+(x as f32))*p.cell+p.origin.x, (at.y+(y as f32))*p.cell+p.origin.y, (at.z+(z as f32))*p.cell+p.origin.z)
+}
+const OUT: f32 = 0.5
+/// Directions that differ less than this from their mean (the cosine of 16 degrees) belong to one round surface.
+const EDGE: f32 = 0.96
+
+func direction(j: edit Job, n: s.Vec3) {
+    j.sides.add(n.x)
+    j.sides.add(n.y)
+    j.sides.add(n.z)
+}
+
+func placeOf(c: Crossing): s.Vec3 {
+    return s.vec3(if c.axis == 0 { c.x+c.t } else { c.x }, if c.axis == 1 { c.y+c.t } else { c.y }, if c.axis == 2 { c.z+c.t } else { c.z })
+}
+
+func mixed(b: view Bench, mine: [u32; 12], count: u64): bool {
+    for k in 1..count { if b.crossings[mine[k]].part != b.crossings[mine[0]].part { return true } }
+    return false
+}
+
+/// The place nearest to `spot` on the line where one part ends and the next begins. Between two crossings of different parts
+/// the end of the one is looked for by halving, for up to eight pairs at once.
+func border(p: view Plan, b: edit Bench, row: view field.Row, mine: [u32; 12], count: u64, block: s.Vec3, spot: s.Vec3, mean: s.Vec3): s.Vec3 {
+    let zero = s.vec3(0.0, 0.0, 0.0)
+    var low: [s.Vec3; 8] = [zero, zero, zero, zero, zero, zero, zero, zero]
+    var high = low
+    var part: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    var pairs: u64 = 0
+    for i in 0..count {
+        for k in 0..i {
+            let one = b.crossings[mine[i]]
+            let two = b.crossings[mine[k]]
+            if one.part == two.part || pairs == 8 { continue }
+            low[pairs] = placeOf(one)
+            high[pairs] = placeOf(two)
+            part[pairs] = one.part
+            pairs += 1
+        }
+    }
+    let h = p.cell
+    for turn in 0..7 {
+        var px: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        var py = px
+        var pz = px
+        for k in 0..(8 as u64) {
+            let half = s.scale3(s.add3(low[k%pairs], high[k%pairs]), 0.5)
+            px[k] = (block.x+half.x)*h+p.origin.x
+            py[k] = (block.y+half.y)*h+p.origin.y
+            pz[k] = (block.z+half.z)*h+p.origin.z
+        }
+        let there = field.distance(p.field, row, edit b.desk, simd.F32x8 { v: px }, simd.F32x8 { v: py }, simd.F32x8 { v: pz })
+        for k in 0..pairs {
+            let half = s.scale3(s.add3(low[k], high[k]), 0.5)
+            if field.partAt(row, b.desk, k) == part[k] { low[k] = half } else { high[k] = half }
+        }
+    }
+    // The line runs through all the places found; the one nearest to the spot is taken on it.
+    var middle = zero
+    for k in 0..pairs { middle = s.add3(middle, s.scale3(low[k], 1.0/(pairs as f32))) }
+    var along = zero
+    for k in 0..pairs {
+        let way = s.sub3(low[k], middle)
+        along = s.add3(along, if s.dot3(way, along) < 0.0 { s.scale3(way, -1.0) } else { way })
+    }
+    let long = s.dot3(along, along)
+    if long > 0.000001 { middle = s.add3(middle, s.scale3(along, s.dot3(s.sub3(spot, middle), along)/long)) }
+    // Along the surface only: how high it lies the spot knew already.
+    return s.add3(middle, s.scale3(mean, s.dot3(s.sub3(spot, middle), mean)))
+}
+
+/// From the middle of the crossings to the place that lies nearest to all their flat pieces.
+func meet(b: view Bench, mine: [u32; 12], count: u64, middle: s.Vec3, mean: s.Vec3, least: f32): Meeting {
+    // Nearly flat: along the one direction there is.
+    var up: f32 = 0.0
+    for k in 0..count {
+        let c = b.crossings[mine[k]]
+        up += s.dot3(c.normal, s.sub3(placeOf(c), middle))
+    }
+    if least > 0.9995 { return Meeting { to: s.scale3(mean, up/(count as f32)), bends: 1 } }
+
+    var a: [f32; 9] = [0.0; 9]
+    var r = s.vec3(0.0, 0.0, 0.0)
+    for k in 0..count {
+        let c = b.crossings[mine[k]]
+        let n = c.normal
+        let far = s.dot3(n, s.sub3(placeOf(c), middle))
+        a[0] += n.x*n.x
+        a[1] += n.x*n.y
+        a[2] += n.x*n.z
+        a[4] += n.y*n.y
+        a[5] += n.y*n.z
+        a[8] += n.z*n.z
+        r = s.add3(r, s.scale3(n, far))
+    }
+    a[3] = a[1]
+    a[6] = a[2]
+    a[7] = a[5]
+    // Turned until its three own directions lie bare (Jacobi).
+    var v: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    for turn in 0..(5 as u64) {
+        for one in 0..(3 as u64) {
+            let i: u64 = if one == 2 { 1 } else { 0 }
+            let k: u64 = if one == 0 { 1 } else { 2 }
+            let off = a[i*3+k]
+            if s.abs(off) < 0.0000001 { continue }
+            let half = (a[k*3+k]-a[i*3+i])/(2.0*off)
+            let toward: f32 = if half >= 0.0 { 1.0 } else { -1.0 }
+            let t = toward/(s.abs(half)+s.sqrt(half*half+1.0))
+            let c: f32 = 1.0/s.sqrt(t*t+1.0)
+            let d = t*c
+            for m in 0..(3 as u64) {
+                let x = a[m*3+i]
+                let y = a[m*3+k]
+                a[m*3+i] = c*x-d*y
+                a[m*3+k] = d*x+c*y
+            }
+            for m in 0..(3 as u64) {
+                let x = a[i*3+m]
+                let y = a[k*3+m]
+                a[i*3+m] = c*x-d*y
+                a[k*3+m] = d*x+c*y
+                let z = v[m*3+i]
+                let w = v[m*3+k]
+                v[m*3+i] = c*z-d*w
+                v[m*3+k] = d*z+c*w
+            }
+        }
+    }
+    let largest = s.max(a[0], s.max(a[4], a[8]))
+    var out = Meeting { to: s.vec3(0.0, 0.0, 0.0), bends: 0 }
+    for k in 0..(3 as u64) {
+        let worth = a[k*3+k]
+        // A direction in which the surface hardly bends says nothing about where the corner is.
+        if worth < largest*BENDS { continue }
+        let w = s.vec3(v[k], v[3+k], v[6+k])
+        out.to = s.add3(out.to, s.scale3(w, s.dot3(w, r)/worth))
+        out.bends += 1
+    }
+    return out
+}
+/// Two flat pieces meet in an edge when they turn more than 16 degrees.
+const BENDS: f32 = 0.02
+
+/// Where the flat pieces meet, and in how many directions they fix that: 1 on a flat place, 2 on an edge, 3 in a tip.
+struct Meeting implements Copy {
+    to: s.Vec3
+    bends: u32
+}
+
+// ---------- triangles ----------
+
+/// Two triangles for every crossed edge that begins at the lowest corner of one of this job's cells.
+func join(out: edit Seam, net: view Net) {
+    let job = view net.jobs[out.job]
+    for b in job.blocks {
+        for r in 0..(64 as u64) {
+            var left = b.has[r]
+            var n = b.from_[r]
+            var c: i32 = 0
+            while left != 0 {
+                if left & 1 == 1 {
+                    let cell = job.cells[n]
+                    n += 1
+                    for d in 0..(3 as u32) {
+                        let here = cell.inside & 1
+                        if here == cell.inside >> (1 << d) & 1 { continue }
+                        quad(edit out, net, b.x*BLOCK+c, b.y*BLOCK+(r%8) as i32, b.z*BLOCK+(r/8) as i32, d, here == 1, cell.parts[d])
+                    }
+                }
+                left = left >> 1
+                c += 1
+            }
+        }
+    }
+}
+
+func quad(out: edit Seam, net: view Net, x: i32, y: i32, z: i32, d: u32, forward: bool, part: u32) {
+    let first = Corner { job: 0, at: 0 }
+    var at: [Corner; 4] = [first, first, first, first]
+    for k in 0..(4 as u64) {
+        // Round the edge against the clock, seen from where it goes.
+        let u: u32 = if k == 1 || k == 2 { 1 } else { 0 }
+        let v: u32 = if k >= 2 { 1 } else { 0 }
+        let back = cornerOf(d, u, v, 0) as i32
+        let to = if forward { k } else { (4-k)%4 }
+        at[to] = corner(net, x-(back & 1), y-(back >> 1 & 1), z-(back >> 2), d*4+u+2*v)
+        if at[to].at == NONE { return }
+    }
+    let from_: u64 = if across(net, at) { 1 } else { 0 }
+    for k in [from_, from_+1, from_+2, from_, from_+2, from_+3] { out.triangles.add(net.before[at[k%4].job]+at[k%4].at) }
+    out.parts.add(part)
+    out.parts.add(part)
+}
+
+/// A corner of the mesh: number `at` of a job.
+struct Corner implements Copy {
+    job: u32
+    at: u32
+}
+
+/// The corner of the mesh in cell (x, y, z) that belongs to its edge `e`.
+func corner(net: view Net, x: i32, y: i32, z: i32, e: u32): Corner {
+    let nowhere = Corner { job: 0, at: NONE }
+    let where_ = net.map[((z/BLOCK*net.high+y/BLOCK)*net.wide+x/BLOCK) as u64]
+    if where_ == 0 { return nowhere }
+    let i = (where_-1)/64
+    let job = view net.jobs[i]
+    let b = view job.blocks[(where_-1)%64]
+    let r = (y%BLOCK+z%BLOCK*8) as u64
+    let bit = (x%BLOCK) as u32
+    if b.has[r] >> bit & 1 == 0 { return nowhere }
+    let cell = job.cells[b.from_[r]+ones(b.has[r] & (1 << bit)-1)]
+    return Corner { job: i, at: cell.corner+net.plan.sheets[(cell.inside*12+e) as u64] as u32 }
+}
+
+func ones(bits: u32): u32 {
+    var left = bits
+    var count: u32 = 0
+    while left != 0 {
+        left = left & left-1
+        count += 1
+    }
+    return count
+}
+
+/// Whether the square is cut from its second corner to its fourth instead of from the first to the third: the cut wins whose
+/// triangles lie along the surface at all their corners. The other one would cut an edge off, or fill a groove.
+func across(net: view Net, at: [Corner; 4]): bool {
+    let zero = s.vec3(0.0, 0.0, 0.0)
+    var p: [s.Vec3; 4] = [zero, zero, zero, zero]
+    for k in 0..(4 as u64) {
+        let places = view net.jobs[at[k].job].places
+        let i = (at[k].at as u64)*3
+        p[k] = s.vec3(places[i], places[i+1], places[i+2])
+    }
+    return s.min(lies(net, at, p, 1, 2, 3), lies(net, at, p, 1, 3, 0)) > s.min(lies(net, at, p, 0, 1, 2), lies(net, at, p, 0, 2, 3))+0.0001
+}
+
+/// How well a triangle lies along the surface at its worst corner: 1 wholly, 0 across it.
+func lies(net: view Net, at: [Corner; 4], p: [s.Vec3; 4], a: u64, b: u64, c: u64): f32 {
+    let one = s.sub3(p[b], p[a])
+    let two = s.sub3(p[c], p[a])
+    let n = s.vec3(one.y*two.z-one.z*two.y, one.z*two.x-one.x*two.z, one.x*two.y-one.y*two.x)
+    let long = s.length3(n)
+    // No area: it hides nothing.
+    if long < 0.0000001*(s.dot3(one, one)+s.dot3(two, two)) { return 1.0 }
+    var worst: f32 = 1.0
+    for k in [a, b, c] {
+        let job = view net.jobs[at[k].job]
+        let i = at[k].at as u64
+        let end = if i+1 < job.first.length { job.first[i+1] as u64 } else { job.sides.length/3 }
+        var best: f32 = -1.0
+        for side in job.first[i] as u64..end { best = s.max(best, (job.sides[side*3]*n.x+job.sides[side*3+1]*n.y+job.sides[side*3+2]*n.z)/long) }
+        worst = s.min(worst, best)
+    }
+    return worst
+}

@@ -1,5 +1,5 @@
 'use strict';
-// Index checks that are proved away in safe code (X6.2; docs/v3/research/TRANSLATION_VALIDATION.md), on fixtures/tv/bounds.kon:
+// Index checks that are proved away in safe code, on fixtures/tv/bounds.kon:
 //  1. Read from the trap table of the image: the functions before `near` have no check left, and each one after it
 //     exactly the one that can fail. A check that comes back, and one that goes, are both a failure.
 //  2. In --fast-dev, --kon-opt, --release and -O0 the program prints the same, and a run past the end stops at the same line,

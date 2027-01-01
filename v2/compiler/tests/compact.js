@@ -1,5 +1,5 @@
 'use strict';
-// Compact syntax (docs/v3/language/COMPACT_SYNTAX.md, spec 26.80 to 26.92, 26.100 to 26.116, 26.118, 26.124 to 26.127, 26.130 to 26.134, 26.159 to 26.163). One form per run, in fixtures/compact/FORM:
+// Compact syntax (spec 26.80). One form per run, in fixtures/compact/FORM:
 //  1. `accept-*.kon` builds in all four modes (plain, --fast-dev, --kon-opt, --release) and prints its `// output:`,
 //     lines split by `|`, in each.
 //  2. `reject-*.kon` is refused by `kon check`; the first line is its `// expect: CODE line:column words`.

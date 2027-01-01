@@ -1,5 +1,5 @@
 'use strict';
-// Pins the fixes for the third attack, 2026-12-21 (docs/v3/security/attack-2026-12-21): contracts and range types,
+// Pins the fixes for the third attack, 2026-12-21: contracts and range types,
 // scoped regions, struct metadata while compiling, and the features added since the second attack.
 // Every program in v2/ownership/tests/attack3/ says what must happen to it on its first lines:
 //   // expect: reject K2-CODE[ text]   `kon check` refuses it with that code (and text)

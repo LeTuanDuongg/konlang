@@ -1,5 +1,5 @@
 'use strict';
-// KonRender-AAA regression check (docs/v3/roadmap/RENDER_NG.md, "KonRender-AAA").
+// KonRender-AAA regression check.
 //  1. Pure Kon: no custom C and no GLSL/HLSL under v2/gpu or v2/engine/render_ng (two C ABI proof headers excepted).
 //  2. The ray-query shaders in rt/ build from Kon: ray-query modules are SPIR-V 1.4 with SPV_KHR_ray_query, the rest
 //     stay SPIR-V 1.3; all pass the structural check (spirv_check.kon).

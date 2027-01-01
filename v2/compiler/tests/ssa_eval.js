@@ -1,5 +1,5 @@
 'use strict';
-// The written semantics against real runs (docs/v3/research/TRUSTED_BASE.md): ssa_eval_v2.kon, the semantics tv_v2.kon
+// The written semantics against real runs: ssa_eval_v2.kon, the semantics tv_v2.kon
 // gives Z3 as an interpreter, runs each program's main on the graphs as read and as optimized (KON_SSA_RUN); the
 // compiled program runs on the same machine. What they print and how they end must be the same. A program that calls
 // something the interpreter does not have is counted as not covered, never as passing.

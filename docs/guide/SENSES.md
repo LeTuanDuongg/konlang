@@ -26,7 +26,7 @@ What it cannot do:
 - Windows only.
 - It sees programs that hand samples over with `waveOutWrite` and show pictures with Vulkan, `SwapBuffers` or `StretchDIBits`. Others are watched for stops alone.
 - A program without the table (`--max-perf`, freestanding, or not made by Kon) is watched just the same, but nothing leads back to a line; it says so.
-- Which sound it was, only the program knows. A game on `game3d.kon` or with the mixer of the Koni games tells the names by itself, and then a missing or drowned sound is found, too. For others there are clicks, a mix that is too loud, the empty side, and a loudspeaker that ran dry.
+- Which sound it was, only the program knows. A game on `game3d.kon` or with a mixer that feeds `nerve.kon` tells the names by itself, and then a missing or drowned sound is found, too. For others there are clicks, a mix that is too loud, the empty side, and a loudspeaker that ran dry.
 - Of a long run only the last 50 seconds of sound are looked at, and the first 20 pictures are not judged: a program loads then.
 - A press that did nothing is not found yet.
 

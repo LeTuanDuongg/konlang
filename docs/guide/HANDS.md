@@ -93,8 +93,6 @@ if hands.watched() {
 - `hands.caption()` is the line for a person who watches.
 - Take no time and no chance from outside. A game has to come to the same place from the same state and keys, or going back leads elsewhere.
 
-[`kon_chay/sense.kon`](../../v2/games/kon_chay/sense.kon) is an example of one page.
-
 ## Limits
 
 - Building a reflex takes 1.2 to 1.6 seconds, since WebAssembly still goes through Clang ([what it needs](WEB.md)). The same lines are built once.
@@ -102,8 +100,3 @@ if hands.watched() {
 - `kon_hands_try` plays its runs one after the other, in one process.
 - An image of the state is kept every five seconds of the game, at most 64 and 256 MB; then every second one goes. Going back plays the rest again.
 - An edit of the code or a tweak forgets the images: from there it goes back no further.
-
-## Test
-
-`v2/engine/hands_test.kon` plays Koni Chạy and the fireflies through `kon mcp`; its first lines say how to build it. `faults` plants faults and
-wants each one noticed.

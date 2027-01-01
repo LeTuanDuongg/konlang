@@ -1,5 +1,5 @@
 'use strict';
-// Attacks on the caches (spec 20 item 7, docs/v3/security/AI_ATTACK_CAMPAIGN.md "Caches"). Each case tries to make a
+// Attacks on the caches (spec 20 item 7). Each case tries to make a
 // build use a result that no longer matches its inputs, and checks the build gives what a clean build gives.
 //  1. .kon/proofs sidecars: stale (source edited), swapped (another function's sidecar), tampered with a recomputed
 //     certificate (a weaker invariant, a false invariant): no check is left out, the bytes equal a build without proofs.

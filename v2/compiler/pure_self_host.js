@@ -1,6 +1,5 @@
 'use strict';
-// Roadmap item 15, Phase 5 step 1: the compiler builds itself with Kon alone (docs/v3/research/PURE_KON_RUNTIME.md
-// §6, §10).
+// The compiler builds itself with Kon alone.
 //
 // Stage0 is the seed's build of this tree. The seed may predate Kon's own start and C library, so its link still
 // reads llvm-mingw's start objects and import libraries (never a program: the toolchain it sees holds no clang or

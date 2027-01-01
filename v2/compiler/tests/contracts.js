@@ -1,5 +1,5 @@
 'use strict';
-// H1 @noalloc with the E1 @pure / @deterministic contracts (docs/v3/roadmap/TRACK_H_REALTIME.md).
+// H1 @noalloc with the E1 @pure / @deterministic contracts.
 // usage: node v2/compiler/tests/contracts.js COMPILER OWN_EMIT CLANG
 // spec: 26.48/noalloc-function-it-and-everything-it-calls, 26.48/pure-function-it-and-everything-it-calls
 // spec: 26.48/deterministic-function-the-same-input-gives-the

@@ -1,4 +1,4 @@
-/* I/O completion port reactor for one polling thread (docs/v3/language/ASYNC_MODEL.md).
+/* I/O completion port reactor for one polling thread.
  * Every accepted operation produces exactly one completion packet. The C side owns
  * each OVERLAPPED and buffer until that packet is dequeued and the slot released. */
 #include <winsock2.h>

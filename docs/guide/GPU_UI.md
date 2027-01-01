@@ -1,6 +1,6 @@
 # GPU UI: desktop apps drawn by Vulkan, in Kon
 
-The widgets of [`ui_widgets.kon`](../../v2/lib/ui_widgets.kon) drawn by the GPU in a native window, at the monitor's own scale. Roadmap item 1, Phase 6 (QUEUED_SPECS). Everything is Kon, the shaders too; Windows only for now.
+The widgets of [`ui_widgets.kon`](../../v2/lib/ui_widgets.kon) drawn by the GPU in a native window, at the monitor's own scale. Everything is Kon, the shaders too; Windows only for now.
 
 ## The parts
 

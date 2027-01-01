@@ -1,5 +1,5 @@
 'use strict';
-// Unfinished features behind `--preview NAME` (spec 26.97, docs/v3/language/PREVIEW.md).
+// Unfinished features behind `--preview NAME` (spec 26.97).
 //  1. Without the flag a program that uses one is refused with the flag's name; with it, it builds and runs in four modes.
 //     `kon preview` lists exactly the features of v2/compiler/preview_v2.kon.
 //  2. The flag is in every build key: what was built with it is not found again by a build without it, in no cache.

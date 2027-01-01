@@ -1,5 +1,5 @@
 'use strict';
-// I11 compile-time field introspection (docs/v3/language/I11_FIELD_INTROSPECTION.md).
+// I11 compile-time field introspection.
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');

@@ -1,6 +1,6 @@
 'use strict';
 
-// X5.3: GPU tile programs and `@autotune` (spec 26.58, docs/v3/language/GPU_TILES.md).
+// X5.3: GPU tile programs and `@autotune` (spec 26.58).
 //  1. `kon build` writes one module for each tile size; v2/gpu/spirv_check.kon and Khronos spirv-val accept them.
 //  2. On a Vulkan device the matrix product and turn.kon (transposed, mapped, total, a branch on a sum) give the CPU's bits
 //     for random matrices of six shapes (seed 10520) in every size the device can run, and so does the usual shader.

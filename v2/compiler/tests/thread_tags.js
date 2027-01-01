@@ -1,6 +1,6 @@
 'use strict';
-// X3.1 thread tags (@no_blocking, @render_thread, @audio_thread) and X3.2 callback effects
-// (docs/v3/language/THREAD_TAGS.md). The programs are in fixtures/thread-tags/; the first line of each says what must
+// X3.1 thread tags (@no_blocking, @render_thread, @audio_thread) and X3.2 callback effects.
+// The programs are in fixtures/thread-tags/; the first line of each says what must
 // happen to it:
 //   // expect: reject K2-CODE text   `kon check` refuses it with that code and text
 //   // expect: run out               it builds and prints `out` (\n for a new line) as O0, --fast-dev, --kon-opt and --release

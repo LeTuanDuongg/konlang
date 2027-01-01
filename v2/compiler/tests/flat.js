@@ -1,5 +1,5 @@
 'use strict';
-// X1.5 `derive(Flat)` (docs/v3/roadmap/EXTRA_ROADMAP.md, from Goose): plain-data structs that are their bytes, and
+// X1.5 `derive(Flat)` (after Goose): plain-data structs that are their bytes, and
 // std/flat.kon, which saves, loads and appends them in one copy.
 //  1. parity.kon: flat.bytes equals the field-by-field encoding (SaveBytes for scalars, a hand encoder for nested
 //     structs and arrays) for 2000 pseudo-random values (seed 9100), and load gives them back; across.kon: Flat

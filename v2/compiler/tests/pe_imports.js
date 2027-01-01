@@ -1,6 +1,6 @@
 'use strict';
-// Lists the DLLs and functions a Windows x86-64 image imports, and its TLS directory, from its own bytes
-// (docs/v3/research/PURE_KON_RUNTIME.md §10). With --system-only it fails when any DLL is not one of Windows' own
+// Lists the DLLs and functions a Windows x86-64 image imports, and its TLS directory, from its own bytes.
+// With --system-only it fails when any DLL is not one of Windows' own
 // system DLLs, or is the UCRT or msvcrt.
 //
 // usage: node v2/compiler/tests/pe_imports.js IMAGE... [--system-only] [--quiet]

@@ -1,5 +1,5 @@
 'use strict';
-// Translation validation coverage (docs/v3/research/TRANSLATION_VALIDATION.md): builds every program of the repository
+// Translation validation coverage: builds every program of the repository
 // that has a main and builds with --release (the 719 of KON_OPTIMIZER.md; games, engine and GPU code left out) with
 // --kon-opt-validate, runs it against its --release build, and counts per pass how many results z3 proved, refuted or
 // could not decide, and how much longer the build took than with --kon-opt.

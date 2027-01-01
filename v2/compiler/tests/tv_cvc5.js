@@ -1,5 +1,5 @@
 'use strict';
-// A second solver for translation validation (docs/v3/research/TRUSTED_BASE.md): the queries --kon-opt-validate
+// A second solver for translation validation: the queries --kon-opt-validate
 // sends Z3 for four programs are kept (KON_OPT_VALIDATE_KEEP), put into plain SMT-LIB for cvc5 and answered by both.
 // Z3 saying unsat where cvc5 says sat (or the reverse) is a failure: one solver is wrong, or the translation is.
 // cvc5 is optional. Without it, the check says so and is skipped, never failed; the translation is still checked by

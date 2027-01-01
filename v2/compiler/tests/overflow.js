@@ -1,6 +1,6 @@
 'use strict';
 // spec: 1.4/kon-build-check-overflow-in-every-kind
-// `--check-overflow` (spec 1.4, docs/v3/performance/OVERFLOW_CHECKS.md): + - * and unary minus stop the program where the
+// `--check-overflow` (spec 1.4): + - * and unary minus stop the program where the
 // result does not fit its type.
 //  1. Every whole type, operation and place to put the result, at each edge of the type and at random numbers: the program
 //     stops exactly where the number arithmetic has does not fit, says so with the line, and is right everywhere else. Built

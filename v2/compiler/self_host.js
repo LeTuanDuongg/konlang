@@ -9,7 +9,7 @@ const root = path.resolve(__dirname, '../..');
 const flags = process.argv.slice(4);
 const bootstrapOnly = flags.includes('--bootstrap-only');
 // The official compiler on Windows is Konpiler's: Stage1 to Stage3 are built with --kon-opt and linked by Kon's linker
-// with Kon's runtime, start and C library (decision of 2026-12-21, docs/v3/research/PURE_KON_RUNTIME.md §10).
+// with Kon's runtime, start and C library (decision of 2026-12-21).
 // So are the programs beside it: kon-graph, kon-anything, kon-web, kon-sandbox and kon-debug.
 // --release-compiler builds them all with clang's --release instead, as before, for comparison.
 const releaseCompiler = flags.includes('--release-compiler');
@@ -62,7 +62,7 @@ delete env.KON_OWN_LIBRARY;
 const windows = process.platform === 'win32';
 const cLinks = ['v2/compiler/cli_host.c', 'v2/lib/sys.c', 'v2/runtime/path_bridge.c',
     'v2/runtime/host_files.c', windows ? '-lshell32' : '-lm'];
-// On Windows the runtime is Kon (v2/runtime/kon, docs/v3/research/PURE_KON_RUNTIME.md): the compiler and the tools
+// On Windows the runtime is Kon (v2/runtime/kon): the compiler and the tools
 // link its host object instead of the C files, once it is made below.
 let links = cLinks;
 // From the first suite on, one that fails does not keep the others from running.
@@ -139,7 +139,7 @@ const KON_MEMBERS = [['io', 'v2-io'], ['float_text', 'v2-float_text'], ['text', 
     ['sync', 'v2-sync'], ['profile', 'v2-profile'], ['play', 'std_play'],
     ['live_profile', 'std_live_profile']];
 const KON_PARTS = ['host', 'trace_failure', 'hot_alloc', 'hot_reload', 'tweak', 'play_host', 'counts', 'asan'];
-// Kon's entry points and C library (docs/v3/research/PURE_KON_RUNTIME.md §10): kon-crt.a beside the compiler makes
+// Kon's entry points and C library: kon-crt.a beside the compiler makes
 // --fast-dev and --kon-opt links take no llvm-mingw file and import only system DLLs.
 const KON_CRT = ['crt_start', 'crt_dll', 'crt', 'crt_numbers', 'crt_math', 'crt_c'];
 // What --race builds link before kon-runtime.a (v2/compiler/race_v2.kon): the detector, and the parts of the runtime that
@@ -188,7 +188,7 @@ if (suitesOnly) {
     const crtArchive = path.join(out, 'kon-crt.a');
     fs.rmSync(crtArchive, { force: true });
     run(ar, [crtArchive, ...KON_CRT.map(source => objects[source])]);
-    // Beside it for programs for Linux: the functions of Windows the runtime calls (docs/v3/research/KON_ON_LINUX.md).
+    // Beside it for programs for Linux: the functions of Windows the runtime calls.
     run(ar, [path.join(out, 'kon-linux.a'), objects.linux]);
     konRace(stage0, 'stage0', ar, path.join(out, 'kon-race.a'));
     for (const part of KON_PARTS) fs.copyFileSync(objects[part], path.join(out, 'runtime', part + '.o'));
@@ -295,7 +295,7 @@ console.log(run(process.execPath, [path.join(__dirname, 'tests/lsp_session.js'),
 console.log(run(process.execPath, [path.join(root, 'editors/vscode/tests/lsp_client_test.js'), stage3]).trim());
 console.log(run(process.execPath, [path.join(__dirname, 'tests/foreign_redeclaration.js'), stage3]).trim());
 console.log(run(process.execPath, [path.join(__dirname, 'tests/aggregate_abi.js'), stage3]).trim());
-// The C library in Kon against the UCRT: numbers through text and the maths (docs/v3/research/PURE_KON_RUNTIME.md §10).
+// The C library in Kon against the UCRT: numbers through text and the maths.
 if (windows) console.log(run(process.execPath, [path.join(__dirname, 'tests/pure_numbers.js'), stage3, clang], {}, 600000).trim());
 console.log(run(process.execPath, [path.join(__dirname, 'tests/range_inference.js'), stage3]).trim());
 // Programs that run right in every kind of build or are refused at their place, and what the test for them has to notice itself.
@@ -339,7 +339,7 @@ if (process.platform === 'win32') console.log(run(process.execPath, [path.join(_
 if (process.platform === 'win32') console.log(run(process.execPath, [path.join(__dirname, 'tests/trap_table.js'), stage3, clang], {}, 600000).trim());
 console.log(run(process.execPath, [path.join(__dirname, 'tests/build_paths.js'), stage3, clang], {}, 600000).trim());
 console.log(run(process.execPath, [path.join(__dirname, 'tests/raw_pointer.js'), stage3, clang]).trim());
-// The checker's attack findings stay refused (docs/v3/security).
+// The checker's attack findings stay refused.
 console.log(run(process.execPath, [path.join(__dirname, 'tests/attack_rehearsal.js'), stage3, clang], {}, 600000).trim());
 console.log(run(process.execPath, [path.join(__dirname, 'tests/attack_second.js'), stage3, clang], {}, 900000).trim());
 console.log(run(process.execPath, [path.join(__dirname, 'tests/hardware_ops.js'), stage3, path.join(out, 'own_emit' + suffix), clang]).trim());

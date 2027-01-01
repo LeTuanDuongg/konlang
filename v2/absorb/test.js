@@ -3,7 +3,7 @@
 // The absorbed libraries against the C they were written after: each pack records, takes in a corpus made here from a seed
 // (whole files, and files cut short, padded or with false sizes) and passes its gate at O0, --release and --kon-opt.
 // Then one thing at a time is changed in the Kon version, and each change must be found. --changes tries only some of them, by number.
-// The C sources are not in the repository: this needs target/absorb/src (docs/v3/roadmap/ABSORPTION_WAVE.md 8.5).
+// The C sources are not in the repository: this needs target/absorb/src.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');

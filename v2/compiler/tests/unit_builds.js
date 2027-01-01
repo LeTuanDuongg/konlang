@@ -1,6 +1,6 @@
 'use strict';
 
-// Unit builds (docs/v3/roadmap/INCREMENTAL_CACHE.md): KON_UNITS=1 `--large-program` builds lower only the units whose
+// Unit builds: KON_UNITS=1 `--large-program` builds lower only the units whose
 // source changed, take the other units' facts from the manifest and link their objects as they are. Each scenario
 // edits a five-module program, builds it incrementally, checks which units were lowered, and compares the output
 // byte for byte with a clean build of the same sources. A newly unsound borrow in a caller must still be rejected.

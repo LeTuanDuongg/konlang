@@ -1,5 +1,5 @@
 'use strict';
-// X1.6 `@parallel_pure` (docs/v3/roadmap/EXTRA_ROADMAP.md, from Bend): a loop over the elements of the list a
+// X1.6 `@parallel_pure` (after Bend): a loop over the elements of the list a
 // function edits runs on parallelFor's workers when the compiler proves it pure (parallel_pure_v2.kon).
 //  1. parity.kon: three @parallel_pure functions (a shared view, values bundled for every call, `continue`, the
 //     `for edit` and `items[i]` forms) give bit for bit what the serial loops give, over pseudo-random inputs of 11

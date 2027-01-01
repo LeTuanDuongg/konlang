@@ -6,7 +6,7 @@ plain words: `view` reads it, `edit` changes it in place, `take` gives it away.
 It is also 100% vibe coded. One person talked, an AI wrote all of it: the compiler, the library, the tools. Kon was made so
 that you and an AI can both read and understand it. The AI is just better at it.
 
-**[Download for Windows](https://github.com/kon-lang/konlang/releases)** ·
+**[Download for Windows](https://github.com/LeTuanDuongg/kon/releases)** ·
 **[Learn Kon](v2/guide/pages)** ·
 **[Specification](docs/KON_V2_SPEC.md)** ·
 **[Take it over](#wanted-someone-to-take-it-over)**
@@ -34,7 +34,7 @@ func main() {
 
 ## Try it
 
-1. Download `kon-windows-x64.exe` from the [releases](https://github.com/kon-lang/konlang/releases) and rename it to
+1. Download `kon-windows-x64.exe` from the [releases](https://github.com/LeTuanDuongg/kon/releases) and rename it to
    `kon.exe`. It is one file; nothing else has to be installed.
 2. Windows warns about it, since it is not signed: "More info", then "Run anyway". Its SHA-256 stands beside it.
 3. In a terminal, in the folder it is in:
@@ -82,8 +82,9 @@ and raw memory; inside them this care is yours.
 | `v2/lib` | The standard library: text, files, JSON, pictures, sound, network, cryptography, a database, numbers, games |
 | `v2/runtime` | The runtime and the small C library that go into programs |
 | `v2/dist`, `v2/tools` | The `kon` command, formatter, documentation, debugger, sandbox, web build |
-| `v2/engine`, `v2/gpu`, `v2/gfx` | A game engine, shaders written in Kon, the renderer |
-| `v2/games` | Small games and trials |
+| `v2/engine`, `v2/gpu`, `v2/gfx` | Kon Engine: a Vulkan renderer with its shaders in Kon, physics that breaks things, sound, hot reload, a level editor |
+| `v2/engine/model` | [Kon Modeler](docs/guide/MODEL.md): 3D models described in code |
+| `v2/games` | Scenes that show the engine, and the level editor. There is no finished game here |
 | `v2/guide` | The pages of `kon guide`; [start here](v2/guide/pages) to learn the language |
 | `docs/KON_V2_SPEC.md` | [The specification](docs/KON_V2_SPEC.md) |
 | `docs/guide` | [Longer guides](docs/guide/README.md) |
@@ -96,18 +97,21 @@ Kon is young and changes quickly. Most work and testing happens on Windows x86-6
 have run, with less testing. There are faults that nobody has found yet, so do not trust it with money or with data you
 cannot lose.
 
-This repository is a cleaned copy of a private one. Its history starts here, and notes, plans and some tests stayed
-behind, so a few comments name files that are not here.
+The engine is younger still. It draws well and breaks walls, and much around that is rough.
+
+This repository is a cleaned copy of a private one, so its history starts here.
 
 ## Wanted: someone to take it over
 
-The person who started Kon has stopped working on it, and it needs someone else now. It is under the licenses Rust uses, so
+Kon is free, open source, and rough. It was vibe coded, so what it needs most is people who know their trade: to review it, fix
+what is wrong, and take it further. The person who started it has stopped working on it. It is under the licenses Rust uses, so
 you need no permission: fork it, change it, rename it, sell it. If you would rather carry on here, under this name,
-[open an issue](https://github.com/kon-lang/konlang/issues) and say so.
+[open an issue](https://github.com/LeTuanDuongg/kon/issues) and say so.
 
 Good places to begin:
 
-- Use it for something small and write down what breaks.
+- Use it for something small and write down what breaks. [Issues](https://github.com/LeTuanDuongg/kon/issues) and pull requests are
+  welcome, large and small.
 - Make downloads for Linux and macOS. The compiler runs on both.
 - Have someone who knows cryptography read `v2/lib`'s TLS and certificates. Nobody from outside has.
 - Read the code as a person. Very little of it has been read by one.
@@ -127,5 +131,4 @@ It builds the compiler three times and compares the last ones byte for byte.
 
 [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you choose. What you send in is taken under both, unless you
 say otherwise. Programs you build with Kon are yours ([LICENSE-PROGRAMS.md](LICENSE-PROGRAMS.md)). Parts from other projects
-keep their own terms ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). The figure in `v2/games/koni/koni.glb` is not part of
-this: it stays with its author.
+keep their own terms ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).

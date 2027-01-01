@@ -1,5 +1,5 @@
 'use strict';
-// The compact trap sites (docs/v3/research/PURE_KON_RUNTIME.md §16; v2/compiler/trap_table_v2.kon).
+// The compact trap sites (v2/compiler/trap_table_v2.kon).
 //  1. The compiler itself, built with --fast-dev: the table and the module's text say the same of every site, in the
 //     same order: kind, function, file and line of each trap, function and line of each call.
 //  2. The same program with --kon-opt, which inlines, removes and shares: each trap the table names is one the text has, and each

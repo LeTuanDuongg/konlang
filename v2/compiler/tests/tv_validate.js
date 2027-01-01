@@ -1,5 +1,5 @@
 'use strict';
-// Translation validation of --kon-opt (docs/v3/research/TRANSLATION_VALIDATION.md, Kon 6 gate):
+// Translation validation of --kon-opt:
 //  1. Programs built with --kon-opt-validate behave as their --release builds, and z3 refutes no pass result of the
 //     optimizer as it is: a refutation would be a wrong pass or a wrong semantics, and either must be fixed.
 //  2. Each of the 15 deliberate faults (KON_OPT_FAULT, tv_v2.break_graph) is caught by refutation: z3 gives inputs for

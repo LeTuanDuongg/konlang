@@ -13,9 +13,10 @@ each file shows the whole of its use; the material table (`v2/games/material_tab
 | Hair and fur | `strands.kon` | `st.grow(edit salon, edit scene, head, list[], st.long(brown, 0.45), over)` | not there yet |
 | Things that break as their material does | `matters.kon`, `ruins.kon` | `ma.put(edit site, edit scene, edit world, shape, ma.OAK, blow, 60)` | F6 |
 | Sand, earth, snow and mud that keep marks | `matters.kon` | `ma.field(edit site, edit scene, corner, 2.0, 3.0, 0.09, 0.02, ma.SNOW)` | F6 |
-| A mesh that a formula moves | `warps.kon` | `wp.bend(edit w, edit scene, item, wa.JELLY, 1.0)` | F4, "Quả mềm" |
-| A shader of your own over the picture | `films.kon` | `rn.add_film(edit r, view gpu, "film_ink_comp", false)` | F3, "Hậu kỳ" |
-| Fire and smoke, water thrown up, particles | `blaze.kon`, `spray.kon`, `swarm.kon` | `rn.fire(edit r, at, 0.2, 1.0)` | F4, "Hạt", for the particles |
+| A mesh that a formula moves | `warps.kon` | `wp.bend(edit w, edit scene, item, wa.JELLY, 1.0)` | F4, "Soft ball" |
+| A shader of your own over the picture | `films.kon` | `rn.add_film(edit r, view gpu, "film_ink_comp", false)` | F3, "Post effect" |
+| Fire and smoke, water thrown up, particles | `blaze.kon`, `spray.kon`, `swarm.kon` | `rn.fire(edit r, at, 0.2, 1.0)` | F4, "Particles", for the particles |
+| An explosion | `swarm.kon` | `swarm.goes_off(bang, edit r, at)`, after one `swarm.bang(edit r, 1.5)` | F6 |
 
 ## A formula of your own
 

@@ -1,6 +1,6 @@
 'use strict';
 // What each safety check costs, in machine instructions on the path that runs, beside the same C at clang -O2 without the
-// check (docs/v3/performance/CHECK_COSTS.md, extra roadmap X6.13).
+// check.
 //
 // The rows are the functions of fixtures/checks/rows.kon, each with its twin in rows.c. trace.c runs both on the same
 // objects, one instruction at a time, and counts; no number is typed by hand. Not counted: what a function needs to come
@@ -28,7 +28,7 @@ const [konArg, clangArg, ...options] = process.argv.slice(2);
 assert.ok(konArg && clangArg, 'usage: node v2/compiler/tests/check_costs.js KON CLANG [--record] [--overflow]');
 const kon = path.resolve(konArg), clang = path.resolve(clangArg), record = options.includes('--record'), overflow = options.includes('--overflow');
 const fixtures = path.join(__dirname, 'fixtures/checks'), source = overflow ? 'overflow' : 'rows', recordFile = path.join(fixtures, overflow ? 'overflow.json' : 'recorded.json');
-const page = path.join(root, 'docs/v3/performance', overflow ? 'OVERFLOW_CHECKS.md' : 'CHECK_COSTS.md'), pageName = path.basename(page);
+const page = path.join(root, 'target', overflow ? 'OVERFLOW_CHECKS.md' : 'CHECK_COSTS.md'), pageName = path.basename(page);
 fs.mkdirSync(path.join(root, 'target'), { recursive: true });
 const work = fs.mkdtempSync(path.join(root, 'target/check-costs-'));
 

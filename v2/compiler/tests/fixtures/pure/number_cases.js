@@ -2,8 +2,7 @@
 // A Kon program that reads numbers and writes them through the C library a Windows program links: strtod, strtof,
 // strtoull, the printf formats Kon uses (through __stdio_common_vsprintf), a float put in a
 // text, fmod, fmodf and fmaf. Built
-// once with the UCRT and once with Kon's own (crt_numbers.kon), the two must print the same lines
-// (docs/v3/research/PURE_KON_RUNTIME.md §10).
+// once with the UCRT and once with Kon's own (crt_numbers.kon), the two must print the same lines.
 //
 // The texts: edge cases; doubles and floats written shortest, to 17 and 25 digits and in full; values exactly halfway
 // between two doubles or two floats, and a hair above and below; random digit strings with random exponents;

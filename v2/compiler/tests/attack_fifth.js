@@ -1,5 +1,5 @@
 'use strict';
-// Pins the fixes for attack round 5, 2026-12-22, by Gemini (docs/v3/security/attack-2026-12-22-gemini-r5): edits kept in
+// Pins the fixes for attack round 5, 2026-12-22, by Gemini: edits kept in
 // by-value parameters, link names, vacuous proofs of functions that call each other, derive(Flat) of range types and of
 // structs with an `@invariant`, time that wraps, and the mailbox of an actor that was given up.
 // Findings 21 and 22 (a cached unit that skipped --capabilities and effect contracts) are pinned by cache_attack.js.

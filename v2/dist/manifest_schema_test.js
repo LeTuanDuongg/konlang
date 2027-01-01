@@ -1,4 +1,4 @@
-// The schema of kon.toml (extra roadmap X2.13): every message names the line, the field and what was expected, every
+// The schema of kon.toml: every message names the line, the field and what was expected, every
 // kon.toml in the repository fits, and the four build modes say the same.
 // usage: node v2/dist/manifest_schema_test.js KON CLANG
 const assert = require('node:assert/strict');

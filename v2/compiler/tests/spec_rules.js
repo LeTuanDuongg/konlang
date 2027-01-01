@@ -1,5 +1,5 @@
 'use strict';
-// One small program for each rule of the specification that no other suite holds (extra roadmap X6.12). The programs are in
+// One small program for each rule of the specification that no other suite holds. The programs are in
 // spec_rules/*.js, each under the names of the rules it tests (v2/tools/spec/README.md). A case is one of:
 //   refuse('K2-CODE:LINE', source, ['from', 'to'])   `kon check` gives that code at that line. The pair is the control: with
 //                                                    `from` changed to `to` the program is accepted, so nothing else in it is wrong.

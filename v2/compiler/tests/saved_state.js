@@ -1,5 +1,5 @@
 'use strict';
-// Saved state brought up to date step by step (spec 26.96, docs/v3/language/SAVED_STATE.md).
+// Saved state brought up to date step by step (spec 26.96).
 //  1. fixtures/saved/reject-*.kon: a chain that misses a step, has two steps from one version, ends elsewhere or names what is
 //     no step is refused at the word that is wrong; so are states that cannot be saved and versions no save could tell apart.
 //  2. v2/lib/saved_test.kon in four build modes and under AddressSanitizer: there and back, older versions, and every changed,

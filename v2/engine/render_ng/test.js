@@ -1,5 +1,5 @@
 'use strict';
-// KonRender-NG M2 - M5 (docs/v3/roadmap/RENDER_NG.md): render graph, deferred PBR, cascaded shadows, the screen-space
+// KonRender-NG M2 - M5: render graph, deferred PBR, cascaded shadows, the screen-space
 // and filmic post stack (SSAO, SSR, TAA, bloom, auto-exposure, ACES, HUD), GPU-driven meshlets and particles, and
 // voxel global illumination, all Kon.
 //  1. No custom C and no GLSL/HLSL under v2/gpu or v2/engine/render_ng.

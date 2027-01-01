@@ -17,12 +17,10 @@ What is found, what it is called and how something is marked as meant: [the guid
 | Test | |
 |---|---|
 | `hearing_test.kon` | sounds whose truth is known, among them a distorted guitar, a staccato, a brush and a silence that are meant and give nothing, and their faulty twins. `hearing_test many 1 200` hears other games, without a fault and with one, and counts what is told wrong |
-| `koni_test.kon` | both Koni games play themselves without a window and nothing is wrong with them; faults planted in their sounds are named with moment and line. `koni_test lake 45` says and draws what 45 seconds of the lake sound like |
 | `pace_test.kon` | late frames, and a hit-stop that is none |
 | `findings_test.kon` | the wording, the marks, the JSON, the comparison with a good run, and that each is said once while a game runs |
 | `outside_test.kon` | runs `outside_sample.kon`, which knows nothing of the senses, once for each thing it can do wrong |
 | `live_sense_test.kon` | `chime_sample` runs live and loses a sound: the terminal, the editor's server and the kept list name the line; mended while it runs, all are quiet. Needs a graphics card |
-| `sense_test.kon` | `kon_sense` through `kon mcp`, over a reload that takes a sound away |
 
 With a compiler as argument each plants its faults in the sources and every one must be noticed.
 

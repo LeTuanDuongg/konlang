@@ -54,8 +54,7 @@ Includes 25+ standard snippets for KonLang v2:
 
 **KonLang: Replay Timeline (.ktr)** opens a trace written by a `--trace-failure` build. Drag the slider or use the
 arrows to move through the ticks: the state after each tick is listed with what changed marked, and the functions on
-the stack with their locals. It runs the traced program, so it needs a trusted workspace. See
-`docs/v3/language/REPLAY.md`.
+the stack with their locals. It runs the traced program, so it needs a trusted workspace.
 
 ## Installation
 

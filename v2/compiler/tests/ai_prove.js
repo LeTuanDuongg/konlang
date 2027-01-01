@@ -1,5 +1,5 @@
 'use strict';
-// kon ai-prove and proof sidecars (docs/v3/research/TRANSLATION_VALIDATION.md, Kon 4 Track 1 gate):
+// kon ai-prove and proof sidecars:
 //  1. proved: @ensures under @requires on math, crypto and parser fixtures, and checks that never trap;
 //  2. counterexample with named inputs; unknown without an invariant and proved with it; timeout; termination measures;
 //  3. invalid_spec for bad JSON, unbalanced or injected SMT; stale after a source edit; tampered after a sidecar edit;

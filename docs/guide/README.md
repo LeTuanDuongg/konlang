@@ -1,4 +1,6 @@
-# KonLang V3 guide
+# Longer guides
+
+`kon guide` teaches the language itself; [the same pages](../../v2/guide/pages) can be read here. These go further into one thing each.
 
 [The guide that `kon.exe` carries inside, `kon guide`: how its pages are written and checked](../../v2/guide/README.md)
 
@@ -8,25 +10,15 @@
 
 [Nine local agent libraries and MCP examples](AGENT_TOOLS.md)
 
-Make games with an AI agent: the AI-native closed-loop studio
-
 [Make a 3D game in a few lines: engine/game3d.kon](GAME3D.md)
 
 [What KonRender has ready for a game: weather, woods, cloth, hair, things that break](PICTURE_KIT.md)
 
 [Levels: a scene made by hand, by a program or by an AI, and the level editor](LEVEL.md)
 
-Kon Hub: open a game or an experiment, and give yours a card
-
-The library of things: figures, movements, materials, pictures and sounds of all games
-
-Models in code: a shape, its mesh, a figure with bones, and how an AI works on them
-
-Short films in code: people, shots, camera, words, an upright .mp4
+[Kon Modeler: models in code, a figure with bones, and how an AI works on them](MODEL.md)
 
 [Let an AI play as quickly as a person: plans and reflexes](HANDS.md)
-
-Ask a question and have it answered with its doubt: experiments
 
 [Small answers about a large source tree: `kon graph`](KON_GRAPH.md)
 
@@ -56,7 +48,7 @@ Ask a question and have it answered with its doubt: experiments
 
 [What the clocks of a place show: `std/zone`](TIME_ZONES.md)
 
-The examples in this guide use V2 syntax and the V3 toolchain. Run them
+Run the examples
 from the repository root with a Windows x86-64 compiler and its matching
 LLVM-MinGW toolchain.
 
@@ -107,9 +99,7 @@ its final use of the slice. The AoSoA container groups lanes into blocks.
 Use `live(block)` to skip padding in the final block. This example prints the
 sum `55` and the final block's live count `1`.
 
-Use the measured Apex workloads and
-AoSoA iterator comparison when deciding
-whether these layouts suit a particular hot loop.
+Measure before deciding that these layouts suit a particular hot loop.
 
 ## Async execution
 
@@ -121,4 +111,3 @@ queued task and checks that its future is dropped without another poll.
 
 For C, Rust and C# comparisons, see [Moving code to Kon](migration.md).
 For a native library or game project, see [C and Godot integration](godot.md).
-Try editing scalar examples in the Wasm playground.

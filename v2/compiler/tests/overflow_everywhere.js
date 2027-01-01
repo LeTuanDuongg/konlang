@@ -1,6 +1,6 @@
 'use strict';
 // spec: 1.4/kon-build-check-overflow-in-every-kind
-// Kon itself with `--check-overflow` (docs/v3/performance/OVERFLOW_CHECKS.md, "What still stands before the default"). New code
+// Kon itself with `--check-overflow`. New code
 // that wraps on purpose lacks its `@wraps` until something runs it with the checks, and nothing else in the gate does: the
 // suites run a compiler without them. Here everything Kon is made of has them:
 //

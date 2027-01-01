@@ -1,6 +1,6 @@
 'use strict';
 // Comparisons answered from a chain of others (opt_v2.ranged, KON_OPT_RANGES=0 turns it off), and the validator that
-// checks them (docs/v3/research/TRANSLATION_VALIDATION.md), on fixtures/tv/ranges.kon:
+// checks them, on fixtures/tv/ranges.kon:
 //  1. With ranges the optimized graphs ask fewer comparisons than without, and the program behaves as --release.
 //  2. Built with --kon-opt-validate: no pass result refuted, and chain, pairs and steps proved. pairs
 //     needs i < n, answered before its inner loop, at that loop's head, which the validator proposes from the branches

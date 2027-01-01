@@ -1,5 +1,5 @@
 'use strict';
-// The rules of the specification and the tests that name them (extra roadmap X6.12, v2/tools/spec/README.md).
+// The rules of the specification and the tests that name them (v2/tools/spec/README.md).
 //
 //   node v2/tools/spec/rules.js [SPEC.md]       the gate row: fails when a rule without a test is new, or a test names none
 //   node v2/tools/spec/rules.js --list [26.35]  every rule with its number, its name and its tests

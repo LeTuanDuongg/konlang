@@ -1,5 +1,5 @@
-/* epoll reactor with the same completion contract as reactor_win.c
- * (docs/v3/language/ASYNC_MODEL.md). Readiness is turned into completions:
+/* epoll reactor with the same completion contract as reactor_win.c.
+ * Readiness is turned into completions:
  * every accepted operation produces exactly one completion, Done, Canceled
  * or Failed, delivered in FIFO order by kon_reactor_next. */
 #define _GNU_SOURCE

@@ -1,5 +1,5 @@
 'use strict';
-// Pins the fixes for the 2026-12-16 attack rehearsal (docs/v3/security/attack-2026-12-16): every program that used
+// Pins the fixes for the 2026-12-16 attack rehearsal: every program that used
 // freed memory there is rejected by the checker, the taint programs are caught by --strict-taint, and the programs
 // next to the fixes that must stay legal still build and run.
 // usage: node v2/compiler/tests/attack_rehearsal.js KON CLANG
@@ -17,7 +17,7 @@ function run(exe, args, cwd = root) {
     assert.ifError(result.error);
     return { status: result.status, text: result.stdout + result.stderr };
 }
-const attack = path.join(root, 'docs/v3/security/attack-2026-12-16');
+const attack = path.join(root, 'v2/compiler/tests/fixtures/attack1');
 const pinned = path.join(root, 'v2/ownership/tests/attack');
 const rejected = [
     ...fs.readdirSync(attack).filter(n => /^own-.*\.kon$/.test(n)).map(n => path.join(attack, n)),

@@ -39,7 +39,7 @@ for (const name of ['kon-anything.exe', 'kon-web.exe', 'kon-sandbox.exe', 'kon-d
     files.push(['bin/' + name, from]);
 }
 // Kon's entry points and C library: beside the compiler they make every --fast-dev and --kon-opt link take no
-// llvm-mingw file (docs/v3/research/PURE_KON_RUNTIME.md §10 and §14).
+// llvm-mingw file.
 files.push(['bin/kon-crt.a', path.join(compiler, 'kon-crt.a')]);
 // The library's bridges join the runtime archive, which every program links; a program takes only what it calls. Its
 // std/sys, std/net and std/play are already there in Kon. Hot reload and live tweaks join in Kon too; the window and

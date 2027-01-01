@@ -1,5 +1,5 @@
 'use strict';
-// Kept runs: an async function's wait that survives a restart (extra roadmap X3.12, spec 26.113, docs/v3/language/KEPT_RUNS.md).
+// Kept runs: an async function's wait that survives a restart (spec 26.113).
 //  1. fixtures/kept/reject-*.kon: what cannot be saved and is alive at a wait stops the build, at the wait and by its name.
 //  2. v2/lib/kept_test.kon in four build modes and under AddressSanitizer.
 //  3. fixtures/kept/driver.kon is killed at random moments, most of them while it saves: the file is whole every time, no answer

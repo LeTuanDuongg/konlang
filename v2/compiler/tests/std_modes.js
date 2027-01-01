@@ -2,7 +2,7 @@
 // Every test program of std, v2/lib/*_test.kon, built with `--kon-opt` does what it does built with `--fast-dev`: the
 // same exit code, which is 0, and the same text. fast_dev_v2.kon translates each step as it stands and knows nothing of
 // the others, so it is the measure for what the optimizer makes of them. On 2026-12-23 six of these ended wrong
-// (docs/v3/research/KON_OPTIMIZER.md, "A promise on the wrong function") and nothing ran them that way.
+// and nothing ran them that way.
 // usage: node v2/compiler/tests/std_modes.js KON CLANG [NAME...]     NAME: only these, as `nbt`
 const fs = require('node:fs');
 const path = require('node:path');

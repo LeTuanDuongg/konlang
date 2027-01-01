@@ -1,5 +1,5 @@
 'use strict';
-// Pins the fixes for attack round 4, 2026-12-22, the first by Gemini (docs/v3/security/attack-2026-12-22): edit-binding
+// Pins the fixes for attack round 4, 2026-12-22, the first by Gemini: edit-binding
 // chains, exported runtime names, hot reload of a Box field, kon ai-prove's contract kinds, stacked effect contracts,
 // taint through reassigned function values and closures, the capability sandbox, and u64 range bounds.
 // Every program in v2/ownership/tests/attack4/ says what must happen to it on its first lines:

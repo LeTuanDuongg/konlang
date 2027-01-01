@@ -1,5 +1,5 @@
 'use strict';
-// Kernel-1 hardware operations (docs/v3/roadmap/OMNI_5_BARE_METAL.md).
+// Kernel-1 hardware operations.
 // usage: node v2/compiler/tests/hardware_ops.js COMPILER OWN_EMIT CLANG
 const assert = require('assert');
 const fs = require('fs');

@@ -1,6 +1,6 @@
 'use strict';
 
-// Context parameters (docs/v3/language/REFERENCES.md stage 1, spec 26.11): `with w: edit World` after a function's
+// Context parameters (spec 26.11): `with w: edit World` after a function's
 // result. A call fills it from the caller's context of that type, or from an argument where none is in scope.
 //  1. fixtures/contexts/main.kon runs at O0 and in release and exits 0.
 //  2. A missing context, a view where an edit is asked, a context that is not a loan, two of one type and a context

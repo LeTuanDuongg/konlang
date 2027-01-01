@@ -1,5 +1,5 @@
 'use strict';
-// kon build --trust-report (spec 20 item 5, docs/v3/roadmap/QUEUED_SPECS.md): the build prints and writes NAME.trust,
+// kon build --trust-report (spec 20): the build prints and writes NAME.trust,
 // listing unsafe blocks and extern declarations with file and line, the trusted modules used (v2/gpu, render_ng), the
 // checks left out by current proofs with the sidecar hash, every @requires a proof assumes, and the --safe-only verdict.
 //  1. a safe program with a @requires: nothing to trust but its @requires; std's own blocks listed apart;

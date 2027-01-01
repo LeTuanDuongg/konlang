@@ -1,6 +1,6 @@
 # Which test holds which rule of the specification
 
-Extra roadmap X6.12 (from Rue), 2026-12-22. [`docs/KON_V2_SPEC.md`](../../../docs/KON_V2_SPEC.md) lays down the language in some 770 rules. `rules.js`
+The idea comes from Rue. [`docs/KON_V2_SPEC.md`](../../../docs/KON_V2_SPEC.md) lays down the language in some 770 rules. `rules.js`
 numbers them, reads in the tests which rules each one tests, and lists the rules that no test names. The gate row `spec-rules` compares
 that list with `untested.txt`, which only gets shorter.
 

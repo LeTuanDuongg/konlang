@@ -1,5 +1,5 @@
 'use strict';
-// `await` in loops and branches (docs/v3/language/ASYNC_MODEL.md, spec 26.46).
+// `await` in loops and branches (spec 26.46).
 //  1. fixtures/await_flow/: what is refused, with its place, and what runs, in four build modes (expected_programs.js). A loan, a
 //     raw pointer or a moved value over an `await` is refused wherever it stands.
 //  2. Random async functions with loops, branches, patterns, owned lists and every way out of them, against the same text

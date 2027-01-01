@@ -1,6 +1,6 @@
 'use strict';
 // The C library in Kon (v2/runtime/kon/crt_numbers.kon, crt_math.kon) against the UCRT, which the same program links
-// when built with llvm-mingw (docs/v3/research/PURE_KON_RUNTIME.md §10):
+// when built with llvm-mingw:
 //   numbers  strtod, strtof, strtoull, the printf formats Kon writes and a float in a text, fmod, fmodf,
 //            fmaf, on edge cases, halfway cases and random texts (fixtures/pure/number_cases.js). Every line must be
 //            the same, except where the UCRT misrounds: there Kon's strtod or strtof must be the exactly rounded

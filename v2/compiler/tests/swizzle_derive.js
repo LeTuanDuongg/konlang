@@ -1,5 +1,5 @@
 'use strict';
-// derive(Swizzle) (extra roadmap X4.11, spec 26.44): two- and three-letter methods on vector structs.
+// derive(Swizzle) (spec 26.44): two- and three-letter methods on vector structs.
 //   node v2/compiler/tests/swizzle_derive.js KON CLANG
 //  1. Every method of a two-, three- and four-field vector returns the fields its name says, from another module, and
 //     prints the same at O0, --fast-dev, --kon-opt and --release.

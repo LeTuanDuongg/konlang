@@ -1,5 +1,5 @@
 'use strict';
-// Conformance for Copy on instantiated generic nominals (docs/v3/language/TRACK_B_COPY_SEMANTICS.md).
+// Conformance for Copy on instantiated generic nominals.
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');

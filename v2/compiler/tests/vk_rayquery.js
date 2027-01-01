@@ -1,6 +1,6 @@
 'use strict';
 
-// KonRender-AAA M1: hardware ray queries from Kon (docs/v3/roadmap/RENDER_NG.md).
+// KonRender-AAA M1: hardware ray queries from Kon.
 //  1. rays_comp.kon (a compute shader with an AccelStruct parameter and a RayQuery local) lowers to SPIR-V 1.4 with
 //     SPV_KHR_ray_query and Capability RayQueryKHR, every global variable in its entry point; a shader without ray
 //     queries stays SPIR-V 1.3. Both pass spirv_check.kon.

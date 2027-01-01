@@ -1,5 +1,5 @@
 'use strict';
-// H7 frame scratch scopes and the edit-parameter escape rule they rely on (docs/v3/roadmap/TRACK_H_REALTIME.md).
+// H7 frame scratch scopes and the edit-parameter escape rule they rely on.
 // usage: node v2/compiler/tests/h7.js COMPILER OWN_EMIT CLANG
 const assert = require('assert');
 const fs = require('fs');

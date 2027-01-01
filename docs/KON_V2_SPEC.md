@@ -35,7 +35,7 @@ The [V3 amendments](#26-v3-language-amendments) record the accepted Track B and 
 9. **New capabilities are part of v2.** User-defined generics, transparent aliases, interfaces, inline methods, `for`, closures, match expressions, `defer`, typed call-site autoborrow/explicit `edit` and `take`, safe flow narrowing, constrained const-value generics, explicit allocator APIs, explanatory diagnostics, language-service tooling and proved last-use loan ending are required; parsing alone is not completion.
 10. **Consistency outranks character count.** No multiple stylistic spellings for an identical declaration, no operator-heavy DSL, no automatic memory lifetime magic that differs between debug and release.
 
-The words **MUST**, **MUST NOT**, and **SHOULD** are binding for implementations. Any change to a rule requires an explicit specification revision, not a silent Codex design decision.
+The words **MUST**, **MUST NOT**, and **SHOULD** are binding for implementations. Any change to a rule requires an explicit specification revision, not a silent design decision.
 
 ## 1. Vocabulary and basic source form
 
@@ -1772,7 +1772,7 @@ value is `K2-OVERLOAD-001`. Tests: `v2/compiler/tests/overloads.js`.
 
 ### 26.11 Context parameters
 
-Chosen on 2026-12-15 as stage 1 of `docs/v3/language/REFERENCES.md`
+Chosen on 2026-12-15
 A function may end its
 signature with context parameters, after the result:
 `func Heal(me: Ref, amount: f32) with w: edit World`. Several are
@@ -1796,7 +1796,7 @@ Tests: `v2/compiler/tests/contexts.js`.
 
 ### 26.12 Keyed places, Pool<T> and Ref<T>
 
-Stage 2 of `docs/v3/language/REFERENCES.md`. A struct is *keyed by K*
+A struct is *keyed by K*
 when it says `implements Keyed<K>`. `Keyed<K>` is built in, like
 `Iterator<T>`, and needs a field `items: List<T>` and a method
 `slot(view self, key: K): u64` (which may have context parameters);
@@ -1828,7 +1828,7 @@ stops the program with "reference to a removed object". A loop over
 
 ### 26.13 Fields of a key through the context
 
-Stage 3 of `docs/v3/language/REFERENCES.md`. In a function with context
+In a function with context
 parameters, `r.field` where `r` is a local of type K, and `field` is
 neither a field nor a method of K, is `table[r].field` for the one field
 `table` of a context parameter whose type is keyed by K (§26.12). It is
@@ -2142,7 +2142,7 @@ copy and write it back. Without padding they run one loop over the live
 lanes. With these scopes, `zip` is vectorized with no runtime overlap
 check. A caller's `@noalloc` is still verified through `zip` when its body
 is a known function. Tests: `v2/compiler/tests/alias_scopes.js`,
-`v2/compiler/tests/language_cases.kon`, `i8_callback_effects.js`; measurement: `docs/v3/performance/I8_ZIP_AUDIT.md`.
+`v2/compiler/tests/language_cases.kon`, `i8_callback_effects.js`.
 
 ### 26.22 `--fast-dev`: development builds without LLVM's code generator
 
@@ -2182,7 +2182,7 @@ functions may use. `KON_BUILD_TIMINGS=1` prints how many functions were
 native and why the others were not, and `KON_FAST_DEV_LLD=1` links with
 `ld.lld`. On Windows `kon run`, `kon test`, `kon play` and `kon mcp` build
 this way unless an option asks for another build. Design and measurements:
-`docs/v3/research/FAST_DEV_BACKEND.md`. Tests:
+Tests:
 `v2/compiler/tests/fast_dev.js`.
 
 `--kon-opt` makes an optimized program the same way, with Kon's own optimizer
@@ -2191,7 +2191,7 @@ in place of clang, for windows-x86_64 on Windows and for linux-x86_64 (§26.135)
 included: decision of 2026-12-22, attack round 4, finding 09), and takes the same limits as
 `--fast-dev`, and no `--hot-reload`. It is new: `--release` remains the
 supported way to ship. Design, speed and evidence:
-`docs/v3/research/KON_OPTIMIZER.md`. Tests: `v2/compiler/tests/optimizer.js`.
+Tests: `v2/compiler/tests/optimizer.js`.
 
 On Windows x86-64, `--kon-opt --cpu=x86-64-v3` permits AVX2 for four-lane `f64` arithmetic and memory operations. The program requires an x86-64-v3 host. Without the CPU flag the same operations use SSE2.
 
@@ -2497,7 +2497,7 @@ Tests: `v2/compiler/tests/language_cases.kon`, `v2/runtime/scoped_thread_test.c`
 
 ### 26.36 Storage a program owns, and library objects
 
-Added 2026-12-20 for roadmap item 15 (the runtime in Kon, PURE_KON_RUNTIME). Kon has no changing value at module scope; code that keeps state behind a C interface, as a memory allocator does, gets a block of memory instead and reaches it by address in `unsafe` code.
+Added 2026-12-20 for the runtime in Kon. Kon has no changing value at module scope; code that keeps state behind a C interface, as a memory allocator does, gets a block of memory instead and reaches it by address in `unsafe` code.
 
 ```kon
 @static_bytes(64)
@@ -2585,7 +2585,7 @@ Tests: `v2/compiler/tests/contracts_ranges.js`.
 
 ### 26.39 `region`: scoped arenas
 
-Added 2026-12-21 for spec 8 phase 3 (QUEUED_SPECS), after Cyclone's regions. A region gives a program a graph, a tree, a syntax tree or a widget tree without one allocation per node and without a collector. Nodes point at each other with handles, cycles included. The whole region is freed at once when its block ends. The checker proves that no handle outlives its region, so ordinary functions need no lifetime annotations.
+Added 2026-12-21 for spec 8 phase 3, after Cyclone's regions. A region gives a program a graph, a tree, a syntax tree or a widget tree without one allocation per node and without a collector. Nodes point at each other with handles, cycles included. The whole region is freed at once when its block ends. The checker proves that no handle outlives its region, so ordinary functions need no lifetime annotations.
 
 ```kon
 import "std/region.kon" as region
@@ -2742,7 +2742,7 @@ There are no four-letter methods: 256 more on a four-field vector would cost eve
 
 Tests: `v2/compiler/tests/swizzle_derive.js`.
 
-### 26.45 Thread tags and callback effects (X3.1 and X3.2, 2026-12-22)
+### 26.45 Thread tags and callback effects
 
 `@render_thread`, `@no_blocking` and `@audio_thread` on a function or method refuse everything it can reach that may keep its thread waiting (`K2-EFFECT-001`, with the call chain): files, network, processes, `print`, sleeping, locks, blocking channel operations, joins, and foreign code that makes no promise. `@render_thread` allows `parallelFor`, whose workers are checked too; `@no_blocking` does not; `@audio_thread` also refuses heap allocation and the channel and task operations that take a short lock. On an `extern "C"` function `@no_blocking` is the author's promise that it returns at once; the other two do not apply there. The check follows direct calls, methods, generic instances, `dyn` (every method of that name), function values and closures (every function the program takes as a value with a type that fits), and functions handed to foreign code, through every package.
 
@@ -3327,8 +3327,7 @@ seen only in the sum.
 
 ### 26.66 What a reload keeps (X4.4, 2026-12-22)
 
-A new build of a hot-reload library takes over the state of the old one between two ticks. [Beside Dart's hot
-reload](v3/research/HOT_RELOAD_DART.md) this is compared change by change.
+A new build of a hot-reload library takes over the state of the old one between two ticks. 
 
 1. **The same state** goes on as it is: the same fields, in type, order and name, the same bounds of range types, and the same
    text of each `@invariant`. `init` does not run, so its new values show after a restart.
@@ -5781,7 +5780,7 @@ kon build tool.kon --target linux-x86_64 --kon-opt -o tool
 ```
 
 Konpiler makes a program for Linux on x86-64 from the same source, with `--kon-opt` or `--fast-dev`; without clang named by
-`KON_CC`, `--fast-dev` is what is used. How it is done: `docs/v3/research/KON_ON_LINUX.md`.
+`KON_CC`, `--fast-dev` is what is used.
 
 1. **One file.** The program needs no library and no other file, and no tool made it but Kon.
 2. **It says what it says on Windows.** Checks, stops with their place and trace, files, threads, sockets, clocks and other programs behave the same; a file's lines end with one byte.
@@ -6145,7 +6144,7 @@ func main() {
     var hero = Hero { name: String("Mơ") }
     hero.items.add(String("rope"))
     print("{hero.name} {hero.score} {hero.items.length}")
-    print(Hero { name: String("Koni"), score: 5 }.score)
+    print(Hero { name: String("Milo"), score: 5 }.score)
 }
 ```
 
@@ -6793,8 +6792,8 @@ WASM_BACKEND.md; how a page uses it, in the [guide](guide/WEB.md#webgpu).
 6. **What a browser cannot do is refused** with `K2-WGSL-001` and the reason, exit code 3 and no file: rays, floats of 64 bits, and one picture that a shader both reads and writes.
 7. **The same source gives the same text.**
 
-Tests: `v2/compiler/tests/wgsl_own.kon`: every shader of the repository from its SPIR-V and from its WGSL, functions by chance beside the same source on Windows, 28 planted mistakes, 48 texts that are no WGSL, and in Edge on the graphics card a triangle and 38 functions.
-
+Tests: `v2/compiler/tests/wgsl_own.kon`: every shader of the repository from its SPIR-V and from its WGSL, functions by chance beside the same source on Windows, 28 planted mistakes, 48 texts that are no WGSL, and in Edge on the graphics card a triangle and 38 functions.
+
 ### 26.215 Texts and guests (2026-12-31)
 
 1. **A function from outside may take a `view str`.** It is given any text: a `str`, a `String`, a text put together in the call. The other side gets an address and a length of 64 bits, as for a `ViewSlice<u8>`, and no 0 behind it. The text is lent for the call.

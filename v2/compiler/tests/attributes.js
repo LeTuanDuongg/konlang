@@ -1,5 +1,5 @@
 'use strict';
-// Kernel-2a declaration attributes (docs/v3/roadmap/OMNI_5_BARE_METAL.md).
+// Kernel-2a declaration attributes.
 // usage: node v2/compiler/tests/attributes.js COMPILER OWN_EMIT CLANG
 // spec: 26.48/packed-struct-no-gaps-between-fields-a, 26.48/align-n-struct-aligned-to-n-bytes
 // spec: 26.48/link-name-name-extern-export-func-the, 26.48/asm-code-constraints-extern-its-body-is

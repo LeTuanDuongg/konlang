@@ -1,5 +1,5 @@
 'use strict';
-// Speed measurements by the rules of spec 20 item 6 (docs/v3/roadmap/QUEUED_SPECS.md): every result names the harness,
+// Speed measurements by the rules of spec 20 item 6: every result names the harness,
 // the machine, its load during the runs and the sample count, and a difference within the noise is "inconclusive".
 //
 // On Windows each run goes through one PowerShell host that this module starts once. The host pins itself, and with it

@@ -1,5 +1,5 @@
 'use strict';
-// Pins the fixes for attack round 6, 2026-12-23, by Gemini (docs/v3/security/attack-2026-12-23-gemini-r6): borrows kept by a
+// Pins the fixes for attack round 6, 2026-12-23, by Gemini: borrows kept by a
 // closure that took a reference, saves that say a Box is empty or ask nothing of a `where`, taint through a name for a
 // place, `..old` of a @no_drop struct, and the race detector on the stores of @cached functions.
 // The programs of findings 34 to 38 and 40 are here too: `text-*` is a `view str` that became a `str` and lost its loan (38), `box-*` a `Box<dyn I>` changed

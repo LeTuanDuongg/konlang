@@ -1,6 +1,6 @@
 'use strict';
 
-// KonRender-NG M1: the typed-IR SPIR-V backend's resources (docs/v3/roadmap/RENDER_NG.md).
+// KonRender-NG M1: the typed-IR SPIR-V backend's resources.
 //  1. The M1 proof shaders (v2/engine/render_ng/m1) build: a vertex shader, a fragment shader with four colour
 //     targets, resources placed by @binding in two sets and a push-constant block, and a compute shader with a
 //     UVec3 index, storage images of five formats, atomics, a uniform block and push constants. Each module is

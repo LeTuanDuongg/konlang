@@ -1,5 +1,5 @@
 'use strict';
-// `@cost(...)`, `@alloc_at_most(...)` and `kon check --costs` (spec 26.77, extra roadmap X2.16).
+// `@cost(...)`, `@alloc_at_most(...)` and `kon check --costs` (spec 26.77).
 //  1. The programs of fixtures/costs/, each with what must happen to it (expected_programs.js): a quadratic loop, one
 //     hidden behind two calls, a clone in a loop and one byte too many are refused at the place that causes them, and
 //     what cannot be bounded is refused as unknown.

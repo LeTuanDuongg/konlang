@@ -1,7 +1,7 @@
 'use strict';
 // A Kon program that calls the C maths functions on many inputs and prints the result bits, one line per call. Built
 // with the UCRT and with Kon's crt_math.kon, the two outputs are compared function by function in ulps
-// (v2/compiler/tests/pure_numbers.js; docs/v3/research/PURE_KON_RUNTIME.md §10).
+// (v2/compiler/tests/pure_numbers.js).
 const ONE = ['sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'exp', 'exp2', 'expm1', 'log', 'log2', 'log10', 'sinh', 'cosh', 'tanh',
     'cbrt', 'floor', 'ceil', 'trunc', 'round', 'fabs'];
 const TWO = ['atan2', 'pow', 'hypot', 'fmod', 'copysign'];

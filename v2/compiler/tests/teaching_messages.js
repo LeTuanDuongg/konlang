@@ -1,4 +1,4 @@
-// Messages that teach (extra roadmap X6.1): 116 common mistakes, one file each in fixtures/mistakes. For every one the
+// Messages that teach: 116 common mistakes, one file each in fixtures/mistakes. For every one the
 // first line keeps its code and names the thing that is wrong, and the message says what to write instead.
 //   node v2/compiler/tests/teaching_messages.js path/to/kon.exe [--score]
 // `--score` prints how many of the messages do each, and passes; it measures an older compiler on the same corpus.

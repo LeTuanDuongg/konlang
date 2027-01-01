@@ -1,5 +1,5 @@
 'use strict';
-// `kon freeze` and the calls `kon test` makes again (X6.18, docs/v3/language/FREEZE.md; freeze_v2.kon, std/freeze.kon).
+// `kon freeze` and the calls `kon test` makes again (X6.18, freeze_v2.kon, std/freeze.kon).
 //  1. Every kind of value goes to the file and back without losing a bit: a call that does would differ at once.
 //  2. A change is shown by its place, `--accept` takes it, and the next run is clean.
 //  3. A renamed field, a call that traps and a damaged file are failures that say what they are, and `--accept` does not

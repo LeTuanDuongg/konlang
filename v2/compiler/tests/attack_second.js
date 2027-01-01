@@ -1,5 +1,5 @@
 'use strict';
-// Pins the fixes for the second attack, 2026-12-20 (docs/v3/security/attack-2026-12-20, findings H to L): self-borrows
+// Pins the fixes for the second attack, 2026-12-20 (findings H to L): self-borrows
 // are refused, std/args and the text and path helpers keep taint, std/net handles cannot be forged or closed twice,
 // a lock cannot hold a borrow, and a thread that locks what it already holds stops with a reason instead of hanging.
 // The programs next to the fixes that must stay legal still build and print the right output.
@@ -18,7 +18,7 @@ function run(exe, args, cwd = root, timeout = 180000) {
     assert.ifError(result.error);
     return { status: result.status, text: (result.stdout + result.stderr).replace(/\r\n/g, '\n') };
 }
-const attack = path.join(root, 'docs/v3/security/attack-2026-12-20');
+const attack = path.join(root, 'v2/compiler/tests/fixtures/attack2');
 const pinned = path.join(root, 'v2/ownership/tests/attack2');
 let count = 0;
 

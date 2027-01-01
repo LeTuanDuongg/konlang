@@ -1,12 +1,11 @@
 # A 3D game in a few lines
 
 `v2/engine/game3d.kon` owns the window, the graphics card, the frame, the swap to new code, the quality and the end. A game says what is
-there and what happens; it has no Vulkan word, no handle and no `unsafe`. The example is
-[small_lake](../../v2/games/small_lake/game.kon): the place, the light and Koni of Koni by the lake in 85 lines.
+there and what happens; it has no Vulkan word, no handle and no `unsafe`. This is a whole one:
+a lake among pines, and somebody who walks round it.
 
 ```kon
 import "../../engine/game3d.kon" as g3
-import "../koni/figure.kon" as koni
 
 pub struct Game { pub app: g3.App }
 
@@ -14,7 +13,7 @@ func build(app: edit g3.App) {
     g3.ground(edit app, g3.lake(16.0, 1.5))
     g3.plant(edit app, g3.pines(7))
     g3.plant(edit app, g3.meadow(7))
-    let who = g3.figure(edit app, koni.figure())
+    let who = g3.figure(edit app, g3.fromFile("v2/engine/game3d/traveller.glb", 1.8))
 }
 
 pub func init(): Game {
@@ -36,11 +35,8 @@ pub func save(g: view Game): List<u8> { return g3.saved(g.app) }
 pub func load(g: edit Game, data: view List<u8>) { g3.restore(edit g.app, data) }
 ```
 
-Beside `game.kon` lies a file `kon.rtx` (its words do not matter): it tells the live host that the game opens its own window. Koni and the
-shaders come from `target/koni`, made once by `v2/engine/game3d/build_shaders.kon` and `v2/games/koni/bake_koni.kon`.
-
-To have it in Kon Hub, where every game is opened and played, put a hub.toml (name, one line, `shelf = "game"`) and a picture `hub.png` into its
-folder; nothing else has to be told.
+Beside `game.kon` lies a file `kon.rtx` (its words do not matter): it tells the live host that the game opens its own window. The
+shaders come from `target/shaders`, made once by `v2/engine/game3d/build_shaders.kon`.
 
 ## Three rules
 
@@ -63,7 +59,7 @@ Metres, seconds and radians everywhere. `y` is up; a turn of 0 looks along `+z`.
 | Plants | `plant(edit app, pines(seed))`, also `stones`, `reeds`, `meadow`. They give a plain value to change first: `var few = g3.pines(7)`, `few.count = 60` |
 | Far away | `hills(edit app)`, `mountains(edit app)`, `clouds(edit app)` |
 | Things | `mesh()`, `ball`, `box`, `turned`, then `shape(edit app, m): Thing`; `model(edit app, "x.glb", stuff): Thing`, 1 high. `stuff` is `STONE`, `WOOD`, `PAPER` or `FELT`; a file with pictures, bones or materials keeps its own look, and its first clip goes round and round. `put(edit app, thing, at, size, turn)` for good, its height counted from the ground; `show(...)` for this frame, at a point of the world. `solid(edit app, x, z, radius)` keeps feet and camera out |
-| Things of the shelf | one line each in `build`, which Kon Hub writes too (HUB.md): `place(edit app, mesh, x, z, size, turn)` stands it on its lowest point and in the way, `placeFile(edit app, "x.glb", x, z, size, turn)`, `placeFigure(edit app, figure, x, z, turn)` (its number comes after all of the game's own), `placeSound(edit app, "x.wav", x, z)` is heard when figure 0 comes by |
+| Things of the shelf | one line each in `build`: `place(edit app, mesh, x, z, size, turn)` stands it on its lowest point and in the way, `placeFile(edit app, "x.glb", x, z, size, turn)`, `placeFigure(edit app, figure, x, z, turn)` (its number comes after all of the game's own), `placeSound(edit app, "x.wav", x, z)` is heard when figure 0 comes by |
 | Lanterns | `lantern(edit app, at, high, color)` in `build`; `glow(edit app, which, bright)`; `heart(edit app, which)`. It is made of names every game has: `staff`, `rings` and `paper` fill a mesh, `hook(foot, high, turn)` says where it hangs, and `shine(edit app, thing, at, size, turn, bright)`, `lamp` and `spark` light it |
 | Figures | `figure(edit app, new): u64` in `build` gives a number, 0 for the first; `stand(edit app, who, x, z, turn)`; `walk(edit app, who)` by the keys, `go(edit app, who, wish)` as the game wants, `send(edit app, who, goal, run): bool` until it is there. `app.cast[who]` has `at`, `turn`, `walks` and `runs` (how fast it can, not whether it does; `pace(app, who)` is how fast it goes), `joy`, `standing`, `floating`, `limit`, `wool` (another colour for its wool, 0 to 1 each, `vec(-1.0, 0.0, 0.0)` for its own; not for figures from a file), and `free` for one the game moves itself |
 | Camera | `follow(edit app, who, far)`, `orbit(edit app, middle, far)` (dragging turns it), `look(edit app, eye, aim)`; `app.camera` has `yaw`, `pitch`, `fov` |
@@ -71,22 +67,18 @@ Metres, seconds and radians everywhere. `y` is up; a turn of 0 looks along `+z`.
 | Sound | `tone(edit app, hz, toHz, seconds, loud)`; `sound(edit app, "x.wav")` in `build`, `play(edit app, it, loud, side)`. |
 | Words | `text(edit app, words, x, y, size, color)`, `panel(edit app, x, y, wide, high, color, solidity)`; the picture counts as 720 high, whatever the window is. `cream()`, `red()` |
 | For an AI | `note(edit app, name, value)`: a number of the game that `kon_game_inspect` and `kon_hands_see` show; `sees(edit app, kind, at)`: something the engine does not know by name, given every frame while it is there. `happened(edit app, "splash")`, right before the sounds it makes: `heard` then says "splash happened" before "tone 700.0 to 200.0 in 0.3 s", and `kon_sense` calls the sound by this name and tells when it is missing |
-| What you changed | one sentence for the player in `target/konengine/games/NAME/changes/say`: it stands beside the two pictures of your change in Kon Hub, where it can be taken back (HUB.md) |
-| Kon Hub | `asked("my_game"): Option<String>`: the word of the button that was pressed on the game's card, once; look in every step (HUB.md) |
-| Numbers to turn | `@tweak(0.5, 6.0)` before a `const` that `step` reads: a slider in Kon Hub while the game runs, which writes it into the code (HUB.md) |
+| Numbers to turn | `@tweak(0.5, 6.0)` before a `const` that `step` reads: a number that is turned while the game runs, which writes it into the code (HUB.md) |
 | Keeping | `saved(app)`, `keep(edit out, name, value)`, `kept(data, name, usual)`, `restore(edit app, data)` |
 | Pictures | `picture(edit app, "x.png")` writes what `end` drew last; `pixels(edit app)`, `wide(app)`, `high(app)` |
 | Quality | F2, or `quality(edit app, HIGH)`, `MEDIUM`, `LOW`, and `STILL` for pictures |
 
 ## Figures
 
-The engine knows nobody by name. A game describes who lives in it, in one of three ways, and hands the result to `figure`:
+The engine knows nobody by name. A game describes who lives in it, in one of two ways, and hands the result to `figure`:
 
-- **From files** a baker wrote: `figure.baked("Koni", "target/koni/koni.bin", "target/koni/koni.rgba")` in `konrender/figure.kon`. This is all
-  that [Koni](../../v2/games/koni/figure.kon) is.
 - **From a `.glb` or `.gltf`** made in Blender or another program: `let knight = g3.figure(edit app, g3.fromFile("knight.glb", 1.8))`, 1.8 metres
   high. More [below](#somebody-made-in-blender).
-- **Sewn in code** with `konrender/doll.kon`. The [fox](../../v2/games/small_lake/fox.kon) is the example:
+- **Sewn in code** with `konrender/doll.kon`. A fox, for example:
 
 ```kon
 import "../../engine/konrender/doll.kon" as doll
@@ -104,7 +96,7 @@ let fox = doll.sewn(view d)
 
 `ball(joint, middle, size, color, hair)`, `limb(joint, from, to, thick, color, hair)`, `horn` the same with a thinner end. The joints are `BODY`,
 `HEAD`, `ARMS`, `LEGS`, `EARS`, `TAIL`; arms, legs and ears are said for its left side (`+x`), the right one comes by itself. `hair` is 0 for
-felt and 1 for hair as long as Koni's. Eyes and mouth find the surface themselves. It is about 1 metre high, stands on `y = 0` and looks
+felt and 1 for hair 3 cm long. Eyes and mouth find the surface themselves. It is about 1 metre high, stands on `y = 0` and looks
 along `+z`. It walks, runs, hops, waves, blinks and laughs without more code.
 
 ### Somebody made in Blender
@@ -155,7 +147,7 @@ An empty `app.said` after some steps is the first thing to check in a test.
 
 To play quickly instead of tick by tick there are [`kon_hands_see`, `_play`, `_try` and `_back`](HANDS.md): plans with conditions, reflexes of a few lines, many runs without a window, and the way back. Such a game needs no line of its own for them.
 
-A mistake comes back with file, line and column while the old version goes on. A save in any file that the game imports reaches the game. When the game itself ends, by a trap or its own `leave`, the next call says so at once, with what it printed last. The same inputs from a fresh start give the same `stateHash` and `pixelHash`. [ai_test.kon](../../v2/games/small_lake/ai_test.kon) holds all this; [fireflies](../../v2/games/fireflies/game.kon) was made this way.
+A mistake comes back with file, line and column while the old version goes on. A save in any file that the game imports reaches the game. When the game itself ends, by a trap or its own `leave`, the next call says so at once, with what it printed last. The same inputs from a fresh start give the same `stateHash` and `pixelHash`.
 
 The engine listens to the live channel (`v2/engine/live_channel.kon`): scripted keys, buttons and mouse replace the player's; number 7 asks for a
 picture (`target/konengine/shot.ppm`); number 5 is a rehearsal; number 15 keeps the window hidden; number 14 says that the game has left. A
@@ -165,7 +157,7 @@ picture.
 ## Limits
 
 - Of a `.glb` are left out: shape keys, a second set of picture coordinates, more than 4 bones a corner, lamps. At most 1,000,000 corners and
-  1,024 bones; pictures are made 1,024 wide at most. A figure from a file has no fur and does not blink; Koni and the dolls do.
+  1,024 bones; pictures are made 1,024 wide at most. A figure from a file has no fur and does not blink; dolls do.
 - The grass, the warm ground and the soft shadow at the feet go by figure 0 alone. The other figures are bent by the processor.
 - Light from afternoon to dusk; no noon, night, rain or snow.
 - A field or a lake about 100 metres wide.
@@ -174,8 +166,5 @@ picture.
 
 ## Test
 
-`v2/games/small_lake/lake_test.kon` (its first lines say how to build it) runs the small lake with scripted keys in a hidden window. `faults`
-plants faults in a copy of the engine and wants each one noticed.
 `v2/engine/swap_test.kon KON [faults]` changes the code of a small world again and again in a real live host, three times with the same state
 and three times with one of a new shape, and counts what stands on the card after each change: to the byte what stood there before.
-`v2/games/small_lake/ai_test.kon` plays it through `kon mcp` alone, with planted faults of its own.

@@ -1,6 +1,6 @@
 'use strict';
 // node v2/compiler/tests/build_paths.js KON CLANG
-// A program holds nothing of the machine that built it (docs/v3/research/PURE_KON_RUNTIME.md §13). Trap reports name a
+// A program holds nothing of the machine that built it. Trap reports name a
 // source relative to the project (the folder of kon.toml, or the root source's own), std's as std/NAME.kon, a file
 // outside the project with ../; the file is there from the project's folder. The same tree in two folders builds to
 // the same bytes, with -g too, whose PDB still has the absolute paths. A cached unit does not keep another project's

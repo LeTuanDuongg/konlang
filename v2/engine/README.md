@@ -1,8 +1,9 @@
-# v2/engine — Track F Pure-4 Thin Shell & Kon-First Renderer
+# The engine
 
-See the KonEngine product roadmap for the proposed pure-Kon toolchain, production milestones and comparison tests.
 
-**Trusted code, outside the memory-safety claim** (decision 2026-12-21, third attack, finding Q). `render_ng/` here, and `v2/gpu` under it, use `unsafe` behind `pub` functions that look safe. Their handle and mapping types have `pub` fields, and functions such as `write_raw` take raw addresses. So a program that imports them can reach any memory without writing `unsafe`. Kon's memory-safety claim covers safe code and `std`, not these modules: a program that imports them trusts them as it trusts its own `unsafe`. Typed opaque handles and slice-based writes come with KonEngine E1 (KONENGINE.md).
+**Trusted code, outside the memory-safety claim** (decision 2026-12-21, third attack, finding Q). `render_ng/` here, and `v2/gpu` under it, use `unsafe` behind `pub` functions that look safe. Their handle and mapping types have `pub` fields, and functions such as `write_raw` take raw addresses. So a program that imports them can reach any memory without writing `unsafe`. Kon's memory-safety claim covers safe code and `std`, not these modules: a program that imports them trusts them as it trusts its own `unsafe`.
+
+Comments here speak of Kon Hub: a launcher for games that is not part of this repository.
 
 Minimal cross-platform engine shell and Kon-first 3D renderer:
 
@@ -55,7 +56,6 @@ its state kept. The proven design of `v2/games/blockworld/` (live host + game li
 | `templates/starter3d/` | The starter: a runner on a checkered island picking up coins; `rules.kon` (the game) and `game.kon` (the six hooks). |
 | `new_game.js` | `node v2/engine/new_game.js NAME [--play]` makes `v2/games/NAME` from the template (imports rewritten), builds the host if missing, and starts it live; `--auto` picks `live1`, `live2`, ... |
 | `build_live.kon` | Makes `live_channel.dll`, `KonLive.exe` and `device.dll` in `target/konengine` with Kon alone. Where it finds an `llvm-dlltool` it also makes `libdevice.dll.a`, for `kon mcp` of a compiler made before `play_v2.kon` read `device.def`. `node v2/engine/build_live.js` builds and runs it. |
-| `studio/` | Kon Hub (guide): `cards.kon` finds `hub.toml` files, `opening.kon` builds, starts and explains, `hub.kon` draws, `platform.kon` is what it needs of Windows. `studio.kon` also holds the older scene editor. `build_studio.kon` makes it. |
 | `host_place.kon` | The one place of the live host, how one knows that it is fresh, and how it is replaced while it runs. |
 | `ask.kon` | The word that a card of Kon Hub leaves for a game. |
 

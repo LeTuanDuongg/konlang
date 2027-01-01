@@ -1,6 +1,6 @@
 'use strict';
 // node v2/compiler/tests/replay.js KON CLANG
-// Time-travel replay (docs/v3/language/REPLAY.md). orbs.kon fails on tick 73 after four right key sequences, with a wall
+// Time-travel replay. orbs.kon fails on tick 73 after four right key sequences, with a wall
 // clock in its state and its keys in a file. It is recorded once, the file is changed, and then:
 //   1. the replay reaches the same failure, and shows the locals that explain it
 //   2. ticks 72 and 73 are the same in debug, --release and --max-perf builds, bit for bit, from one recording

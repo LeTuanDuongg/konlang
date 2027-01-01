@@ -1,6 +1,6 @@
 'use strict';
 
-// X5.2 `@diff` (spec 26.57, docs/v3/language/DIFF.md): the gradient of a function, by reverse mode while compiling.
+// X5.2 `@diff` (spec 26.57): the gradient of a function, by reverse mode while compiling.
 //  1. fixtures/diff/cases.kon: every gradient at 200 random points (seed 10500) against central differences with a step
 //     of 1e-5, and the gradient's `value` bit for bit the function's, at O0, --release, --kon-opt and --fast-dev, which print the
 //     same gradients. A point where the difference itself depends on its step (a kink) is left out and counted.

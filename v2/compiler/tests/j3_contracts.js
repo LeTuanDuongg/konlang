@@ -1,5 +1,5 @@
 'use strict';
-// J3 contracts and sanitizers (docs/v3/roadmap/TRACK_J_FEATURE_FREEZE.md, J3 design note).
+// J3 contracts and sanitizers.
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');

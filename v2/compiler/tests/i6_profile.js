@@ -1,5 +1,5 @@
 'use strict';
-// I6 frame and allocation profiler (docs/v3/roadmap/TRACK_I_ERGONOMICS.md, I6 design note).
+// I6 frame and allocation profiler.
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');

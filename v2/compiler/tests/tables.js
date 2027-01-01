@@ -1,5 +1,5 @@
 'use strict';
-// What hashes and codecs need of --kon-opt (docs/v3/research/KON_OPTIMIZER.md): elements of constant tables
+// What hashes and codecs need of --kon-opt: elements of constant tables
 // and std/bytes, on fixtures/optimizer/{tables,masks,past}.kon and v2/lib/bytes_test.kon. Rotations: optimizer.js, `turn`.
 //  1. The programs print the same at O0, with --release and with --kon-opt.
 //  2. A table is not copied to read an element of it, only where that is so: with KON_OPT_TABLES=0 the copies are back, and

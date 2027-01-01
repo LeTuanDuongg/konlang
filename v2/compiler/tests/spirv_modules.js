@@ -1,6 +1,6 @@
 'use strict';
 
-// X5.1: shader modules and generics (docs/v3/language/SHADER_MODULES.md).
+// X5.1: shader modules and generics.
 //  1. Every `pub func` of fixtures/spirv_modules/cases.kon becomes a compute shader that calls it: generic functions and
 //     structs, interface bounds, const generics, `view` and `edit` arguments, one helper on several buffers, enums and
 //     `match`, functions passed as arguments, `for`, fixed arrays, the gradient of a `@diff` function. Each module passes v2/gpu/spirv_check.kon.

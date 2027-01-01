@@ -1,5 +1,5 @@
 'use strict';
-// The --kon-opt optimizer on several threads (v2/compiler/optimizer_v2.kon, X1.15 in docs/v3/roadmap/BUILD_SPEED.md).
+// The --kon-opt optimizer on several threads (v2/compiler/optimizer_v2.kon).
 //  1. The image has the same bytes with 1, 2, 3 and 16 threads (KON_OPT_THREADS), and with 16 each time it is made; so has
 //     the image of a build with debug information, and of one that uses run counts.
 //  2. The compiler itself, which has the rings of calls and the long chains the small programs lack: 1 and 16 threads.

@@ -1,5 +1,5 @@
 'use strict';
-// X6.3, `kon test --race` (docs/v3/language/RACE_DETECTOR.md). With --fast-dev and --kon-opt:
+// X6.3, `kon test --race`. With --fast-dev and --kon-opt:
 //   - each fixtures/race/racy-*.kon is reported, and both accesses of every report lead to a line marked `// race`;
 //   - each fixtures/race/clean-*.kon, and the libraries' own thread tests, give no report, also when a seed makes threads
 //     give way at other places;

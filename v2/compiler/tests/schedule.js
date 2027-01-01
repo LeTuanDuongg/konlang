@@ -1,6 +1,6 @@
 'use strict';
 
-// X1.1 `@schedule` (spec 26.95, docs/v3/language/SCHEDULES.md): a loop nest and, apart from it, how it runs.
+// X1.1 `@schedule` (spec 26.95): a loop nest and, apart from it, how it runs.
 //  1. The compiler proves the schedules of the thirteen nests of fixtures/schedule/cases.kon. In four modes each runs beside its plain
 //     nest on random sizes from 0 up (seeds 10550 to 10553): the same bits. A list that is too short stops both at the same line.
 //  2. Schedules that would change a result are refused, and the message names the two rounds. What cannot be proved, or has no

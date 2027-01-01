@@ -5,7 +5,7 @@
 // made from a seed against v2/unicode/normal.js. Where this Node has Unicode 17, its ICU is asked as well: a third
 // opinion, made from other sources. `.graphemeCount()` must count the same clusters.
 // The official NormalizationTest.txt and CaseFolding.txt are not in the repository, but the sources of the absorption wave
-// (docs/v3/roadmap/ABSORPTION_WAVE.md 8.7) have them: lexbor as a C header, md4c as the file of 18.0.0. Where those are,
+// have them: lexbor as a C header, md4c as the file of 18.0.0. Where those are,
 // they are read here, as data, without what 18 added.
 // spec: 5.3/the-unicode-tables-and-segmentation-rules-are
 const assert = require('node:assert/strict');

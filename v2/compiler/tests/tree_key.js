@@ -1,6 +1,6 @@
 'use strict';
 
-// The key of a unit in incremental builds (tree_key_v2.kon, docs/v3/roadmap/INCREMENTAL_CACHE.md).
+// The key of a unit in incremental builds (tree_key_v2.kon).
 //   node v2/compiler/tests/tree_key.js KON CLANG
 // First the keys alone: edits that say the same keep the key, edits that say something else change it, by hand and at
 // random (seeds 10600 to 10699). Then hot-reload unit builds of a small game: a comment, a line break or another name

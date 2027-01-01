@@ -1,5 +1,5 @@
 'use strict';
-// The libraries of extra roadmap X3 (docs/v3/language/TRANSACTIONS.md, ACTORS.md, TEST_CONTEXTS.md, REACTORS.md), and of X2.10 and X2.11 (ISOLATED.md, COWNS.md).
+// The libraries of  (ACTORS.md, TEST_CONTEXTS.md, REACTORS.md), and of X2.10 and X2.11 (ISOLATED.md, COWNS.md).
 //   - each test program prints the same as O0, --fast-dev, --kon-opt and --release;
 //   - programs in testdata/x3/ that break a library's rules are refused; their first line says `// expect: CODE text`;
 //     `FILE.kon:{CODE}` in it is the place of the one line of that library file that reads CODE;

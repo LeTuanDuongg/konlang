@@ -1,5 +1,5 @@
 'use strict';
-// J2 symbolicated traps (docs/v3/roadmap/TRACK_J_FEATURE_FREEZE.md, J2 implementation note).
+// J2 symbolicated traps.
 // Usage: node v2/compiler/tests/j2_traps.js COMPILER CLANG
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
