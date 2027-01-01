@@ -155,8 +155,8 @@ file alone if the result does not read back with the same tokens. `--check` writ
 change; `--stdout` prints the result. Not done yet from spec section 12, because they need the syntax tree: splitting
 several statements off one line, moving a body onto its own lines, wrapping long lines, and spacing around `<` and `>`.
 
-`kon license` prints the terms. Kon is under the [Kon License](../../LICENSE): free to use, no source, programs you
-build are yours, and the file also holds LLVM and mingw-w64 under their own terms, whose texts it unpacks into `licenses/`.
+`kon license` prints the terms. Kon is under [MIT](../../LICENSE-MIT) or [Apache 2.0](../../LICENSE-APACHE), as you choose; programs you
+build are yours. The file also holds LLVM and mingw-w64 under their own terms, whose texts it unpacks into `licenses/`.
 
 ## Documentation and examples
 

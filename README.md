@@ -1,14 +1,15 @@
 # Kon
 
-<img src="docs/brand/koni-standard.webp" alt="Koni, Kon's mascot, a round green plush" width="140" align="right">
-
 A native programming language without a garbage collector and without lifetime annotations. Who owns a value stands in
 plain words: `view` reads it, `edit` changes it in place, `take` gives it away.
 
+It is also 100% vibe coded. One person talked, an AI wrote all of it: the compiler, the library, the tools. Kon was made so
+that you and an AI can both read and understand it. The AI is just better at it.
+
 **[Download for Windows](https://github.com/kon-lang/konlang/releases)** ·
-**[Website](https://konlang.pages.dev)** ·
 **[Learn Kon](v2/guide/pages)** ·
-**[Specification](docs/KON_V2_SPEC.md)**
+**[Specification](docs/KON_V2_SPEC.md)** ·
+**[Take it over](#wanted-someone-to-take-it-over)**
 
 ```kon
 struct Player {
@@ -98,6 +99,19 @@ cannot lose.
 This repository is a cleaned copy of a private one. Its history starts here, and notes, plans and some tests stayed
 behind, so a few comments name files that are not here.
 
+## Wanted: someone to take it over
+
+The person who started Kon has stopped working on it, and it needs someone else now. It is under the licenses Rust uses, so
+you need no permission: fork it, change it, rename it, sell it. If you would rather carry on here, under this name,
+[open an issue](https://github.com/kon-lang/konlang/issues) and say so.
+
+Good places to begin:
+
+- Use it for something small and write down what breaks.
+- Make downloads for Linux and macOS. The compiler runs on both.
+- Have someone who knows cryptography read `v2/lib`'s TLS and certificates. Nobody from outside has.
+- Read the code as a person. Very little of it has been read by one.
+
 ## Building the compiler
 
 Kon is needed to build Kon. The download unpacks to `%LOCALAPPDATA%\Kon\toolchain`; `bin/kon.exe` there is the compiler,
@@ -111,6 +125,7 @@ It builds the compiler three times and compares the last ones byte for byte.
 
 ## License
 
-You may read the source; it is not open source. [LICENSE](LICENSE) says what is allowed. Programs you build with Kon are
-yours ([LICENSE-PROGRAMS.md](LICENSE-PROGRAMS.md)). Parts from other projects keep their own terms
-([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you choose. What you send in is taken under both, unless you
+say otherwise. Programs you build with Kon are yours ([LICENSE-PROGRAMS.md](LICENSE-PROGRAMS.md)). Parts from other projects
+keep their own terms ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). The figure in `v2/games/koni/koni.glb` is not part of
+this: it stays with its author.

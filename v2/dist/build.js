@@ -103,7 +103,8 @@ const repository = path.resolve(__dirname, '../..');
 const notices = path.join(work, 'notices.md');
 fs.writeFileSync(notices, closed.notices());
 for (const [name, from] of [
-    ['LICENSE', path.join(repository, 'LICENSE')],
+    ['LICENSE-MIT', path.join(repository, 'LICENSE-MIT')],
+    ['LICENSE-APACHE', path.join(repository, 'LICENSE-APACHE')],
     ['LICENSE-PROGRAMS.md', path.join(repository, 'LICENSE-PROGRAMS.md')],
     ['THIRD_PARTY_NOTICES.md', notices],
     ['LLVM-LICENSE.txt', path.join(llvm, 'LICENSE.TXT')],

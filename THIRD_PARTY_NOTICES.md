@@ -1,6 +1,6 @@
 # Third-party notices
 
-Kon itself is under the Kon License in `LICENSE`, with the terms for compiled programs in
+Kon itself is under the MIT license in `LICENSE-MIT` or the Apache License 2.0 in `LICENSE-APACHE`, as you choose, with the terms for compiled programs in
 `LICENSE-PROGRAMS.md`.
 
 ## In kon.exe

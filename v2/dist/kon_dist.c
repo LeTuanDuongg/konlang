@@ -245,7 +245,7 @@ int32_t kon_dist_release_byte(int32_t index) {
 /* Where the license texts are kept, and the short version. */
 void kon_dist_show_licenses(void) {
     static wchar_t line[PATH_SIZE];
-    swprintf(line, PATH_SIZE, L"Kon: Kon License, copyright (c) 2026 DXXNGLE, all rights reserved. Free to use; programs you build are yours.\nThis file also holds LLVM and mingw-w64, under their own terms.\nThe full texts are in %ls\\licenses\n", root);
+    swprintf(line, PATH_SIZE, L"Kon: MIT or Apache 2.0, as you choose, copyright (c) 2026 DXXNGLE and the Kon contributors. Programs you build are yours.\nThis file also holds LLVM and mingw-w64, under their own terms.\nThe full texts are in %ls\\licenses\n", root);
     say(line);
 }
 

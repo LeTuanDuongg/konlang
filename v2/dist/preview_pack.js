@@ -27,13 +27,13 @@ fs.mkdirSync(output, { recursive: true });
 for (const item of ['kon' + suffix, 'kon-runtime.a', 'runtime', 'unicode', 'std']) {
     fs.cpSync(path.join(build, item), path.join(stage, item), { recursive: true });
 }
-for (const item of ['LICENSE', 'LICENSE-PROGRAMS.md', 'THIRD_PARTY_NOTICES.md']) {
+for (const item of ['LICENSE-MIT', 'LICENSE-APACHE', 'LICENSE-PROGRAMS.md', 'THIRD_PARTY_NOTICES.md']) {
     fs.copyFileSync(item, path.join(stage, item));
 }
 fs.writeFileSync(path.join(stage, 'hello.kon'),
     'func main(): i32 {\n    print("Hello from Kon V2!")\n    return 0\n}\n');
 fs.writeFileSync(path.join(stage, 'PACKAGE_INFO.txt'),
-    'Kon V2 compiler preview, for development only: it holds private sources. Do not pass it on.\nSource commit: ' + sourceCommit + '\nTarget: ' + target +
+    'Kon V2 compiler preview, for development only.\nSource commit: ' + sourceCommit + '\nTarget: ' + target +
     '\nNative compilation requires a compatible Clang, linker and host SDK.\n');
 function run(exe, args, cwd) {
     const result = spawnSync(exe, args, { cwd, encoding: 'utf8', timeout: 120000 });

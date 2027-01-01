@@ -501,12 +501,12 @@ func main(): i32 {
     check('license says the terms and where the full texts are', () => {
         const done = kon_('license');
         assert.strictEqual(done.status, 0);
-        assert.ok(done.stderr.includes('Kon License') && done.stderr.includes('DXXNGLE') && !done.stderr.includes('MIT'), done.stderr);
+        assert.ok(done.stderr.includes('MIT or Apache 2.0') && done.stderr.includes('DXXNGLE'), done.stderr);
         const folder = /in (.*licenses)/.exec(done.stderr)[1].trim();
-        for (const name of ['LICENSE', 'LICENSE-PROGRAMS.md', 'THIRD_PARTY_NOTICES.md', 'LLVM-LICENSE.txt', 'mingw-w64.txt', 'mingw-w64-runtime.txt', 'winpthreads.txt', 'Unicode-LICENSE.txt']) {
+        for (const name of ['LICENSE-MIT', 'LICENSE-APACHE', 'LICENSE-PROGRAMS.md', 'THIRD_PARTY_NOTICES.md', 'LLVM-LICENSE.txt', 'mingw-w64.txt', 'mingw-w64-runtime.txt', 'winpthreads.txt', 'Unicode-LICENSE.txt']) {
             assert.ok(fs.statSync(path.join(folder, name)).size > 0, name);
         }
-        assert.ok(fs.readFileSync(path.join(folder, 'LICENSE'), 'utf8').includes('Copyright (c) 2026 DXXNGLE'));
+        assert.ok(fs.readFileSync(path.join(folder, 'LICENSE-MIT'), 'utf8').includes('Copyright (c) 2026 DXXNGLE'));
     });
 
     check('--release works', () => {
