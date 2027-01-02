@@ -176,6 +176,13 @@ Run suites sequentially since shader builds and the live reload test share outpu
 * `r.shutter` is how much of a frame's time the film is open: 0.5 is a film camera. What moves is drawn out along its
   way (`shutter_shared.kon`); a still picture stays the same to the byte.
 * `r.flare`, about 0 to 2, gives lens flare from what is very bright. It needs FLAG_BLOOM.
+* Frame Warp (`frame_warp.kon`), after what Nvidia tells of Reflex 2; how theirs works inside is not published. When a frame is
+  done the mouse is asked once more, and the picture is turned to the newest view just before it is shown. Places the turn lays
+  open come from earlier frames, or are guessed where none has shown them. A carried thing, the cross and the words stay in place.
+  Only looking about gets fresher, not walking or shots. A game on `stage.kon` sets `Stage.look` in each step; the player turns it
+  on with F2 (off by default). `konrender.kon` does not have it yet. On an Arc 130T at 1540 x 941 the view was about 1 ms old
+  when the picture was done instead of 15 to 32, for 1.6 to 2.8 ms more of the card; not yet tried by hand in a real window.
+  `frame_warp_test.kon` of the material table holds it against the true picture.
 
 `after_test.kon`, `grain_test.kon` and `look_test.kon` check these. `decals_test.kon` and `lut_test.kon` check both on the card; `faults KON` plants their faults. `gate_test.js` runs them.
 
